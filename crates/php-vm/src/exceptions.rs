@@ -292,7 +292,7 @@ impl Vm {
                 break;
             }
             if f.kind() == FrameKind::ConstExpr
-                || (f.kind() == FrameKind::Builtin && f.builtin_name.is_none())
+                || (f.kind() == FrameKind::Builtin && f.builtin_name().is_none())
             {
                 if idx == 0 {
                     break;
@@ -309,7 +309,7 @@ impl Vm {
                 while pidx > 0
                     && (self.frames[pidx].kind() == FrameKind::ConstExpr
                         || (self.frames[pidx].kind() == FrameKind::Builtin
-                            && self.frames[pidx].builtin_name.is_none()))
+                            && self.frames[pidx].builtin_name().is_none()))
                 {
                     pidx -= 1;
                 }
@@ -371,7 +371,7 @@ impl Vm {
                     let fname = if f.kind() == FrameKind::Eval {
                         "eval"
                     } else {
-                        f.builtin_name
+                        (*f.builtin_name_ref())
                             .as_ref()
                             .map_or("include", |n| match n.as_bytes() {
                                 b"require" => "require",
@@ -417,7 +417,7 @@ impl Vm {
                     // being entered (`vm.trampoline_entry`) is still the
                     // trampoline, the called name with the arguments as sent.
                     let entering = self.trampoline_entry == Some(idx);
-                    let fname = match (&f.magic_name, entering) {
+                    let fname = match (f.magic_name_ref(), entering) {
                         (Some(m), true) => m.clone(),
                         _ => func.name().clone(),
                     };

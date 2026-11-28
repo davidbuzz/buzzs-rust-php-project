@@ -195,7 +195,7 @@ const DETACHED_FRAME: &str = "{detached fiber}";
 pub(crate) fn ends_backtrace(f: &Frame) -> bool {
     f.kind() == FrameKind::Builtin
         && f.func_ref().is_none()
-        && f.builtin_name
+        && (*f.builtin_name_ref())
             .as_ref()
             .is_some_and(|n| n.as_bytes() == DETACHED_FRAME.as_bytes())
 }
@@ -441,7 +441,7 @@ impl Vm {
             self.empty_vars.clone(),
             None,
         );
-        f.builtin_name = Some(ZStr::from(name));
+        *f.builtin_name_mut() = Some(ZStr::from(name));
         f
     }
 

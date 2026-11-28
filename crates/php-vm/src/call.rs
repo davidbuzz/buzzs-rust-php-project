@@ -101,7 +101,7 @@ impl Vm {
         match &f.func_ref() {
             Some(func) => {
                 let mut n = self.func_display(func, f.scope());
-                if let Some(m) = &f.magic_name {
+                if let Some(m) = f.magic_name_ref() {
                     if func.is_closure() && m.eq_ignore_ascii_case(b"__invoke") {
                         n = "Closure::__invoke".to_string();
                     } else {
@@ -2457,7 +2457,7 @@ impl Vm {
             }
             #[allow(clippy::cast_possible_truncation)] // at most the inline buffer's length
             {
-                frame.direct_argc = n as u32;
+                frame.set_direct_argc(n as u32);
             }
             // `RECV` of an argument that was passed and needs no coercion
             // has nothing left to do: start after it (after a `RECV_INIT`'s
@@ -3500,7 +3500,7 @@ impl Vm {
             f.caller_strict = caller_strict;
             f.called_from_internal = from_internal;
             f.is_ctor = is_ctor;
-            f.magic_name = magic_name.clone();
+            f.magic_name_mut().clone_from(&magic_name);
             let spare = if inline_count > 0 {
                 let n = inline_count as usize;
                 f.args.clear();
@@ -3585,7 +3585,9 @@ impl Vm {
         // A pending `memory_limit` violation is raised as a `__call` /
         // `__callStatic` trampoline is entered (`ZEND_VM_ENTER`): the
         // backtrace shows the trampoline (GHSA-8mjj-2r7p-4hg2).
-        if php_memlimit::is_pending() && self.frames[idx].magic_name.is_some() && closure.is_none()
+        if php_memlimit::is_pending()
+            && self.frames[idx].magic_name().is_some()
+            && closure.is_none()
         {
             self.trampoline_entry = Some(idx);
         }
@@ -3757,9 +3759,9 @@ impl Vm {
             set_opt(&mut frame.closure, None);
             set_opt(frame.scope_mut(), None);
             set_opt(frame.called_mut(), None);
-            set_opt(&mut frame.magic_name, None);
+            set_opt(frame.magic_name_mut(), None);
             drop(frame.set_func(Some(Func::Builtin(Rc::clone(b)))));
-            set_opt(&mut frame.builtin_name, Some(b.name.clone()));
+            set_opt(frame.builtin_name_mut(), Some(b.name.clone()));
             frame.observer_hidden = false;
             spare
         };
@@ -3914,9 +3916,9 @@ impl Vm {
             set_opt(&mut frame.closure, None);
             set_opt(frame.scope_mut(), Some(m.scope()));
             set_opt(frame.called_mut(), Some(Rc::clone(object::class_of(o))));
-            set_opt(&mut frame.magic_name, None);
+            set_opt(frame.magic_name_mut(), None);
             drop(frame.set_func(Some(Func::Builtin(Rc::clone(b)))));
-            set_opt(&mut frame.builtin_name, Some(b.name.clone()));
+            set_opt(frame.builtin_name_mut(), Some(b.name.clone()));
             frame.observer_hidden = false;
         }
         if args.capacity() > 0 {
@@ -4577,8 +4579,8 @@ impl Vm {
         drop(frame.set_func(Some(call.func.clone())));
         set_opt(frame.scope_mut(), call.scope.clone());
         set_opt(frame.called_mut(), call.called.clone());
-        set_opt(&mut frame.builtin_name, builtin_name);
-        set_opt(&mut frame.magic_name, magic_name);
+        set_opt(frame.builtin_name_mut(), builtin_name);
+        set_opt(frame.magic_name_mut(), magic_name);
         frame.observer_hidden = observer_hidden;
         if spare_args.capacity() > 0 {
             self.put_arg_vec(spare_args);
@@ -5184,7 +5186,7 @@ impl Vm {
             given_type(v)
         );
         let through_call_user_func = self.frames.iter().rev().nth(1).is_some_and(|caller| {
-            caller.builtin_name.is_none()
+            caller.builtin_name().is_none()
                 && caller.func_ref().as_ref().is_some_and(|func| {
                     let name = func.name();
                     matches!(name.as_bytes(), b"call_user_func" | b"call_user_func_array")
@@ -5192,8 +5194,7 @@ impl Vm {
         });
         let is_closure = f.closure.is_some() || uf.is_closure();
         let is_closure_invoke = is_closure
-            && (f
-                .magic_name
+            && ((*f.magic_name_ref())
                 .as_deref()
                 .is_some_and(|m| m.eq_ignore_ascii_case(b"__invoke"))
                 || (*f.this_ref())
@@ -5398,7 +5399,7 @@ impl Vm {
             .skip(1)
             .find(|caller| caller.kind() != FrameKind::Builtin);
         let through_call_user_func = self.frames.iter().rev().nth(1).is_some_and(|caller| {
-            caller.builtin_name.is_none()
+            caller.builtin_name().is_none()
                 && caller.func_ref().as_ref().is_some_and(|func| {
                     let name = func.name();
                     matches!(name.as_bytes(), b"call_user_func" | b"call_user_func_array")

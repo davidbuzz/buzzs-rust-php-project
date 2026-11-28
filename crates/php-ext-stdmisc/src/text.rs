@@ -437,7 +437,7 @@ fn setlocale(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     let mut caller = callers.next();
     if caller.is_some_and(|f| {
         f.kind() == php_vm::vm::FrameKind::Builtin
-            && f.builtin_name.is_none()
+            && f.builtin_name().is_none()
             && f.func_ref().as_ref().is_some_and(|func| {
                 matches!(
                     func.name().as_bytes(),

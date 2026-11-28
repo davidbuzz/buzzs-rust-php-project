@@ -1859,9 +1859,9 @@ pub struct Frame {
     /// Whether `cold` is in use: the one test of the rare state.
     pub(crate) cold_used: bool,
     /// Builtin being executed (for backtraces).
-    pub builtin_name: Option<ZStr>,
+    builtin_name: Option<ZStr>,
     /// Original method name for `__call` frames.
-    pub magic_name: Option<ZStr>,
+    magic_name: Option<ZStr>,
     /// Whether arguments were passed from strict-types code.
     pub caller_strict: bool,
     /// Whether the call came from internal code (no "called in" suffix).
@@ -1879,7 +1879,7 @@ pub struct Frame {
     /// current (`ZEND_CALL_NUM_ARGS`): its arguments are all in their
     /// compiled variables, so `args` stays empty instead of holding a
     /// `None` per argument. See [`Frame::num_args`].
-    pub(crate) direct_argc: u32,
+    direct_argc: u32,
     /// Released by [`Frame::release_returning`] and untouched since: every
     /// field is in its released state, the slot vectors are sized for the
     /// code of `ufunc`, which the frame still holds (`keeps_function`),
@@ -2399,6 +2399,59 @@ impl Frame {
     #[allow(clippy::inline_always)] // a field write
     pub fn set_kind(&mut self, v: FrameKind) {
         self.kind = v;
+    }
+
+    /// The `builtin_name` field.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a field read
+    #[must_use]
+    pub fn builtin_name(&self) -> Option<&ZStr> {
+        self.builtin_name.as_ref()
+    }
+
+    /// The `builtin_name` field itself.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a field read
+    #[must_use]
+    pub fn builtin_name_ref(&self) -> &Option<ZStr> {
+        &self.builtin_name
+    }
+
+    /// The `builtin_name` field, to change.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a field read
+    pub fn builtin_name_mut(&mut self) -> &mut Option<ZStr> {
+        &mut self.builtin_name
+    }
+
+    /// The `magic_name` field.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a field read
+    #[must_use]
+    pub fn magic_name(&self) -> Option<&ZStr> {
+        self.magic_name.as_ref()
+    }
+
+    /// The `magic_name` field itself.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a field read
+    #[must_use]
+    pub fn magic_name_ref(&self) -> &Option<ZStr> {
+        &self.magic_name
+    }
+
+    /// The `magic_name` field, to change.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a field read
+    pub fn magic_name_mut(&mut self) -> &mut Option<ZStr> {
+        &mut self.magic_name
+    }
+
+    /// Sets the `direct_argc` field.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a field write
+    pub(crate) fn set_direct_argc(&mut self, v: u32) {
+        self.direct_argc = v;
     }
 
     /// The `this` field.

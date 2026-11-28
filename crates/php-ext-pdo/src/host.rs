@@ -149,7 +149,7 @@ pub fn active_function_name(vm: &Vm) -> String {
         .rev()
         .find(|f| f.kind() == FrameKind::Builtin)
         .and_then(|f| {
-            let n = f.builtin_name.clone()?;
+            let n = f.builtin_name().cloned()?;
             Some(match f.scope_ref() {
                 Some(c) if f.this().is_some() || f.called().is_some() => {
                     format!("{}::{}", c.name.to_string_lossy(), n.to_string_lossy())

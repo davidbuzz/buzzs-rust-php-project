@@ -1322,7 +1322,7 @@ impl Vm {
         *f.scope_mut() = cur.scope().cloned();
         *f.called_mut() = cur.called().cloned();
         f.set_ret(RetTarget::Tmp(dst));
-        f.builtin_name = kind_name.map(ZStr::from);
+        *f.builtin_name_mut() = kind_name.map(ZStr::from);
         self.frames.push(f);
         self.observer_begin_top();
     }

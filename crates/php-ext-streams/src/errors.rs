@@ -185,7 +185,7 @@ fn in_implicit_operation(vm: &Vm) -> bool {
     vm.frames
         .iter()
         .rev()
-        .find_map(|f| f.builtin_name.as_ref())
+        .find_map(|f| f.builtin_name())
         .is_some_and(|n| {
             let n = n.to_string_lossy().to_ascii_lowercase();
             IMPLICIT_OPERATION_FUNCTIONS.contains(&n.as_str())

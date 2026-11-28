@@ -144,7 +144,7 @@ fn active_builtin(vm: &Vm) -> Option<String> {
         .iter()
         .rev()
         .find(|f| f.kind() == FrameKind::Builtin)?;
-    let n = f.builtin_name.clone()?;
+    let n = f.builtin_name().cloned()?;
     Some(match f.scope_ref() {
         Some(c) if f.this().is_some() || f.called().is_some() => {
             format!("{}::{}", php_vm::object::display_name(&c.name), n)

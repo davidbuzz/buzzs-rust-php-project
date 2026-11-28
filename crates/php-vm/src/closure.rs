@@ -423,8 +423,8 @@ impl Vm {
         if f.called().is_none() && d.called.is_some() {
             f.called_mut().clone_from(&d.called);
         }
-        if f.magic_name.is_none() && d.magic_name.is_some() {
-            f.magic_name = d.magic_name.clone();
+        if f.magic_name().is_none() && d.magic_name.is_some() {
+            f.magic_name_mut().clone_from(&d.magic_name);
         }
         for (cv, v) in &d.vars {
             if let Some(slot) = f.slots.cvs_mut().get_mut(*cv as usize) {

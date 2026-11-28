@@ -119,7 +119,7 @@ impl Vm {
             .rev()
             .find(|f| f.kind() == FrameKind::Builtin)
             .and_then(|f| {
-                let n = f.builtin_name.clone()?;
+                let n = f.builtin_name().cloned()?;
                 Some(match f.scope_ref() {
                     Some(c) if f.this().is_some() || f.called().is_some() => {
                         format!("{}::{}", object::display_name(&c.name), n)

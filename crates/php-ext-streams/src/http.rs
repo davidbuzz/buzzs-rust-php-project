@@ -139,7 +139,7 @@ impl HttpEnv for VmEnv {
                 .frames
                 .iter()
                 .rev()
-                .find_map(|f| f.builtin_name.as_ref().map(ZStr::to_string_lossy))
+                .find_map(|f| f.builtin_name().map(ZStr::to_string_lossy))
                 .unwrap_or_default();
             let t = vm.throw(
                 "ValueError",

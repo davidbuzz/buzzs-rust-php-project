@@ -1199,7 +1199,7 @@ fn call_planned(
     }
     frame.set_ret(plan.dst.map_or(RetTarget::Discard, RetTarget::Tmp));
     frame.caller_strict = code.strict_types;
-    frame.direct_argc = u32::from(plan.n);
+    frame.set_direct_argc(u32::from(plan.n));
     frame.set_ip(plan.first_op);
     if plan.defaults {
         if let Some(uf) = frame.ufunc().cloned() {
@@ -2903,7 +2903,7 @@ pub(crate) fn push_method_from_native(
     frame.is_ctor = false;
     #[allow(clippy::cast_possible_truncation)] // at most the parameter count
     {
-        frame.direct_argc = n as u32;
+        frame.set_direct_argc(n as u32);
     }
     frame.set_ip(uf.plain_first_op(n));
     if n < uf.params.len() {
@@ -2980,7 +2980,7 @@ pub(crate) fn push_callback_from_native(
     frame.is_ctor = false;
     #[allow(clippy::cast_possible_truncation)] // at most the parameter count
     {
-        frame.direct_argc = n as u32;
+        frame.set_direct_argc(n as u32);
     }
     frame.set_ip(uf.plain_first_op(n));
     if n < uf.params.len() {
@@ -4799,7 +4799,7 @@ pub(super) fn enter(
     }
     #[allow(clippy::cast_possible_truncation)] // at most `MAX_ARGS`
     {
-        frame.direct_argc = n as u32;
+        frame.set_direct_argc(n as u32);
     }
     // The `RECV`s of the passed arguments have nothing left to do.
     frame.set_ip(uf.plain_first_op(n));
@@ -5232,7 +5232,7 @@ pub(super) fn call_native(
             drop(old);
         }
         let name = (kind == PlainCall::Named).then(|| b.name.clone());
-        if let Some(old) = std::mem::replace(&mut frame.builtin_name, name) {
+        if let Some(old) = std::mem::replace(frame.builtin_name_mut(), name) {
             drop(old);
         }
         frame.observer_hidden = false;
