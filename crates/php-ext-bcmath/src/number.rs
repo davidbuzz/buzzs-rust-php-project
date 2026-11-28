@@ -84,7 +84,7 @@ fn float_to_long(vm: &mut Vm, d: f64) -> VmResult<Option<i64>> {
 fn caller_strict(vm: &Vm) -> bool {
     let mut frames = vm.frames.iter().rev();
     match frames.next() {
-        Some(f) if matches!(f.kind, php_vm::vm::FrameKind::Builtin) => {
+        Some(f) if matches!(f.kind(), php_vm::vm::FrameKind::Builtin) => {
             frames.next().is_some_and(|f| f.code.strict_types)
         }
         Some(f) => f.code.strict_types,

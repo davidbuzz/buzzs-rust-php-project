@@ -114,7 +114,7 @@ fn builtin_display(vm: &Vm, a: &Args) -> String {
         return String::new();
     };
     if let Some(f) = vm.frames.last() {
-        if f.kind == crate::vm::FrameKind::Builtin
+        if f.kind() == crate::vm::FrameKind::Builtin
             && f.builtin_name.as_ref().is_some_and(|n| n == &b.name)
             && f.scope().is_some()
         {

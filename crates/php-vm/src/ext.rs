@@ -1246,7 +1246,7 @@ impl Vm {
             && self
                 .frames
                 .get(depth - 2)
-                .is_some_and(|f| f.kind != crate::vm::FrameKind::Builtin && f.code.strict_types);
+                .is_some_and(|f| f.kind() != crate::vm::FrameKind::Builtin && f.code.strict_types);
         let scope = self.frames.last().and_then(|f| f.scope().cloned());
         let mut v = a.at(n);
         let ok = {
@@ -1473,7 +1473,7 @@ impl Vm {
         let idx = self
             .frames
             .iter()
-            .rposition(|f| f.kind != crate::vm::FrameKind::Builtin);
+            .rposition(|f| f.kind() != crate::vm::FrameKind::Builtin);
         let Some(idx) = idx else {
             return self.set_property(o, name, v);
         };

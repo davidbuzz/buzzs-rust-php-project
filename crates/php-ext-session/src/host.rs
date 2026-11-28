@@ -143,7 +143,7 @@ fn active_builtin(vm: &Vm) -> Option<String> {
         .frames
         .iter()
         .rev()
-        .find(|f| f.kind == FrameKind::Builtin)?;
+        .find(|f| f.kind() == FrameKind::Builtin)?;
     let n = f.builtin_name.clone()?;
     Some(match f.scope_ref() {
         Some(c) if f.this().is_some() || f.called().is_some() => {

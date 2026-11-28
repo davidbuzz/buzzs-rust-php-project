@@ -87,7 +87,7 @@ pub fn wrap_object(vm: &mut Vm, class: &ZStr, sxe: SxeRef) -> Result<Value, Thro
 pub fn docref(vm: &mut Vm, level: i64, msg: &[u8]) -> VmResult<()> {
     let mut frames = vm.frames.iter().rev();
     let prefix = match frames.next() {
-        Some(f) if f.kind == FrameKind::Builtin => {
+        Some(f) if f.kind() == FrameKind::Builtin => {
             let name = f.builtin_name.clone().unwrap_or_default();
             match f.scope_ref() {
                 Some(c) if f.this().is_some() || f.called().is_some() => format!(

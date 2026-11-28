@@ -343,7 +343,7 @@ impl Vm {
             && self
                 .frames
                 .get(n - 2)
-                .is_some_and(|f| f.kind != crate::vm::FrameKind::Builtin && f.code.strict_types)
+                .is_some_and(|f| f.kind() != crate::vm::FrameKind::Builtin && f.code.strict_types)
     }
 
     /// Custom property table of internal objects (closures).

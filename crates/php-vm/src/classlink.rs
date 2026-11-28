@@ -217,7 +217,7 @@ impl Vm {
                     .frames
                     .iter()
                     .rev()
-                    .find(|f| f.kind != FrameKind::Builtin)
+                    .find(|f| f.kind() != FrameKind::Builtin)
                     .and_then(|f| f.called().cloned());
                 match c {
                     Some(c) => Ok(c),
@@ -254,7 +254,7 @@ impl Vm {
     /// builtin frame and for any other spec.
     pub(crate) fn class_name_fast(&self, spec: &ClassSpec) -> Option<Value> {
         let f = self.frames.last()?;
-        if f.kind == FrameKind::Builtin {
+        if f.kind() == FrameKind::Builtin {
             return None;
         }
         // `$obj::class` of a variable holding an object (Doctrine's
@@ -314,7 +314,7 @@ impl Vm {
         };
         if !kw.is_empty() {
             let Some(scope) = self.scope() else {
-                let msg = if const_expr || self.frame().kind == FrameKind::ConstExpr {
+                let msg = if const_expr || self.frame().kind() == FrameKind::ConstExpr {
                     "Cannot use \"self\" when no class scope is active".to_string()
                 } else {
                     format!("Cannot use \"{kw}\" in the global scope")
@@ -335,7 +335,7 @@ impl Vm {
                     .frames
                     .iter()
                     .rev()
-                    .find(|f| f.kind != FrameKind::Builtin)
+                    .find(|f| f.kind() != FrameKind::Builtin)
                     .and_then(|f| f.called().cloned())
                     .unwrap_or(scope),
                 _ => scope,
@@ -502,7 +502,7 @@ impl Vm {
         let in_const_expr = self
             .frames
             .last()
-            .is_some_and(|f| f.kind == FrameKind::ConstExpr);
+            .is_some_and(|f| f.kind() == FrameKind::ConstExpr);
         if in_const_expr {
             let shown = match spec {
                 ClassSpec::SelfClass => ZStr::from("self"),

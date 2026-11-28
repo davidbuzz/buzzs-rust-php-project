@@ -86,7 +86,7 @@ impl Vm {
     /// The file and line of the currently executing user code.
     pub fn current_location(&self) -> (ZStr, u32) {
         for f in self.frames.iter().rev() {
-            if f.kind == FrameKind::Builtin {
+            if f.kind() == FrameKind::Builtin {
                 continue;
             }
             return (f.code.filename.clone(), f.line());
@@ -97,7 +97,7 @@ impl Vm {
 
     /// Whether code is executing.
     pub fn is_executing(&self) -> bool {
-        self.frames.iter().any(|f| f.kind != FrameKind::Builtin)
+        self.frames.iter().any(|f| f.kind() != FrameKind::Builtin)
     }
 
     /// Reports an error at the current location.
@@ -117,7 +117,7 @@ impl Vm {
         self.frames
             .iter()
             .rev()
-            .find(|f| f.kind == FrameKind::Builtin)
+            .find(|f| f.kind() == FrameKind::Builtin)
             .and_then(|f| {
                 let n = f.builtin_name.clone()?;
                 Some(match f.scope_ref() {
@@ -140,7 +140,7 @@ impl Vm {
         let Some(idx) = self
             .frames
             .iter()
-            .rposition(|f| f.kind == FrameKind::Builtin)
+            .rposition(|f| f.kind() == FrameKind::Builtin)
         else {
             return String::new();
         };
@@ -782,7 +782,7 @@ impl Vm {
         let from_internal = !self
             .frames
             .last()
-            .is_some_and(|f| f.kind != FrameKind::Builtin);
+            .is_some_and(|f| f.kind() != FrameKind::Builtin);
         let mut call = match self.zend_is_callable(cb, false)? {
             Ok(call) => call,
             Err(reason) => return Err(self.invalid_callback(cb, &reason)),

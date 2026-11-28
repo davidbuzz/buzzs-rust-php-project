@@ -623,7 +623,7 @@ fn fiber_location(vm: &Vm, f: &Obj) -> Option<(ZStr, u32)> {
                 d.frames
                     .iter()
                     .rev()
-                    .find(|fr| fr.kind != crate::vm::FrameKind::Builtin)
+                    .find(|fr| fr.kind() != crate::vm::FrameKind::Builtin)
                     .map(|fr| (fr.code.filename.clone(), fr.line()))
             })
             .flatten()
@@ -633,7 +633,7 @@ fn fiber_location(vm: &Vm, f: &Obj) -> Option<(ZStr, u32)> {
                 .frames
                 .iter()
                 .rev()
-                .find(|fr| fr.kind != crate::vm::FrameKind::Builtin)?;
+                .find(|fr| fr.kind() != crate::vm::FrameKind::Builtin)?;
             Some((fr.code.filename.clone(), fr.line()))
         }
         _ => None,

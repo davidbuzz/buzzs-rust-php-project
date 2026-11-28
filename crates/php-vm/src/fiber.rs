@@ -193,7 +193,7 @@ const DETACHED_FRAME: &str = "{detached fiber}";
 /// Whether backtraces stop at `f` (the bottom of a fiber whose
 /// `prev_execute_data` is `NULL`).
 pub(crate) fn ends_backtrace(f: &Frame) -> bool {
-    f.kind == FrameKind::Builtin
+    f.kind() == FrameKind::Builtin
         && f.func.is_none()
         && f.builtin_name
             .as_ref()
@@ -274,14 +274,14 @@ impl Vm {
 
     /// A frame that backtraces skip but whose location is that of `model`.
     fn filler_frame(&self, model: &Frame) -> Frame {
-        let kind = if model.kind == FrameKind::Builtin {
+        let kind = if model.kind() == FrameKind::Builtin {
             FrameKind::Builtin
         } else {
             FrameKind::ConstExpr
         };
         let mut f = Frame::with_vars(self.empty_code.clone(), kind, self.empty_vars.clone(), None);
         f.set_code(Rc::clone(&model.code));
-        f.ip = model.ip;
+        f.set_ip(model.ip());
         f
     }
 

@@ -435,7 +435,7 @@ impl Vm {
         self.frames
             .iter()
             .rev()
-            .find(|f| f.kind != crate::vm::FrameKind::Builtin)
+            .find(|f| f.kind() != crate::vm::FrameKind::Builtin)
             .is_some_and(|f| f.code.strict_types)
     }
 

@@ -711,10 +711,10 @@ fn pending_method_name(vm: &Vm) -> Option<ZStr> {
         .frames
         .iter()
         .rev()
-        .find(|f| f.kind != FrameKind::Builtin)?;
+        .find(|f| f.kind() != FrameKind::Builtin)?;
     let ops = &f.code.ops;
     // The interpreter advances `ip` before executing an instruction.
-    let mut i = f.ip.checked_sub(1)?;
+    let mut i = f.ip().checked_sub(1)?;
     if !matches!(ops.get(i)?, Op::DoCall { .. }) {
         return None;
     }

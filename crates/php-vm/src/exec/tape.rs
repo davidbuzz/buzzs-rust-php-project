@@ -2092,7 +2092,7 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, code: &OpArray, ip: usize) -> (
         };
         if reload {
             reload = false;
-            ip = f.ip;
+            ip = f.ip();
             code = Rc::as_ptr(&f.code);
         }
         // SAFETY: as in `Vm::run`: the op array is owned by `Rc`s, one of
@@ -2437,7 +2437,7 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, code: &OpArray, ip: usize) -> (
                                 // to `Vm::run` and back.
                                 fresh = false;
                                 if let Some(f) = vm.frames.last_mut() {
-                                    f.ip = at + 1;
+                                    f.set_ip(at + 1);
                                 }
                                 match vm.op_do_call(dst) {
                                     Ok(false) => {
@@ -2531,7 +2531,7 @@ unsafe fn take_up(vm: &mut Vm) -> Option<(*const OpArray, *mut Frame, *const Ins
     let base = tape.as_ptr();
     // SAFETY: a resume point is an op index of the op array, at most the
     // index of the tape's sentinel.
-    let p = unsafe { base.add(f.ip.min(c.ops.len())) };
+    let p = unsafe { base.add(f.ip().min(c.ops.len())) };
     Some((code, std::ptr::from_mut(f), base, p))
 }
 
@@ -2562,7 +2562,7 @@ fn frameless_pending(
     ) {
         return None;
     }
-    frame.ip = caller_ip;
+    frame.set_ip(caller_ip);
     let r = vm.frameless_icall_in_place(dst)?;
     Some(r.map(|v| {
         if let Some(d) = dst {
@@ -2914,7 +2914,7 @@ fn init_dyn_method_call_vm(vm: &mut Vm, obj: Operand, name: Operand, at: usize) 
     if !obj_ok || !name_ok {
         return DECLINED;
     }
-    vm.frame_mut().ip = at + 1;
+    vm.frame_mut().set_ip(at + 1);
     let r = vm
         .method_object(obj)
         .and_then(|o| vm.op_init_method_call_op(o, name));
@@ -3041,7 +3041,7 @@ fn declined_vm_step(
     // declines (nothing changed).
     if let Some(&Op::AssignObjProp { place, val, dst }) = ops.get(at) {
         flush(vm, prep);
-        vm.frame_mut().ip = at + 1;
+        vm.frame_mut().set_ip(at + 1);
         return if vm.assign_obj_prop_fast(place, val, dst) {
             at + 1
         } else {
@@ -3060,7 +3060,7 @@ fn declined_vm_step(
     }) = ops.get(at)
     {
         flush(vm, prep);
-        vm.frame_mut().ip = at + 1;
+        vm.frame_mut().set_ip(at + 1);
         // The VM's hit and the cache's refill first (the write this op
         // took as a `VmOp` row before it had a row of its own).
         if vm.assign_obj_prop_dim_fast(place, dim, val, dst) {
@@ -3087,7 +3087,7 @@ fn declined_vm_step(
     }) = ops.get(at)
     {
         flush(vm, prep);
-        vm.frame_mut().ip = at + 1;
+        vm.frame_mut().set_ip(at + 1);
         return match vm.fetch_class_const_cached(&ClassSpec::Dyn(c), Operand::Lit(name)) {
             Ok(v) => {
                 vm.set_tmp(dst, v);
@@ -3112,7 +3112,7 @@ fn declined_vm_step(
     {
         let name = *name;
         flush(vm, prep);
-        vm.frame_mut().ip = at + 1;
+        vm.frame_mut().set_ip(at + 1);
         return match vm.op_init_static_call(class, name) {
             Ok(()) => at + 1,
             Err(t) => {
@@ -3132,7 +3132,7 @@ fn declined_vm_step(
         }
         let (dst, skip) = (*dst, *skip);
         flush(vm, prep);
-        vm.frame_mut().ip = at + 1;
+        vm.frame_mut().set_ip(at + 1);
         return match vm.op_new(class, dst) {
             Ok(has_ctor) if !has_ctor && skip != 0 => skip as usize,
             Ok(_) => at + 1,
@@ -3186,7 +3186,7 @@ fn declined_cast_object(
             return DECLINED;
         }
         flush(vm, prep);
-        vm.frame_mut().ip = at + 1;
+        vm.frame_mut().set_ip(at + 1);
         let r = vm.read(a).and_then(|x| {
             // A user `__toString()` called at once (`zend_std_cast_object_tostring`),
             // without the runtime's conversion layers; a class with a
@@ -3240,7 +3240,7 @@ fn declined_dim_object(
         return DECLINED;
     }
     flush(vm, prep);
-    vm.frame_mut().ip = at + 1;
+    vm.frame_mut().set_ip(at + 1);
     let r = match ops[at] {
         Op::AssignDimCv { cv, dim, val, .. } => vm
             .assign_dim_array_access(cv, dim, val)

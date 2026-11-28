@@ -158,7 +158,7 @@ fn read_source(s: &mut Stream) -> Option<Vec<u8>> {
 /// (`main` at the top level of a script, include or eval).
 fn active_function_origin(vm: &Vm) -> String {
     let name = match vm.frames.last() {
-        Some(f) if f.kind == php_vm::vm::FrameKind::Function => {
+        Some(f) if f.kind() == php_vm::vm::FrameKind::Function => {
             let n = f
                 .func
                 .as_ref()

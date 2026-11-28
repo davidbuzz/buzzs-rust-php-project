@@ -310,7 +310,7 @@ impl Vm {
     /// Slots past the literals are indexed by op.
     fn fallback_site_slot(&self) -> usize {
         let f = self.frame();
-        f.code.literals.len() + f.ip
+        f.code.literals.len() + f.ip()
     }
 
     #[inline]
@@ -653,7 +653,7 @@ impl Vm {
             return Err(Value::Object(o));
         }
         let f = self.frame();
-        let slot = f.ip.saturating_sub(1);
+        let slot = f.ip().saturating_sub(1);
         let cls_addr = Rc::as_ptr(cls) as usize;
         let scope_addr = f.scope().map_or(0, |s| Rc::as_ptr(s) as usize);
 
@@ -747,7 +747,7 @@ impl Vm {
         }
         let cls = object::class_of(&o);
         let has_get_method = cls.hooks.as_ref().and_then(|h| h.get_method).is_some();
-        let slot = self.frame().ip.saturating_sub(1);
+        let slot = self.frame().ip().saturating_sub(1);
         let cls_addr = Rc::as_ptr(cls) as usize;
         let scope = self.frame().scope().cloned();
         let scope_addr = scope.as_ref().map_or(0, |s| Rc::as_ptr(s) as usize);
@@ -1094,13 +1094,13 @@ impl Vm {
             .frames
             .iter()
             .rev()
-            .find(|f| f.kind != FrameKind::Builtin)
+            .find(|f| f.kind() != FrameKind::Builtin)
             .and_then(|f| f.this().cloned());
         let cur_called = self
             .frames
             .iter()
             .rev()
-            .find(|f| f.kind != FrameKind::Builtin)
+            .find(|f| f.kind() != FrameKind::Builtin)
             .and_then(|f| f.called().cloned());
         let lc = if name.as_bytes().iter().any(u8::is_ascii_uppercase) {
             ZStr::from(name.to_ascii_lowercase())
@@ -1250,10 +1250,10 @@ impl Vm {
         let Some(f) = self.frames.last_mut() else {
             return false;
         };
-        if f.kind == FrameKind::Builtin {
+        if f.kind() == FrameKind::Builtin {
             return false;
         }
-        let slot = f.ip.wrapping_sub(1);
+        let slot = f.ip().wrapping_sub(1);
         init_relative_static_in(f, spec, lit, slot)
     }
 
@@ -1279,7 +1279,7 @@ impl Vm {
         ) else {
             return;
         };
-        let slot = f.ip.wrapping_sub(1);
+        let slot = f.ip().wrapping_sub(1);
         if slot >= f.code.ops.len() {
             return;
         }
@@ -1408,9 +1408,14 @@ impl Vm {
     pub(crate) fn op_new(&mut self, class: &ClassSpec, dst: u32) -> VmResult<bool> {
         let cls = self.resolve_class_spec(class)?;
         if cls.magic.construct.is_none() {
-            let skip = match self.frame().code.ops.get(self.frame().ip.saturating_sub(1)) {
+            let skip = match self
+                .frame()
+                .code
+                .ops
+                .get(self.frame().ip().saturating_sub(1))
+            {
                 Some(Op::New { skip, .. }) => *skip,
-                _ => match self.frame().code.ops.get(self.frame().ip) {
+                _ => match self.frame().code.ops.get(self.frame().ip()) {
                     Some(Op::New { skip, .. }) => *skip,
                     _ => 0,
                 },
@@ -2403,7 +2408,7 @@ impl Vm {
             set_opt(frame.this_mut(), call.this.take());
             set_opt(frame.scope_mut(), call.scope.take());
             set_opt(frame.called_mut(), call.called.take());
-            frame.ret = dst.map_or(RetTarget::Discard, RetTarget::Tmp);
+            frame.set_ret(dst.map_or(RetTarget::Discard, RetTarget::Tmp));
             frame.caller_strict = caller_strict;
             frame.called_from_internal = false;
             // `new`'s constructor call (`ZEND_NEW` pushes it like any
@@ -2458,7 +2463,7 @@ impl Vm {
             // has nothing left to do: start after it (after a `RECV_INIT`'s
             // default-value code). Worked out once per argument count with
             // the call shape (`simple_ucall` read it), not walked per call.
-            frame.ip = uf.plain_first_op(n);
+            frame.set_ip(uf.plain_first_op(n));
             call.inline_count = 0;
             let spare = if call.args.capacity() > 0 {
                 Some(std::mem::take(&mut call.args))
@@ -2470,7 +2475,6 @@ impl Vm {
                 drop(std::mem::take(&mut call.named));
             }
             let closure = call.closure.take();
-            caller.ip = caller_ip;
             // Every field but the slots, the passed arguments, the handles
             // set above and the resume state is as the release left it:
             // the return releases the frame directly
@@ -2509,6 +2513,7 @@ impl Vm {
             // SAFETY: as above: `call` was the last element and its handle
             // was read out, so the shorter vector never drops it again.
             unsafe { caller.calls.set_len(pending - 1) };
+            caller.set_ip(caller_ip);
             if same_func {
                 // The frame holds this function already: the call's handle
                 // is released by an inline reference-count decrement (the
@@ -2590,7 +2595,7 @@ impl Vm {
         }
         let old = {
             let (caller, frame) = self.frames.both_mut(fidx)?;
-            if frame.kind != FrameKind::Function
+            if frame.kind() != FrameKind::Function
                 || frame.symtab_attached
                 || frame.generator().is_some()
                 || Rc::ptr_eq(&frame.vars_store, &self.globals)
@@ -2609,7 +2614,7 @@ impl Vm {
             // a reference, and an unused result whose release may run a
             // destructor. Every test comes before the value moves out of
             // its slot: `return_generic` reads it there again.
-            let dst = match frame.ret {
+            let dst = match frame.ret() {
                 RetTarget::Tmp(t) => match caller.slots.tmps_mut().get_mut(t as usize) {
                     Some(slot) => Some(slot),
                     None => return self.return_generic::<false>(val, base, ip),
@@ -2701,8 +2706,6 @@ impl Vm {
                 }
                 _ => return self.return_generic::<false>(val, base, ip),
             };
-            // `SAVE_OPLINE()`: the release below may report this line.
-            frame.ip = ip;
             // The store runs before the release: the value's register is
             // then dead across it (the possible-root walk only reads the
             // frame and the caller's `$this`). The caller's slot held a
@@ -2756,7 +2759,9 @@ impl Vm {
             // variables and call handle, then `FrameStack::release_top` of
             // the frame at hand, in one step and in place (no out-of-line
             // call, no second lookup of the top frame); the stack is
-            // popped just below.
+            // popped just below. (`SAVE_OPLINE()` first: the release may
+            // report this line.)
+            frame.set_ip(ip);
             frame.release_returning(caller.this(), &self.empty_code);
             old
         };
@@ -2824,7 +2829,7 @@ impl Vm {
         let mut dst = if at_base {
             Some(&mut self.tape_base_value)
         } else {
-            match frame.ret {
+            match frame.ret() {
                 RetTarget::Tmp(t) => match caller.slots.tmps_mut().get_mut(t as usize) {
                     Some(slot) if is_scalar(slot) => Some(slot),
                     _ => return false,
@@ -2903,7 +2908,7 @@ impl Vm {
             _ => return false,
         }
         // `SAVE_OPLINE()`: the release below may report this line.
-        frame.ip = ip;
+        frame.set_ip(ip);
         frame.release_plain(caller.this());
         self.frames.pop_cleared_top();
         true
@@ -2969,14 +2974,14 @@ impl Vm {
         }
         let (v, ret) = {
             let (caller, frame) = self.frames.both_mut(fidx)?;
-            if frame.kind != FrameKind::Function
+            if frame.kind() != FrameKind::Function
                 || frame.symtab_attached
                 || frame.generator().is_some()
                 || Rc::ptr_eq(&frame.vars_store, &self.globals)
             {
                 return None;
             }
-            let fret = frame.ret;
+            let fret = frame.ret();
             let crate::vm::ReturnParts {
                 func,
                 scope,
@@ -3067,8 +3072,8 @@ impl Vm {
                 Operand::TmpKeep(_) => return None,
             };
             // `SAVE_OPLINE()`: the release below may report this line.
-            frame.ip = ip;
-            let ret = frame.ret;
+            frame.set_ip(ip);
+            let ret = frame.ret();
             // `ZEND_RETURN` releases an unused result before the frame is
             // left (`EX(return_value)` is NULL). What arrives here cannot
             // run a destructor (`may_destruct`; a compiled variable's value
@@ -3440,7 +3445,7 @@ impl Vm {
             *f.this_mut() = this;
             *f.scope_mut() = scope;
             *f.called_mut() = called;
-            f.ret = ret;
+            f.set_ret(ret);
             f.caller_strict = caller_strict;
             f.called_from_internal = from_internal;
             f.is_ctor = is_ctor;
@@ -3464,7 +3469,7 @@ impl Vm {
                     _ => break,
                 }
             }
-            f.ip = first_op;
+            f.set_ip(first_op);
             drop(f.set_func(Some(Func::User(uf.clone()))));
 
             // A closure (e.g. an arrow function passed to `array_map`)
@@ -3483,7 +3488,7 @@ impl Vm {
             *f.this_mut() = this;
             *f.scope_mut() = scope;
             *f.called_mut() = called;
-            f.ret = ret;
+            f.set_ret(ret);
             f.caller_strict = caller_strict;
             f.called_from_internal = from_internal;
             f.is_ctor = is_ctor;
@@ -3528,7 +3533,7 @@ impl Vm {
                 for j in bound_count..n {
                     f.args[j] = inline_args[j].take();
                 }
-                f.ip = first_op;
+                f.set_ip(first_op);
                 None
             } else {
                 let spare = match magic_name {
@@ -3559,7 +3564,8 @@ impl Vm {
                         std::mem::replace(&mut f.args, args)
                     }
                 };
-                f.ip = init_cvs(&uf, f);
+                let first = init_cvs(&uf, f);
+                f.set_ip(first);
                 Some(spare)
             };
             drop(f.set_func(Some(Func::User(uf.clone()))));
@@ -4044,7 +4050,7 @@ impl Vm {
             Value::Reference(r) => fast_eval(id, &*r.try_borrow()?)?,
             val => fast_eval(id, val)?,
         };
-        caller.ip = caller_ip;
+        caller.set_ip(caller_ip);
         frame.args.clear();
         if let Err(e) = self.check_interrupt() {
             return Some(Err(e));
@@ -4474,7 +4480,7 @@ impl Vm {
                     && self
                         .frames
                         .last()
-                        .is_some_and(|caller| caller.kind == FrameKind::Function)
+                        .is_some_and(|caller| caller.kind() == FrameKind::Function)
             }
             b"strlen" => call.args.len() == 1,
             _ => false,
@@ -5193,7 +5199,7 @@ impl Vm {
                 .iter()
                 .rev()
                 .skip(1)
-                .find(|f| f.kind != FrameKind::Builtin);
+                .find(|f| f.kind() != FrameKind::Builtin);
             if let Some(caller) = caller {
                 msg.push_str(&format!(
                     ", called in {} on line {}",
@@ -5379,7 +5385,7 @@ impl Vm {
             .iter()
             .rev()
             .skip(1)
-            .find(|caller| caller.kind != FrameKind::Builtin);
+            .find(|caller| caller.kind() != FrameKind::Builtin);
         let through_call_user_func = self.frames.iter().rev().nth(1).is_some_and(|caller| {
             caller.builtin_name.is_none()
                 && caller.func.as_ref().is_some_and(|func| {
@@ -6139,7 +6145,7 @@ impl Vm {
         frame.this_mut().clone_from(&template.this);
         frame.scope_mut().clone_from(&template.scope);
         frame.called_mut().clone_from(&template.called);
-        frame.ret = RetTarget::Discard;
+        frame.set_ret(RetTarget::Discard);
         frame.caller_strict = template.strict;
         frame.called_from_internal = true;
         frame.is_ctor = false;
@@ -6160,7 +6166,7 @@ impl Vm {
                 _ => break,
             }
         }
-        frame.ip = first_op;
+        frame.set_ip(first_op);
         drop(frame.set_func(Some(Func::User(Rc::clone(&uf)))));
         if let Some(c) = &template.closure {
             self.bind_closure_vars(idx, c);
@@ -7711,7 +7717,7 @@ pub(crate) fn user_call_static_hit(
 /// method cache slot the op's index: the frame's `ip` is past it) as the
 /// pending call [`Vm::user_call_cached`] returns.
 fn user_call_static_call(f: &Frame, class: &[u8], method: &[u8]) -> Option<PendingCall> {
-    let (func, scope, called) = user_call_static_hit(f, f.ip.checked_sub(1)?, class, method)?;
+    let (func, scope, called) = user_call_static_hit(f, f.ip().checked_sub(1)?, class, method)?;
     Some(PendingCall {
         scope,
         called: Some(called),
@@ -7789,7 +7795,7 @@ impl Vm {
         array: bool,
         at: usize,
     ) -> VmResult<PendingCall> {
-        self.frame_mut().ip = at + 1;
+        self.frame_mut().set_ip(at + 1);
         let cb = self.read(callee)?;
         if let Some(call) = self.user_call_cached(&cb) {
             return Ok(call);
@@ -7813,7 +7819,7 @@ impl Vm {
                 if let Some(p) = find_double_colon(name) {
                     return user_call_static_call(f, &name[..p], &name[p + 2..]);
                 }
-                let slot = f.code.literals.len() + f.ip;
+                let slot = f.code.literals.len() + f.ip();
                 let cache = f.code.fcall_cache.borrow();
                 let func = cache.get(slot)?.as_ref()?.get()?;
                 let name = name.strip_prefix(b"\\").unwrap_or(name);
@@ -7837,7 +7843,7 @@ impl Vm {
                     };
                 };
                 let cls = object::class_of(&o);
-                let slot = f.ip.checked_sub(1)?;
+                let slot = f.ip().checked_sub(1)?;
                 let cache = f.code.method_cache.borrow();
                 let e = cache.get(slot)?.as_ref()?;
                 let scope_addr = f.scope().map_or(0, |s| Rc::as_ptr(s) as usize);
@@ -7924,7 +7930,7 @@ impl Vm {
                     return;
                 }
                 let code = &f.code;
-                let slot = code.literals.len() + f.ip;
+                let slot = code.literals.len() + f.ip();
                 let mut cache = code.fcall_cache.borrow_mut();
                 if cache.len() <= slot {
                     let size = (code.literals.len() + code.ops.len()).max(slot + 1);
@@ -7963,7 +7969,7 @@ impl Vm {
                     .methods
                     .get(&m.to_ascii_lowercase())
                     .is_some_and(|d| same_func(&d.func, &call.func));
-                let Some(slot) = f.ip.checked_sub(1).filter(|_| declared) else {
+                let Some(slot) = f.ip().checked_sub(1).filter(|_| declared) else {
                     return;
                 };
                 let entry = MethodCallCacheEntry {
@@ -8016,7 +8022,7 @@ impl Vm {
             .get(&method.to_ascii_lowercase())
             .is_some_and(|d| d.flags & flags::STATIC != 0 && same_func(&d.func, &call.func));
         let f = self.frame();
-        let Some(slot) = f.ip.checked_sub(1).filter(|_| declared) else {
+        let Some(slot) = f.ip().checked_sub(1).filter(|_| declared) else {
             return;
         };
         let entry = MethodCallCacheEntry {

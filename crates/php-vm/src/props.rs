@@ -337,7 +337,7 @@ impl Vm {
             .frames
             .iter()
             .rev()
-            .find(|f| f.kind != crate::vm::FrameKind::Builtin)
+            .find(|f| f.kind() != crate::vm::FrameKind::Builtin)
         else {
             return false;
         };
@@ -971,7 +971,7 @@ impl Vm {
             .frames
             .iter()
             .rev()
-            .find(|f| f.kind != crate::vm::FrameKind::Builtin)
+            .find(|f| f.kind() != crate::vm::FrameKind::Builtin)
             .and_then(|f| f.called().cloned().or_else(|| f.scope().cloned()));
         scope_display(called.as_ref())
     }
@@ -1119,7 +1119,7 @@ impl Vm {
             .frames
             .iter()
             .rev()
-            .find(|f| f.kind != crate::vm::FrameKind::Builtin)
+            .find(|f| f.kind() != crate::vm::FrameKind::Builtin)
             .is_some_and(|f| f.code.strict_types);
         self.coerce_prop_with(o, pi, v, strict)
     }

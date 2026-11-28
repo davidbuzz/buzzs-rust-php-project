@@ -160,8 +160,8 @@ pub(crate) fn reset_both(o: &Obj) {
 /// running user function, else `main`.
 pub(crate) fn active_function(vm: &Vm) -> Option<String> {
     let top = vm.frames.last()?;
-    if top.kind != FrameKind::Builtin {
-        if top.kind != FrameKind::Function {
+    if top.kind() != FrameKind::Builtin {
+        if top.kind() != FrameKind::Function {
             return Some("main".to_owned());
         }
         let name = top
@@ -178,7 +178,7 @@ pub(crate) fn active_function(vm: &Vm) -> Option<String> {
     vm.frames
         .iter()
         .rev()
-        .find(|f| f.kind == FrameKind::Builtin)
+        .find(|f| f.kind() == FrameKind::Builtin)
         .and_then(|f| {
             let n = f.builtin_name.clone()?;
             Some(match f.scope_ref() {
@@ -414,7 +414,7 @@ pub(crate) fn caller_strict(vm: &Vm) -> bool {
     vm.frames
         .iter()
         .rev()
-        .find(|f| f.kind != FrameKind::Builtin)
+        .find(|f| f.kind() != FrameKind::Builtin)
         .is_some_and(|f| f.code.strict_types)
 }
 

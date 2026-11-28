@@ -1759,7 +1759,7 @@ impl Vm {
         {
             return None;
         }
-        caller.ip = caller_ip;
+        caller.set_ip(caller_ip);
         let quick = if n == 1 {
             frameless_inline(b.name.as_bytes(), class, frame.args[0].as_ref())
         } else {
@@ -1845,7 +1845,7 @@ impl Vm {
             }
         }
         if let Some(caller) = self.frames.pooled_mut(live - 1) {
-            caller.ip = caller_ip;
+            caller.set_ip(caller_ip);
         }
         self.frameless_handler_call(b, n, dst, live)
     }
@@ -2114,7 +2114,7 @@ impl Vm {
                 }
             }
         }
-        frame.ip = ip;
+        frame.set_ip(ip);
         if let Err(e) = self.check_interrupt() {
             return Some(Err(e));
         }
@@ -2166,7 +2166,7 @@ impl Vm {
                 drop(std::mem::take(slot));
             }
         }
-        frame.ip = ip;
+        frame.set_ip(ip);
         if let Err(e) = self.check_interrupt() {
             return Some(Err(e));
         }
@@ -2367,7 +2367,7 @@ impl Vm {
                 }
             }
         }
-        frame.ip = ip;
+        frame.set_ip(ip);
         let quick = match n {
             1 => frameless_inline(b.name.as_bytes(), class, args.values.first()).map(Ok),
             // `in_array()`, `array_key_exists()` and the `str_*` tests,

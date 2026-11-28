@@ -870,7 +870,7 @@ impl Vm {
         access: impl FnOnce(&Key, &Obj, &ObjectData, &OpArray) -> Probe<T>,
     ) -> Probe<T> {
         let frame = self.frame();
-        if frame.kind == FrameKind::Builtin {
+        if frame.kind() == FrameKind::Builtin {
             return Probe::Slow;
         }
         let code: &OpArray = &frame.code;
@@ -1037,7 +1037,7 @@ impl Vm {
     #[inline(never)]
     pub(crate) fn prop_cache_fill(&self, pid: PlaceId) -> bool {
         let frame = self.frame();
-        if frame.kind == FrameKind::Builtin {
+        if frame.kind() == FrameKind::Builtin {
             return false;
         }
         let code: &OpArray = &frame.code;
@@ -1138,7 +1138,7 @@ impl Vm {
     #[inline(always)]
     pub(crate) fn prop_cache_read(&self, pid: PlaceId) -> Option<Value> {
         let frame = self.frame();
-        if frame.kind != FrameKind::Builtin {
+        if frame.kind() != FrameKind::Builtin {
             if let Ok(cache) = frame.code.prop_cache.try_borrow() {
                 if let Some(entry) = cache.get(pid as usize) {
                     if entry.class_addr != 0 && (entry.flags & (PC_READ | PC_DYN) == PC_READ) {
@@ -1231,7 +1231,7 @@ impl Vm {
         access: impl FnOnce(&Key, &ObjectData, &OpArray, usize) -> Probe<T>,
     ) -> Option<T> {
         let frame = self.frame();
-        if frame.kind == FrameKind::Builtin {
+        if frame.kind() == FrameKind::Builtin {
             return None;
         }
         let code: &OpArray = &frame.code;
@@ -1363,7 +1363,7 @@ impl Vm {
             return Err(v);
         }
         let frame = self.frame();
-        if frame.kind != FrameKind::Builtin {
+        if frame.kind() != FrameKind::Builtin {
             if let Ok(cache) = frame.code.prop_cache.try_borrow() {
                 if let Some(entry) = cache.get(pid as usize) {
                     if entry.class_addr != 0 && (entry.flags & (PC_WRITE | PC_DYN) == PC_WRITE) {

@@ -939,7 +939,7 @@ fn plan_static_handles(plan: &Plan, caller: &crate::vm::Frame) -> Option<PlanHan
         };
         return Some((None, scope, called));
     };
-    if caller.kind == FrameKind::Builtin {
+    if caller.kind() == FrameKind::Builtin {
         return None;
     }
     let cls = crate::call::relative_spec_class(caller, spec)?;
@@ -1197,10 +1197,10 @@ fn call_planned(
         fill(frame.scope_mut(), scope);
         fill(frame.called_mut(), called);
     }
-    frame.ret = plan.dst.map_or(RetTarget::Discard, RetTarget::Tmp);
+    frame.set_ret(plan.dst.map_or(RetTarget::Discard, RetTarget::Tmp));
     frame.caller_strict = code.strict_types;
     frame.direct_argc = u32::from(plan.n);
-    frame.ip = plan.first_op;
+    frame.set_ip(plan.first_op);
     if plan.defaults {
         if let Some(uf) = frame.ufunc().cloned() {
             bind_literal_defaults(frame, &uf, n);
@@ -1213,7 +1213,7 @@ fn call_planned(
     if plan.bound < plan.n {
         variadic_extras_of(plan, frame);
     }
-    caller.ip = plan.done;
+    caller.set_ip(plan.done);
     vm.frames.enter_pooled(live);
     true
 }
@@ -2727,7 +2727,7 @@ pub(super) fn quick_send(
     drop(std::mem::take(
         caller.slots.tmps_mut().get_mut(*t as usize)?,
     ));
-    caller.ip = at + 2;
+    caller.set_ip(at + 2);
     match dst.and_then(|d| caller.slots.tmps_mut().get_mut(d as usize)) {
         Some(slot) => crate::exec::spec::put_tmp(slot, result),
         None => drop(result),
@@ -2897,7 +2897,7 @@ pub(crate) fn push_method_from_native(
             drop(old);
         }
     }
-    frame.ret = RetTarget::Discard;
+    frame.set_ret(RetTarget::Discard);
     frame.caller_strict = false;
     frame.called_from_internal = true;
     frame.is_ctor = false;
@@ -2905,7 +2905,7 @@ pub(crate) fn push_method_from_native(
     {
         frame.direct_argc = n as u32;
     }
-    frame.ip = uf.plain_first_op(n);
+    frame.set_ip(uf.plain_first_op(n));
     if n < uf.params.len() {
         bind_literal_defaults(frame, uf, n);
     }
@@ -2974,7 +2974,7 @@ pub(crate) fn push_callback_from_native(
             drop(old);
         }
     }
-    frame.ret = RetTarget::Discard;
+    frame.set_ret(RetTarget::Discard);
     frame.caller_strict = strict;
     frame.called_from_internal = true;
     frame.is_ctor = false;
@@ -2982,7 +2982,7 @@ pub(crate) fn push_callback_from_native(
     {
         frame.direct_argc = n as u32;
     }
-    frame.ip = uf.plain_first_op(n);
+    frame.set_ip(uf.plain_first_op(n));
     if n < uf.params.len() {
         bind_literal_defaults(frame, uf, n);
     }
@@ -3232,7 +3232,7 @@ pub(super) fn pure_method_now(
     let (o, b, cls) = match picked {
         Ok(found) => found,
         Err(value) => {
-            vm.frames.last_mut()?.ip = done;
+            vm.frames.last_mut()?.set_ip(done);
             return pure_method_done(vm, obj, dst, done, value);
         }
     };
@@ -3307,7 +3307,7 @@ pub(super) fn pure_method_now(
         }
     }
     if let Some(caller) = vm.frames.last_mut() {
-        caller.ip = done;
+        caller.set_ip(done);
     }
     let mut args = Args {
         values,
@@ -3580,7 +3580,7 @@ pub(super) fn leaf_now(
         }
     }
     // `SAVE_OPLINE()`: the op after the `DoCall`.
-    caller.ip = done + 1;
+    caller.set_ip(done + 1);
     match vm.frameless_handler_run(b, args, dst) {
         Ok(()) => Some(done | done_flag),
         Err(t) => {
@@ -3867,7 +3867,7 @@ fn accessor_done(
     value: Value,
 ) -> MethodNow {
     if let Some(f) = vm.frames.last_mut() {
-        f.ip = done;
+        f.set_ip(done);
     }
     match pure_method_done(vm, obj, dst, done, value) {
         Some(next) => MethodNow::Done(next),
@@ -4038,7 +4038,7 @@ pub(super) fn prepare_relative_static(
     }
     vm.frames.ensure_pooled(&vm.empty_code, &vm.empty_vars);
     let (caller, frame) = vm.frames.both_mut(live)?;
-    if caller.kind == FrameKind::Builtin {
+    if caller.kind() == FrameKind::Builtin {
         return None;
     }
     let cls = crate::call::relative_spec_class(caller, spec)?;
@@ -4531,7 +4531,7 @@ fn send_ref_user(vm: &mut Vm, prep: &mut Prepared, src: &ArgSrc) -> bool {
     };
     if caller.calls.len() != prep.calls_len
         || caller.symtab_attached
-        || !matches!(caller.kind, FrameKind::Main | FrameKind::Function)
+        || !matches!(caller.kind(), FrameKind::Main | FrameKind::Function)
     {
         return false;
     }
@@ -4772,7 +4772,7 @@ pub(super) fn enter(
             }
         }
     }
-    frame.ret = dst.map_or(RetTarget::Discard, RetTarget::Tmp);
+    frame.set_ret(dst.map_or(RetTarget::Discard, RetTarget::Tmp));
     frame.caller_strict = caller.code.strict_types;
     frame.called_from_internal = false;
     frame.is_ctor = prep.ctor;
@@ -4802,7 +4802,7 @@ pub(super) fn enter(
         frame.direct_argc = n as u32;
     }
     // The `RECV`s of the passed arguments have nothing left to do.
-    frame.ip = uf.plain_first_op(n);
+    frame.set_ip(uf.plain_first_op(n));
     if n < uf.params.len() {
         bind_literal_defaults(frame, uf, n);
     }
@@ -4822,7 +4822,7 @@ pub(super) fn enter(
         || uf.flags & flags::VARIADIC != 0)
         && uf.code.num_statics == 0
         && uf.flags & (flags::RETURN_REF | flags::GENERATOR) == 0;
-    caller.ip = caller_ip;
+    caller.set_ip(caller_ip);
     vm.frames.enter_pooled(live);
     Ok(())
 }
@@ -4837,7 +4837,7 @@ pub(super) fn enter(
 /// qualify runs as before.
 fn bind_literal_defaults(frame: &mut crate::vm::Frame, uf: &UserFunction, n: usize) {
     let code = &uf.code;
-    let mut ip = frame.ip;
+    let mut ip = frame.ip();
     for (i, p) in uf.params.iter().enumerate().skip(n) {
         let (
             Some(&Op::RecvInit { n: rn, cv, .. }),
@@ -4872,7 +4872,7 @@ fn bind_literal_defaults(frame: &mut crate::vm::Frame, uf: &UserFunction, n: usi
         drop(slot.set(Some(clone_value(value))));
         ip += 2;
     }
-    frame.ip = ip;
+    frame.set_ip(ip);
 }
 
 /// The arguments `v..n` of a prepared call of a variadic function, sent
@@ -5165,7 +5165,7 @@ pub(super) fn call_native(
             && frame.scope().is_none()
             && vm.leaf_args(leaf, &sent[..frame.args.len()])
         {
-            vm.frames.pooled_at_mut(live - 1).ip = caller_ip;
+            vm.frames.pooled_at_mut(live - 1).set_ip(caller_ip);
             if let Some(r) = vm.frameless_handler_call(b, n, dst, live) {
                 return Ok(r);
             }
@@ -5238,7 +5238,7 @@ pub(super) fn call_native(
         frame.observer_hidden = false;
     }
     // `SAVE_OPLINE()`: the handler may report the caller's line.
-    vm.frames.pooled_at_mut(live - 1).ip = caller_ip;
+    vm.frames.pooled_at_mut(live - 1).set_ip(caller_ip);
     vm.frames.enter_pooled(live);
     vm.pending_call_dst = dst;
     if vm.magic_call_name.is_some() {
@@ -5511,7 +5511,7 @@ fn call_pure(
             _ => break,
         }
     }
-    vm.frames.pooled_at_mut(live - 1).ip = caller_ip;
+    vm.frames.pooled_at_mut(live - 1).set_ip(caller_ip);
     let mut args = Args {
         values,
         passed,
@@ -5762,7 +5762,7 @@ pub(super) fn user_call_quick(vm: &mut Vm, callee: Operand, at: usize) -> Option
         };
         (cb.clone(), call)
     };
-    vm.frame_mut().ip = at + 1;
+    vm.frame_mut().set_ip(at + 1);
     vm.remember_user_call(&cb, &call);
     // `FREE_OP2` of a temporary callback (the call holds what it needs:
     // the function, or the method and its object).

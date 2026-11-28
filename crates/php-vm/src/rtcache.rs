@@ -546,7 +546,7 @@ pub(crate) fn static_place_cell_in(f: &Frame, pid: PlaceId) -> Option<(Rc<RefCel
     if let Some(hit) = static_prop_entry_in(f, pid, |e| Some((e.cell.clone(), !e.fast_plain))) {
         return Some(hit);
     }
-    if f.kind == FrameKind::Builtin {
+    if f.kind() == FrameKind::Builtin {
         return None;
     }
     let PlaceBase::StaticProp {
@@ -570,7 +570,7 @@ fn static_prop_cache_fill_in(
     cell: &Rc<RefCell<Value>>,
     fast_plain: bool,
 ) {
-    if f.kind == FrameKind::Builtin {
+    if f.kind() == FrameKind::Builtin {
         return;
     }
     let scope_ptr = f.scope().map_or(0, |s| Rc::as_ptr(s) as usize);
@@ -629,7 +629,7 @@ pub(crate) fn static_prop_entry_in<R>(
     pid: PlaceId,
     k: impl FnOnce(&StaticPropCacheEntry) -> Option<R>,
 ) -> Option<R> {
-    if f.kind == FrameKind::Builtin {
+    if f.kind() == FrameKind::Builtin {
         return None;
     }
     let cache = f.code.rt_cache.static_prop_entries.try_borrow().ok()?;
@@ -728,7 +728,7 @@ impl Vm {
         self.frames
             .iter()
             .rev()
-            .find(|f| f.kind != FrameKind::Builtin)
+            .find(|f| f.kind() != FrameKind::Builtin)
             .and_then(|f| f.called().cloned())
     }
 
@@ -1258,7 +1258,7 @@ impl Vm {
         // The calling frame: the running user frame, whose scope checks
         // the access and whose `$this` / called scope the call takes.
         let f = self.frame();
-        if f.kind == FrameKind::Builtin {
+        if f.kind() == FrameKind::Builtin {
             return None;
         }
         let cache = f.code.rt_cache.static_calls.try_borrow().ok()?;

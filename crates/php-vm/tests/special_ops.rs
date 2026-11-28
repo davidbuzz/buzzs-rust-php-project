@@ -305,7 +305,7 @@ fn frame_mark(vm: &Vm) -> &'static str {
     if vm
         .frames
         .last()
-        .is_some_and(|f| f.kind == FrameKind::Builtin)
+        .is_some_and(|f| f.kind() == FrameKind::Builtin)
     {
         "B"
     } else {

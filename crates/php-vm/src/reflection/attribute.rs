@@ -65,7 +65,7 @@ pub(crate) fn attributes_array_decl(
     let frameless = vm
         .frames
         .last()
-        .is_some_and(|f| f.kind != crate::vm::FrameKind::Builtin);
+        .is_some_and(|f| f.kind() != crate::vm::FrameKind::Builtin);
     // (Never seen outside the pure calls, which drop every error.)
     let decline = || Err(crate::vm::Throw::Fatal);
     if fl & !2 != 0 && frameless {
@@ -347,7 +347,7 @@ fn source_arg(vm: &Vm, r: &AttrRef, i: usize) -> Option<Vec<u8>> {
         vm.frames
             .iter()
             .rev()
-            .find(|f| f.kind != crate::vm::FrameKind::Builtin)
+            .find(|f| f.kind() != crate::vm::FrameKind::Builtin)
             .map(|f| f.code.filename.clone())
     })?;
     let args =

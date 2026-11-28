@@ -1832,15 +1832,15 @@ pub struct Frame {
     /// counted).
     code_borrowed: bool,
     /// Next instruction.
-    pub ip: usize,
+    ip: usize,
     /// Class scope (`self`).
     scope: Option<Rc<Class>>,
     /// Called scope (`static`).
     called: Option<Rc<Class>>,
     /// Where the return value goes.
-    pub ret: RetTarget,
+    ret: RetTarget,
     /// Frame kind.
-    pub kind: FrameKind,
+    kind: FrameKind,
     /// Whether this is a constructor call (`new` result is the object).
     pub is_ctor: bool,
     /// The state only rare frames have ([`FrameCold`]): `None` in a plain
@@ -2354,6 +2354,51 @@ impl Frame {
             slots: &mut self.slots,
             code: &self.code,
         }
+    }
+
+    /// The `ip` field.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a field read
+    #[must_use]
+    pub fn ip(&self) -> usize {
+        self.ip
+    }
+
+    /// Sets the `ip` field.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a field write
+    pub fn set_ip(&mut self, v: usize) {
+        self.ip = v;
+    }
+
+    /// The `ret` field.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a field read
+    #[must_use]
+    pub fn ret(&self) -> RetTarget {
+        self.ret
+    }
+
+    /// Sets the `ret` field.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a field write
+    pub fn set_ret(&mut self, v: RetTarget) {
+        self.ret = v;
+    }
+
+    /// The `kind` field.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a field read
+    #[must_use]
+    pub fn kind(&self) -> FrameKind {
+        self.kind
+    }
+
+    /// Sets the `kind` field.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a field write
+    pub fn set_kind(&mut self, v: FrameKind) {
+        self.kind = v;
     }
 
     /// The `this` field.

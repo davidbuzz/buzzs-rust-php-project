@@ -1161,7 +1161,7 @@ impl Vm {
             return None;
         }
         let top = self.frames.last()?;
-        let ip = top.ip;
+        let ip = top.ip();
         // SAFETY: as in `Vm::run`'s `LOAD_OPLINE`: the op array is owned by
         // `Rc`s, one held by the base frame, which stays on the stack until
         // the base frame returns (below, after the last use of `code`) or
@@ -1211,7 +1211,7 @@ impl Vm {
             let op = code.ops.get(last)?;
             return match self.safe_point(next, op) {
                 Ok(ip) => {
-                    self.frame_mut().ip = ip;
+                    self.frame_mut().set_ip(ip);
                     None
                 }
                 Err(t) => Some(Err(t)),
@@ -1238,7 +1238,7 @@ impl Vm {
                 }
             }
         }
-        self.frame_mut().ip = next;
+        self.frame_mut().set_ip(next);
         None
     }
 
@@ -1273,7 +1273,7 @@ impl Vm {
                 };
             }
             let f = self.frames.last_mut().expect("frame");
-            let throw_ip = f.ip.saturating_sub(1) as u32;
+            let throw_ip = u32::try_from(f.ip().saturating_sub(1)).unwrap_or(u32::MAX);
             let code = f.code.clone();
             for entry in &code.try_table {
                 let in_try = throw_ip >= entry.try_start && throw_ip < entry.try_end;
@@ -1284,7 +1284,7 @@ impl Vm {
                             Err(t) => return Err(self.abandon_unwinding(t, base)),
                         };
                         let f = self.frame_mut();
-                        f.ip = cs as usize;
+                        f.set_ip(cs as usize);
                         ctor_failed_unfinished(&f.calls);
                         f.calls.clear();
                         // `cleanup_live_vars`: the try body's temporaries
@@ -1314,7 +1314,7 @@ impl Vm {
                         };
                         let f = self.frame_mut();
                         f.fins[fin as usize] = FinState::Exception(exc);
-                        f.ip = fs as usize;
+                        f.set_ip(fs as usize);
                         ctor_failed_unfinished(&f.calls);
                         f.calls.clear();
                         return Ok(());
@@ -1348,7 +1348,7 @@ impl Vm {
                 Ok(e) => e,
                 Err(t) => return Err(self.abandon_unwinding(t, base)),
             };
-            if fidx <= base && self.frames[fidx].kind == crate::vm::FrameKind::Main {
+            if fidx <= base && self.frames[fidx].kind() == crate::vm::FrameKind::Main {
                 return Err(Throw::Exception(exc));
             }
             let popped = self.frames.pop();
@@ -1388,7 +1388,7 @@ impl Vm {
     fn release_live_tmps(&mut self, exc: php_runtime::Obj) -> Result<php_runtime::Obj, Throw> {
         let f = self.frame_mut();
         #[allow(clippy::cast_possible_truncation)]
-        let throw_ip = f.ip.saturating_sub(1) as u32;
+        let throw_ip = f.ip().saturating_sub(1) as u32;
         let code = f.code.clone();
         let mut dead = Vec::new();
         for l in &code.live_tmps {
@@ -1573,7 +1573,7 @@ impl Vm {
             // and return), and an `Rc` clone and drop on each was a
             // measurable part of a call.
             let top = self.frame();
-            let mut ip = top.ip;
+            let mut ip = top.ip();
             // SAFETY: the op array is owned by `Rc`s, one of them held by
             // the current frame, so its heap block does not move when the
             // frame does (the frame stack's vector growing, a fiber or a
@@ -1991,7 +1991,7 @@ impl Vm {
                 }
                 // `SAVE_OPLINE()`: the handler may report the current line,
                 // throw, call out, or push a frame.
-                self.frame_mut().ip = ip;
+                self.frame_mut().set_ip(ip);
                 let flow = match op {
                     Op::Nop => Flow::Next,
                     Op::Move { src, dst } => {
@@ -3002,14 +3002,14 @@ impl Vm {
                     Op::FeFreeOnReturn { iter, loop_at } => {
                         if let Err(e) = self.op_fe_free_and_destruct(*iter) {
                             if *loop_at != u32::MAX {
-                                self.frame_mut().ip = *loop_at as usize + 1;
+                                self.frame_mut().set_ip(*loop_at as usize + 1);
                             }
                             return Err(e);
                         }
                         if object::has_pending_destructors() {
                             if let Err(e) = self.run_pending_destructors() {
                                 if *loop_at != u32::MAX {
-                                    self.frame_mut().ip = *loop_at as usize + 1;
+                                    self.frame_mut().set_ip(*loop_at as usize + 1);
                                 }
                                 return Err(e);
                             }
@@ -3278,9 +3278,9 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn safe_point(&mut self, ip: usize, op: &Op) -> VmResult<usize> {
-        self.frame_mut().ip = ip;
+        self.frame_mut().set_ip(ip);
         self.safe_point_work(op)?;
-        Ok(self.frame().ip)
+        Ok(self.frame().ip())
     }
 
     /// The work waiting for the end of instruction `op`, in php-src's
@@ -3817,13 +3817,13 @@ impl Vm {
         // `ZEND_RETURN` with no `EX(return_value)` (the caller does not use
         // the result): the value is released here, the callee still the
         // current frame, before `zend_leave_helper` frees its variables.
-        let thrown = if fidx > base && self.frames[fidx].ret == RetTarget::Discard {
+        let thrown = if fidx > base && self.frames[fidx].ret() == RetTarget::Discard {
             self.release_unused_result(std::mem::take(&mut v))
         } else {
             None
         };
         let is_main = Rc::ptr_eq(&self.frames[fidx].vars_store, &self.globals)
-            || self.frames[fidx].kind == crate::vm::FrameKind::Main;
+            || self.frames[fidx].kind() == crate::vm::FrameKind::Main;
         if is_main && fidx <= base {
             self.frames[fidx].attach_symbol_table();
             self.frames[fidx].sync_cvs_to_symtab();
@@ -3841,7 +3841,7 @@ impl Vm {
             let by_ref = frame
                 .ufunc()
                 .is_some_and(|u| u.flags & crate::func::flags::RETURN_REF != 0);
-            (frame.ret, by_ref)
+            (frame.ret(), by_ref)
         };
         // `zend_leave_helper`: the possible roots of the frame (the
         // caller's `$this` from the frame below), then its release.
@@ -3932,7 +3932,7 @@ impl Vm {
         self.frames
             .iter()
             .rev()
-            .find(|f| f.kind != crate::vm::FrameKind::Builtin)
+            .find(|f| f.kind() != crate::vm::FrameKind::Builtin)
             .and_then(|f| f.scope().cloned())
     }
 

@@ -94,7 +94,7 @@ fn show_init_backtrace(vm: &mut Vm) {
     let pad = indent(4);
     let fiber_bases = vm.running_fiber_bases();
     for (i, fr) in vm.frames.iter().enumerate().rev() {
-        match (fr.kind, &fr.func) {
+        match (fr.kind(), &fr.func) {
             (FrameKind::Function | FrameKind::Builtin, Some(func)) => {
                 let name = func.name().to_string_lossy();
                 match fr.scope_ref() {

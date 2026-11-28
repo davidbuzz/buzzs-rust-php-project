@@ -51,7 +51,7 @@ impl Vm {
             .frames
             .iter()
             .rev()
-            .find(|f| f.kind != FrameKind::Builtin);
+            .find(|f| f.kind() != FrameKind::Builtin);
         FrameCtx {
             scope: f.and_then(|f| f.scope().cloned()),
             this: f.and_then(|f| f.this().cloned()),

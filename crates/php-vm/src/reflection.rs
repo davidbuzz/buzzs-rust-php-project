@@ -592,7 +592,7 @@ pub(crate) fn with_scope<T>(
     let idx = vm
         .frames
         .iter()
-        .rposition(|fr| fr.kind != crate::vm::FrameKind::Builtin);
+        .rposition(|fr| fr.kind() != crate::vm::FrameKind::Builtin);
     let Some(idx) = idx else {
         return f(vm);
     };

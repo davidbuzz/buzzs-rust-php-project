@@ -1579,7 +1579,7 @@ fn take_truth_other(slot: &mut Value) -> Option<bool> {
 /// without an attached symbol table (`Vm::cv_make_ref_fast`).
 #[inline]
 fn bare_cv_in(f: &Frame, place: PlaceId) -> Option<usize> {
-    if f.symtab_attached || !matches!(f.kind, FrameKind::Main | FrameKind::Function) {
+    if f.symtab_attached || !matches!(f.kind(), FrameKind::Main | FrameKind::Function) {
         return None;
     }
     let p = f.code.places.get(place as usize)?;
@@ -1610,7 +1610,7 @@ fn ref_cv_in(f: &mut Frame, place: PlaceId) -> Option<PhpRef> {
 fn assign_ref_cv_in(f: &mut Frame, place: PlaceId, src: u32, dst: Option<u32>) -> bool {
     // A function's frame only: the main script's global table may still
     // hold its own handle of the old value (`Vm::bare_cv_slot`).
-    if f.kind != FrameKind::Function {
+    if f.kind() != FrameKind::Function {
         return false;
     }
     let Some(cv) = bare_cv_in(f, place) else {

@@ -70,7 +70,7 @@ pub(crate) fn calling_scope(vm: &Vm) -> Option<Rc<Class>> {
     vm.frames
         .iter()
         .rev()
-        .find(|f| f.kind != FrameKind::Builtin)
+        .find(|f| f.kind() != FrameKind::Builtin)
         .and_then(|f| f.scope().cloned())
 }
 

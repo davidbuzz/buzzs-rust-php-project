@@ -236,7 +236,7 @@ pub(crate) fn close_on_release(g: &Obj) -> bool {
             && d.parent.is_none()
             && d.children.is_empty()
             && d.frame.as_ref().is_none_or(|f| {
-                let ip = u32::try_from(f.ip.saturating_sub(1)).unwrap_or(u32::MAX);
+                let ip = u32::try_from(f.ip().saturating_sub(1)).unwrap_or(u32::MAX);
                 f.calls.is_empty()
                     && !f.code.try_table.iter().any(|e| {
                         e.finally
@@ -296,8 +296,8 @@ impl Vm {
     pub(crate) fn op_generator_create(&mut self, base: usize) -> VmResult<Flow> {
         let fidx = self.frames.len() - 1;
         let mut frame = self.frames.pop_box().expect("generator frame");
-        let ret = frame.ret;
-        frame.ret = RetTarget::Discard;
+        let ret = frame.ret();
+        frame.set_ret(RetTarget::Discard);
         let func_name = match (&frame.func, frame.scope_ref()) {
             (Some(f), Some(s)) => {
                 let mut n = s.name.as_bytes().to_vec();
@@ -1127,7 +1127,7 @@ impl Vm {
         });
         let in_finally_scope = with(g, |d| {
             d.frame.as_ref().is_some_and(|f| {
-                let ip = u32::try_from(f.ip.saturating_sub(1)).unwrap_or(u32::MAX);
+                let ip = u32::try_from(f.ip().saturating_sub(1)).unwrap_or(u32::MAX);
                 f.code.try_table.iter().any(|e| {
                     e.finally
                         .is_some_and(|(_, fs, _)| ip >= e.try_start && ip < fs)

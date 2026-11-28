@@ -48,11 +48,11 @@ fn set_local_var(vm: &mut Vm, name: &[u8], value: Value) {
     let Some(idx) = vm
         .frames
         .iter()
-        .rposition(|f| !matches!(f.kind, FrameKind::Builtin | FrameKind::ConstExpr))
+        .rposition(|f| !matches!(f.kind(), FrameKind::Builtin | FrameKind::ConstExpr))
     else {
         return;
     };
-    let is_function = vm.frames[idx].kind == FrameKind::Function;
+    let is_function = vm.frames[idx].kind() == FrameKind::Function;
     let Some(table) = vm.rebuild_symbol_table(idx) else {
         return;
     };

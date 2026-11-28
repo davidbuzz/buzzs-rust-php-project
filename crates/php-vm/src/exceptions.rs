@@ -148,7 +148,8 @@ impl Vm {
             }
             // A bare constant (`ZEND_AST_CONSTANT`) is resolved without
             // `zend_ast_evaluate_ex`, so it sets no override.
-            if f.kind == FrameKind::ConstExpr && f.scope().is_some() && !is_bare_constant(&f.code) {
+            if f.kind() == FrameKind::ConstExpr && f.scope().is_some() && !is_bare_constant(&f.code)
+            {
                 return Some((f.code.filename.clone(), f.line()));
             }
         }
@@ -163,13 +164,13 @@ impl Vm {
         let Some(ce) = self
             .frames
             .iter()
-            .rposition(|f| f.kind == FrameKind::ConstExpr)
+            .rposition(|f| f.kind() == FrameKind::ConstExpr)
         else {
             return false;
         };
         ce > 0 && {
             let caller = &self.frames[ce - 1];
-            caller.kind == FrameKind::Builtin
+            caller.kind() == FrameKind::Builtin
                 && caller
                     .func
                     .as_ref()
@@ -182,7 +183,7 @@ impl Vm {
 
     /// Whether frame `f` runs one of the registered autoloaders.
     fn is_autoloader_frame(&self, f: &crate::vm::Frame) -> bool {
-        if f.kind != FrameKind::Function {
+        if f.kind() != FrameKind::Function {
             return false;
         }
         let Some(func) = &f.func else { return false };
@@ -211,7 +212,7 @@ impl Vm {
         self.frames
             .iter()
             .rev()
-            .find(|f| !matches!(f.kind, FrameKind::Builtin | FrameKind::ConstExpr))
+            .find(|f| !matches!(f.kind(), FrameKind::Builtin | FrameKind::ConstExpr))
             .map(|f| (f.code.filename.clone(), f.line()))
     }
 
@@ -222,7 +223,7 @@ impl Vm {
         // code is running (e.g. `__toString()` of an uncaught exception).
         let (file, line) = if let Some(o) = self.filename_override() {
             o
-        } else if self.frames.iter().any(|f| f.kind != FrameKind::Builtin) {
+        } else if self.frames.iter().any(|f| f.kind() != FrameKind::Builtin) {
             self.current_location()
         } else {
             (ZStr::from("[no active file]"), 0)
@@ -280,14 +281,14 @@ impl Vm {
                 break;
             }
             let f = &self.frames[idx];
-            if f.kind == FrameKind::Main
-                || (idx == 0 && !matches!(f.kind, FrameKind::Function | FrameKind::Builtin))
+            if f.kind() == FrameKind::Main
+                || (idx == 0 && !matches!(f.kind(), FrameKind::Function | FrameKind::Builtin))
                 || crate::fiber::ends_backtrace(f)
             {
                 break;
             }
-            if f.kind == FrameKind::ConstExpr
-                || (f.kind == FrameKind::Builtin && f.builtin_name.is_none())
+            if f.kind() == FrameKind::ConstExpr
+                || (f.kind() == FrameKind::Builtin && f.builtin_name.is_none())
             {
                 if idx == 0 {
                     break;
@@ -302,8 +303,8 @@ impl Vm {
             let prev = (idx > 0).then(|| {
                 let mut pidx = idx - 1;
                 while pidx > 0
-                    && (self.frames[pidx].kind == FrameKind::ConstExpr
-                        || (self.frames[pidx].kind == FrameKind::Builtin
+                    && (self.frames[pidx].kind() == FrameKind::ConstExpr
+                        || (self.frames[pidx].kind() == FrameKind::Builtin
                             && self.frames[pidx].builtin_name.is_none()))
                 {
                     pidx -= 1;
@@ -313,8 +314,8 @@ impl Vm {
             // `zend_fetch_debug_backtrace`: code an internal function runs
             // directly (`zend_execute`, e.g. zend_test_compile_string()) is a
             // dummy frame, skipped when its caller has no file to preserve.
-            if matches!(f.kind, FrameKind::Include | FrameKind::Eval)
-                && prev.is_some_and(|p| p.kind == FrameKind::Builtin)
+            if matches!(f.kind(), FrameKind::Include | FrameKind::Eval)
+                && prev.is_some_and(|p| p.kind() == FrameKind::Builtin)
             {
                 if idx == 0 {
                     break;
@@ -326,7 +327,7 @@ impl Vm {
             // (an error handler, a stream wrapper method: a
             // `ZEND_CALL_TOP_FUNCTION`) is followed by the include as a
             // pseudo frame.
-            let fake = if matches!(f.kind, FrameKind::Include | FrameKind::Eval) {
+            let fake = if matches!(f.kind(), FrameKind::Include | FrameKind::Eval) {
                 None
             } else {
                 prev.and_then(|p| {
@@ -334,7 +335,7 @@ impl Vm {
                 })
             };
             let frame_filename = prev
-                .filter(|p| p.kind != FrameKind::Builtin)
+                .filter(|p| p.kind() != FrameKind::Builtin)
                 .map(|p| p.code.filename.clone());
             let mut entry = HashTable::new();
             // File/line of the call site.
@@ -349,8 +350,8 @@ impl Vm {
                 );
             } else if let Some(prev) = prev.filter(|p| {
                 // Nor the code-less bottom frame of a `_ZendTestFiber`.
-                p.kind != FrameKind::Builtin
-                    && !(p.kind == FrameKind::Main && Rc::ptr_eq(&p.code, &self.empty_code))
+                p.kind() != FrameKind::Builtin
+                    && !(p.kind() == FrameKind::Main && Rc::ptr_eq(&p.code, &self.empty_code))
             }) {
                 entry.insert(
                     ArrayKey::Str(ZStr::from("file")),
@@ -361,9 +362,9 @@ impl Vm {
                     Value::Int(i64::from(prev.line())),
                 );
             }
-            match f.kind {
+            match f.kind() {
                 FrameKind::Include | FrameKind::Eval => {
-                    let fname = if f.kind == FrameKind::Eval {
+                    let fname = if f.kind() == FrameKind::Eval {
                         "eval"
                     } else {
                         f.builtin_name
@@ -377,7 +378,7 @@ impl Vm {
                     };
                     // `include_filename`: only known once a frame inside the
                     // included file was recorded (zend_fetch_debug_backtrace).
-                    if f.kind == FrameKind::Include && !ignore_args && !out.is_empty() {
+                    if f.kind() == FrameKind::Include && !ignore_args && !out.is_empty() {
                         entry.insert(
                             ArrayKey::Str(ZStr::from("args")),
                             Value::Array(ZArray::from_values([Value::Str(
@@ -548,7 +549,7 @@ impl Vm {
     fn frame_arg_list(&self, idx: usize) -> Vec<(Option<ZStr>, Value, bool)> {
         let f = &self.frames[idx];
         let mut out = Vec::new();
-        if f.kind == FrameKind::Builtin {
+        if f.kind() == FrameKind::Builtin {
             // `#[\SensitiveParameter]` of native signatures.
             let params = f
                 .func
@@ -863,7 +864,7 @@ fn with_scope<T>(
     let Some(idx) = vm
         .frames
         .iter()
-        .rposition(|fr| fr.kind != FrameKind::Builtin)
+        .rposition(|fr| fr.kind() != FrameKind::Builtin)
     else {
         return f(vm);
     };
@@ -1225,10 +1226,10 @@ pub(crate) fn register(vm: &mut Vm) {
 /// ZEND_INCLUDE_OR_EVAL`).
 fn include_op_name(p: &crate::vm::Frame) -> Option<&'static str> {
     use crate::opcode::{IncludeKind, Op};
-    if matches!(p.kind, FrameKind::Builtin) {
+    if matches!(p.kind(), FrameKind::Builtin) {
         return None;
     }
-    match p.code.ops.get(p.ip.checked_sub(1)?)? {
+    match p.code.ops.get(p.ip().checked_sub(1)?)? {
         Op::Include { kind, .. } => Some(match kind {
             IncludeKind::Include => "include",
             IncludeKind::IncludeOnce => "include_once",

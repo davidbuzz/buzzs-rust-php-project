@@ -161,10 +161,14 @@ impl ObserverState {
 impl ObservedFrame {
     /// `at_end`: the opline is the one just executed (the return).
     fn from_frame(f: &Frame, at_end: bool) -> Self {
-        let opcode = if f.kind == FrameKind::Builtin {
+        let opcode = if f.kind() == FrameKind::Builtin {
             None
         } else {
-            let ip = if at_end { f.ip.saturating_sub(1) } else { f.ip };
+            let ip = if at_end {
+                f.ip().saturating_sub(1)
+            } else {
+                f.ip()
+            };
             f.code.ops.get(ip).and_then(zend_opcode_name)
         };
         Self {
@@ -174,7 +178,7 @@ impl ObservedFrame {
                 .func
                 .as_ref()
                 .and_then(|_| f.scope().map(|c| c.name.clone())),
-            filename: (f.kind != FrameKind::Builtin).then(|| f.code.filename.clone()),
+            filename: (f.kind() != FrameKind::Builtin).then(|| f.code.filename.clone()),
         }
     }
 }
@@ -265,7 +269,7 @@ impl Vm {
         let Some(frame) = self.frames.last() else {
             return;
         };
-        if frame.observer_hidden || frame.observed || frame.kind == FrameKind::ConstExpr {
+        if frame.observer_hidden || frame.observed || frame.kind() == FrameKind::ConstExpr {
             return;
         }
         let identity = frame.func.as_ref().map_or_else(

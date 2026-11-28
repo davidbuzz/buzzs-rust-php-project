@@ -1124,7 +1124,7 @@ impl Vm {
         let Some(f) = self.frames.last_mut() else {
             return false;
         };
-        if f.kind == FrameKind::Builtin {
+        if f.kind() == FrameKind::Builtin {
             return false;
         }
         let Some(p) = f.code.places.get(pid as usize) else {

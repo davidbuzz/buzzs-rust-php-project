@@ -31,7 +31,7 @@ fn func_get_args(vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
     let Some(idx) = caller_idx(vm) else {
         return Err(called_dynamically(vm, "func_get_args"));
     };
-    if vm.frames[idx].kind != FrameKind::Function {
+    if vm.frames[idx].kind() != FrameKind::Function {
         return Err(vm.make_throw(
             "Error",
             "func_get_args() cannot be called from the global scope",
@@ -56,7 +56,7 @@ fn func_get_args(vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
 /// parameter, then an insert of each): ~940 instructions for two
 /// arguments, C's whole call ~500.
 pub(crate) fn plain_frame_args(f: &crate::vm::Frame) -> Option<ZArray> {
-    if f.symtab_attached || f.kind != FrameKind::Function {
+    if f.symtab_attached || f.kind() != FrameKind::Function {
         return None;
     }
     let uf = f.ufunc()?;
@@ -88,7 +88,7 @@ fn func_num_args(vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
     let Some(idx) = caller_idx(vm) else {
         return Err(called_dynamically(vm, "func_num_args"));
     };
-    if vm.frames[idx].kind != FrameKind::Function {
+    if vm.frames[idx].kind() != FrameKind::Function {
         return Err(vm.make_throw(
             "Error",
             "func_num_args() must be called from a function context",
@@ -107,7 +107,7 @@ fn func_get_arg(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
         }
         return Err(called_dynamically(vm, "func_get_arg"));
     };
-    if vm.frames[idx].kind != FrameKind::Function {
+    if vm.frames[idx].kind() != FrameKind::Function {
         return Err(vm.make_throw(
             "Error",
             "func_get_arg() cannot be called from the global scope",
@@ -230,7 +230,7 @@ fn constant_class(vm: &mut Vm, name: &[u8], silent: bool) -> VmResult<Option<Rc<
             .frames
             .iter()
             .rev()
-            .find(|f| f.kind != FrameKind::Builtin)
+            .find(|f| f.kind() != FrameKind::Builtin)
             .and_then(|f| match f.this_ref() {
                 Some(t) => Some(object::class_of(t).clone()),
                 None => f.called().cloned(),
@@ -1856,7 +1856,7 @@ fn fsc_forward_called_scope(vm: &Vm, mut call: PendingCall) -> PendingCall {
             called = Some(c.clone());
             break;
         }
-        if f.kind != FrameKind::Builtin || f.scope().is_some() {
+        if f.kind() != FrameKind::Builtin || f.scope().is_some() {
             break;
         }
     }

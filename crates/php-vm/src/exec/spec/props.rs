@@ -66,7 +66,7 @@ struct Hit {
 #[inline(always)]
 #[allow(clippy::inline_always)] // the key of every cached property write
 fn write_hit_key(f: &Frame, pid: PlaceId) -> Option<Hit> {
-    if f.kind == FrameKind::Builtin {
+    if f.kind() == FrameKind::Builtin {
         return None;
     }
     let cache = f.code.prop_cache.try_borrow().ok()?;
@@ -91,7 +91,7 @@ fn write_hit_key(f: &Frame, pid: PlaceId) -> Option<Hit> {
 /// object's class is checked by [`with_hit_obj`].
 #[inline(always)]
 fn hit_key(f: &Frame, pid: PlaceId, want: u8, refuse: u8) -> Option<Hit> {
-    if f.kind == FrameKind::Builtin {
+    if f.kind() == FrameKind::Builtin {
         return None;
     }
     let cache = f.code.prop_cache.try_borrow().ok()?;
@@ -1350,7 +1350,7 @@ fn entry_for_base<'c>(
 #[inline(always)]
 #[allow(clippy::inline_always)] // the key of every plain property write
 fn plain_write_key(f: &Frame, pid: PlaceId) -> Option<(usize, usize, u32, u32, u8)> {
-    if f.kind == FrameKind::Builtin {
+    if f.kind() == FrameKind::Builtin {
         return None;
     }
     let cache = f.code.prop_cache.try_borrow().ok()?;
@@ -1372,7 +1372,7 @@ fn plain_write_key(f: &Frame, pid: PlaceId) -> Option<(usize, usize, u32, u32, u
 /// matches no object, so it is not tested here.
 #[inline(always)]
 fn plain_key(f: &Frame, pid: PlaceId, want: u8) -> Option<(usize, usize, u32, u32)> {
-    if f.kind == FrameKind::Builtin {
+    if f.kind() == FrameKind::Builtin {
         return None;
     }
     let cache = f.code.prop_cache.try_borrow().ok()?;
@@ -1390,7 +1390,7 @@ fn plain_key(f: &Frame, pid: PlaceId, want: u8) -> Option<(usize, usize, u32, u3
 /// cache (the lean reads' first step).
 #[inline(always)]
 fn plain_key_lean(f: &Frame, pid: PlaceId, want: u8) -> Option<(usize, usize, u32)> {
-    if f.kind == FrameKind::Builtin {
+    if f.kind() == FrameKind::Builtin {
         return None;
     }
     // SAFETY: the shared reference lives for the copies below only; no
@@ -2853,7 +2853,7 @@ impl Vm {
     fn user_frame_mut(&mut self) -> Option<&mut Frame> {
         self.frames
             .last_mut()
-            .filter(|f| f.kind != FrameKind::Builtin)
+            .filter(|f| f.kind() != FrameKind::Builtin)
     }
 
     /// `Fetch` (`Read` or `Is` mode) of `$this->name[d1]...[dn]` /

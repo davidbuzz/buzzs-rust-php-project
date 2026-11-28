@@ -48,10 +48,10 @@ impl CallerSymbols {
     pub fn of_caller(vm: &mut Vm) -> Option<Self> {
         let idx = vm.frames.len().checked_sub(2)?;
         let f = vm.frames.get(idx)?;
-        if f.kind == FrameKind::Builtin {
+        if f.kind() == FrameKind::Builtin {
             return None;
         }
-        if f.kind == FrameKind::Function && !f.symtab_attached {
+        if f.kind() == FrameKind::Function && !f.symtab_attached {
             return Some(CallerSymbols {
                 vars: f.vars().clone(),
                 frame: idx,

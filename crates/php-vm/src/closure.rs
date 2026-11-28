@@ -143,7 +143,7 @@ impl Vm {
         let cacheable = is_static
             && f.uses.is_empty()
             && f.code.num_statics == 0
-            && fr.kind == FrameKind::Function;
+            && fr.kind() == FrameKind::Function;
         let cached = if cacheable {
             f.statics.borrow().first().cloned().flatten()
         } else {
@@ -776,7 +776,7 @@ fn closure_get_current(vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
     let cur = n
         .checked_sub(2)
         .and_then(|i| vm.frames.get(i))
-        .filter(|f| f.kind == FrameKind::Function)
+        .filter(|f| f.kind() == FrameKind::Function)
         .and_then(|f| f.closure.clone());
     match cur {
         Some(c) => Ok(Value::Object(c)),

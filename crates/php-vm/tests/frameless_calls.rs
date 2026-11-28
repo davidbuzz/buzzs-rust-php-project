@@ -42,7 +42,7 @@ fn frame_mark(vm: &mut Vm, _args: &mut Args) -> VmResult<Value> {
     let framed = vm
         .frames
         .last()
-        .is_some_and(|f| f.kind == FrameKind::Builtin);
+        .is_some_and(|f| f.kind() == FrameKind::Builtin);
     Ok(Value::Str(ZStr::from(if framed { "B" } else { "F" })))
 }
 

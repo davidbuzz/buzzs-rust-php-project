@@ -558,7 +558,7 @@ impl Frame {
     /// the generic place walk (`Vm::place_fetch`) then reads it.
     #[inline(never)]
     pub(crate) fn send_place_hit(&mut self, pid: PlaceId) -> Option<Value> {
-        if self.kind == FrameKind::Builtin {
+        if self.kind() == FrameKind::Builtin {
             return None;
         }
         match ArgPlace::of(self, pid)? {
@@ -1120,7 +1120,7 @@ impl Vm {
             return None;
         }
         let f = self.frames.last()?;
-        if f.kind == FrameKind::Builtin {
+        if f.kind() == FrameKind::Builtin {
             return None;
         }
         let p = f.code.places.get(pid as usize)?;
@@ -1142,7 +1142,7 @@ impl Vm {
                 let Some(Value::Str(name)) = f.code.literals.get(lit as usize) else {
                     return None;
                 };
-                if main.kind != FrameKind::Main
+                if main.kind() != FrameKind::Main
                     || crate::place::is_superglobal_name(name.as_bytes())
                 {
                     return None;
@@ -1257,7 +1257,7 @@ impl Vm {
         // Try VM's global scope first:
         let mut main_cv = false;
         if let Some(main_frame) = self.frames.first() {
-            if main_frame.kind == FrameKind::Main {
+            if main_frame.kind() == FrameKind::Main {
                 let cv = main_frame
                     .code
                     .cv_names

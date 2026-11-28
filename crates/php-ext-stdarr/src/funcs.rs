@@ -31,7 +31,7 @@ fn int_or(a: &Args, n: usize, default: i64) -> i64 {
 /// (not through `call_user_func()` or another native function).
 fn called_from_code(vm: &Vm) -> bool {
     let n = vm.frames.len();
-    n >= 2 && vm.frames[n - 2].kind != FrameKind::Builtin
+    n >= 2 && vm.frames[n - 2].kind() != FrameKind::Builtin
 }
 
 // ---------------------------------------------------------------------

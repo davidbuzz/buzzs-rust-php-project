@@ -1736,7 +1736,7 @@ impl Vm {
         let f = self.frames.last()?;
         if f.symtab_attached
             || !matches!(
-                f.kind,
+                f.kind(),
                 crate::vm::FrameKind::Main | crate::vm::FrameKind::Function
             )
         {
@@ -1811,7 +1811,7 @@ impl Vm {
             // moved the stack): otherwise the table just stays attached.
             if std::ptr::eq(Rc::as_ptr(&f.vars_store), vars)
                 && matches!(
-                    f.kind,
+                    f.kind(),
                     crate::vm::FrameKind::Main | crate::vm::FrameKind::Function
                 )
             {
@@ -1872,7 +1872,7 @@ impl Vm {
         }
         let running = self.frames.len().saturating_sub(1);
         for f in self.frames.iter_mut().take(running).take_while(|f| {
-            f.kind == crate::vm::FrameKind::Main || Rc::ptr_eq(&f.vars_store, store)
+            f.kind() == crate::vm::FrameKind::Main || Rc::ptr_eq(&f.vars_store, store)
         }) {
             if f.symtab_attached {
                 f.clear_cv_for_symtab_slot(store, idx);
@@ -1899,7 +1899,7 @@ impl Vm {
     /// wrapped in a reference.
     fn cv_root_of(&self, fidx: usize, pid: PlaceId) -> Option<CvRoot> {
         let f = self.frames.get(fidx)?;
-        if f.kind != crate::vm::FrameKind::Function {
+        if f.kind() != crate::vm::FrameKind::Function {
             return None;
         }
         let place = f.code.places.get(pid as usize)?;
@@ -2070,7 +2070,7 @@ impl Vm {
         let Some(f) = self.frames.last_mut() else {
             return;
         };
-        if f.symtab_attached || f.kind != crate::vm::FrameKind::Function {
+        if f.symtab_attached || f.kind() != crate::vm::FrameKind::Function {
             return;
         }
         let Some(p) = f.code.places.get(pid as usize) else {
@@ -2129,7 +2129,7 @@ impl Vm {
         };
         // Not the main script's frame: the global table may still hold its
         // own handle of the old value ([`Vm::bare_cv_slot`]).
-        if f.symtab_attached || f.kind != crate::vm::FrameKind::Function {
+        if f.symtab_attached || f.kind() != crate::vm::FrameKind::Function {
             return Err(Value::Reference(r));
         }
         let cv = match f.code.places.get(pid as usize) {
@@ -2172,7 +2172,7 @@ impl Vm {
         let f = self.frames.last_mut()?;
         if f.symtab_attached
             || !matches!(
-                f.kind,
+                f.kind(),
                 crate::vm::FrameKind::Main | crate::vm::FrameKind::Function
             )
         {
@@ -2211,7 +2211,7 @@ impl Vm {
             let f = self.frames.last()?;
             if f.symtab_attached
                 || !matches!(
-                    f.kind,
+                    f.kind(),
                     crate::vm::FrameKind::Main | crate::vm::FrameKind::Function
                 )
             {
@@ -2283,7 +2283,7 @@ impl Vm {
     #[inline]
     fn bare_cv_slot(&self, pid: PlaceId) -> Option<u32> {
         let f = self.frames.last()?;
-        if f.symtab_attached || f.kind != crate::vm::FrameKind::Function {
+        if f.symtab_attached || f.kind() != crate::vm::FrameKind::Function {
             return None;
         }
         let p = f.code.places.get(pid as usize)?;
@@ -5984,7 +5984,7 @@ impl Vm {
         let main_top = self
             .frames
             .first()
-            .is_some_and(|f| f.kind == crate::vm::FrameKind::Main)
+            .is_some_and(|f| f.kind() == crate::vm::FrameKind::Main)
             && self.main_is_global_top();
         let top = self.global_scope_top().and_then(|t| self.frames.pooled(t));
         if let Some(f) = top {
