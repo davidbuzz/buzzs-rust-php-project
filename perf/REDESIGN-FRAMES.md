@@ -576,6 +576,27 @@ call's "same function" test and the plain return's declared type. PHPT on
 the 17 directories plus ext/intl (the change reaches php-ext-intl's and
 php-ext-simplexml's reads): 0 of 13,232 results changed.
 
+**3.2, done** (def20ea6). `Frame::code` is a `CodeHandle`, an
+`Rc<OpArray>` the frame may hold uncounted. The readying of a released
+frame for another function (`borrow_user_code`) takes the new function's
+code as a bitwise copy of the function's own handle, never dropped.
+Every other change of `func` (`set_func`, `take_func`) first makes a
+borrowed code owned, so it never outlives its function. `CodeHandle` is
+not `Clone`: `.clone()` gives a counted `Rc`. Measured against 3.1 (same
+method):
+
+| | 3.1 | 3.2 |
+|---|---:|---:|
+| f / alt | 514 / 1,257 | 511 / 1,240 |
+| `$this->m()` / `$o->m()` / `self::s()` | 687 / 709 / 634 | 684 / 705 / 631 |
+| gen / send / fiber | 13,705 / 3,238 / 26,935 | 13,708 / 3,247 / 27,049 |
+| Laravel unit | 129.550G | 129.425G (-0.10%) |
+| MW Api | 262.67-262.68G | 262.44G (-0.09%) |
+
+PHPT (17 directories + ext/intl): 0 of 13,232 changed. Since 50e92558,
+3.1 and 3.2 together: f 516 -> 511, alt 1,283 -> 1,240, Laravel -0.23%,
+MW Api -0.28%.
+
 Order: 3.1 and 3.2 are small and pay on the apps' changed-callee calls
 (83% of planned calls). 3.3 and 3.4 are the layout. 3.5 is the large one,
 done last, when the frame users all go through accessors. 3.6 can go at
