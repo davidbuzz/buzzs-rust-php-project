@@ -601,3 +601,102 @@ Order: 3.1 and 3.2 are small and pay on the apps' changed-callee calls
 (83% of planned calls). 3.3 and 3.4 are the layout. 3.5 is the large one,
 done last, when the frame users all go through accessors. 3.6 can go at
 any time.
+
+## Stage 3.4/3.5: design of the VM stack (3.3 skipped)
+
+3.3 (a depth-indexed arena of headers) was dropped before it was built.
+It could win back at most ~4 per call: 2a's +7, less the adjacency test.
+That needed per-entry slot tracking for generators, which take over a
+depth, and for fibers, which drain the resumer's frames out of the middle
+of the stack.
+
+### Block layout
+
+One block per call on a chunked VM stack (256 KiB pages, the
+`slot_stack::SlotStack` of the 2b prototype, branch `proto/slot-stack`):
+
+```
+base -> [ Header (hot, ~64 bytes) | cvs: ncv x 16 bytes | tmps: ntmp x 16 bytes ]
+```
+
+The header holds what every call writes or every hot op reads:
+
+* the caller's result target `ret: u32` and `ip`;
+* `func: *const UserFunction` and `code: *const OpArray`, raw, kept alive
+  by one counted handle (the 3.1/3.2 arrangement: the function's handle,
+  the code borrowed; owned only for main, include and eval);
+* `this: Option<Obj>`, plus `scope` and `called` (raw, the class table
+  holds them);
+* `argc: u32`, the flags (`ZEND_CALL_INFO`), and `prev: *mut Header`
+  (`EX(prev_execute_data)`);
+* `cold: *mut FrameCold` for the rest, allocated on first use: named
+  arguments, the generator, a caught exception, `@` masks, the
+  symbol-table mapping, iterators, finally states, pending calls, the
+  extra-argument buffer, statics, the closure, builtin and magic names,
+  and the variable store.
+
+`St` (the tape core's slot bases) becomes `base + size_of::<Header>()`
+and `+ 16 * ncv`, computed from the frame pointer instead of loaded.
+
+### What lives where
+
+| Frame | Where |
+|---|---|
+| user functions and methods (planned, prepared, generic) | a block on the VM stack |
+| a generator's frame | a heap block of the same layout, made by `ZEND_GENERATOR_CREATE` (the call's block copied there once). Resuming links it in through `prev` and copies nothing |
+| a fiber's frames | blocks on the fiber's own VM stack (php-src's `zend_fiber_vm_stack`). The frame chain is the `prev` list, so a fiber's frames never sit in the middle of another stack. The resumer's frames stay put, and the fiber prefix stash and fillers (`fiber_install_prefix`) go away |
+| builtin frames (`push_builtin`) | a header-only block on the current stack |
+| main, include, eval and const-expr frames | blocks with `code` owned. Main's slots are mapped to the global symbol table as today: `attach_symbol_table` already works on the slot slices |
+
+### The FrameStack methods
+
+| Today | Then |
+|---|---|
+| `len`, `is_empty`, `get(i)`, `stack[i]`, `iter`, `first`, `last` | a depth counter, and walks over `prev`. Index access becomes a walk; its users are cold (backtraces, the GC's frame scan, `func_get_args` of a caller), except `last`, which is the current-frame register |
+| `push`, `push_in_place`, `push_builtin`, `ensure_pooled`, `enter_pooled` | `push_block(code)`: bump, then initialise the header |
+| `pop`, `release_*`, `pop_cleared_top`, `leave_released`, `truncate`, `clear` | release slots and handles, then lower the top (`zend_vm_stack_free_call_frame`) |
+| `push_boxed`/`pop_boxed`/`push_box`/`pop_box` | link or unlink a heap block |
+| `drain`, `split_off`, `splice`, `insert`, `extend`, `into_vec`, `From` | gone: fibers switch stacks and chains instead of moving frames |
+| `pooled*`, `both*`, `pair_mut`, `drop_pool` | gone with the pool |
+
+### What the measured cuts show
+
+* **A block per call costs more than today's pool** (2b prototype,
+  branch `proto/slot-stack`: planned calls' slots on the stack,
+  f 520 -> 574). Pushing a block pays a bump, the slot initialisation
+  and the lower. The pool readies a frame for the same function with one
+  test, and since 2b (high-water vectors) a changed callee with a few
+  length stores.
+* **Packing the frame's flags into one word gains nothing** (3.4a,
+  branch `proto/flags-word`). All eleven booleans became one `u16`, the
+  planned call's entry became one store, its release one
+  read-modify-write, and its releasability test one mask. Measured:
+  f 511 -> 511, alt 1,240 -> 1,244, methods ±1. The compiler had already
+  merged the byte stores, so per-line profiles overstated what the flags
+  cost.
+* **Leaf calls without any `Frame`** (the light frame, L4) reach f 416,
+  alt 893. That is the ceiling of a slim header for calls that need no
+  frame state.
+
+So the gain of 3.4/3.5 does not come from the layout or the flags. It
+comes from not doing work per call at all: no handles to exchange, no
+slot vectors, no released state to restore, the tape's `St` derived from
+the frame pointer, and the callee's tape taken up without the
+`take_up` reload. The light frame did exactly that for leaves.
+
+### Estimate
+
+Done fully, with the header at C's ~10 stores and the light frame's
+own-core path for every user call, a plain call should land between L4's
+416 and C's ~250, against today's 511. That is −20% to −50% per call.
+Calls are a large part of the apps' instructions, but not most of them.
+My rough expectation for the apps is −2% to −5%, unverified: no prototype
+has covered non-leaf calls, because every frame user needs a `Frame` today.
+
+Effort: the header view (the ~830 `Frame` uses through accessors that a
+block header can serve) takes 3–4 days, before anything gets faster. The
+stack itself (blocks, the `prev` chain, generator heap blocks, per-fiber
+stacks, the pool removed, the reflection paths over suspended fibers,
+the GC's frame scan) takes one to two weeks more. There is no small cut
+that measures it: a mixed stack needs every frame consumer to accept both
+kinds of frame, which is the header view itself.
