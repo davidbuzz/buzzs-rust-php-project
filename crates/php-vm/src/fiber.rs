@@ -280,7 +280,7 @@ impl Vm {
             FrameKind::ConstExpr
         };
         let mut f = Frame::with_vars(self.empty_code.clone(), kind, self.empty_vars.clone(), None);
-        f.code = model.code.clone();
+        f.set_code(Rc::clone(&model.code));
         f.ip = model.ip;
         f
     }

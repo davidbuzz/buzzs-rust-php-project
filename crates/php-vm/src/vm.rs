@@ -12,6 +12,7 @@ use php_support::output::OutputStack;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
+use std::mem::ManuallyDrop;
 use std::ptr::NonNull;
 use std::rc::Rc;
 
@@ -1821,8 +1822,15 @@ pub struct Frame {
     /// the frame holds one counted handle, not two. Read by
     /// [`Frame::ufn_addr`] and [`ufn_of`].
     pub(crate) ufn: Option<NonNull<UserFunction>>,
-    /// The code.
-    pub code: Rc<OpArray>,
+    /// The code. In a user frame readied for a changed callee it is the
+    /// function's own handle, uncounted (`code_borrowed`, stage 3.2,
+    /// `perf/REDESIGN-FRAMES.md`): `func` keeps it alive. Written through
+    /// [`Frame::set_code`] and [`Frame::borrow_user_code`]; the frame's
+    /// drop releases it only when owned.
+    pub code: CodeHandle,
+    /// Whether `code` is borrowed from the function `func` holds (not
+    /// counted).
+    code_borrowed: bool,
     /// Next instruction.
     pub ip: usize,
     /// Class scope (`self`).
@@ -2224,7 +2232,94 @@ pub(crate) fn move_last_frame(from: &mut Vec<Frame>, to: &mut Vec<Frame>) -> boo
     true
 }
 
+/// A frame's code handle ([`Frame::code`]): an `Rc` that the frame may
+/// hold uncounted (borrowed from its function). Not `Clone`: `.clone()`
+/// goes through `Deref` to `Rc::clone`, a counted handle of its own.
+pub struct CodeHandle(ManuallyDrop<Rc<OpArray>>);
+
+impl CodeHandle {
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a move
+    fn new(code: Rc<OpArray>) -> Self {
+        CodeHandle(ManuallyDrop::new(code))
+    }
+}
+
+impl std::ops::Deref for CodeHandle {
+    type Target = Rc<OpArray>;
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a field read
+    fn deref(&self) -> &Rc<OpArray> {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for CodeHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        if !self.code_borrowed {
+            // SAFETY: an owned `code` is dropped once, here; the field is
+            // not used again.
+            unsafe { ManuallyDrop::drop(&mut self.code.0) };
+        }
+    }
+}
+
 impl Frame {
+    /// Makes `code` the frame's code, owned (counted).
+    #[inline]
+    pub fn set_code(&mut self, code: Rc<OpArray>) {
+        let old = std::mem::replace(&mut self.code, CodeHandle::new(code));
+        if !std::mem::replace(&mut self.code_borrowed, false) {
+            drop(ManuallyDrop::into_inner(old.0));
+        }
+    }
+
+    /// Makes `uf` the frame's function and its code the frame's code,
+    /// borrowed: no reference count changes for the code (the readying of
+    /// a released frame for another function).
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // once per changed callee
+    pub(crate) fn borrow_user_code(&mut self, uf: &Rc<UserFunction>) {
+        // SAFETY: a bitwise copy of the function's own code handle, never
+        // dropped (`CodeHandle`, `code_borrowed`): it stands for
+        // the handle the function holds, which lives as long as `func`
+        // holds the function (set right below; `set_func` and `take_func`
+        // make the code owned first whenever `func` changes otherwise).
+        let borrowed = unsafe { std::ptr::read(&raw const uf.code) };
+        let old = std::mem::replace(&mut self.code, CodeHandle::new(borrowed));
+        if !std::mem::replace(&mut self.code_borrowed, true) {
+            drop(ManuallyDrop::into_inner(old.0));
+        }
+        let new = Func::User(Rc::clone(uf));
+        self.ufn = Some(NonNull::from(&**uf));
+        drop(self.func.replace(new));
+    }
+
+    /// Before `func` changes otherwise: a borrowed `code` becomes owned
+    /// (counted), so that it does not outlive the function it was
+    /// borrowed from.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a test
+    fn own_code(&mut self) {
+        if self.code_borrowed {
+            self.own_code_slow();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn own_code_slow(&mut self) {
+        let owned = Rc::clone(&self.code);
+        // (The borrowed handle is forgotten: it was never counted.)
+        self.code = CodeHandle::new(owned);
+        self.code_borrowed = false;
+    }
     /// The rare state, created empty when the frame has none yet.
     #[inline]
     pub fn cold_mut(&mut self) -> &mut FrameCold {
@@ -2368,7 +2463,8 @@ impl Frame {
             statics: None,
             func: None,
             ufn: None,
-            code: empty_code,
+            code: CodeHandle::new(empty_code),
+            code_borrowed: false,
             ip: 0,
             scope: None,
             called: None,
@@ -2427,7 +2523,7 @@ impl Frame {
         }
         self.statics = None;
         drop(self.take_func());
-        self.code = empty_code.clone();
+        self.set_code(empty_code.clone());
         self.ip = 0;
         self.scope = None;
         self.called = None;
@@ -2584,7 +2680,7 @@ impl Frame {
             drop(self.take_func());
         }
         if !Rc::ptr_eq(&self.code, empty_code) {
-            self.code = empty_code.clone();
+            self.set_code(empty_code.clone());
         }
     }
 
@@ -2606,7 +2702,8 @@ impl Frame {
             statics: None,
             func: None,
             ufn: None,
-            code: empty_code.clone(),
+            code: CodeHandle::new(empty_code.clone()),
+            code_borrowed: false,
             ip: 0,
             scope: None,
             called: None,
@@ -2730,7 +2827,7 @@ impl Frame {
                 drop(self.take_func());
             }
             if !Rc::ptr_eq(&self.code, empty_code) {
-                self.code = empty_code.clone();
+                self.set_code(empty_code.clone());
             }
         }
         self.ip = 0;
@@ -3201,6 +3298,7 @@ impl Frame {
     #[inline(always)]
     #[allow(clippy::inline_always)] // two stores
     pub fn set_func(&mut self, f: Option<Func>) -> Option<Func> {
+        self.own_code();
         self.ufn = user_fn(f.as_ref()).map(|u| NonNull::from(&**u));
         std::mem::replace(&mut self.func, f)
     }
@@ -3209,6 +3307,7 @@ impl Frame {
     #[inline(always)]
     #[allow(clippy::inline_always)] // two stores
     pub fn take_func(&mut self) -> Option<Func> {
+        self.own_code();
         self.ufn = None;
         self.func.take()
     }
@@ -3321,11 +3420,9 @@ impl Frame {
         fit_released(&mut self.iters, code.num_iters as usize, || None);
         fit_released(&mut self.fins, code.num_finally as usize, || FinState::None);
         // The released frame holds its last function's handles
-        // (`keeps_function`).
-        drop(std::mem::replace(&mut self.code, Rc::clone(code)));
-        if let Some(old) = self.set_func(Some(Func::User(Rc::clone(uf)))) {
-            drop(old);
-        }
+        // (`keeps_function`): replaced, the code borrowed from the new one.
+        let _ = code;
+        self.borrow_user_code(uf);
         self.released_direct = false;
         debug_assert!(self.is_released_for(uf));
         true
@@ -3349,7 +3446,7 @@ impl Frame {
         // A recycled frame may still hold this code (`keeps_function`).
         let same_code = Rc::ptr_eq(&self.code, code);
         if !same_code {
-            self.code = code.clone();
+            self.set_code(code.clone());
         }
         if let Some(rc_mut) = Rc::get_mut(&mut self.vars_store) {
             let vs = rc_mut.get_mut();
@@ -3517,7 +3614,8 @@ impl Frame {
             statics: None,
             func: None,
             ufn: None,
-            code,
+            code: CodeHandle::new(code),
+            code_borrowed: false,
             ip: 0,
             scope: None,
             called: None,
@@ -5223,6 +5321,47 @@ mod tests {
     /// the store without the previous code's names and slots, the code and
     /// both handles exchanged, the other function's handles released; the
     /// frame is then as that function's own release leaves it.
+    /// A changed callee's readying borrows its code from the function
+    /// (stage 3.2): the code's count does not move, a change of `func`
+    /// makes the code owned again before the function can go, and a frame
+    /// dropped with a borrowed code releases nothing of it.
+    #[test]
+    fn borrowed_code_follows_the_function() {
+        let empty = Rc::new(OpArray::default());
+        let code_a = Rc::new(OpArray::default());
+        let code_b = Rc::new(OpArray::default());
+        let ua = user_function(code_a.clone());
+        let ub = user_function(code_b.clone());
+        let mut f = Frame::new_pooled(empty.clone());
+        f.reinit_for_call(&code_a, FrameKind::Function);
+        drop(f.set_func(Some(crate::func::Func::User(ua.clone()))));
+        f.direct = true;
+        assert!(f.release_direct());
+        let (a0, b0) = (Rc::strong_count(&code_a), Rc::strong_count(&code_b));
+        assert!(f.ready_released_for(&ub));
+        assert!(Rc::ptr_eq(&f.code, &code_b));
+        // The code is borrowed: only the frame's old code was released.
+        assert_eq!(Rc::strong_count(&code_b), b0);
+        assert_eq!(Rc::strong_count(&code_a), a0 - 1);
+        // `func` changes otherwise: the code becomes the frame's own.
+        drop(f.set_func(None));
+        assert_eq!(Rc::strong_count(&code_b), b0 + 1);
+        drop(ub);
+        assert!(Rc::ptr_eq(&f.code, &code_b));
+        // Borrowed again from a function that is dropped with the frame.
+        let uc = user_function(code_b.clone());
+        f.direct = false;
+        f.released_direct = true;
+        let before = Rc::strong_count(&code_b);
+        assert!(f.ready_released_for(&uc));
+        assert_eq!(Rc::strong_count(&code_b), before - 1);
+        drop(uc);
+        drop(f);
+        assert_eq!(Rc::strong_count(&code_b), before - 2);
+        drop(ua);
+        assert_eq!(Rc::strong_count(&code_a), 1);
+    }
+
     #[test]
     fn ready_released_for_readies_a_frame_for_another_function() {
         let empty = Rc::new(OpArray::default());

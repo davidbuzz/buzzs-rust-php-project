@@ -269,7 +269,7 @@ impl Vm {
             return;
         }
         let identity = frame.func.as_ref().map_or_else(
-            || Identity::File(frame.code.clone()),
+            || Identity::File(Rc::clone(&frame.code)),
             |f| Identity::Function(f.clone()),
         );
         let key = identity.key();
