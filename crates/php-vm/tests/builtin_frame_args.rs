@@ -503,14 +503,14 @@ abc
 #[test]
 fn concatenation_with_null_matches_php_src() {
     assert_eq!(
-        run(r#"<?php
+        run(r"<?php
 function f($a, $b) { return $a . $b; } function g($a) { return 'x' . $a . 'y'; } function h($a, $b) { $t = $a . ''; return $t . $b; }
 for ($i = 0; $i < 2; $i++) {
   var_dump(f('s', null), f(null, 's'), f(null, null), f('', null), g(null), h('ab', null), f('s', 1), f('s', 1.5), f('s', true), f('s', false));
   $n = null; $s = 'pre'; $s .= $n; var_dump($s); $u = 'q' . $n . $n; var_dump($u);
   $str = str_repeat('z', 3); $c = $str . null; $str[0] = 'Q'; var_dump($c, $str);
 }
-"#).1,
+").1,
         r#"string(1) "s"
 string(1) "s"
 string(0) ""

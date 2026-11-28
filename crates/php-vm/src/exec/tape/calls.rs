@@ -2760,6 +2760,11 @@ fn prepares(uf: &UserFunction) -> Option<usize> {
 #[inline(never)]
 fn near_limit(uf: &UserFunction) -> Option<usize> {
     let most = uf.near_plain_limit()?;
+    // A variadic function's arguments past its compiled variables wait in
+    // the argument buffer (`send_in`); any other's fit the variables.
+    if uf.flags & flags::VARIADIC != 0 {
+        return Some(most.min(MAX_ARGS));
+    }
     Some(most.min(MAX_ARGS).min(uf.code.cv_names.len()))
 }
 
@@ -4358,12 +4363,21 @@ fn send_in(
     };
     match prep.callee {
         Callee::User(_) => {
-            let Some(slot) = frame.slots.cvs_mut().get_mut(n) else {
-                return false;
-            };
-            // A prepared frame's compiled variables are empty.
-            if let Some(old) = slot.as_mut().replace(v) {
-                drop(old);
+            if let Some(slot) = frame.slots.cvs_mut().get_mut(n) {
+                // A prepared frame's compiled variables are empty.
+                if let Some(old) = slot.as_mut().replace(v) {
+                    drop(old);
+                }
+            } else {
+                // Past the compiled variables: an extra argument of a
+                // variadic function (only its limit lets one through,
+                // `prepares`), kept in order in the argument buffer,
+                // emptied at the first one, until [`enter`] puts the
+                // buffer together.
+                if n == frame.slots.cvs().len() {
+                    frame.args.clear();
+                }
+                frame.args.push(Some(v));
             }
         }
         // `ZEND_SEND_VAL` / `ZEND_SEND_VAR` into the call frame's argument
@@ -4556,7 +4570,13 @@ fn ref_limit(uf: &UserFunction, from: usize) -> usize {
         },
         None => from,
     };
-    most.min(MAX_ARGS).min(uf.code.cv_names.len())
+    // (A variadic function's arguments past its compiled variables wait
+    // in the argument buffer: `send_in`.)
+    if uf.flags & flags::VARIADIC != 0 {
+        most.min(MAX_ARGS)
+    } else {
+        most.min(MAX_ARGS).min(uf.code.cv_names.len())
+    }
 }
 
 /// `ZEND_SEND_REF` (`ZEND_SEND_VAR_EX` of a by-reference parameter) into a
@@ -4739,7 +4759,7 @@ pub(super) fn enter(
         // (A near-plain function's trailing variadic parameter is checked
         // by its own `RECV_VARIADIC`; its arguments past the declared
         // ones are not paired with a parameter here.)
-        for (p, slot) in uf.params.iter().zip(&frame.slots.cvs()[..n]) {
+        for (p, slot) in uf.params.iter().zip(frame.slots.cvs().iter().take(n)) {
             if p.variadic {
                 break;
             }
@@ -4760,14 +4780,23 @@ pub(super) fn enter(
     // The passed-argument count (`ZEND_CALL_NUM_ARGS`): each argument is
     // already in its compiled variable, so the buffer stays empty and the
     // count is kept instead (`Frame::num_args`).
-    if !frame.args.is_empty() {
-        frame.args.clear();
-    }
+    //
     // The arguments past a variadic function's declared parameters were
-    // sent into the compiled variables from the variadic one's on: they
-    // go to the argument buffer, where its `RECV_VARIADIC` collects them.
+    // sent into the compiled variables from the variadic one's on, and
+    // those past the variables into the buffer: they go to the argument
+    // buffer in order, where its `RECV_VARIADIC` collects them.
+    let cvs = frame.slots.cvs().len();
     if uf.flags & flags::VARIADIC != 0 && n >= uf.params.len() {
-        variadic_extras(frame, uf.params.len() - 1, n);
+        if n > cvs {
+            let spilled = std::mem::take(&mut frame.args);
+            variadic_extras(frame, uf.params.len() - 1, cvs);
+            frame.args.extend(spilled);
+        } else {
+            frame.args.clear();
+            variadic_extras(frame, uf.params.len() - 1, n);
+        }
+    } else if !frame.args.is_empty() {
+        frame.args.clear();
     }
     #[allow(clippy::cast_possible_truncation)] // at most `MAX_ARGS`
     {
@@ -4788,9 +4817,12 @@ pub(super) fn enter(
     // A plain declaration, a closure's too (its object and bound
     // variables are released by `Frame::release_plain`): its return is
     // the short one (`Vm::return_plain`), whatever started the call.
-    frame.plain = matches!(shape, CallShape::UNTYPED | CallShape::TYPED)
+    // A variadic one too (near-plain, as its preparation required): its
+    // extra arguments are released after the compiled variables.
+    frame.plain = (matches!(shape, CallShape::UNTYPED | CallShape::TYPED)
+        || uf.flags & flags::VARIADIC != 0)
         && uf.code.num_statics == 0
-        && uf.flags & (flags::VARIADIC | flags::RETURN_REF | flags::GENERATOR) == 0;
+        && uf.flags & (flags::RETURN_REF | flags::GENERATOR) == 0;
     caller.ip = caller_ip;
     vm.frames.enter_pooled(live);
     Ok(())
@@ -5610,12 +5642,22 @@ pub(super) fn materialize(vm: &mut Vm, prep: Prepared) {
         closure: frame.closure.take(),
         ..PendingCall::new(Func::User(uf))
     };
+    let in_cvs = prep.n.min(frame.slots.cvs().len());
     for (arg, slot) in call
         .inline_args
         .iter_mut()
-        .zip(&mut frame.slots.cvs_mut()[..prep.n])
+        .zip(&mut frame.slots.cvs_mut()[..in_cvs])
     {
         *arg = slot.as_mut().take();
+    }
+    // A variadic call's arguments past the compiled variables (`send_in`).
+    if prep.n > in_cvs {
+        for (arg, sent) in call.inline_args[in_cvs..]
+            .iter_mut()
+            .zip(frame.args.drain(..))
+        {
+            *arg = sent;
+        }
     }
     #[allow(clippy::cast_possible_truncation)] // at most `MAX_ARGS`
     {

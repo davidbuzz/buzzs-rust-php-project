@@ -47,14 +47,14 @@ fn run(source: &str) -> String {
 /// in a shutdown destructor is identical to the other references.
 #[test]
 fn shutdown_destructor_this_is_the_same_object() {
-    let out = run(r#"<?php
+    let out = run(r"<?php
 class A {
     public $self;
     function __destruct() { var_dump($this === $this->self, $this === $GLOBALS['a']); }
 }
 $a = new A;
 $a->self = $a;
-"#);
+");
     assert_eq!(out, "bool(true)\nbool(true)\n");
 }
 
@@ -64,7 +64,7 @@ $a->self = $a;
 /// the table's old count of 2.
 #[test]
 fn unset_prop_recursion() {
-    let out = run(r#"<?php
+    let out = run(r"<?php
 class Node {
     public $parent = null;
     public $children = [];
@@ -81,7 +81,7 @@ class Node {
 $a = new Node;
 $a->insert(new Node);
 $a->insert(new Node);
-"#);
+");
     let child = |n: u32| {
         format!(
             "object(Node)#{n} (2) {{\n  [\"parent\"]=>\n  object(Node)#1 (2) {{\n    [\"parent\"]=>\n    NULL\n  }}\n  [\"children\"]=>\n  array(0) {{\n  }}\n}}\n"

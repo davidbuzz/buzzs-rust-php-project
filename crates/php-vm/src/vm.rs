@@ -2948,10 +2948,14 @@ impl Frame {
     #[inline(always)]
     #[allow(clippy::inline_always)] // part of every planned return
     pub(crate) fn release_plain(&mut self, caller_this: Option<&Obj>) {
-        debug_assert!(self.args.is_empty());
         self.release_direct_tmps();
         for slot in self.slots.cvs_mut() {
             release_cv_in_place(slot.as_mut());
+        }
+        // A variadic call's extra arguments, after the compiled variables
+        // (`zend_leave_helper`'s `zend_vm_stack_free_extra_args_ex`).
+        if !self.args.is_empty() {
+            self.release_extra_args();
         }
         // The call's own handle: `$this`, or a closure's object (its
         // possible root first), as `release_direct_rest` releases them.
@@ -2972,6 +2976,17 @@ impl Frame {
         self.plain = false;
         self.direct_argc = 0;
         self.released_direct = true;
+    }
+
+    /// The extra arguments of a variadic call ([`Frame::release_plain`]),
+    /// released in order as the compiled variables are.
+    #[cold]
+    #[inline(never)]
+    fn release_extra_args(&mut self) {
+        for arg in &mut self.args {
+            release_cv_in_place(arg);
+        }
+        self.args.clear();
     }
 
     /// [`Frame::clear_for_reuse`] of a frame the tape's call protocol made

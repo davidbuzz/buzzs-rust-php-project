@@ -262,3 +262,514 @@ s(): Argument #1 must be of type string, int given, called in t.php on line 5
 "#
     );
 }
+
+/// Planned calls of variadic functions with more arguments than compiled
+/// variables (the extras wait in the argument buffer), typed, methods,
+/// closures, by name, spread, `func_get_args()` and backtraces.
+#[test]
+fn variadic_calls_past_the_compiled_variables_match_php_src() {
+    assert_eq!(
+        run(r#"<?php
+function v(...$a) { return $a; }
+function w($x, ...$r) { return [$x, $r, func_num_args(), func_get_args()]; }
+function t(int $x, string ...$r) { return [$x, $r]; }
+function bt(...$a) { return array_map(fn($f) => $f['function'] . ':' . count($f['args'] ?? []), debug_backtrace()); }
+class M { function m(...$a) { return count($a); } static function s($p, ...$q) { return $q; } }
+function gen() { return 9; }
+for ($k = 0; $k < 3; $k++) {
+  var_dump(v(1, 2, 3), v(1, 2, 3, 4, 5, 6), v(1, 2, 3, 4, 5, 6, 7, 8), w(1, 2, 3, 4), t(1, 'a', 'b', 'c'));
+  var_dump(v(gen(), gen() + 1, v(1, 2)), bt(1, 2, 3), (new M)->m(1, 2, 3, 4), M::s(1, 2, 3));
+  try { t(1, 'a', [], 'c'); } catch (TypeError $e) { echo $e->getMessage(), "\n"; }
+  $f = 'v'; var_dump($f(1, 2, 3)); $c = fn(...$z) => $z; var_dump($c(1, 2, 3));
+  var_dump(v(...[1, 2, 3]), v(1, ...[2, 3]), w(...['x' => 1]));
+}
+"#).1,
+        r#"array(3) {
+  [0]=>
+  int(1)
+  [1]=>
+  int(2)
+  [2]=>
+  int(3)
+}
+array(6) {
+  [0]=>
+  int(1)
+  [1]=>
+  int(2)
+  [2]=>
+  int(3)
+  [3]=>
+  int(4)
+  [4]=>
+  int(5)
+  [5]=>
+  int(6)
+}
+array(8) {
+  [0]=>
+  int(1)
+  [1]=>
+  int(2)
+  [2]=>
+  int(3)
+  [3]=>
+  int(4)
+  [4]=>
+  int(5)
+  [5]=>
+  int(6)
+  [6]=>
+  int(7)
+  [7]=>
+  int(8)
+}
+array(4) {
+  [0]=>
+  int(1)
+  [1]=>
+  array(3) {
+    [0]=>
+    int(2)
+    [1]=>
+    int(3)
+    [2]=>
+    int(4)
+  }
+  [2]=>
+  int(4)
+  [3]=>
+  array(4) {
+    [0]=>
+    int(1)
+    [1]=>
+    int(2)
+    [2]=>
+    int(3)
+    [3]=>
+    int(4)
+  }
+}
+array(2) {
+  [0]=>
+  int(1)
+  [1]=>
+  array(3) {
+    [0]=>
+    string(1) "a"
+    [1]=>
+    string(1) "b"
+    [2]=>
+    string(1) "c"
+  }
+}
+array(3) {
+  [0]=>
+  int(9)
+  [1]=>
+  int(10)
+  [2]=>
+  array(2) {
+    [0]=>
+    int(1)
+    [1]=>
+    int(2)
+  }
+}
+array(1) {
+  [0]=>
+  string(4) "bt:3"
+}
+int(4)
+array(2) {
+  [0]=>
+  int(2)
+  [1]=>
+  int(3)
+}
+t(): Argument #3 must be of type string, array given, called in t.php on line 11
+array(3) {
+  [0]=>
+  int(1)
+  [1]=>
+  int(2)
+  [2]=>
+  int(3)
+}
+array(3) {
+  [0]=>
+  int(1)
+  [1]=>
+  int(2)
+  [2]=>
+  int(3)
+}
+array(3) {
+  [0]=>
+  int(1)
+  [1]=>
+  int(2)
+  [2]=>
+  int(3)
+}
+array(3) {
+  [0]=>
+  int(1)
+  [1]=>
+  int(2)
+  [2]=>
+  int(3)
+}
+array(4) {
+  [0]=>
+  int(1)
+  [1]=>
+  array(0) {
+  }
+  [2]=>
+  int(1)
+  [3]=>
+  array(1) {
+    [0]=>
+    int(1)
+  }
+}
+array(3) {
+  [0]=>
+  int(1)
+  [1]=>
+  int(2)
+  [2]=>
+  int(3)
+}
+array(6) {
+  [0]=>
+  int(1)
+  [1]=>
+  int(2)
+  [2]=>
+  int(3)
+  [3]=>
+  int(4)
+  [4]=>
+  int(5)
+  [5]=>
+  int(6)
+}
+array(8) {
+  [0]=>
+  int(1)
+  [1]=>
+  int(2)
+  [2]=>
+  int(3)
+  [3]=>
+  int(4)
+  [4]=>
+  int(5)
+  [5]=>
+  int(6)
+  [6]=>
+  int(7)
+  [7]=>
+  int(8)
+}
+array(4) {
+  [0]=>
+  int(1)
+  [1]=>
+  array(3) {
+    [0]=>
+    int(2)
+    [1]=>
+    int(3)
+    [2]=>
+    int(4)
+  }
+  [2]=>
+  int(4)
+  [3]=>
+  array(4) {
+    [0]=>
+    int(1)
+    [1]=>
+    int(2)
+    [2]=>
+    int(3)
+    [3]=>
+    int(4)
+  }
+}
+array(2) {
+  [0]=>
+  int(1)
+  [1]=>
+  array(3) {
+    [0]=>
+    string(1) "a"
+    [1]=>
+    string(1) "b"
+    [2]=>
+    string(1) "c"
+  }
+}
+array(3) {
+  [0]=>
+  int(9)
+  [1]=>
+  int(10)
+  [2]=>
+  array(2) {
+    [0]=>
+    int(1)
+    [1]=>
+    int(2)
+  }
+}
+array(1) {
+  [0]=>
+  string(4) "bt:3"
+}
+int(4)
+array(2) {
+  [0]=>
+  int(2)
+  [1]=>
+  int(3)
+}
+t(): Argument #3 must be of type string, array given, called in t.php on line 11
+array(3) {
+  [0]=>
+  int(1)
+  [1]=>
+  int(2)
+  [2]=>
+  int(3)
+}
+array(3) {
+  [0]=>
+  int(1)
+  [1]=>
+  int(2)
+  [2]=>
+  int(3)
+}
+array(3) {
+  [0]=>
+  int(1)
+  [1]=>
+  int(2)
+  [2]=>
+  int(3)
+}
+array(3) {
+  [0]=>
+  int(1)
+  [1]=>
+  int(2)
+  [2]=>
+  int(3)
+}
+array(4) {
+  [0]=>
+  int(1)
+  [1]=>
+  array(0) {
+  }
+  [2]=>
+  int(1)
+  [3]=>
+  array(1) {
+    [0]=>
+    int(1)
+  }
+}
+array(3) {
+  [0]=>
+  int(1)
+  [1]=>
+  int(2)
+  [2]=>
+  int(3)
+}
+array(6) {
+  [0]=>
+  int(1)
+  [1]=>
+  int(2)
+  [2]=>
+  int(3)
+  [3]=>
+  int(4)
+  [4]=>
+  int(5)
+  [5]=>
+  int(6)
+}
+array(8) {
+  [0]=>
+  int(1)
+  [1]=>
+  int(2)
+  [2]=>
+  int(3)
+  [3]=>
+  int(4)
+  [4]=>
+  int(5)
+  [5]=>
+  int(6)
+  [6]=>
+  int(7)
+  [7]=>
+  int(8)
+}
+array(4) {
+  [0]=>
+  int(1)
+  [1]=>
+  array(3) {
+    [0]=>
+    int(2)
+    [1]=>
+    int(3)
+    [2]=>
+    int(4)
+  }
+  [2]=>
+  int(4)
+  [3]=>
+  array(4) {
+    [0]=>
+    int(1)
+    [1]=>
+    int(2)
+    [2]=>
+    int(3)
+    [3]=>
+    int(4)
+  }
+}
+array(2) {
+  [0]=>
+  int(1)
+  [1]=>
+  array(3) {
+    [0]=>
+    string(1) "a"
+    [1]=>
+    string(1) "b"
+    [2]=>
+    string(1) "c"
+  }
+}
+array(3) {
+  [0]=>
+  int(9)
+  [1]=>
+  int(10)
+  [2]=>
+  array(2) {
+    [0]=>
+    int(1)
+    [1]=>
+    int(2)
+  }
+}
+array(1) {
+  [0]=>
+  string(4) "bt:3"
+}
+int(4)
+array(2) {
+  [0]=>
+  int(2)
+  [1]=>
+  int(3)
+}
+t(): Argument #3 must be of type string, array given, called in t.php on line 11
+array(3) {
+  [0]=>
+  int(1)
+  [1]=>
+  int(2)
+  [2]=>
+  int(3)
+}
+array(3) {
+  [0]=>
+  int(1)
+  [1]=>
+  int(2)
+  [2]=>
+  int(3)
+}
+array(3) {
+  [0]=>
+  int(1)
+  [1]=>
+  int(2)
+  [2]=>
+  int(3)
+}
+array(3) {
+  [0]=>
+  int(1)
+  [1]=>
+  int(2)
+  [2]=>
+  int(3)
+}
+array(4) {
+  [0]=>
+  int(1)
+  [1]=>
+  array(0) {
+  }
+  [2]=>
+  int(1)
+  [3]=>
+  array(1) {
+    [0]=>
+    int(1)
+  }
+}
+"#
+    );
+}
+
+/// The release order at a variadic call's return: the compiled variables
+/// first, then the extra arguments (`zend_leave_helper`).
+#[test]
+fn variadic_extras_are_released_after_the_variables() {
+    assert_eq!(
+        run(r#"<?php
+class D { function __construct(public $n) {} function __destruct() { echo "~{$this->n} "; } }
+function v($a, ...$rest) { $local = new D('local'); echo "in "; return count($rest); }
+function w(...$all) { unset($all); echo "unset "; return 1; }
+for ($k = 0; $k < 3; $k++) {
+  echo v(new D('a'), new D('b'), new D('c'), new D('d'), new D('e')), "\n";
+  echo w(new D('x'), new D('y')), "\n";
+  $keep = new D('kept'); echo v(new D('p'), $keep), "\n"; unset($keep); echo "\n";
+  echo v(1), "\n";
+}
+"#)
+        .1,
+        r#"in ~a ~local ~b ~c ~d ~e 4
+unset ~x ~y 1
+in ~p ~local 1
+~kept 
+in ~local 0
+in ~a ~local ~b ~c ~d ~e 4
+unset ~x ~y 1
+in ~p ~local 1
+~kept 
+in ~local 0
+in ~a ~local ~b ~c ~d ~e 4
+unset ~x ~y 1
+in ~p ~local 1
+~kept 
+in ~local 0
+"#
+    );
+}

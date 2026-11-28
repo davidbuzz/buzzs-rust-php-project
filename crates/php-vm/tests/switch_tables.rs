@@ -86,7 +86,7 @@ switch (3) { case 1: echo 1; break; case 2: echo 2; break; case 3: echo 3; break
 switch ("lit") { case "x": echo "x"; break; case "lit": echo "lit"; break; } echo "\n";
 switch (PHP_INT_MAX) { case 1: case 2: case 3: case 4: case PHP_INT_MAX: echo "max"; } echo "\n";
 "#).1,
-        r#"A B C EMPTY D D D D EMPTY EMPTY A D B D D 
+        r"A B C EMPTY D D D D EMPTY EMPTY A D B D D 
 one two ten minus one ten one one none one none none none four four none four 
 1e1 1e1 1e1 abc sp5 sp5 1e1 
 xyyz
@@ -102,6 +102,6 @@ cd
 3
 lit
 max
-"#
+"
     );
 }
