@@ -148,7 +148,7 @@ impl Vm {
             }
             // A bare constant (`ZEND_AST_CONSTANT`) is resolved without
             // `zend_ast_evaluate_ex`, so it sets no override.
-            if f.kind == FrameKind::ConstExpr && f.scope.is_some() && !is_bare_constant(&f.code) {
+            if f.kind == FrameKind::ConstExpr && f.scope().is_some() && !is_bare_constant(&f.code) {
                 return Some((f.code.filename.clone(), f.line()));
             }
         }
@@ -174,8 +174,7 @@ impl Vm {
                     .func
                     .as_ref()
                     .is_some_and(|f| f.name().as_bytes().eq_ignore_ascii_case(b"newInstance"))
-                && caller
-                    .scope
+                && (*caller.scope_ref())
                     .as_ref()
                     .is_some_and(|s| s.lc_name.as_bytes() == b"reflectionattribute")
         }
@@ -191,7 +190,7 @@ impl Vm {
         self.autoloaders.iter().any(|l| match l.callable.deref() {
             Value::Object(o) => {
                 f.closure.as_ref().is_some_and(|c| Obj::ptr_eq(c, &o))
-                    || f.this.as_ref().is_some_and(|t| Obj::ptr_eq(t, &o))
+                    || f.this().is_some_and(|t| Obj::ptr_eq(t, &o))
             }
             Value::Str(s) => {
                 let s = s.as_bytes();
@@ -419,10 +418,10 @@ impl Vm {
                     };
                     entry.insert(ArrayKey::Str(ZStr::from("function")), Value::Str(fname));
                     let scope_name = match func {
-                        Func::User(u) if u.is_closure() => f.scope.as_ref().map(|s| s.name.clone()),
-                        _ => f.scope.as_ref().map(|s| s.name.clone()),
+                        Func::User(u) if u.is_closure() => f.scope().map(|s| s.name.clone()),
+                        _ => f.scope().map(|s| s.name.clone()),
                     };
-                    if let Some(this) = &f.this {
+                    if let Some(this) = f.this_ref() {
                         let cn = scope_name.unwrap_or_else(|| object::class_of(this).name.clone());
                         entry.insert(ArrayKey::Str(ZStr::from("class")), Value::Str(cn));
                         if provide_object {
@@ -868,10 +867,10 @@ fn with_scope<T>(
     else {
         return f(vm);
     };
-    let saved = std::mem::replace(&mut vm.frames[idx].scope, scope);
+    let saved = std::mem::replace(vm.frames[idx].scope_mut(), scope);
     let r = f(vm);
     if let Some(fr) = vm.frames.get_mut(idx) {
-        fr.scope = saved;
+        *fr.scope_mut() = saved;
     }
     r
 }

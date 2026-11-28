@@ -768,9 +768,9 @@ impl Vm {
                 set(&mut f, n, Value::Array(php_runtime::ZArray::from_table(t)));
             }
         }
-        f.this.clone_from(&this_obj);
-        f.scope.clone_from(&fscope);
-        f.called = match &this_obj {
+        f.this_mut().clone_from(&this_obj);
+        f.scope_mut().clone_from(&fscope);
+        *f.called_mut() = match &this_obj {
             Some(o) => Some(object::class_of(o).clone()),
             None => call.called.clone(),
         };

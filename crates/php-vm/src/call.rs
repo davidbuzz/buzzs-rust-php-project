@@ -100,14 +100,14 @@ impl Vm {
     fn frame_func_display(&self, f: &Frame) -> String {
         match &f.func {
             Some(func) => {
-                let mut n = self.func_display(func, f.scope.as_ref());
+                let mut n = self.func_display(func, f.scope());
                 if let Some(m) = &f.magic_name {
                     if func.is_closure() && m.eq_ignore_ascii_case(b"__invoke") {
                         n = "Closure::__invoke".to_string();
                     } else {
                         n = format!(
                             "{}::{}",
-                            f.scope
+                            (*f.scope_ref())
                                 .as_ref()
                                 .map_or_else(String::new, |c| c.name.to_string_lossy()),
                             m
@@ -593,7 +593,7 @@ impl Vm {
         if !matches!(obj, Operand::Unused) {
             return self.read(obj);
         }
-        match self.frame().this.clone() {
+        match self.frame().this().cloned() {
             Some(o) => Ok(Value::Object(o)),
             None => Err(self.make_throw("Error", "Using $this when not in object context")),
         }
@@ -655,7 +655,7 @@ impl Vm {
         let f = self.frame();
         let slot = f.ip.saturating_sub(1);
         let cls_addr = Rc::as_ptr(cls) as usize;
-        let scope_addr = f.scope.as_ref().map_or(0, |s| Rc::as_ptr(s) as usize);
+        let scope_addr = f.scope().map_or(0, |s| Rc::as_ptr(s) as usize);
 
         let hit = method_entry_hit(&f.code, slot, cls_addr, scope_addr, lit);
 
@@ -681,7 +681,7 @@ impl Vm {
                 return Ok(());
             }
         }
-        let Some(m) = self.call_bufs.methods.get(cls, f.scope.as_ref(), name) else {
+        let Some(m) = self.call_bufs.methods.get(cls, f.scope(), name) else {
             return Err(Value::Object(o));
         };
         let called = cls.clone();
@@ -749,7 +749,7 @@ impl Vm {
         let has_get_method = cls.hooks.as_ref().and_then(|h| h.get_method).is_some();
         let slot = self.frame().ip.saturating_sub(1);
         let cls_addr = Rc::as_ptr(cls) as usize;
-        let scope = self.frame().scope.clone();
+        let scope = self.frame().scope().cloned();
         let scope_addr = scope.as_ref().map_or(0, |s| Rc::as_ptr(s) as usize);
 
         let hit = if !has_get_method {
@@ -1095,13 +1095,13 @@ impl Vm {
             .iter()
             .rev()
             .find(|f| f.kind != FrameKind::Builtin)
-            .and_then(|f| f.this.clone());
+            .and_then(|f| f.this().cloned());
         let cur_called = self
             .frames
             .iter()
             .rev()
             .find(|f| f.kind != FrameKind::Builtin)
-            .and_then(|f| f.called.clone());
+            .and_then(|f| f.called().cloned());
         let lc = if name.as_bytes().iter().any(u8::is_ascii_uppercase) {
             ZStr::from(name.to_ascii_lowercase())
         } else {
@@ -1285,7 +1285,7 @@ impl Vm {
         }
         let entry = MethodCallCacheEntry {
             class_addr: Rc::as_ptr(cls) as usize,
-            scope_addr: f.scope.as_ref().map_or(0, |s| Rc::as_ptr(s) as usize),
+            scope_addr: f.scope().map_or(0, |s| Rc::as_ptr(s) as usize),
             class: Rc::downgrade(cls),
             method_scope: Some(Rc::downgrade(&hit.scope)),
             func: crate::opcode::CachedFunc::new(&hit.func),
@@ -2400,9 +2400,9 @@ impl Vm {
             } else {
                 frame.reinit_for_call(code, FrameKind::Function);
             }
-            set_opt(&mut frame.this, call.this.take());
-            set_opt(&mut frame.scope, call.scope.take());
-            set_opt(&mut frame.called, call.called.take());
+            set_opt(frame.this_mut(), call.this.take());
+            set_opt(frame.scope_mut(), call.scope.take());
+            set_opt(frame.called_mut(), call.called.take());
             frame.ret = dst.map_or(RetTarget::Discard, RetTarget::Tmp);
             frame.caller_strict = caller_strict;
             frame.called_from_internal = false;
@@ -2757,7 +2757,7 @@ impl Vm {
             // the frame at hand, in one step and in place (no out-of-line
             // call, no second lookup of the top frame); the stack is
             // popped just below.
-            frame.release_returning(caller.this.as_ref(), &self.empty_code);
+            frame.release_returning(caller.this(), &self.empty_code);
             old
         };
         self.frames.pop_cleared_top();
@@ -2835,15 +2835,21 @@ impl Vm {
         // The declared return type must take the value as it is
         // (`return_simple`'s rule); anything else is its to coerce or
         // refuse.
-        let rt =
-            crate::vm::ufn_of(frame.func.as_ref(), frame.ufn).and_then(|u| u.return_type.as_ref());
+        let crate::vm::ReturnParts {
+            func,
+            ufn,
+            scope: in_scope,
+            called: late_bound,
+            slots,
+            code,
+        } = frame.return_parts_mut();
+        let rt = crate::vm::ufn_of(func, ufn).and_then(|u| u.return_type.as_ref());
         // (The scopes are read only for a declared type.)
-        let (in_scope, late_bound) = (&frame.scope, &frame.called);
         let takes = |v: &Value| {
             rt.is_none() || return_accepts_in(rt, v, in_scope.as_ref(), late_bound.as_ref())
         };
         match val {
-            Operand::Tmp(s) => match frame.slots.tmps_mut().get_mut(s as usize) {
+            Operand::Tmp(s) => match slots.tmps_mut().get_mut(s as usize) {
                 // (An unused result whose release may run a destructor is
                 // `return_generic`'s.)
                 Some(slot)
@@ -2866,7 +2872,7 @@ impl Vm {
                 _ => return false,
             },
             Operand::Cv(cv) => {
-                let Some(slot) = frame.slots.cvs_mut().get_mut(cv as usize) else {
+                let Some(slot) = slots.cvs_mut().get_mut(cv as usize) else {
                     return false;
                 };
                 match (slot.as_mut(), dst.as_deref_mut()) {
@@ -2881,7 +2887,7 @@ impl Vm {
                     _ => return false,
                 }
             }
-            Operand::Lit(l) => match frame.code.literals.get(l as usize) {
+            Operand::Lit(l) => match code.literals.get(l as usize) {
                 Some(lit) if !matches!(lit, Value::Reference(_)) && takes(lit) => {
                     if let Some(d) = dst.as_deref_mut() {
                         std::mem::forget(std::mem::replace(d, clone_value(lit)));
@@ -2898,7 +2904,7 @@ impl Vm {
         }
         // `SAVE_OPLINE()`: the release below may report this line.
         frame.ip = ip;
-        frame.release_plain(caller.this.as_ref());
+        frame.release_plain(caller.this());
         self.frames.pop_cleared_top();
         true
     }
@@ -2970,27 +2976,36 @@ impl Vm {
             {
                 return None;
             }
-            let uf = crate::vm::user_fn(frame.func.as_ref())?;
+            let fret = frame.ret;
+            let crate::vm::ReturnParts {
+                func,
+                scope,
+                called,
+                slots,
+                code,
+                ..
+            } = frame.return_parts_mut();
+            let uf = crate::vm::user_fn(func)?;
             if uf.flags & (flags::RETURN_REF | flags::GENERATOR) != 0 {
                 return None;
             }
             let rt = uf.return_type.as_ref();
-            let (scope, called) = (frame.scope.as_ref(), frame.called.as_ref());
+            let (scope, late) = (scope.as_ref(), called.as_ref());
             // `return_accepts` is inline: the closure it replaces was an
             // out-of-line call per return.
             let v = match val {
                 Operand::Cv(cv) => {
-                    let slot = frame.slots.cvs_mut().get_mut(cv as usize)?.as_mut();
+                    let slot = slots.cvs_mut().get_mut(cv as usize)?.as_mut();
                     match slot.as_ref()? {
                         Value::Reference(r) => {
                             let v = r.get();
-                            if !return_accepts_in(rt, &v, scope, called) {
+                            if !return_accepts_in(rt, &v, scope, late) {
                                 return None;
                             }
                             v
                         }
                         v => {
-                            if !return_accepts_in(rt, v, scope, called) {
+                            if !return_accepts_in(rt, v, scope, late) {
                                 return None;
                             }
                             // The frame is released below and nothing else
@@ -3014,9 +3029,9 @@ impl Vm {
                     }
                 }
                 Operand::Tmp(t) => {
-                    let slot = frame.slots.tmps_mut().get_mut(t as usize)?;
+                    let slot = slots.tmps_mut().get_mut(t as usize)?;
                     if matches!(slot, Value::Reference(_))
-                        || !return_accepts_in(rt, slot, scope, called)
+                        || !return_accepts_in(rt, slot, scope, late)
                     {
                         return None;
                     }
@@ -3024,7 +3039,7 @@ impl Vm {
                     // is left to `Vm::op_return_raw`, which runs it in this
                     // frame and rethrows what it throws in the caller
                     // (`ZEND_RETURN`'s release of the temporary).
-                    if !at_base && frame.ret == RetTarget::Discard && may_destruct(slot) {
+                    if !at_base && fret == RetTarget::Discard && may_destruct(slot) {
                         return None;
                     }
                     std::mem::take(slot)
@@ -3032,9 +3047,9 @@ impl Vm {
                 // A literal is shared with the op array: its release here
                 // frees nothing.
                 Operand::Lit(i) => {
-                    let lit = frame.code.literals.get(i as usize)?;
+                    let lit = code.literals.get(i as usize)?;
                     if matches!(lit, Value::Reference(_))
-                        || !return_accepts_in(rt, lit, scope, called)
+                        || !return_accepts_in(rt, lit, scope, late)
                     {
                         return None;
                     }
@@ -3096,7 +3111,7 @@ impl Vm {
             // and in place (no out-of-line call, no second lookup of the
             // top frame); the stack is popped just below. Same release,
             // same order (the frame's values, then the result's slot).
-            frame.release_returning(caller.this.as_ref(), &self.empty_code);
+            frame.release_returning(caller.this(), &self.empty_code);
             (v, ret)
         };
         self.frames.pop_cleared_top();
@@ -3422,9 +3437,9 @@ impl Vm {
             }
             let idx = self.frames.push_in_place(&uf.code, FrameKind::Function);
             let f = &mut self.frames[idx];
-            f.this = this;
-            f.scope = scope;
-            f.called = called;
+            *f.this_mut() = this;
+            *f.scope_mut() = scope;
+            *f.called_mut() = called;
             f.ret = ret;
             f.caller_strict = caller_strict;
             f.called_from_internal = from_internal;
@@ -3465,9 +3480,9 @@ impl Vm {
         let idx = self.frames.push_in_place(&uf.code, FrameKind::Function);
         let spare_args = {
             let f = &mut self.frames[idx];
-            f.this = this;
-            f.scope = scope;
-            f.called = called;
+            *f.this_mut() = this;
+            *f.scope_mut() = scope;
+            *f.called_mut() = called;
             f.ret = ret;
             f.caller_strict = caller_strict;
             f.called_from_internal = from_internal;
@@ -3724,10 +3739,10 @@ impl Vm {
             if !frame.named().is_empty() {
                 frame.cold_mut().named.clear();
             }
-            set_opt(&mut frame.this, None);
+            set_opt(frame.this_mut(), None);
             set_opt(&mut frame.closure, None);
-            set_opt(&mut frame.scope, None);
-            set_opt(&mut frame.called, None);
+            set_opt(frame.scope_mut(), None);
+            set_opt(frame.called_mut(), None);
             set_opt(&mut frame.magic_name, None);
             drop(frame.set_func(Some(Func::Builtin(Rc::clone(b)))));
             set_opt(&mut frame.builtin_name, Some(b.name.clone()));
@@ -3881,10 +3896,10 @@ impl Vm {
             if !frame.named().is_empty() {
                 frame.cold_mut().named.clear();
             }
-            set_opt(&mut frame.this, Some(o.clone()));
+            set_opt(frame.this_mut(), Some(o.clone()));
             set_opt(&mut frame.closure, None);
-            set_opt(&mut frame.scope, Some(m.scope()));
-            set_opt(&mut frame.called, Some(Rc::clone(object::class_of(o))));
+            set_opt(frame.scope_mut(), Some(m.scope()));
+            set_opt(frame.called_mut(), Some(Rc::clone(object::class_of(o))));
             set_opt(&mut frame.magic_name, None);
             drop(frame.set_func(Some(Func::Builtin(Rc::clone(b)))));
             set_opt(&mut frame.builtin_name, Some(b.name.clone()));
@@ -4022,7 +4037,7 @@ impl Vm {
         // The names are global functions': a method of the same name
         // (`BcMath\Number::sqrt($scale)`, readied with its `$this` and
         // scopes) is not one of them.
-        if frame.this.is_some() || frame.called.is_some() || frame.scope.is_some() {
+        if frame.this().is_some() || frame.called().is_some() || frame.scope().is_some() {
             return None;
         }
         let v = match frame.args[0].as_ref()? {
@@ -4543,11 +4558,11 @@ impl Vm {
             frame.cold_mut().named.clone_from(&call.named);
         }
         let spare_args = std::mem::replace(&mut frame.args, pushed_args);
-        set_opt(&mut frame.this, call.this.clone());
+        set_opt(frame.this_mut(), call.this.clone());
         set_opt(&mut frame.closure, call.closure.clone());
         set_opt(&mut frame.func, Some(call.func.clone()));
-        set_opt(&mut frame.scope, call.scope.clone());
-        set_opt(&mut frame.called, call.called.clone());
+        set_opt(frame.scope_mut(), call.scope.clone());
+        set_opt(frame.called_mut(), call.called.clone());
         set_opt(&mut frame.builtin_name, builtin_name);
         set_opt(&mut frame.magic_name, magic_name);
         frame.observer_hidden = observer_hidden;
@@ -4560,12 +4575,8 @@ impl Vm {
         // arguments: internal enter precedes arity and type checks.
         self.observer_internal(depth - 1, None);
         // The display name is only needed for error messages: build it lazily.
-        let fname = |vm: &Self| {
-            vm.func_display(
-                &Func::Builtin(b.clone()),
-                vm.frames[depth - 1].scope.as_ref(),
-            )
-        };
+        let fname =
+            |vm: &Self| vm.func_display(&Func::Builtin(b.clone()), vm.frames[depth - 1].scope());
         // Arity.
         if npassed < b.required as usize && (!call.has_named || !call.named.is_empty()) {
             let name = fname(self);
@@ -4721,7 +4732,7 @@ impl Vm {
                 }
             }
         }
-        if call.dynamic && self.frames[depth - 1].scope.is_none() {
+        if call.dynamic && self.frames[depth - 1].scope().is_none() {
             if let Some(e) = self.forbidden_dynamic_call(b) {
                 return self.builtin_arg_error(depth, e);
             }
@@ -5120,8 +5131,8 @@ impl Vm {
         let f = self.frame();
         let func = f.func.clone();
         let uf = f.ufunc().cloned();
-        let scope = f.scope.clone();
-        let called = f.called.clone();
+        let scope = f.scope().cloned();
+        let called = f.called().cloned();
         let internal = f.called_from_internal;
         let (Some(func), Some(uf)) = (func, uf) else {
             return Throw::Fatal;
@@ -5168,7 +5179,7 @@ impl Vm {
                 .magic_name
                 .as_deref()
                 .is_some_and(|m| m.eq_ignore_ascii_case(b"__invoke"))
-                || f.this
+                || (*f.this_ref())
                     .as_ref()
                     .is_some_and(|t| object::class_of(t).name.eq_ignore_ascii_case(b"closure")));
         if let Some((file, line)) = self.attribute_caller_site() {
@@ -5236,7 +5247,7 @@ impl Vm {
             return Ok(true);
         };
         let f = self.frame();
-        let (strict, scope, called) = (f.caller_strict, f.scope.clone(), f.called.clone());
+        let (strict, scope, called) = (f.caller_strict, f.scope().cloned(), f.called().cloned());
         let ctx = TypeCtx {
             scope: scope.as_ref(),
             called: called.as_ref(),
@@ -5346,7 +5357,7 @@ impl Vm {
         let f = self.frame();
         let uf = f.ufunc().cloned().expect("user frame");
         let func = f.func.clone().expect("func");
-        let scope = f.scope.clone();
+        let scope = f.scope().cloned();
         let passed = f.num_args();
         let internal = f.called_from_internal;
         let fname = self.func_display(&func, scope.as_ref());
@@ -5546,8 +5557,8 @@ impl Vm {
             (
                 f.code.strict_types,
                 f.func.clone(),
-                f.scope.clone(),
-                f.called.clone(),
+                f.scope().cloned(),
+                f.called().cloned(),
             )
         };
         if rt.is_never() {
@@ -6125,9 +6136,9 @@ impl Vm {
         }
         let idx = self.frames.push_in_place(&uf.code, FrameKind::Function);
         let frame = &mut self.frames[idx];
-        frame.this.clone_from(&template.this);
-        frame.scope.clone_from(&template.scope);
-        frame.called.clone_from(&template.called);
+        frame.this_mut().clone_from(&template.this);
+        frame.scope_mut().clone_from(&template.scope);
+        frame.called_mut().clone_from(&template.called);
         frame.ret = RetTarget::Discard;
         frame.caller_strict = template.strict;
         frame.called_from_internal = true;
@@ -6919,9 +6930,9 @@ fn push_closure_user_call_in(calls: &mut Vec<PendingCall>, o: &Obj) -> bool {
 #[inline]
 pub(crate) fn relative_spec_class<'a>(f: &'a Frame, spec: &ClassSpec) -> Option<&'a Rc<Class>> {
     match spec {
-        ClassSpec::SelfClass => f.scope.as_ref(),
-        ClassSpec::Parent => f.scope.as_ref()?.parent.as_ref(),
-        ClassSpec::Static => f.called.as_ref(),
+        ClassSpec::SelfClass => f.scope(),
+        ClassSpec::Parent => f.scope()?.parent.as_ref(),
+        ClassSpec::Static => f.called(),
         _ => None,
     }
 }
@@ -6941,7 +6952,7 @@ pub(crate) fn init_relative_static_in(
     let Some(cls) = relative_spec_class(f, spec) else {
         return false;
     };
-    let scope_addr = f.scope.as_ref().map_or(0, |s| Rc::as_ptr(s) as usize);
+    let scope_addr = f.scope().map_or(0, |s| Rc::as_ptr(s) as usize);
     let hit = match f.code.method_cache.borrow().get(slot) {
         Some(Some(e))
             if e.class_addr == Rc::as_ptr(cls) as usize
@@ -6962,13 +6973,13 @@ pub(crate) fn init_relative_static_in(
         return false;
     };
     let (this, called) = if is_static {
-        let called = match f.called.as_ref() {
+        let called = match f.called() {
             Some(c) if c.is_subclass_of(cls) => Rc::clone(c),
             _ => Rc::clone(cls),
         };
         (None, called)
     } else {
-        let Some(this) = f.this.as_ref() else {
+        let Some(this) = f.this() else {
             return false;
         };
         let called = object::class_of(this);
@@ -7010,7 +7021,7 @@ pub(crate) fn init_method_call_in(frame: &mut Frame, obj: Operand, lit: u32, slo
             _ => return false,
         },
         // `$this->name()` (op1 `IS_UNUSED`): the frame's `$this`.
-        Operand::Unused => match frame.this.as_ref() {
+        Operand::Unused => match frame.this() {
             Some(o) => o,
             None => return false,
         },
@@ -7021,7 +7032,7 @@ pub(crate) fn init_method_call_in(frame: &mut Frame, obj: Operand, lit: u32, slo
         return false;
     }
     let cls_addr = Rc::as_ptr(cls) as usize;
-    let scope_addr = frame.scope.as_ref().map_or(0, |s| Rc::as_ptr(s) as usize);
+    let scope_addr = frame.scope().map_or(0, |s| Rc::as_ptr(s) as usize);
     let Some((func, scope, is_static)) =
         method_entry_hit(&frame.code, slot, cls_addr, scope_addr, lit)
     else {
@@ -7673,7 +7684,7 @@ pub(crate) fn user_call_static_hit(
     let class = class.strip_prefix(b"\\").unwrap_or(class);
     let cache = f.code.method_cache.try_borrow().ok()?;
     let e = cache.get(slot)?.as_ref()?;
-    let scope_addr = f.scope.as_ref().map_or(0, |s| Rc::as_ptr(s) as usize);
+    let scope_addr = f.scope().map_or(0, |s| Rc::as_ptr(s) as usize);
     if !e.is_static || e.scope_addr != scope_addr || !e.name.as_bytes().eq_ignore_ascii_case(method)
     {
         return None;
@@ -7683,7 +7694,7 @@ pub(crate) fn user_call_static_hit(
     {
         return None;
     }
-    if let (Some(fs), Some(t)) = (&f.scope, &f.this) {
+    if let (Some(fs), Some(t)) = (f.scope_ref(), f.this_ref()) {
         if object::class_of(t).is_subclass_of(fs) && fs.is_subclass_of(&cls) {
             return None;
         }
@@ -7829,7 +7840,7 @@ impl Vm {
                 let slot = f.ip.checked_sub(1)?;
                 let cache = f.code.method_cache.borrow();
                 let e = cache.get(slot)?.as_ref()?;
-                let scope_addr = f.scope.as_ref().map_or(0, |s| Rc::as_ptr(s) as usize);
+                let scope_addr = f.scope().map_or(0, |s| Rc::as_ptr(s) as usize);
                 if e.class_addr != Rc::as_ptr(cls) as usize
                     || e.scope_addr != scope_addr
                     || !e.name.eq_ignore_ascii_case(m.as_bytes())
@@ -7957,7 +7968,7 @@ impl Vm {
                 };
                 let entry = MethodCallCacheEntry {
                     class_addr: Rc::as_ptr(cls) as usize,
-                    scope_addr: f.scope.as_ref().map_or(0, |s| Rc::as_ptr(s) as usize),
+                    scope_addr: f.scope().map_or(0, |s| Rc::as_ptr(s) as usize),
                     class: Rc::downgrade(cls),
                     method_scope: call.scope.as_ref().map(Rc::downgrade),
                     func: crate::opcode::CachedFunc::new(&call.func),
@@ -8010,7 +8021,7 @@ impl Vm {
         };
         let entry = MethodCallCacheEntry {
             class_addr: Rc::as_ptr(cls) as usize,
-            scope_addr: f.scope.as_ref().map_or(0, |s| Rc::as_ptr(s) as usize),
+            scope_addr: f.scope().map_or(0, |s| Rc::as_ptr(s) as usize),
             class: Rc::downgrade(cls),
             method_scope: call.scope.as_ref().map(Rc::downgrade),
             func: crate::opcode::CachedFunc::new(&call.func),

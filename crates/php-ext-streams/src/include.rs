@@ -163,7 +163,7 @@ fn active_function_origin(vm: &Vm) -> String {
                 .func
                 .as_ref()
                 .map_or_else(|| "main".to_string(), |func| func.name().to_string_lossy());
-            match &f.scope {
+            match f.scope_ref() {
                 Some(c) => format!(
                     "{}::{n}",
                     php_vm::object::display_name(&c.name).to_string_lossy()

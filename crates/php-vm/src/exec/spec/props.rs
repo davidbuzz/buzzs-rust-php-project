@@ -126,7 +126,7 @@ fn with_hit_obj<R>(
 ) -> Option<R> {
     let guard;
     let obj: &Obj = if hit.base == PROP_CACHE_THIS {
-        f.this.as_ref()?
+        f.this()?
     } else {
         match f.slots.cvs().get(hit.base as usize)?.get()? {
             Value::Object(o) => o,
@@ -204,7 +204,7 @@ fn dyn_name<'a>(f: &'a Frame, hit: &Hit) -> Option<&'a ZStr> {
 #[inline(always)]
 fn hit_data<'a>(f: &'a Frame, hit: &Hit) -> Option<&'a ObjectData> {
     let obj: &Obj = if hit.base == PROP_CACHE_THIS {
-        f.this.as_ref()?
+        f.this()?
     } else {
         match f.slots.cvs().get(hit.base as usize)?.get()? {
             Value::Object(o) => o,
@@ -1314,7 +1314,7 @@ fn entry_for_base<'c>(
         return e;
     };
     let obj = if e.base == PROP_CACHE_THIS {
-        f.this.as_ref()
+        f.this()
     } else {
         match f
             .slots
@@ -1410,7 +1410,7 @@ fn plain_key_lean(f: &Frame, pid: PlaceId, want: u8) -> Option<(usize, usize, u3
 #[inline(always)]
 fn plain_obj(f: &Frame, base: u32, class: usize) -> Option<&ObjectData> {
     let obj: &Obj = if base == PROP_CACHE_THIS {
-        f.this.as_ref()?
+        f.this()?
     } else {
         match f.slots.cvs().get(base as usize)?.get()? {
             Value::Object(o) => o,

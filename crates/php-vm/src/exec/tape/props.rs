@@ -341,7 +341,7 @@ pub(super) unsafe fn concat_prop(frame: *mut Frame, inst: &Inst) -> bool {
 pub(super) unsafe fn fetch_this(frame: *mut Frame, inst: &Inst) -> bool {
     // SAFETY: the caller's contract.
     let f = unsafe { &mut *frame };
-    let Some(this) = &f.this else {
+    let Some(this) = f.this_ref() else {
         return false;
     };
     let v = php_runtime::Value::Object(this.clone());
@@ -384,7 +384,7 @@ fn this_const_value(f: &Frame, inst: &Inst) -> Option<php_runtime::Value> {
     ) {
         return None;
     }
-    crate::rtcache::class_const_hit_obj_in(f, f.this.as_ref()?, inst.a)
+    crate::rtcache::class_const_hit_obj_in(f, f.this()?, inst.a)
 }
 
 /// `$this::NAME` into its temporary `b` ([`this_const_value`]).

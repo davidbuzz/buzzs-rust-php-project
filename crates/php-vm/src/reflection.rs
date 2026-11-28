@@ -596,10 +596,10 @@ pub(crate) fn with_scope<T>(
     let Some(idx) = idx else {
         return f(vm);
     };
-    let saved = std::mem::replace(&mut vm.frames[idx].scope, scope);
+    let saved = std::mem::replace(vm.frames[idx].scope_mut(), scope);
     let r = f(vm);
     if let Some(fr) = vm.frames.get_mut(idx) {
-        fr.scope = saved;
+        *fr.scope_mut() = saved;
     }
     r
 }

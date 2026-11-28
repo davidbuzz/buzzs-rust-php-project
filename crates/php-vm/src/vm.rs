@@ -1808,7 +1808,7 @@ pub struct Frame {
     /// into its compiled variable when the frame was pushed).
     pub args: Vec<Option<Value>>,
     /// `$this`.
-    pub this: Option<Obj>,
+    this: Option<Obj>,
     /// The closure being executed.
     pub closure: Option<Obj>,
     /// Static variable storage for this call (closures have their own).
@@ -1834,9 +1834,9 @@ pub struct Frame {
     /// Next instruction.
     pub ip: usize,
     /// Class scope (`self`).
-    pub scope: Option<Rc<Class>>,
+    scope: Option<Rc<Class>>,
     /// Called scope (`static`).
-    pub called: Option<Rc<Class>>,
+    called: Option<Rc<Class>>,
     /// Where the return value goes.
     pub ret: RetTarget,
     /// Frame kind.
@@ -2314,6 +2314,115 @@ impl std::ops::Deref for CodeHandle {
 impl std::fmt::Debug for CodeHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         (**self).fmt(f)
+    }
+}
+
+/// A frame's parts a return reads apart ([`Frame::return_parts_mut`]).
+pub(crate) struct ReturnParts<'a> {
+    pub(crate) func: Option<&'a Func>,
+    pub(crate) ufn: Option<NonNull<UserFunction>>,
+    /// (The fields themselves: read only when a declared type is tested.)
+    pub(crate) scope: &'a Option<Rc<Class>>,
+    pub(crate) called: &'a Option<Rc<Class>>,
+    pub(crate) slots: &'a mut FrameSlots,
+    pub(crate) code: &'a OpArray,
+}
+
+/// Byte offsets of the header fields compiled traces read
+/// (`exec::tape::jit`): the header's layout, kept with the fields.
+pub(crate) const FRAME_THIS_OFFSET: usize = std::mem::offset_of!(Frame, this);
+pub(crate) const FRAME_SCOPE_OFFSET: usize = std::mem::offset_of!(Frame, scope);
+pub(crate) const FRAME_CALLED_OFFSET: usize = std::mem::offset_of!(Frame, called);
+
+// ---- The header view (stage 3.4, `perf/REDESIGN-FRAMES.md`) ----
+//
+// Outside this module the frame's header fields are reached only through
+// these, so that a later stage can move them into a block header on the
+// VM stack.
+impl Frame {
+    /// The function, the scopes, the slots and the code apart: for code that
+    /// changes a slot while it tests a value against the scopes (a
+    /// declared return type).
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // field reads
+    pub(crate) fn return_parts_mut(&mut self) -> ReturnParts<'_> {
+        ReturnParts {
+            func: self.func.as_ref(),
+            ufn: self.ufn,
+            scope: &self.scope,
+            called: &self.called,
+            slots: &mut self.slots,
+            code: &self.code,
+        }
+    }
+
+    /// The `this` field.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a field read
+    #[must_use]
+    pub fn this(&self) -> Option<&Obj> {
+        self.this.as_ref()
+    }
+
+    /// The `this` field itself.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a field read
+    #[must_use]
+    pub fn this_ref(&self) -> &Option<Obj> {
+        &self.this
+    }
+
+    /// The `this` field, to change.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a field read
+    pub fn this_mut(&mut self) -> &mut Option<Obj> {
+        &mut self.this
+    }
+
+    /// The `scope` field.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a field read
+    #[must_use]
+    pub fn scope(&self) -> Option<&Rc<Class>> {
+        self.scope.as_ref()
+    }
+
+    /// The `scope` field itself.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a field read
+    #[must_use]
+    pub fn scope_ref(&self) -> &Option<Rc<Class>> {
+        &self.scope
+    }
+
+    /// The `scope` field, to change.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a field read
+    pub fn scope_mut(&mut self) -> &mut Option<Rc<Class>> {
+        &mut self.scope
+    }
+
+    /// The `called` field.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a field read
+    #[must_use]
+    pub fn called(&self) -> Option<&Rc<Class>> {
+        self.called.as_ref()
+    }
+
+    /// The `called` field itself.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a field read
+    #[must_use]
+    pub fn called_ref(&self) -> &Option<Rc<Class>> {
+        &self.called
+    }
+
+    /// The `called` field, to change.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a field read
+    pub fn called_mut(&mut self) -> &mut Option<Rc<Class>> {
+        &mut self.called
     }
 }
 

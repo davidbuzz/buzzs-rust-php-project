@@ -2863,7 +2863,7 @@ fn plan_method_site(vm: &Vm, code: &OpArray, obj: Operand, lit: u32, at: usize, 
         _ => None,
     };
     let o = match (obj, o) {
-        (Operand::Unused, _) => f.this.as_ref(),
+        (Operand::Unused, _) => f.this(),
         (_, Some(Value::Object(o))) => Some(o),
         _ => None,
     };
@@ -2871,7 +2871,7 @@ fn plan_method_site(vm: &Vm, code: &OpArray, obj: Operand, lit: u32, at: usize, 
         return;
     };
     let cls_addr = Rc::as_ptr(crate::object::class_of(o)) as usize;
-    let scope_addr = f.scope.as_ref().map_or(0, |s| Rc::as_ptr(s) as usize);
+    let scope_addr = f.scope().map_or(0, |s| Rc::as_ptr(s) as usize);
     calls::plan_build_method(code, at, site, obj, cls_addr, scope_addr, lit);
 }
 
@@ -2904,7 +2904,7 @@ fn init_dyn_method_call_vm(vm: &mut Vm, obj: Operand, name: Operand, at: usize) 
         _ => None,
     };
     let obj_ok = match obj {
-        Operand::Unused => f.this.is_some(),
+        Operand::Unused => f.this().is_some(),
         o => matches!(peek(o), Some(Value::Object(_))),
     };
     let name_ok = match name {

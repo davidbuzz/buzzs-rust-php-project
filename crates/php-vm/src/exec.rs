@@ -1355,14 +1355,14 @@ impl Vm {
             if let Some(p) = &popped {
                 // `i_free_compiled_variables`: released values may be
                 // cycle roots (and may fill the root buffer).
-                crate::gc::frame_released(p, self.frames.last().and_then(|c| c.this.as_ref()));
+                crate::gc::frame_released(p, self.frames.last().and_then(|c| c.this()));
                 if let Some(g) = p.generator() {
                     crate::generator::mark_finished(g);
                 }
                 // `zend_object_store_ctor_failed`: an object whose
                 // constructor threw is never destructed.
                 if p.is_ctor {
-                    if let Some(t) = &p.this {
+                    if let Some(t) = p.this_ref() {
                         let d = object::data(t);
                         d.flags.set(d.flags.get() | object::oflags::DESTRUCTED);
                     }
@@ -1928,7 +1928,8 @@ impl Vm {
                         // (the generic arm's fast case; no `$this` throws
                         // there).
                         Op::FetchThis { dst } => {
-                            let Some(this) = self.frames.last().and_then(|f| f.this.clone()) else {
+                            let Some(this) = self.frames.last().and_then(|f| f.this().cloned())
+                            else {
                                 break 'slow;
                             };
                             self.set_tmp(*dst, Value::Object(this));
@@ -2347,7 +2348,7 @@ impl Vm {
                         Flow::Next
                     }
                     Op::FetchThis { dst } => {
-                        let t = self.frame().this.clone();
+                        let t = self.frame().this().cloned();
                         match t {
                             Some(o) => self.set_tmp(*dst, Value::Object(o)),
                             None => {
@@ -3932,7 +3933,7 @@ impl Vm {
             .iter()
             .rev()
             .find(|f| f.kind != crate::vm::FrameKind::Builtin)
-            .and_then(|f| f.scope.clone())
+            .and_then(|f| f.scope().cloned())
     }
 
     /// `ZEND_TYPE_ASSERT` (`Zend/zend_vm_def.h`) for an array parameter: the

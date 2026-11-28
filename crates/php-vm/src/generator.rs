@@ -298,7 +298,7 @@ impl Vm {
         let mut frame = self.frames.pop_box().expect("generator frame");
         let ret = frame.ret;
         frame.ret = RetTarget::Discard;
-        let func_name = match (&frame.func, &frame.scope) {
+        let func_name = match (&frame.func, frame.scope_ref()) {
             (Some(f), Some(s)) => {
                 let mut n = s.name.as_bytes().to_vec();
                 n.extend_from_slice(b"::");

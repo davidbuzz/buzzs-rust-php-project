@@ -1247,7 +1247,7 @@ impl Vm {
                 .frames
                 .get(depth - 2)
                 .is_some_and(|f| f.kind != crate::vm::FrameKind::Builtin && f.code.strict_types);
-        let scope = self.frames.last().and_then(|f| f.scope.clone());
+        let scope = self.frames.last().and_then(|f| f.scope().cloned());
         let mut v = a.at(n);
         let ok = {
             let ctx = crate::typecheck::TypeCtx {
@@ -1477,10 +1477,10 @@ impl Vm {
         let Some(idx) = idx else {
             return self.set_property(o, name, v);
         };
-        let saved = std::mem::replace(&mut self.frames[idx].scope, Some(scope.clone()));
+        let saved = self.frames[idx].scope_mut().replace(scope.clone());
         let r = self.write_property(o, &ZStr::from(name), v).map(|_| ());
         if let Some(f) = self.frames.get_mut(idx) {
-            f.scope = saved;
+            *f.scope_mut() = saved;
         }
         r
     }

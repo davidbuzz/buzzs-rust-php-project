@@ -943,18 +943,18 @@ fn plan_static_handles(plan: &Plan, caller: &crate::vm::Frame) -> Option<PlanHan
         return None;
     }
     let cls = crate::call::relative_spec_class(caller, spec)?;
-    let scope_addr = caller.scope.as_ref().map_or(0, |s| Rc::as_ptr(s) as usize);
+    let scope_addr = caller.scope().map_or(0, |s| Rc::as_ptr(s) as usize);
     if Rc::as_ptr(cls) as usize != plan.class_addr || scope_addr != plan.scope_addr {
         return None;
     }
     if plan.is_static {
-        let late_bound = match caller.called.as_ref() {
+        let late_bound = match caller.called() {
             Some(c) if c.is_subclass_of(cls) => Rc::clone(c),
             _ => Rc::clone(cls),
         };
         return Some((None, scope, Some(late_bound)));
     }
-    let this = caller.this.as_ref()?;
+    let this = caller.this()?;
     let late_bound = crate::object::class_of(this);
     if !late_bound.is_subclass_of(cls) {
         return None;
@@ -1040,7 +1040,7 @@ fn call_planned(
                     Some(Value::Object(o)) => o,
                     _ => return false,
                 },
-                Operand::Unused => match caller.this.as_ref() {
+                Operand::Unused => match caller.this() {
                     Some(o) => o,
                     None => return false,
                 },
@@ -1048,7 +1048,7 @@ fn call_planned(
             };
             let cls = crate::object::class_of(o);
             let cls_addr = Rc::as_ptr(cls) as usize;
-            let scope_addr = caller.scope.as_ref().map_or(0, |s| Rc::as_ptr(s) as usize);
+            let scope_addr = caller.scope().map_or(0, |s| Rc::as_ptr(s) as usize);
             if plan.scope_addr != scope_addr
                 || cls.hooks.as_ref().and_then(|h| h.get_method).is_some()
                 || (plan.class_addr != cls_addr && !plan_takes_class(plan, code, at, cls_addr))
@@ -1093,7 +1093,7 @@ fn call_planned(
                     return false;
                 };
                 let v = if plan.kinds[i] == PLAN_THIS {
-                    caller.this.as_ref().map(|o| Value::Object(o.clone()))
+                    caller.this().map(|o| Value::Object(o.clone()))
                 } else {
                     caller.send_place_hit(plan.idx[i])
                 };
@@ -1186,16 +1186,16 @@ fn call_planned(
                 Some(Value::Object(o)) => Some(o.clone()),
                 _ => None,
             },
-            _ => caller.this.clone(),
+            _ => caller.this().cloned(),
         };
         let called = this.as_ref().map(|o| Rc::clone(crate::object::class_of(o)));
         let scope = plan.method_scope.as_ref().and_then(std::rc::Weak::upgrade);
         handles = Some((this, scope, called));
     }
     if let Some((this, scope, called)) = handles {
-        fill(&mut frame.this, this);
-        fill(&mut frame.scope, scope);
-        fill(&mut frame.called, called);
+        fill(frame.this_mut(), this);
+        fill(frame.scope_mut(), scope);
+        fill(frame.called_mut(), called);
     }
     frame.ret = plan.dst.map_or(RetTarget::Discard, RetTarget::Tmp);
     frame.caller_strict = code.strict_types;
@@ -2824,9 +2824,9 @@ fn ready_frame_slow(frame: &mut crate::vm::Frame, uf: &Rc<UserFunction>) {
 #[inline(never)]
 fn ready_frame_cold(frame: &mut crate::vm::Frame, uf: &Rc<UserFunction>) {
     debug_assert!(
-        frame.this.is_none()
-            && frame.scope.is_none()
-            && frame.called.is_none()
+        frame.this().is_none()
+            && frame.scope().is_none()
+            && frame.called().is_none()
             && frame.closure.is_none()
             && frame.calls.is_empty()
     );
@@ -2885,10 +2885,10 @@ pub(crate) fn push_method_from_native(
     }
     let n = args.len();
     ready_frame(frame, uf);
-    fill(&mut frame.this, Some(this.clone()));
-    fill(&mut frame.scope, Some(scope));
+    fill(frame.this_mut(), Some(this.clone()));
+    fill(frame.scope_mut(), Some(scope));
     fill(
-        &mut frame.called,
+        frame.called_mut(),
         Some(Rc::clone(crate::object::class_of(this))),
     );
     for (slot, a) in frame.slots.cvs_mut().iter_mut().zip(args.iter_mut()) {
@@ -2965,9 +2965,9 @@ pub(crate) fn push_callback_from_native(
     }
     let n = args.len();
     ready_frame(frame, uf);
-    fill(&mut frame.this, this.cloned());
-    fill(&mut frame.scope, scope.cloned());
-    fill(&mut frame.called, called.cloned());
+    fill(frame.this_mut(), this.cloned());
+    fill(frame.scope_mut(), scope.cloned());
+    fill(frame.called_mut(), called.cloned());
     for (slot, a) in frame.slots.cvs_mut().iter_mut().zip(args.iter_mut()) {
         // A readied frame's compiled variables are empty.
         if let Some(old) = slot.as_mut().replace(std::mem::take(a)) {
@@ -2988,14 +2988,14 @@ pub(crate) fn push_callback_from_native(
     }
     if let (Some(c), Some(d)) = (closure, cdata) {
         fill(&mut frame.closure, Some(c.clone()));
-        if frame.this.is_none() && d.this.is_some() {
-            frame.this.clone_from(&d.this);
+        if frame.this().is_none() && d.this.is_some() {
+            frame.this_mut().clone_from(&d.this);
         }
-        if frame.scope.is_none() && d.scope.is_some() {
-            frame.scope.clone_from(&d.scope);
+        if frame.scope().is_none() && d.scope.is_some() {
+            frame.scope_mut().clone_from(&d.scope);
         }
-        if frame.called.is_none() && d.called.is_some() {
-            frame.called.clone_from(&d.called);
+        if frame.called().is_none() && d.called.is_some() {
+            frame.called_mut().clone_from(&d.called);
         }
         for (cv, v) in &d.vars {
             if let Some(slot) = frame.slots.cvs_mut().get_mut(*cv as usize) {
@@ -3051,7 +3051,7 @@ pub(super) fn prepare_method(
             Some(Value::Object(o)) => o,
             _ => return None,
         },
-        Operand::Unused => caller.this.as_ref()?,
+        Operand::Unused => caller.this()?,
         _ => return None,
     };
     let cls = crate::object::class_of(o);
@@ -3059,7 +3059,7 @@ pub(super) fn prepare_method(
         return None;
     }
     let cls_addr = Rc::as_ptr(cls) as usize;
-    let scope_addr = caller.scope.as_ref().map_or(0, |s| Rc::as_ptr(s) as usize);
+    let scope_addr = caller.scope().map_or(0, |s| Rc::as_ptr(s) as usize);
     // (`resolved`: the same lookup, made by `accessor_now` just before.)
     let (func, scope, is_static) = match resolved {
         Some(found) => found,
@@ -3092,9 +3092,9 @@ pub(super) fn prepare_method(
         _ => (Some(o.clone()), None),
     };
     ready_frame(frame, &uf);
-    fill(&mut frame.this, this);
-    fill(&mut frame.scope, scope);
-    fill(&mut frame.called, Some(called_class));
+    fill(frame.this_mut(), this);
+    fill(frame.scope_mut(), scope);
+    fill(frame.called_mut(), Some(called_class));
     let calls_len = caller.calls.len();
     drop(released);
     Some(Prepared {
@@ -3208,7 +3208,7 @@ pub(super) fn pure_method_now(
             return None;
         }
         let cls_addr = Rc::as_ptr(cls) as usize;
-        let scope_addr = caller.scope.as_ref().map_or(0, |s| Rc::as_ptr(s) as usize);
+        let scope_addr = caller.scope().map_or(0, |s| Rc::as_ptr(s) as usize);
         let (func, _scope, is_static) =
             crate::call::method_entry_hit(&caller.code, at, cls_addr, scope_addr, lit)?;
         let Func::Builtin(b) = func else {
@@ -3782,7 +3782,7 @@ fn accessor_call(
                 Some(Value::Object(o)) => o,
                 _ => return MethodNow::Unknown,
             },
-            Operand::Unused => match caller.this.as_ref() {
+            Operand::Unused => match caller.this() {
                 Some(o) => o,
                 None => return MethodNow::Unknown,
             },
@@ -3796,7 +3796,7 @@ fn accessor_call(
             return MethodNow::Unknown;
         }
         let cls_addr = Rc::as_ptr(cls) as usize;
-        let scope_addr = caller.scope.as_ref().map_or(0, |s| Rc::as_ptr(s) as usize);
+        let scope_addr = caller.scope().map_or(0, |s| Rc::as_ptr(s) as usize);
         // A site already known to call an accessor: the hit read in place
         // (`method_site_user`); a miss there is the usual call's.
         if settled {
@@ -3927,8 +3927,8 @@ pub(super) fn prepare_static(vm: &mut Vm, at: usize) -> Option<Prepared> {
     };
     let limit = prepares(&uf)?;
     ready_frame(frame, &uf);
-    fill(&mut frame.scope, scope);
-    fill(&mut frame.called, called_class);
+    fill(frame.scope_mut(), scope);
+    fill(frame.called_mut(), called_class);
     Some(Prepared {
         limit,
         callee: Callee::User(uf),
@@ -3985,16 +3985,16 @@ fn prepare_native_method(
             Some(Value::Object(o)) => (Some(o.clone()), None),
             _ => return None,
         },
-        Operand::Unused => (Some(caller.this.clone()?), None),
+        Operand::Unused => (Some(caller.this().cloned()?), None),
         _ => return None,
     };
     // Past the declared parameters only into a variadic one (else the
     // generic call reports the count), and up to the first by-reference
     // parameter.
     let limit = native_limit(&b).min(first_ref);
-    frame.this = this;
-    frame.scope = scope;
-    frame.called = Some(called_class);
+    *frame.this_mut() = this;
+    *frame.scope_mut() = scope;
+    *frame.called_mut() = Some(called_class);
     let calls_len = caller.calls.len();
     drop(released);
     Some(Prepared {
@@ -4042,7 +4042,7 @@ pub(super) fn prepare_relative_static(
         return None;
     }
     let cls = crate::call::relative_spec_class(caller, spec)?;
-    let scope_addr = caller.scope.as_ref().map_or(0, |s| Rc::as_ptr(s) as usize);
+    let scope_addr = caller.scope().map_or(0, |s| Rc::as_ptr(s) as usize);
     let (uf, scope, is_static) = {
         let cache = caller.code.method_cache.borrow();
         let cached = cache.get(at)?.as_ref()?;
@@ -4063,13 +4063,13 @@ pub(super) fn prepare_relative_static(
     };
     let limit = prepares(&uf)?;
     let (this, late_bound) = if is_static {
-        let late_bound = match caller.called.as_ref() {
+        let late_bound = match caller.called() {
             Some(c) if c.is_subclass_of(cls) => Rc::clone(c),
             _ => Rc::clone(cls),
         };
         (None, late_bound)
     } else {
-        let this = caller.this.as_ref()?;
+        let this = caller.this()?;
         let late_bound = crate::object::class_of(this);
         if !late_bound.is_subclass_of(cls) {
             return None;
@@ -4077,9 +4077,9 @@ pub(super) fn prepare_relative_static(
         (Some(this.clone()), Rc::clone(late_bound))
     };
     ready_frame(frame, &uf);
-    fill(&mut frame.this, this);
-    fill(&mut frame.scope, Some(scope));
-    fill(&mut frame.called, Some(late_bound));
+    fill(frame.this_mut(), this);
+    fill(frame.scope_mut(), Some(scope));
+    fill(frame.called_mut(), Some(late_bound));
     Some(Prepared {
         limit,
         callee: Callee::User(uf),
@@ -4138,9 +4138,9 @@ pub(super) fn prepare_closure(vm: &mut Vm, cv: u32) -> Option<Prepared> {
     let limit = prepares(uf)?;
     let uf = Rc::clone(uf);
     ready_frame(frame, &uf);
-    fill(&mut frame.this, d.this.clone());
-    fill(&mut frame.scope, d.scope.clone());
-    fill(&mut frame.called, d.called.clone());
+    fill(frame.this_mut(), d.this.clone());
+    fill(frame.scope_mut(), d.scope.clone());
+    fill(frame.called_mut(), d.called.clone());
     fill(
         &mut frame.closure,
         if d.fake { None } else { Some(o.clone()) },
@@ -4226,9 +4226,9 @@ pub(super) fn new_object(vm: &mut Vm, lit: u32, dst: u32, skip: u32) -> Option<N
     };
     let o = crate::props::new_for_ctor(&cls)?;
     ready_frame(frame, &uf);
-    fill(&mut frame.this, Some(o.clone()));
-    fill(&mut frame.scope, Some(scope));
-    fill(&mut frame.called, Some(cls));
+    fill(frame.this_mut(), Some(o.clone()));
+    fill(frame.scope_mut(), Some(scope));
+    fill(frame.called_mut(), Some(cls));
     crate::exec::spec::put_tmp(&mut caller.slots.tmps_mut()[dst as usize], Value::Object(o));
     Some(NewDone::Prepared(Prepared {
         limit: uf.params.len().min(MAX_ARGS),
@@ -4344,7 +4344,7 @@ fn send_in(
                         return false;
                     }
                 }
-                match &caller.this {
+                match caller.this_ref() {
                     Some(o) => Value::Object(o.clone()),
                     None => return false,
                 }
@@ -4953,9 +4953,9 @@ pub(super) fn compiled(vm: &mut Vm, prep: &Prepared, dst: Option<u32>) -> bool {
         }
     }
     if !prep.fcall {
-        frame.this = None;
-        frame.scope = None;
-        frame.called = None;
+        *frame.this_mut() = None;
+        *frame.scope_mut() = None;
+        *frame.called_mut() = None;
         frame.closure = None;
     }
     if let Some(slot) = dst.and_then(|d| caller.slots.tmps_mut().get_mut(d as usize)) {
@@ -5160,9 +5160,9 @@ pub(super) fn call_native(
             }
         }
         if plain
-            && frame.this.is_none()
-            && frame.called.is_none()
-            && frame.scope.is_none()
+            && frame.this().is_none()
+            && frame.called().is_none()
+            && frame.scope().is_none()
             && vm.leaf_args(leaf, &sent[..frame.args.len()])
         {
             vm.frames.pooled_at_mut(live - 1).ip = caller_ip;
@@ -5249,10 +5249,10 @@ pub(super) fn call_native(
     // `prepare_method` (a function's frame has none).
     {
         let frame = vm.frames.pooled_at(live);
-        if let Some(this) = &frame.this {
+        if let Some(this) = frame.this_ref() {
             args.this = Some(this.clone());
         }
-        if let Some(called) = &frame.called {
+        if let Some(called) = frame.called_ref() {
             args.called = Some(Rc::clone(called));
         }
     }
@@ -5310,10 +5310,10 @@ pub(super) fn call_native(
         // A method's `$this` and scopes go first, as `pop_frames_to`
         // releases them with the frame.
         let frame = vm.frames.pooled_at_mut(live);
-        if frame.this.is_some() || frame.scope.is_some() || frame.called.is_some() {
-            frame.this = None;
-            frame.scope = None;
-            frame.called = None;
+        if frame.this().is_some() || frame.scope().is_some() || frame.called().is_some() {
+            *frame.this_mut() = None;
+            *frame.scope_mut() = None;
+            *frame.called_mut() = None;
         }
     }
     if vm.frames.len() == live + 1 && vm.frames.pooled_at_mut(live).release_native(&vm.empty_vars) {
@@ -5498,7 +5498,7 @@ fn call_pure(
             }
             values.push(arg.as_ref().map_or(Value::Null, clone_value));
         }
-        (frame.this.clone(), frame.called.clone())
+        (frame.this().cloned(), frame.called().cloned())
     };
     passed.resize(n, true);
     while values.len() < nparams {
@@ -5528,9 +5528,9 @@ fn call_pure(
     {
         let frame = vm.frames.pooled_at_mut(live);
         frame.args.clear();
-        frame.this = None;
-        frame.scope = None;
-        frame.called = None;
+        *frame.this_mut() = None;
+        *frame.scope_mut() = None;
+        *frame.called_mut() = None;
     }
     if let Err(e) = vm.check_interrupt() {
         drop(v);
@@ -5614,9 +5614,9 @@ pub(super) fn materialize(vm: &mut Vm, prep: Prepared) {
             let mut call = PendingCall {
                 direct: prep.fcall,
                 dynamic: prep.closure,
-                this: frame.this.take(),
-                scope: frame.scope.take(),
-                called: frame.called.take(),
+                this: frame.this_mut().take(),
+                scope: frame.scope_mut().take(),
+                called: frame.called_mut().take(),
                 ..PendingCall::new(Func::Builtin(b))
             };
             for (arg, sent) in call.inline_args.iter_mut().zip(frame.args.drain(..)) {
@@ -5635,9 +5635,9 @@ pub(super) fn materialize(vm: &mut Vm, prep: Prepared) {
         direct: prep.fcall,
         dynamic: prep.closure,
         is_ctor: prep.ctor,
-        this: frame.this.take(),
-        scope: frame.scope.take(),
-        called: frame.called.take(),
+        this: frame.this_mut().take(),
+        scope: frame.scope_mut().take(),
+        called: frame.called_mut().take(),
         closure: frame.closure.take(),
         ..PendingCall::new(Func::User(uf))
     };
@@ -5833,7 +5833,7 @@ fn quick_method(f: &crate::vm::Frame, a: &php_runtime::ZArray) -> Option<Pending
     // `zend_is_callable_check_func`: a private method of the calling
     // scope with that name is the one called when the method's class is
     // related to it; any private one of that name goes the generic way.
-    if f.scope
+    if (*f.scope_ref())
         .as_ref()
         .and_then(|s| s.methods.get(lc))
         .is_some_and(|pm| pm.visibility() == flags::PRIVATE)
@@ -5921,9 +5921,9 @@ pub(super) fn prepare_pending(vm: &mut Vm, call: PendingCall) -> Result<Prepared
             closure,
             ..
         } = call;
-        frame.this = this;
-        frame.scope = scope;
-        frame.called = called;
+        *frame.this_mut() = this;
+        *frame.scope_mut() = scope;
+        *frame.called_mut() = called;
         frame.closure = closure;
     }
     Ok(Prepared {
@@ -5995,8 +5995,8 @@ fn user_call_static(
     };
     let limit = prepares(&uf)?;
     ready_frame(frame, &uf);
-    frame.scope = scope;
-    frame.called = Some(called);
+    *frame.scope_mut() = scope;
+    *frame.called_mut() = Some(called);
     Some(Prepared {
         limit,
         callee: Callee::User(uf),
@@ -6097,7 +6097,7 @@ fn user_call_method(
     let (uf, scope, is_static) = {
         let cache = caller.code.method_cache.try_borrow().ok()?;
         let e = cache.get(at)?.as_ref()?;
-        let scope_addr = caller.scope.as_ref().map_or(0, |s| Rc::as_ptr(s) as usize);
+        let scope_addr = caller.scope().map_or(0, |s| Rc::as_ptr(s) as usize);
         if e.class_addr != Rc::as_ptr(cls) as usize
             || e.scope_addr != scope_addr
             || !e.name.as_bytes().eq_ignore_ascii_case(m.as_bytes())
@@ -6115,9 +6115,9 @@ fn user_call_method(
     };
     let limit = prepares(&uf)?;
     ready_frame(frame, &uf);
-    frame.this = (!is_static).then(|| o.clone());
-    frame.scope = scope;
-    frame.called = Some(Rc::clone(cls));
+    *frame.this_mut() = (!is_static).then(|| o.clone());
+    *frame.scope_mut() = scope;
+    *frame.called_mut() = Some(Rc::clone(cls));
     Some(Prepared {
         limit,
         callee: Callee::User(uf),
@@ -6158,9 +6158,9 @@ fn user_call_object(
         }
         let uf = Rc::clone(uf);
         ready_frame(frame, &uf);
-        frame.this = d.this.clone();
-        frame.scope = d.scope.clone();
-        frame.called = d.called.clone();
+        frame.this_mut().clone_from(&d.this);
+        frame.scope_mut().clone_from(&d.scope);
+        frame.called_mut().clone_from(&d.called);
         frame.closure = if d.fake { None } else { Some(o.clone()) };
         drop(internal);
         return Some(Prepared {
@@ -6184,9 +6184,9 @@ fn user_call_object(
     let scope = m.scope.upgrade()?;
     let uf = Rc::clone(uf);
     ready_frame(frame, &uf);
-    frame.this = Some(o.clone());
-    frame.scope = Some(scope);
-    frame.called = Some(Rc::clone(cls));
+    *frame.this_mut() = Some(o.clone());
+    *frame.scope_mut() = Some(scope);
+    *frame.called_mut() = Some(Rc::clone(cls));
     Some(Prepared {
         limit,
         callee: Callee::User(uf),

@@ -173,7 +173,7 @@ impl ObservedFrame {
             scope: f
                 .func
                 .as_ref()
-                .and_then(|_| f.scope.as_ref().map(|c| c.name.clone())),
+                .and_then(|_| f.scope().map(|c| c.name.clone())),
             filename: (f.kind != FrameKind::Builtin).then(|| f.code.filename.clone()),
         }
     }

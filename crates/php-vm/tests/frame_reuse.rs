@@ -80,7 +80,7 @@ fn oversized_frame_buffers_are_released_and_values_dropped() {
     }
     let class = vm.classes[&ZStr::from("stdclass")].clone();
     let object = php_vm::object::new_object(class, Vec::new());
-    frame.this = Some(object.clone());
+    *frame.this_mut() = Some(object.clone());
     frame.closure = Some(object.clone());
     frame.cold_mut().generator = Some(object.clone());
     frame.cold_mut().pending_exc = Some(object.clone());

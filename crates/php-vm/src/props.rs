@@ -249,7 +249,7 @@ impl Vm {
             || self
                 .frames
                 .iter()
-                .filter_map(|f| f.this.as_ref())
+                .filter_map(|f| f.this())
                 .any(|this| {
                     object::data(this)
                         .lazy
@@ -347,7 +347,7 @@ impl Vm {
             // instance of an initialized lazy proxy.
             Some(n) => {
                 *n == pi.name
-                    && f.this.as_ref().is_some_and(|t| {
+                    && f.this().is_some_and(|t| {
                         Obj::ptr_eq(t, o)
                             || object::data(t).lazy.borrow().as_ref().is_some_and(|i| {
                                 i.proxy
@@ -555,7 +555,7 @@ impl Vm {
             return None;
         };
         let obj = match p.base {
-            PlaceBase::This => f.this.clone()?,
+            PlaceBase::This => f.this().cloned()?,
             PlaceBase::Cv(c) => match f
                 .slots
                 .cvs()
@@ -582,7 +582,7 @@ impl Vm {
             return None;
         }
         let (o, name) = self.dyn_prop_target(pid)?;
-        let slot = Self::dyn_prop_slot(&o, &name, false, self.frame().scope.as_ref())?;
+        let slot = Self::dyn_prop_slot(&o, &name, false, self.frame().scope())?;
         let slots = object::data(&o).slots.borrow();
         slots.get(slot).cloned().flatten()
     }
@@ -602,7 +602,7 @@ impl Vm {
         let Some((o, name)) = self.dyn_prop_target(pid) else {
             return Err(v);
         };
-        let Some(slot) = Self::dyn_prop_slot(&o, &name, true, self.frame().scope.as_ref()) else {
+        let Some(slot) = Self::dyn_prop_slot(&o, &name, true, self.frame().scope()) else {
             return Err(v);
         };
         let data = object::data(&o);
@@ -972,7 +972,7 @@ impl Vm {
             .iter()
             .rev()
             .find(|f| f.kind != crate::vm::FrameKind::Builtin)
-            .and_then(|f| f.called.clone().or_else(|| f.scope.clone()));
+            .and_then(|f| f.called().cloned().or_else(|| f.scope().cloned()));
         scope_display(called.as_ref())
     }
 
@@ -2894,7 +2894,7 @@ impl Vm {
     #[allow(clippy::needless_pass_by_value)]
     pub(crate) fn op_init_parent_hook(&mut self, prop: ZStr, set: bool) -> VmResult<()> {
         let scope = self.scope();
-        let this = self.frame().this.clone();
+        let this = self.frame().this().cloned();
         let Some(parent) = scope.as_ref().and_then(|s| s.parent.clone()) else {
             return Err(self.make_throw(
                 "Error",
@@ -2931,7 +2931,7 @@ impl Vm {
                 crate::vm::PendingCall {
                     this,
                     scope: decl,
-                    called: self.frame().called.clone(),
+                    called: self.frame().called().cloned(),
                     ..crate::vm::PendingCall::new(crate::func::Func::User(f))
                 }
             }

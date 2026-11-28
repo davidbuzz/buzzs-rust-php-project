@@ -331,9 +331,9 @@ impl GenFrame {
             file: f.code.filename.clone(),
             line: f.line(),
             func: f.func.clone(),
-            this: f.this.clone(),
+            this: f.this().cloned(),
             closure: f.closure.clone(),
-            scope: f.scope.clone(),
+            scope: f.scope().cloned(),
             args: f
                 .args
                 .iter()

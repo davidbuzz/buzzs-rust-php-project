@@ -335,9 +335,9 @@ fn access_ok_in(scope: Option<&Rc<Class>>, access: &Access) -> bool {
 fn spec_class_in(f: &Frame, spec: &ClassSpec) -> Option<Rc<Class>> {
     match spec {
         ClassSpec::Named(l) => f.code.class_cache.borrow().get(*l as usize)?.upgrade(),
-        ClassSpec::SelfClass => f.scope.clone(),
-        ClassSpec::Parent => f.scope.as_ref()?.parent.clone(),
-        ClassSpec::Static => f.called.clone(),
+        ClassSpec::SelfClass => f.scope().cloned(),
+        ClassSpec::Parent => f.scope()?.parent.clone(),
+        ClassSpec::Static => f.called().cloned(),
         ClassSpec::Dyn(_) => None,
     }
 }
@@ -392,12 +392,12 @@ pub(crate) fn class_const_hit_in(f: &Frame, spec: &ClassSpec, name: u32) -> Opti
     // `self::X`, `parent::X`, `static::X`: the class is borrowed from the
     // frame, not cloned.
     let cls = match spec {
-        ClassSpec::SelfClass => f.scope.as_ref()?,
-        ClassSpec::Parent => f.scope.as_ref()?.parent.as_ref()?,
-        ClassSpec::Static => f.called.as_ref()?,
+        ClassSpec::SelfClass => f.scope()?,
+        ClassSpec::Parent => f.scope()?.parent.as_ref()?,
+        ClassSpec::Static => f.called()?,
         ClassSpec::Named(_) | ClassSpec::Dyn(_) => return None,
     };
-    let scope = f.scope.as_ref();
+    let scope = f.scope();
     let e = entries
         .iter()
         .find(|e| Rc::as_ptr(cls) == e.class.as_ptr() && access_ok_in(scope, &e.access))?;
@@ -452,7 +452,7 @@ pub(crate) fn class_const_hit_obj_in(
     let cls = object::class_of(obj);
     let cache = f.code.rt_cache.class_consts.try_borrow().ok()?;
     let entries = cache.get(name as usize)?;
-    let scope = f.scope.as_ref();
+    let scope = f.scope();
     let e = entries
         .iter()
         .find(|e| Rc::as_ptr(cls) == e.class.as_ptr() && access_ok_in(scope, &e.access))?;
@@ -472,7 +472,7 @@ fn rt_find_in<'a>(
     spec: &ClassSpec,
     entries: &'a [MemberSlot],
 ) -> Option<(Rc<Class>, &'a MemberSlot)> {
-    let scope = f.scope.as_ref();
+    let scope = f.scope();
     if let ClassSpec::Named(l) = spec {
         if let Some(e) = entries.iter().find(|e| e.class_lit == *l) {
             let c = e.class.upgrade()?;
@@ -573,13 +573,12 @@ fn static_prop_cache_fill_in(
     if f.kind == FrameKind::Builtin {
         return;
     }
-    let scope_ptr = f.scope.as_ref().map_or(0, |s| Rc::as_ptr(s) as usize);
-    let called_ptr = f.called.as_ref().map_or(0, |c| Rc::as_ptr(c) as usize);
+    let scope_ptr = f.scope().map_or(0, |s| Rc::as_ptr(s) as usize);
+    let called_ptr = f.called().map_or(0, |c| Rc::as_ptr(c) as usize);
     let class_ptr = match spec {
         ClassSpec::SelfClass => scope_ptr,
         ClassSpec::Static => called_ptr,
-        ClassSpec::Parent => f
-            .scope
+        ClassSpec::Parent => (*f.scope_ref())
             .as_ref()
             .and_then(|s| s.parent.as_ref())
             .map_or(0, |p| Rc::as_ptr(p) as usize),
@@ -638,7 +637,7 @@ pub(crate) fn static_prop_entry_in<R>(
     if entry.class_ptr == 0 {
         return None;
     }
-    let scope_ptr = f.scope.as_ref().map_or(0, |s| Rc::as_ptr(s) as usize);
+    let scope_ptr = f.scope().map_or(0, |s| Rc::as_ptr(s) as usize);
     let PlaceBase::StaticProp { class, .. } = &f.code.places.get(pid as usize)?.base else {
         return None;
     };
@@ -647,7 +646,7 @@ pub(crate) fn static_prop_entry_in<R>(
         // The called class picks the property; the scope its access.
         ClassSpec::Static => {
             entry.scope_ptr == scope_ptr
-                && f.called
+                && (*f.called_ref())
                     .as_ref()
                     .is_some_and(|c| Rc::as_ptr(c) as usize == entry.called_ptr)
         }
@@ -730,7 +729,7 @@ impl Vm {
             .iter()
             .rev()
             .find(|f| f.kind != FrameKind::Builtin)
-            .and_then(|f| f.called.clone())
+            .and_then(|f| f.called().cloned())
     }
 
     /// The class `spec` resolves to when `resolve_class_spec` would succeed
@@ -762,8 +761,8 @@ impl Vm {
                 }
                 self.peek_named_class(*l)?
             }
-            ClassSpec::SelfClass => self.frame().scope.clone()?,
-            ClassSpec::Parent => self.frame().scope.as_ref()?.parent.clone()?,
+            ClassSpec::SelfClass => self.frame().scope().cloned()?,
+            ClassSpec::Parent => self.frame().scope()?.parent.clone()?,
             ClassSpec::Static => self.rt_called()?,
             ClassSpec::Dyn(_) => return None,
         };
@@ -778,9 +777,7 @@ impl Vm {
     fn rt_access_ok(&self, access: &Access) -> bool {
         match access {
             Access::Public => true,
-            Access::From(w) => self
-                .frame()
-                .scope
+            Access::From(w) => (*self.frame().scope_ref())
                 .as_ref()
                 .is_some_and(|s| Rc::as_ptr(s) == w.as_ptr()),
         }
@@ -1049,7 +1046,7 @@ impl Vm {
                 }
             }
         } else if let ClassSpec::SelfClass = spec {
-            if let Some(scope) = &self.frame().scope {
+            if let Some(scope) = self.frame().scope_ref() {
                 if let Some(e) = entries
                     .iter()
                     .find(|e| Rc::as_ptr(scope) == e.class.as_ptr() && self.rt_access_ok(&e.access))
@@ -1278,11 +1275,11 @@ impl Vm {
             // the frame, not cloned.
             ClassSpec::SelfClass | ClassSpec::Parent | ClassSpec::Static => {
                 let c = match spec {
-                    ClassSpec::SelfClass => f.scope.as_ref()?,
-                    ClassSpec::Parent => f.scope.as_ref()?.parent.as_ref()?,
-                    _ => f.called.as_ref()?,
+                    ClassSpec::SelfClass => f.scope()?,
+                    ClassSpec::Parent => f.scope()?.parent.as_ref()?,
+                    _ => f.called()?,
                 };
-                let scope = f.scope.as_ref();
+                let scope = f.scope();
                 let e = entries.iter().find(|e| {
                     Rc::as_ptr(c) == e.class.as_ptr() && access_ok_in(scope, &e.access)
                 })?;
@@ -1297,7 +1294,7 @@ impl Vm {
             // `forwarded_called` (call.rs): `self::`/`parent::`/`static::`
             // forward the called scope when it is a subclass.
             let forward = !matches!(spec, ClassSpec::Named(_));
-            let called = match f.called.as_ref() {
+            let called = match f.called() {
                 Some(c) if forward && c.is_subclass_of(cls) => c.clone(),
                 _ => cls.clone(),
             };
@@ -1308,7 +1305,7 @@ impl Vm {
                 called,
             });
         }
-        let this = f.this.clone()?;
+        let this = f.this().cloned()?;
         let called = object::class_of(&this).clone();
         if !called.is_subclass_of(cls) {
             return None;

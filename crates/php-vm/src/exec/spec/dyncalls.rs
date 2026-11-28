@@ -51,7 +51,7 @@ pub(in crate::exec) fn init_dyn_method_call_in(
                 Some(Value::Object(o)) => o,
                 _ => return false,
             },
-            Operand::Unused => match f.this.as_ref() {
+            Operand::Unused => match f.this() {
                 Some(o) => o,
                 None => return false,
             },
@@ -78,7 +78,7 @@ pub(in crate::exec) fn init_dyn_method_call_in(
             return false;
         }
         let cls_addr = Rc::as_ptr(cls) as usize;
-        let scope_addr = f.scope.as_ref().map_or(0, |s| Rc::as_ptr(s) as usize);
+        let scope_addr = f.scope().map_or(0, |s| Rc::as_ptr(s) as usize);
         let Ok(cache) = f.code.method_cache.try_borrow() else {
             return false;
         };

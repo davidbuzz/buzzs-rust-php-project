@@ -1318,9 +1318,9 @@ impl Vm {
         let vars = self.frame().vars().clone();
         let mut f = Frame::with_vars(unit.main.code.clone(), kind, vars, None);
         let cur = self.frame();
-        f.this = cur.this.clone();
-        f.scope = cur.scope.clone();
-        f.called = cur.called.clone();
+        *f.this_mut() = cur.this().cloned();
+        *f.scope_mut() = cur.scope().cloned();
+        *f.called_mut() = cur.called().cloned();
         f.ret = RetTarget::Tmp(dst);
         f.builtin_name = kind_name.map(ZStr::from);
         self.frames.push(f);

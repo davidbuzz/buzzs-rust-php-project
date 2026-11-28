@@ -168,7 +168,7 @@ pub(crate) fn active_function(vm: &Vm) -> Option<String> {
             .ufunc()
             .map(|u| u.name.to_string_lossy())
             .unwrap_or_default();
-        return Some(match &top.scope {
+        return Some(match top.scope_ref() {
             Some(c) if !name.contains("{closure") => {
                 format!("{}::{name}", object::display_name(&c.name))
             }
@@ -181,8 +181,8 @@ pub(crate) fn active_function(vm: &Vm) -> Option<String> {
         .find(|f| f.kind == FrameKind::Builtin)
         .and_then(|f| {
             let n = f.builtin_name.clone()?;
-            Some(match &f.scope {
-                Some(c) if f.this.is_some() || f.called.is_some() => {
+            Some(match f.scope_ref() {
+                Some(c) if f.this().is_some() || f.called().is_some() => {
                     format!("{}::{}", object::display_name(&c.name), n.to_string_lossy())
                 }
                 _ => n.to_string_lossy(),

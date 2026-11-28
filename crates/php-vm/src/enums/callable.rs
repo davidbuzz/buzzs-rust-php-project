@@ -53,11 +53,11 @@ impl Vm {
             .rev()
             .find(|f| f.kind != FrameKind::Builtin);
         FrameCtx {
-            scope: f.and_then(|f| f.scope.clone()),
-            this: f.and_then(|f| f.this.clone()),
-            called: f.and_then(|f| match &f.this {
+            scope: f.and_then(|f| f.scope().cloned()),
+            this: f.and_then(|f| f.this().cloned()),
+            called: f.and_then(|f| match f.this_ref() {
                 Some(t) => Some(object::class_of(t).clone()),
-                None => f.called.clone(),
+                None => f.called().cloned(),
             }),
         }
     }

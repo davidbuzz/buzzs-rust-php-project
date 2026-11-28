@@ -71,7 +71,7 @@ pub(crate) fn calling_scope(vm: &Vm) -> Option<Rc<Class>> {
         .iter()
         .rev()
         .find(|f| f.kind != FrameKind::Builtin)
-        .and_then(|f| f.scope.clone())
+        .and_then(|f| f.scope().cloned())
 }
 
 /// A global variable (`$GLOBALS[name]`), dereferenced.

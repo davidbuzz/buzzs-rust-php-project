@@ -117,7 +117,7 @@ impl Vm {
     #[inline(never)]
     pub(crate) fn op_get_class(&mut self, a: Operand) -> VmResult<Value> {
         if matches!(a, Operand::Unused) {
-            let Some(scope) = self.frame().scope.clone() else {
+            let Some(scope) = self.frame().scope().cloned() else {
                 return Err(self.make_throw(
                     "Error",
                     "get_class() without arguments must be called from within a class",
@@ -142,7 +142,7 @@ impl Vm {
     #[cold]
     #[inline(never)]
     pub(crate) fn op_get_called_class(&mut self) -> VmResult<Value> {
-        match self.frame().called.clone() {
+        match self.frame().called().cloned() {
             Some(called) => Ok(Value::Str(called.name.clone())),
             None => Err(self.make_throw(
                 "Error",

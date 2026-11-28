@@ -218,7 +218,7 @@ impl Vm {
                     .iter()
                     .rev()
                     .find(|f| f.kind != FrameKind::Builtin)
-                    .and_then(|f| f.called.clone());
+                    .and_then(|f| f.called().cloned());
                 match c {
                     Some(c) => Ok(c),
                     None => Err(self.make_throw(
@@ -275,10 +275,10 @@ impl Vm {
                 _ => None,
             };
         }
-        let scope = f.scope.as_ref()?;
+        let scope = f.scope()?;
         let name = match spec {
             ClassSpec::SelfClass => &scope.name,
-            ClassSpec::Static => &f.called.as_ref().unwrap_or(scope).name,
+            ClassSpec::Static => &f.called().unwrap_or(scope).name,
             ClassSpec::Parent => &scope.parent.as_ref()?.name,
             _ => return None,
         };
@@ -336,7 +336,7 @@ impl Vm {
                     .iter()
                     .rev()
                     .find(|f| f.kind != FrameKind::Builtin)
-                    .and_then(|f| f.called.clone())
+                    .and_then(|f| f.called().cloned())
                     .unwrap_or(scope),
                 _ => scope,
             };
@@ -450,8 +450,8 @@ impl Vm {
             ConstExpr::Value(v) => Ok(v.clone()),
             ConstExpr::Code(code) => {
                 let mut f = Frame::new(code.clone(), FrameKind::ConstExpr);
-                f.scope = scope.cloned();
-                f.called = scope.cloned();
+                *f.scope_mut() = scope.cloned();
+                *f.called_mut() = scope.cloned();
                 self.frames.push(f);
                 let base = self.frames.len() - 1;
                 self.execute(base)

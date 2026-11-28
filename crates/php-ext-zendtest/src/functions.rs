@@ -197,7 +197,7 @@ fn current_func_name(vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
         match (&f.func, f.kind) {
             (Some(func), FrameKind::Function | FrameKind::Builtin) => {
                 let fname = func.name().to_string_lossy();
-                match &f.scope {
+                match f.scope_ref() {
                     Some(c) if !fname.contains("{closure") => {
                         format!("{}::{fname}", c.name.to_string_lossy())
                     }

@@ -157,7 +157,7 @@ impl Key {
 /// The address of `frame`'s class scope as entries store it (0: none).
 #[inline(always)]
 pub(crate) fn scope_addr(frame: &Frame) -> usize {
-    frame.scope.as_ref().map_or(0, |s| Rc::as_ptr(s) as usize)
+    frame.scope().map_or(0, |s| Rc::as_ptr(s) as usize)
 }
 
 /// Whether `place` has the shape the cache covers: a CV or `$this` with
@@ -406,7 +406,7 @@ pub(crate) fn with_base_obj<R>(
     access: impl FnOnce(&Obj) -> R,
 ) -> Option<R> {
     if base == PROP_CACHE_THIS {
-        return frame.this.as_ref().map(access);
+        return frame.this().map(access);
     }
     let out = match frame
         .slots
@@ -1068,7 +1068,7 @@ impl Vm {
                 }
             }
         }
-        let entry = self.cache_entry_for(&cls, name, frame.scope.as_ref(), base, lit);
+        let entry = self.cache_entry_for(&cls, name, frame.scope(), base, lit);
         store_entry(code, pid as usize, code.places.len(), entry)
     }
 
@@ -1269,7 +1269,7 @@ impl Vm {
         let Some(Value::Str(name)) = code.literals.get(lit as usize) else {
             return None;
         };
-        let entry = self.cache_entry_for(object::class_of(obj), name, frame.scope.as_ref(), 0, lit);
+        let entry = self.cache_entry_for(object::class_of(obj), name, frame.scope(), 0, lit);
         let key = Key::from_entry(&entry);
         let places = code.places.len();
         let len = if idx < places { places } else { 2 * places };

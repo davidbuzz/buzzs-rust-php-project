@@ -130,10 +130,10 @@ impl Vm {
         }
         let fr = self.frame();
         let is_static = f.flags & flags::STATIC != 0;
-        let this = if is_static { None } else { fr.this.clone() };
-        let called = match &fr.this {
+        let this = if is_static { None } else { fr.this().cloned() };
+        let called = match fr.this_ref() {
             Some(t) => Some(object::class_of(t).clone()),
-            None => fr.called.clone(),
+            None => fr.called().cloned(),
         };
         // Static closures without bound variables declared inside a function
         // are cached per declaration for the first called scope
@@ -164,7 +164,7 @@ impl Vm {
             statics: closure_statics(&func, false, Vec::new()),
             func,
             this,
-            scope: fr.scope.clone(),
+            scope: fr.scope().cloned(),
             called,
             vars,
             fake: false,
@@ -414,14 +414,14 @@ impl Vm {
         else {
             return;
         };
-        if f.this.is_none() && d.this.is_some() {
-            f.this = d.this.clone();
+        if f.this().is_none() && d.this.is_some() {
+            f.this_mut().clone_from(&d.this);
         }
-        if f.scope.is_none() && d.scope.is_some() {
-            f.scope = d.scope.clone();
+        if f.scope().is_none() && d.scope.is_some() {
+            f.scope_mut().clone_from(&d.scope);
         }
-        if f.called.is_none() && d.called.is_some() {
-            f.called = d.called.clone();
+        if f.called().is_none() && d.called.is_some() {
+            f.called_mut().clone_from(&d.called);
         }
         if f.magic_name.is_none() && d.magic_name.is_some() {
             f.magic_name = d.magic_name.clone();

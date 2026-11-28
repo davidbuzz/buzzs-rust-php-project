@@ -2634,7 +2634,7 @@ impl Vm {
                     if write {
                         return Err(self.make_throw("Error", "Cannot re-assign $this"));
                     }
-                    match self.frame().this.clone() {
+                    match self.frame().this().cloned() {
                         Some(o) => RBase::This(Some(o)),
                         None => RBase::Undef(n),
                     }
@@ -2680,7 +2680,7 @@ impl Vm {
                 self.attach_globals_symbol_table();
                 RBase::Globals
             }
-            PlaceBase::This => RBase::This(self.frame().this.clone()),
+            PlaceBase::This => RBase::This(self.frame().this().cloned()),
             PlaceBase::StaticProp { class, name } => {
                 // The op's run-time cache slot (`CACHED_PTR`, see
                 // `rtcache`): the class and name are only looked up on a

@@ -97,7 +97,7 @@ fn show_init_backtrace(vm: &mut Vm) {
         match (fr.kind, &fr.func) {
             (FrameKind::Function | FrameKind::Builtin, Some(func)) => {
                 let name = func.name().to_string_lossy();
-                match &fr.scope {
+                match fr.scope_ref() {
                     Some(c) => {
                         let _ = writeln!(s, "{pad}{}::{name}()", c.name.to_string_lossy());
                     }

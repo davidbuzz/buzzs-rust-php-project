@@ -231,9 +231,9 @@ fn constant_class(vm: &mut Vm, name: &[u8], silent: bool) -> VmResult<Option<Rc<
             .iter()
             .rev()
             .find(|f| f.kind != FrameKind::Builtin)
-            .and_then(|f| match &f.this {
+            .and_then(|f| match f.this_ref() {
                 Some(t) => Some(object::class_of(t).clone()),
-                None => f.called.clone(),
+                None => f.called().cloned(),
             });
         return match called {
             Some(c) => Ok(Some(c)),
@@ -340,7 +340,7 @@ fn get_class(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
         None => match vm
             .frames
             .get(vm.frames.len().wrapping_sub(2))
-            .and_then(|f| f.scope.clone())
+            .and_then(|f| f.scope().cloned())
         {
             Some(c) => {
                 vm.deprecated("Calling get_class() without arguments is deprecated")?;
@@ -381,7 +381,7 @@ fn get_parent_class(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
             vm.deprecated("Calling get_parent_class() without arguments is deprecated")?;
             vm.frames
                 .get(vm.frames.len().wrapping_sub(2))
-                .and_then(|f| f.scope.clone())
+                .and_then(|f| f.scope().cloned())
         }
     };
     Ok(match cls.and_then(|c| c.parent.clone()) {
@@ -394,7 +394,7 @@ fn get_called_class(vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
     let c = vm
         .frames
         .get(vm.frames.len().wrapping_sub(2))
-        .and_then(|f| f.called.clone());
+        .and_then(|f| f.called().cloned());
     match c {
         Some(c) => Ok(Value::Str(c.name.clone())),
         None => Err(vm.make_throw(
@@ -744,7 +744,7 @@ fn get_class_vars(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     let scope = vm
         .frames
         .get(vm.frames.len().wrapping_sub(2))
-        .and_then(|f| f.scope.clone());
+        .and_then(|f| f.scope().cloned());
     // `zend_update_class_constants`.
     let defaults = vm.class_defaults(&cls)?;
     let mut info = Vec::new();
@@ -825,7 +825,7 @@ fn get_class_methods(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     let scope = vm
         .frames
         .get(vm.frames.len().wrapping_sub(2))
-        .and_then(|f| f.scope.clone());
+        .and_then(|f| f.scope().cloned());
     let mut out = HashTable::new();
     // `Closure::__invoke` is not in the method table (GH-17126).
     if cls.lc_name.as_bytes() == b"closure" && cls.find_method(b"__invoke").is_none() {
@@ -1806,7 +1806,7 @@ fn forward_static_call(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
         .len()
         .checked_sub(2)
         .and_then(|i| vm.frames.get(i))
-        .is_some_and(|f| f.scope.is_some());
+        .is_some_and(|f| f.scope().is_some());
     if !caller_has_scope {
         return Err(vm.make_throw(
             "Error",
@@ -1848,15 +1848,15 @@ fn fsc_forward_called_scope(vm: &Vm, mut call: PendingCall) -> PendingCall {
     };
     let mut called = None;
     for f in vm.frames.iter().rev() {
-        if let Some(o) = &f.this {
+        if let Some(o) = f.this_ref() {
             called = Some(object::class_of(o).clone());
             break;
         }
-        if let Some(c) = &f.called {
+        if let Some(c) = f.called_ref() {
             called = Some(c.clone());
             break;
         }
-        if f.kind != FrameKind::Builtin || f.scope.is_some() {
+        if f.kind != FrameKind::Builtin || f.scope().is_some() {
             break;
         }
     }
@@ -2012,8 +2012,12 @@ fn compact(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
                     }
                     None => {
                         if n.as_bytes() == b"this" {
-                            if let Some(t) =
-                                vm.frames.iter().rev().nth(1).and_then(|f| f.this.clone())
+                            if let Some(t) = vm
+                                .frames
+                                .iter()
+                                .rev()
+                                .nth(1)
+                                .and_then(|f| f.this().cloned())
                             {
                                 out.insert(ArrayKey::Str(n.clone()), Value::Object(t));
                                 return Ok(());

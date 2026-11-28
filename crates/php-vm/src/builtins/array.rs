@@ -117,7 +117,7 @@ impl sa::ArrayContext for Vm {
         if n < 2 {
             return None;
         }
-        self.frames[n - 2].this.clone().map(Value::Object)
+        self.frames[n - 2].this().cloned().map(Value::Object)
     }
 }
 

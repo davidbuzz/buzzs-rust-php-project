@@ -1114,7 +1114,7 @@ pub(crate) fn cvs_released(cvs: &[crate::vm::CvSlot]) {
 pub(crate) fn call_handle_released(f: &crate::vm::Frame, caller_this: Option<&Obj>) {
     if let Some(c) = &f.closure {
         root_obj(c);
-    } else if let Some(this) = &f.this {
+    } else if let Some(this) = f.this_ref() {
         if !f.called_from_internal && !caller_this.is_some_and(|t| Obj::ptr_eq(t, this)) {
             root_obj(this);
         }

@@ -658,7 +658,7 @@ pub(super) fn step_ext(f: &mut Frame, ops: &[Op], lits: &[Value], at: usize) -> 
         // `ZEND_FETCH_THIS` in a method (without `$this`, the generic op
         // throws).
         Op::FetchThis { dst } => {
-            let Some(this) = f.this.clone() else {
+            let Some(this) = f.this().cloned() else {
                 return DECLINED;
             };
             set_tmp_in(f, dst, Value::Object(this));
@@ -1402,9 +1402,9 @@ pub(super) fn instanceof_in(
             .ok()?
             .get(lit as usize)?
             .upgrade()?,
-        ClassSpec::SelfClass => f.scope.clone()?,
-        ClassSpec::Static => f.called.clone()?,
-        ClassSpec::Parent => f.scope.as_ref()?.parent.clone()?,
+        ClassSpec::SelfClass => f.scope().cloned()?,
+        ClassSpec::Static => f.called().cloned()?,
+        ClassSpec::Parent => f.scope()?.parent.clone()?,
         ClassSpec::Dyn(_) => return None,
     };
     let test = |v: &Value| -> Option<bool> {
