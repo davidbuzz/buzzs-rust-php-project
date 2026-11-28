@@ -1049,7 +1049,7 @@ fn key_str(f: &Frame, kind: u8, idx: u32) -> Option<&ZStr> {
     let v = match kind {
         KIND_CV => f.slots.cvs().get(idx as usize)?.get()?,
         KIND_TMP | KIND_TMPKEEP => f.slots.tmps().get(idx as usize)?,
-        KIND_LIT => f.code.literals.get(idx as usize)?,
+        KIND_LIT => f.code().literals.get(idx as usize)?,
         _ => return None,
     };
     match v {
@@ -1124,7 +1124,7 @@ fn fetch_packed_into_tmp(f: &mut Frame, inst: &Inst, i: i64) -> Option<Br> {
 #[inline(always)]
 #[allow(clippy::inline_always)] // the head of `fetch_dims` and of the trace's helper
 pub(super) fn fetch_packed_two(f: &mut Frame, inst: &Inst) -> Option<Br> {
-    let [Seg::Dim(first), Seg::Dim(second)] = f.code.places.get(inst.d as usize)?.segs.as_slice()
+    let [Seg::Dim(first), Seg::Dim(second)] = f.code().places.get(inst.d as usize)?.segs.as_slice()
     else {
         return None;
     };
@@ -1153,7 +1153,7 @@ fn operand_int(f: &Frame, o: Operand) -> Option<i64> {
     let v = match o {
         Operand::Cv(cv) => f.slots.cvs().get(cv as usize)?.get()?,
         Operand::Tmp(t) | Operand::TmpKeep(t) => f.slots.tmps().get(t as usize)?,
-        Operand::Lit(l) => f.code.literals.get(l as usize)?,
+        Operand::Lit(l) => f.code().literals.get(l as usize)?,
         Operand::Unused => return None,
     };
     match v {
@@ -1291,7 +1291,7 @@ fn fetch_str_into_cv(f: &mut Frame, inst: &Inst) -> Option<Br> {
     if f.symtab_attached {
         return None;
     }
-    let Value::Str(k) = f.code.literals.get(inst.b as usize)? else {
+    let Value::Str(k) = f.code().literals.get(inst.b as usize)? else {
         return None;
     };
     let Value::Array(arr) = f.slots.cvs().get(inst.a as usize)?.get()? else {
@@ -1330,7 +1330,7 @@ fn int_dim(f: &Frame, inst: &Inst) -> Option<i64> {
     let v = match dim_kind(inst) {
         KIND_TMP | KIND_TMPKEEP => f.slots.tmps().get(inst.b as usize)?,
         KIND_CV => f.slots.cvs().get(inst.b as usize)?.get()?,
-        KIND_LIT => f.code.literals.get(inst.b as usize)?,
+        KIND_LIT => f.code().literals.get(inst.b as usize)?,
         _ => return None,
     };
     match v {
@@ -1383,7 +1383,7 @@ fn assign_packed(f: &mut Frame, inst: &Inst, i: Option<i64>) -> Option<()> {
     let vk = val_kind(inst);
     let v = match vk {
         KIND_CV => plain_copy(f.slots.cvs().get(inst.p)?.get()?)?,
-        KIND_LIT => plain_copy(f.code.literals.get(inst.p)?)?,
+        KIND_LIT => plain_copy(f.code().literals.get(inst.p)?)?,
         KIND_TMPKEEP => plain_copy(f.slots.tmps().get(inst.p)?)?,
         KIND_TMP => {
             let t = f.slots.tmps_mut().get_mut(inst.p)?;
@@ -1536,7 +1536,7 @@ fn isset_lean(f: &Frame, inst: &Inst) -> Option<bool> {
         return None;
     };
     let key = match dim_kind(inst) {
-        KIND_LIT => f.code.literals.get(inst.b as usize),
+        KIND_LIT => f.code().literals.get(inst.b as usize),
         KIND_CV => f.slots.cvs().get(inst.b as usize).and_then(CvSlot::get),
         KIND_TMP | KIND_TMPKEEP => f.slots.tmps().get(inst.b as usize),
         _ => None,
@@ -2015,7 +2015,7 @@ fn assign_int_wide(f: &mut Frame, inst: &Inst) -> Option<()> {
 fn plain_value(f: &mut Frame, inst: &Inst) -> Option<Value> {
     match val_kind(inst) {
         KIND_CV => plain_copy(f.slots.cvs().get(inst.p)?.get()?),
-        KIND_LIT => plain_copy(f.code.literals.get(inst.p)?),
+        KIND_LIT => plain_copy(f.code().literals.get(inst.p)?),
         KIND_TMPKEEP => plain_copy(f.slots.tmps().get(inst.p)?),
         KIND_TMP => {
             let t = f.slots.tmps_mut().get_mut(inst.p)?;
@@ -2171,7 +2171,7 @@ fn assign_op_str(f: &mut Frame, inst: &Inst) -> bool {
     }
     let y = match val_kind(inst) {
         KIND_CV => f.slots.cvs().get(inst.p).and_then(CvSlot::get),
-        KIND_LIT => f.code.literals.get(inst.p),
+        KIND_LIT => f.code().literals.get(inst.p),
         _ => return false,
     };
     let Some(&Value::Int(y)) = y else {
@@ -2292,7 +2292,7 @@ fn assign_op_int(f: &mut Frame, inst: &Inst) -> Option<()> {
     let y = match val_kind(inst) {
         KIND_CV => f.slots.cvs().get(inst.p)?.get()?,
         KIND_TMP | KIND_TMPKEEP => f.slots.tmps().get(inst.p)?,
-        KIND_LIT => f.code.literals.get(inst.p)?,
+        KIND_LIT => f.code().literals.get(inst.p)?,
         _ => return None,
     };
     let Value::Int(y) = *y else {
@@ -2449,7 +2449,7 @@ fn concat_release_rhs(f: &mut Frame, inst: &Inst) {
 #[inline(never)]
 unsafe fn concat_onto_tmp(frame: *mut Frame, inst: &Inst) -> bool {
     // SAFETY: the caller's contract; `frame` is the current frame.
-    let code = unsafe { &(*frame).code };
+    let code = unsafe { &(*frame).code() };
     // SAFETY: as in `rope_tmp`.
     let lits: &[Value] = unsafe { &*std::ptr::from_ref::<[Value]>(&code.literals) };
     // SAFETY: as in `fetch_dim`.
@@ -2507,7 +2507,7 @@ unsafe fn concat_onto_tmp(frame: *mut Frame, inst: &Inst) -> bool {
 #[inline(never)]
 unsafe fn concat_new(frame: *mut Frame, inst: &Inst) -> bool {
     // SAFETY: the caller's contract; `frame` is the current frame.
-    let code = unsafe { &(*frame).code };
+    let code = unsafe { &(*frame).code() };
     // SAFETY: as in `rope_tmp`.
     let lits: &[Value] = unsafe { &*std::ptr::from_ref::<[Value]>(&code.literals) };
     // SAFETY: as in `fetch_dim`.
@@ -2556,7 +2556,7 @@ unsafe fn concat_new(frame: *mut Frame, inst: &Inst) -> bool {
 #[inline(never)]
 unsafe fn concat_general(frame: *mut Frame, inst: &Inst) -> bool {
     // SAFETY: the caller's contract; `frame` is the current frame.
-    let code = unsafe { &(*frame).code };
+    let code = unsafe { &(*frame).code() };
     // SAFETY: as in `rope_tmp`.
     let lits: &[Value] = unsafe { &*std::ptr::from_ref::<[Value]>(&code.literals) };
     // SAFETY: as in `fetch_dim`.
@@ -2585,7 +2585,7 @@ unsafe fn concat_general(frame: *mut Frame, inst: &Inst) -> bool {
 #[inline(never)]
 pub(super) unsafe fn rope_tmp(frame: *mut Frame, inst: &Inst) -> bool {
     // SAFETY: the caller's contract; `frame` is the current frame.
-    let code = unsafe { &(*frame).code };
+    let code = unsafe { &(*frame).code() };
     // SAFETY: the ops and the literal table belong to the op array the
     // frame runs, which stays alive and unchanged while the op does; they
     // are no part of the frame's own memory.
@@ -2619,7 +2619,7 @@ pub(super) unsafe fn rope_tmp(frame: *mut Frame, inst: &Inst) -> bool {
 #[inline(never)]
 pub(super) unsafe fn cast_str_tmp(frame: *mut Frame, inst: &Inst) -> bool {
     // SAFETY: the caller's contract; `frame` is the current frame.
-    let code = unsafe { &(*frame).code };
+    let code = unsafe { &(*frame).code() };
     // SAFETY: as in `rope_tmp`.
     let lits: &[Value] = unsafe { &*std::ptr::from_ref::<[Value]>(&code.literals) };
     // SAFETY: as in `fetch_dim`.
@@ -2925,7 +2925,7 @@ fn literal_decline(f: &mut Frame, inst: &Inst, v: Value) -> bool {
 #[inline(never)]
 unsafe fn array_add_next(frame: *mut Frame, inst: &Inst) -> bool {
     // SAFETY: the caller's contract; `frame` is the current frame.
-    let code = unsafe { &(*frame).code };
+    let code = unsafe { &(*frame).code() };
     // SAFETY: as in `rope_tmp`.
     let lits: &[Value] = unsafe { &*std::ptr::from_ref::<[Value]>(&code.literals) };
     // SAFETY: as in `fetch_dim`.
@@ -2961,7 +2961,7 @@ unsafe fn array_add_next(frame: *mut Frame, inst: &Inst) -> bool {
 #[inline(never)]
 unsafe fn array_add_str(frame: *mut Frame, inst: &Inst) -> bool {
     // SAFETY: the caller's contract; `frame` is the current frame.
-    let code = unsafe { &(*frame).code };
+    let code = unsafe { &(*frame).code() };
     // SAFETY: as in `rope_tmp`.
     let lits: &[Value] = unsafe { &*std::ptr::from_ref::<[Value]>(&code.literals) };
     // SAFETY: as in `fetch_dim`.
@@ -2998,7 +2998,7 @@ unsafe fn array_add_str(frame: *mut Frame, inst: &Inst) -> bool {
 #[inline(never)]
 unsafe fn array_add_keyed(frame: *mut Frame, inst: &Inst) -> bool {
     // SAFETY: the caller's contract; `frame` is the current frame.
-    let code = unsafe { &(*frame).code };
+    let code = unsafe { &(*frame).code() };
     // SAFETY: as in `rope_tmp`.
     let lits: &[Value] = unsafe { &*std::ptr::from_ref::<[Value]>(&code.literals) };
     // SAFETY: as in `fetch_dim`.
@@ -3342,7 +3342,7 @@ pub(super) unsafe extern "C" fn concat_cv(frame: *mut Frame, inst: *const Inst) 
 #[inline(never)]
 unsafe fn concat_cv_spare(frame: *mut Frame, inst: &Inst) -> bool {
     // SAFETY: the caller's contract; `frame` is the current frame.
-    let code = unsafe { &(*frame).code };
+    let code = unsafe { &(*frame).code() };
     // SAFETY: as in `rope_tmp`.
     let lits: &[Value] = unsafe { &*std::ptr::from_ref::<[Value]>(&code.literals) };
     // SAFETY: as in `fetch_dim`.
@@ -3443,7 +3443,7 @@ pub(super) unsafe fn in_array(frame: *mut Frame, inst: &Inst) -> bool {
         set,
         strict,
         dst,
-    }) = f.code.ops.get(inst.d as usize)
+    }) = f.code().ops.get(inst.d as usize)
     else {
         return false;
     };

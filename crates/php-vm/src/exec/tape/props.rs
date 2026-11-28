@@ -320,7 +320,7 @@ pub(super) unsafe fn concat_prop(frame: *mut Frame, inst: &Inst) -> bool {
     // SAFETY: the caller's contract.
     let f = unsafe { &mut *frame };
     // A handle of its own on the op array, as in `prop_in`.
-    let code = Rc::clone(&f.code);
+    let code = Rc::clone(f.code());
     let Some(&Op::AssignOpObjProp {
         place, val, dst, ..
     }) = code.ops.get(inst.d as usize)
@@ -361,7 +361,7 @@ pub(super) unsafe fn incdec_static(frame: *mut Frame, inst: &Inst) -> bool {
     // SAFETY: the caller's contract.
     let f = unsafe { &mut *frame };
     // A handle of its own on the op array, as in `prop_in`.
-    let code = Rc::clone(&f.code);
+    let code = Rc::clone(f.code());
     let Some(&Op::IncDec { place, kind, dst }) = code.ops.get(inst.d as usize) else {
         return false;
     };
@@ -451,7 +451,7 @@ unsafe fn prop_other(frame: *mut Frame, inst: &Inst) -> bool {
     let f = unsafe { &mut *frame };
     // A handle of its own on the op array: the op is borrowed from it while
     // the frame is borrowed mutably (no copy of the op).
-    let code = Rc::clone(&f.code);
+    let code = Rc::clone(f.code());
     let i = inst.d as usize;
     let Some(op) = code.ops.get(i) else {
         return false;
@@ -472,7 +472,7 @@ unsafe fn prop_other(frame: *mut Frame, inst: &Inst) -> bool {
 unsafe fn assign_prop(frame: *mut Frame, inst: &Inst) -> bool {
     // SAFETY: the caller's contract.
     let f = unsafe { &mut *frame };
-    let Some(&Op::AssignObjProp { place, val, dst }) = f.code.ops.get(inst.d as usize) else {
+    let Some(&Op::AssignObjProp { place, val, dst }) = f.code().ops.get(inst.d as usize) else {
         return false;
     };
     f.prop_assign_hit(place, val, dst)
@@ -488,7 +488,7 @@ unsafe fn assign_prop(frame: *mut Frame, inst: &Inst) -> bool {
 unsafe fn incdec_prop(frame: *mut Frame, inst: &Inst) -> bool {
     // SAFETY: the caller's contract.
     let f = unsafe { &mut *frame };
-    let Some(&Op::IncDecObjProp { place, kind, dst }) = f.code.ops.get(inst.d as usize) else {
+    let Some(&Op::IncDecObjProp { place, kind, dst }) = f.code().ops.get(inst.d as usize) else {
         return false;
     };
     f.prop_incdec_hit(place, kind, dst)
@@ -544,7 +544,7 @@ pub(super) unsafe fn assign_prop_dim(frame: *mut Frame, inst: &Inst) -> bool {
         dim,
         val,
         dst,
-    }) = f.code.ops.get(inst.d as usize)
+    }) = f.code().ops.get(inst.d as usize)
     else {
         return false;
     };
@@ -565,7 +565,7 @@ pub(super) unsafe fn isset_prop_dim(frame: *mut Frame, inst: &Inst) -> bool {
         dim,
         dst,
         empty,
-    }) = f.code.ops.get(inst.d as usize)
+    }) = f.code().ops.get(inst.d as usize)
     else {
         return false;
     };

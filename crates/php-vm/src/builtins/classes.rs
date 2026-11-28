@@ -51,7 +51,7 @@ fn handler_warning(vm: &mut Vm, msg: &str) -> VmResult<()> {
     let name = match vm.frames.last() {
         Some(f) if f.kind() == FrameKind::Builtin => return vm.docref(2, msg),
         Some(f) if f.kind() == FrameKind::Function => f
-            .func
+            .func_ref()
             .as_ref()
             .map_or_else(|| "main".to_string(), |func| func.name().to_string_lossy()),
         _ => "main".to_string(),

@@ -1396,7 +1396,7 @@ pub(super) fn instanceof_in(
     // and `parent` from the frame (none there: the generic op's error).
     let cls = match *class {
         ClassSpec::Named(lit) => f
-            .code
+            .code()
             .class_cache
             .try_borrow()
             .ok()?
@@ -1453,7 +1453,7 @@ fn isset_cv_in(f: &Frame, place: crate::opcode::PlaceId, empty: bool) -> Option<
     if f.symtab_attached {
         return None;
     }
-    let p = f.code.places.get(place as usize)?;
+    let p = f.code().places.get(place as usize)?;
     let crate::opcode::PlaceBase::Cv(cv) = &p.base else {
         return None;
     };
@@ -1485,7 +1485,7 @@ fn isset_cv_in(f: &Frame, place: crate::opcode::PlaceId, empty: bool) -> Option<
 fn isset_place_in(f: &mut Frame, place: crate::opcode::PlaceId, empty: bool) -> Option<bool> {
     // The base, copied out before the frame is borrowed mutably: `None`
     // for a temporary's element, the variable's index for a variable.
-    let cv = match f.code.places.get(place as usize)?.base {
+    let cv = match f.code().places.get(place as usize)?.base {
         crate::opcode::PlaceBase::Value(_) => None,
         crate::opcode::PlaceBase::Cv(cv) => Some(cv),
         _ => return None,
@@ -1582,7 +1582,7 @@ fn bare_cv_in(f: &Frame, place: PlaceId) -> Option<usize> {
     if f.symtab_attached || !matches!(f.kind(), FrameKind::Main | FrameKind::Function) {
         return None;
     }
-    let p = f.code.places.get(place as usize)?;
+    let p = f.code().places.get(place as usize)?;
     match (&p.base, p.segs.is_empty()) {
         (PlaceBase::Cv(cv), true) => Some(*cv as usize),
         _ => None,
@@ -1664,7 +1664,7 @@ fn operand_truth(f: &mut Frame, op: Operand) -> Option<bool> {
         }
         Operand::TmpKeep(t) => plain_truth(f.slots.tmps().get(t as usize)?),
         Operand::Cv(cv) => f.peek_cv(cv, slot_truth),
-        Operand::Lit(i) => plain_truth(f.code.literals.get(i as usize)?),
+        Operand::Lit(i) => plain_truth(f.code().literals.get(i as usize)?),
         Operand::Unused => None,
     }
 }
@@ -2182,7 +2182,7 @@ pub(super) fn assign_cv_in(f: &mut Frame, cv: u32, val: Operand, dst: Option<u32
             Some(s) if !matches!(s, Value::Reference(_)) => scalar_copy(s),
             _ => return false,
         },
-        Operand::Lit(i) => match f.code.literals.get(i as usize) {
+        Operand::Lit(i) => match f.code().literals.get(i as usize) {
             Some(l) if !matches!(l, Value::Reference(_)) => scalar_copy(l),
             _ => return false,
         },
@@ -2220,7 +2220,7 @@ pub(super) fn assign_cv_in(f: &mut Frame, cv: u32, val: Operand, dst: Option<u32
 #[allow(clippy::inline_always)]
 fn move_in(f: &mut Frame, src: Operand, dst: u32) -> bool {
     let v = match src {
-        Operand::Lit(i) => match f.code.literals.get(i as usize) {
+        Operand::Lit(i) => match f.code().literals.get(i as usize) {
             Some(v) if !matches!(v, Value::Reference(_)) => scalar_copy(v),
             _ => return false,
         },

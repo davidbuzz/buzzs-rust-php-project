@@ -169,16 +169,16 @@ impl ObservedFrame {
             } else {
                 f.ip()
             };
-            f.code.ops.get(ip).and_then(zend_opcode_name)
+            f.code().ops.get(ip).and_then(zend_opcode_name)
         };
         Self {
             opcode,
-            function: f.func.as_ref().map(|func| func.name().clone()),
+            function: f.func_ref().as_ref().map(|func| func.name().clone()),
             scope: f
-                .func
+                .func_ref()
                 .as_ref()
                 .and_then(|_| f.scope().map(|c| c.name.clone())),
-            filename: (f.kind() != FrameKind::Builtin).then(|| f.code.filename.clone()),
+            filename: (f.kind() != FrameKind::Builtin).then(|| f.code().filename.clone()),
         }
     }
 }
@@ -272,8 +272,8 @@ impl Vm {
         if frame.observer_hidden || frame.observed || frame.kind() == FrameKind::ConstExpr {
             return;
         }
-        let identity = frame.func.as_ref().map_or_else(
-            || Identity::File(Rc::clone(&frame.code)),
+        let identity = frame.func_ref().as_ref().map_or_else(
+            || Identity::File(Rc::clone(frame.code())),
             |f| Identity::Function(f.clone()),
         );
         let key = identity.key();

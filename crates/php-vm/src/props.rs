@@ -542,7 +542,7 @@ impl Vm {
     fn dyn_prop_target(&self, pid: crate::opcode::PlaceId) -> Option<(Obj, ZStr)> {
         use crate::opcode::{Operand, PlaceBase, Seg};
         let f = self.frame();
-        let p = f.code.places.get(pid as usize)?;
+        let p = f.code().places.get(pid as usize)?;
         let [Seg::Prop(Operand::Cv(n))] = p.segs.as_slice() else {
             return None;
         };
@@ -1120,7 +1120,7 @@ impl Vm {
             .iter()
             .rev()
             .find(|f| f.kind() != crate::vm::FrameKind::Builtin)
-            .is_some_and(|f| f.code.strict_types);
+            .is_some_and(|f| f.code().strict_types);
         self.coerce_prop_with(o, pi, v, strict)
     }
 

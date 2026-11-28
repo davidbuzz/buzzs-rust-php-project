@@ -1243,10 +1243,9 @@ impl Vm {
         // `ZEND_ARG_USES_STRICT_TYPES()`: the frame below the builtin's own.
         let depth = self.frames.len();
         let strict = depth >= 2
-            && self
-                .frames
-                .get(depth - 2)
-                .is_some_and(|f| f.kind() != crate::vm::FrameKind::Builtin && f.code.strict_types);
+            && self.frames.get(depth - 2).is_some_and(|f| {
+                f.kind() != crate::vm::FrameKind::Builtin && f.code().strict_types
+            });
         let scope = self.frames.last().and_then(|f| f.scope().cloned());
         let mut v = a.at(n);
         let ok = {

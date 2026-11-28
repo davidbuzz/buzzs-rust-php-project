@@ -858,7 +858,7 @@ pub(in crate::exec) fn concat_cv_in(
             Some(v @ (Value::Str(_) | Value::Int(_))) => Some(v),
             _ => return false,
         },
-        Operand::Lit(i) => match f.code.literals.get(i as usize) {
+        Operand::Lit(i) => match f.code().literals.get(i as usize) {
             Some(v @ (Value::Str(_) | Value::Int(_))) => Some(v),
             _ => return false,
         },
@@ -1090,7 +1090,7 @@ pub(super) fn assign_cv_dims_in(
     if f.symtab_attached {
         return None;
     }
-    let p = f.code.places.get(pid as usize)?;
+    let p = f.code().places.get(pid as usize)?;
     let PlaceBase::Cv(cv) = p.base else {
         return None;
     };
@@ -1127,7 +1127,7 @@ impl Vm {
         if f.kind() == FrameKind::Builtin {
             return false;
         }
-        let Some(p) = f.code.places.get(pid as usize) else {
+        let Some(p) = f.code().places.get(pid as usize) else {
             return false;
         };
         let head = match (&p.base, p.segs.as_slice()) {
@@ -1307,7 +1307,7 @@ pub(in crate::exec) fn fetch_dims_is_miss_in(
     dst: u32,
     to: Option<u32>,
 ) -> Option<bool> {
-    let segs = &f.code.places.get(place as usize)?.segs;
+    let segs = &f.code().places.get(place as usize)?.segs;
     if !plain_dims(f, segs) {
         return None;
     }
@@ -1344,7 +1344,7 @@ fn tmp_base(f: &Frame, base: Operand) -> Option<(&Value, Option<u32>)> {
         // `[$a, $b] = $cv` reads the variable in place (an undefined one
         // warns on the generic path).
         Operand::Cv(c) => Some((f.slots.cvs().get(c as usize)?.get()?, None)),
-        Operand::Lit(l) => Some((f.code.literals.get(l as usize)?, None)),
+        Operand::Lit(l) => Some((f.code().literals.get(l as usize)?, None)),
         _ => None,
     }
 }
@@ -1370,7 +1370,7 @@ fn release_tmp_place(f: &mut Frame, place: PlaceId, base: Option<u32>) {
 #[inline(never)]
 pub(in crate::exec) fn fetch_tmp_dims_in(f: &mut Frame, place: PlaceId, is: bool) -> Option<Value> {
     let (v, base) = {
-        let p = f.code.places.get(place as usize)?;
+        let p = f.code().places.get(place as usize)?;
         let PlaceBase::Value(b) = p.base else {
             return None;
         };
@@ -1407,7 +1407,7 @@ pub(in crate::exec) fn isset_tmp_dims_in(
     empty: bool,
 ) -> Option<bool> {
     let (r, base) = {
-        let p = f.code.places.get(place as usize)?;
+        let p = f.code().places.get(place as usize)?;
         let PlaceBase::Value(b) = p.base else {
             return None;
         };
@@ -1462,7 +1462,7 @@ pub(in crate::exec) fn key_exists_in(
                 Some(v) => (v, None),
                 None => return false,
             },
-            Operand::Lit(l) => match f.code.literals.get(l as usize) {
+            Operand::Lit(l) => match f.code().literals.get(l as usize) {
                 Some(v) => (v, None),
                 None => return false,
             },
@@ -1509,7 +1509,7 @@ pub(in crate::exec) fn isset_cv_dims_in(
         return None;
     }
     let r = {
-        let segs = f.code.places.get(place as usize)?.segs.as_slice();
+        let segs = f.code().places.get(place as usize)?.segs.as_slice();
         if segs.is_empty() || !plain_dims(f, segs) {
             return None;
         }
@@ -1544,7 +1544,7 @@ pub(in crate::exec) fn in_array_in(
     dst: Option<u32>,
 ) -> bool {
     let r = {
-        let Some(Value::Array(keys)) = f.code.literals.get(set as usize) else {
+        let Some(Value::Array(keys)) = f.code().literals.get(set as usize) else {
             return false;
         };
         let guard;
@@ -1564,7 +1564,7 @@ pub(in crate::exec) fn in_array_in(
                 Some(Value::Reference(_)) | None => return false,
                 Some(v) => v,
             },
-            Operand::Lit(l) => match f.code.literals.get(l as usize) {
+            Operand::Lit(l) => match f.code().literals.get(l as usize) {
                 Some(v) => v,
                 None => return false,
             },

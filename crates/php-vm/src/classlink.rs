@@ -175,7 +175,7 @@ impl Vm {
                 let slot = *l as usize;
                 let cached = self
                     .frame()
-                    .code
+                    .code()
                     .class_cache
                     .borrow()
                     .get(slot)
@@ -185,7 +185,7 @@ impl Vm {
                 }
                 let n = self.lit_str(*l);
                 let c = self.lookup_class_or_error(&n)?;
-                let mut cache = self.frame().code.class_cache.borrow_mut();
+                let mut cache = self.frame().code().class_cache.borrow_mut();
                 if cache.len() <= slot {
                     crate::rtcache::grow_slots(&mut cache, slot + 1, Weak::new);
                 }
@@ -775,7 +775,7 @@ impl Vm {
     fn special_constant(&mut self, name: &[u8]) -> Option<Value> {
         match name {
             b"__COMPILER_HALT_OFFSET__" => {
-                let file = self.frame().code.filename.clone();
+                let file = self.frame().code().filename.clone();
                 self.ext.halt_offsets.get(&file).map(|o| Value::Int(*o))
             }
             _ => None,

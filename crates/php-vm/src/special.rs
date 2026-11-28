@@ -64,7 +64,7 @@ impl Vm {
         if let Value::Str(s) = &v {
             return Ok(Value::Int(i64::try_from(s.len()).unwrap_or(i64::MAX)));
         }
-        if !self.frame().code.strict_types {
+        if !self.frame().code().strict_types {
             if v.is_null() {
                 self.deprecated(
                     "strlen(): Passing null to parameter #1 ($string) of type string is deprecated",
@@ -163,7 +163,7 @@ impl Vm {
         if let Some(r) = self.defined_hit(name) {
             return Ok(r);
         }
-        if let Value::Str(n) = &self.frame().code.literals[name as usize] {
+        if let Value::Str(n) = &self.frame().code().literals[name as usize] {
             // `zend_quick_check_constant()`: the name as written, then the
             // literal with its namespace part lowercased; the table keeps
             // a `const`'s declared spelling, so a namespaced miss compares
@@ -193,7 +193,7 @@ impl Vm {
     /// `==` against each key in order.
     pub(crate) fn op_in_array(&mut self, needle: &Value, set: u32, strict: bool) -> VmResult<bool> {
         let keys = {
-            let Value::Array(keys) = &self.frame().code.literals[set as usize] else {
+            let Value::Array(keys) = &self.frame().code().literals[set as usize] else {
                 unreachable!("the haystack literal of ZEND_IN_ARRAY is an array");
             };
             match needle {
@@ -249,7 +249,7 @@ impl Vm {
             return false;
         }
         let f = self.frame();
-        let bare_globals = f.code.places.get(place as usize).is_some_and(|p| {
+        let bare_globals = f.code().places.get(place as usize).is_some_and(|p| {
             matches!(p.base, crate::opcode::PlaceBase::GlobalsArray) && p.segs.is_empty()
         });
         if !bare_globals {
@@ -263,7 +263,7 @@ impl Vm {
                 .and_then(crate::vm::CvSlot::get)
                 .cloned(),
             Operand::Tmp(x) | Operand::TmpKeep(x) => f.slots.tmps().get(x as usize).cloned(),
-            Operand::Lit(l) => f.code.literals.get(l as usize).cloned(),
+            Operand::Lit(l) => f.code().literals.get(l as usize).cloned(),
             Operand::Unused => None,
         };
         let Some(k @ (Value::Str(_) | Value::Int(_))) = k else {
@@ -368,7 +368,7 @@ impl Vm {
     /// `ZVAL_UNDEFINED_OP*()` for a compiled-variable operand.
     fn warn_undefined_cv(&mut self, op: Operand) -> VmResult<()> {
         if let Operand::Cv(cv) = op {
-            let name = self.frame().code.cv_names[cv as usize].clone();
+            let name = self.frame().code().cv_names[cv as usize].clone();
             self.warning(&crate::exec::undefined_var_msg(&name))?;
         }
         Ok(())
@@ -386,7 +386,7 @@ impl Vm {
         let mut call = PendingCall::new(Func::Builtin(b.clone()));
         call.args.push(Some(v));
         call.direct = true;
-        let strict = self.frame().code.strict_types;
+        let strict = self.frame().code().strict_types;
         if self.observer.enabled {
             self.observer.quiet_builtin = true;
         }
@@ -2051,7 +2051,7 @@ impl Vm {
             let mut refs: [&Value; 3] = [&Value::Null; 3];
             for (slot, operand) in refs.iter_mut().zip(&fc.vals[..n]) {
                 let v = match *operand {
-                    Operand::Lit(l) => frame.code.literals.get(l as usize)?,
+                    Operand::Lit(l) => frame.code().literals.get(l as usize)?,
                     Operand::Cv(cv) => frame.slots.cvs().get(cv as usize)?.get()?,
                     Operand::Tmp(t) => frame.slots.tmps().get(t as usize)?,
                     _ => return None,
@@ -2144,7 +2144,7 @@ impl Vm {
         let v = {
             let frame = self.frames.last()?;
             let arg = match fc.vals[0] {
-                Operand::Lit(l) => frame.code.literals.get(l as usize)?,
+                Operand::Lit(l) => frame.code().literals.get(l as usize)?,
                 Operand::Cv(cv) => frame.slots.cvs().get(cv as usize)?.get()?,
                 Operand::Tmp(t) => frame.slots.tmps().get(t as usize)?,
                 _ => return None,
@@ -2186,7 +2186,7 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn frameless_ns_first_run(&mut self, ns: u32, global: u32, slot: usize) -> Option<Func> {
-        let code = Rc::clone(&self.frame().code);
+        let code = Rc::clone(self.frame().code());
         let by_literal = code.fcall_cache.borrow().get(ns as usize).is_some_and(|c| {
             c.as_ref()
                 .and_then(crate::opcode::CachedFunc::get)
@@ -2241,7 +2241,7 @@ impl Vm {
         // before it is copied (`CachedFunc::get` built a `Func` first).
         let b = match fc.ns {
             None => {
-                let cache = frame.code.fcall_cache.borrow();
+                let cache = frame.code().fcall_cache.borrow();
                 let Some(Some(entry)) = cache.get(fc.name as usize) else {
                     return None;
                 };
@@ -2260,11 +2260,11 @@ impl Vm {
             // (`Vm::op_init_fcall`, at the same `ip`), decided on the site's
             // first run as there.
             Some(ns) => {
-                let slot = frame.code.literals.len() + ip;
+                let slot = frame.code().literals.len() + ip;
                 // The site's builtin handle read from its entry in place
                 // (`CachedFunc::get` built a whole `Func` per call).
                 let cached = {
-                    let cache = frame.code.fcall_cache.borrow();
+                    let cache = frame.code().fcall_cache.borrow();
                     match cache.get(slot) {
                         Some(Some(entry)) => match &entry.func {
                             crate::opcode::CachedFuncKind::Builtin(b) => Some(Some(Rc::clone(b))),
@@ -2319,7 +2319,7 @@ impl Vm {
         for (i, operand) in fc.vals[..n].iter().enumerate() {
             let v = match *operand {
                 Operand::Lit(l) => frame
-                    .code
+                    .code()
                     .literals
                     .get(l as usize)
                     .map(crate::func::copy_arg),

@@ -417,7 +417,7 @@ pub(super) unsafe fn type_check(frame: *mut Frame, inst: &Inst) -> bool {
     let f = unsafe { &mut *frame };
     // A handle of its own on the op array: the op and the literals are
     // read from it while the frame is borrowed mutably.
-    let code = Rc::clone(&f.code);
+    let code = Rc::clone(f.code());
     let Some(&Op::TypeCheck { a, mask, dst }) = code.ops.get(inst.d as usize) else {
         return false;
     };
@@ -437,7 +437,7 @@ pub(super) unsafe fn type_check(frame: *mut Frame, inst: &Inst) -> bool {
 pub(super) unsafe fn count(frame: *mut Frame, inst: &Inst) -> bool {
     // SAFETY: the caller's contract.
     let f = unsafe { &mut *frame };
-    let code = Rc::clone(&f.code);
+    let code = Rc::clone(f.code());
     let Some(&Op::Count { a, dst, .. }) = code.ops.get(inst.d as usize) else {
         return false;
     };
@@ -466,7 +466,7 @@ pub(super) unsafe fn instance_of(frame: *mut Frame, inst: &Inst) -> bool {
         a: Operand::Cv(cv),
         class: ClassSpec::Named(lit),
         dst,
-    }) = f.code.ops.get(inst.d as usize)
+    }) = f.code().ops.get(inst.d as usize)
     else {
         // SAFETY: the caller's contract.
         return unsafe { instance_of_any(frame, inst) };
@@ -497,7 +497,7 @@ fn is_cached_class(f: &Frame, cv: u32, lit: u32) -> bool {
         return false;
     };
     let class = Rc::as_ptr(crate::object::class_of(o));
-    f.code.class_cache.try_borrow().is_ok_and(|cache| {
+    f.code().class_cache.try_borrow().is_ok_and(|cache| {
         cache
             .get(lit as usize)
             .is_some_and(|named| std::ptr::eq(named.as_ptr(), class))
@@ -513,7 +513,7 @@ fn is_cached_class(f: &Frame, cv: u32, lit: u32) -> bool {
 unsafe fn instance_of_any(frame: *mut Frame, inst: &Inst) -> bool {
     // SAFETY: the caller's contract.
     let f = unsafe { &mut *frame };
-    let code = Rc::clone(&f.code);
+    let code = Rc::clone(f.code());
     let Some(Op::InstanceOf { a, class, dst }) = code.ops.get(inst.d as usize) else {
         return false;
     };
@@ -545,7 +545,7 @@ pub(super) unsafe fn fe_reset(frame: *mut Frame, inst: &Inst) -> Br {
         kind: ForeachKind::Value,
         iter,
         ..
-    }) = f.code.ops.get(inst.d as usize)
+    }) = f.code().ops.get(inst.d as usize)
     else {
         // SAFETY: the caller's contract, passed on; the borrow has ended.
         return unsafe { fe_reset_any(frame, inst) };
@@ -596,7 +596,7 @@ pub(super) unsafe fn fe_reset(frame: *mut Frame, inst: &Inst) -> Br {
 unsafe fn fe_reset_any(frame: *mut Frame, inst: &Inst) -> Br {
     // SAFETY: the caller's contract.
     let f = unsafe { &mut *frame };
-    let code = Rc::clone(&f.code);
+    let code = Rc::clone(f.code());
     let Some(&Op::FeReset {
         subject,
         kind: ForeachKind::Value,
@@ -648,7 +648,7 @@ pub(super) unsafe fn cast(frame: *mut Frame, inst: &Inst) -> bool {
 pub(super) unsafe fn fe_free(frame: *mut Frame, inst: &Inst) -> bool {
     // SAFETY: the caller's contract.
     let f = unsafe { &mut *frame };
-    let Some(&Op::FeFree { iter }) = f.code.ops.get(inst.d as usize) else {
+    let Some(&Op::FeFree { iter }) = f.code().ops.get(inst.d as usize) else {
         return false;
     };
     // `hot::fe_free_array_in` with the array's handle released by itself:
@@ -683,7 +683,7 @@ pub(super) unsafe fn fe_free(frame: *mut Frame, inst: &Inst) -> bool {
 pub(super) unsafe fn fe_free_on_return(frame: *mut Frame, inst: &Inst) -> bool {
     // SAFETY: the caller's contract.
     let f = unsafe { &mut *frame };
-    let Some(&Op::FeFreeOnReturn { iter, .. }) = f.code.ops.get(inst.d as usize) else {
+    let Some(&Op::FeFreeOnReturn { iter, .. }) = f.code().ops.get(inst.d as usize) else {
         return false;
     };
     if crate::object::has_pending_destructors() {

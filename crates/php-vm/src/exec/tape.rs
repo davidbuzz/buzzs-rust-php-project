@@ -351,7 +351,7 @@ unsafe fn frame_st(f: *mut Frame) -> St {
     St {
         cvs: fr.slots.cvs_mut().as_mut_ptr().cast(),
         tmps: fr.slots.tmps_mut().as_mut_ptr().cast(),
-        lits: fr.code.literals.as_ptr().cast(),
+        lits: fr.code().literals.as_ptr().cast(),
         f,
     }
 }
@@ -1654,7 +1654,7 @@ fn tmp_dims_place(p: &crate::opcode::Place) -> bool {
 fn static_base(vm: &Vm, place: crate::opcode::PlaceId) -> bool {
     vm.frames
         .last()
-        .and_then(|f| f.code.places.get(place as usize))
+        .and_then(|f| f.code().places.get(place as usize))
         .is_some_and(|p| matches!(p.base, crate::opcode::PlaceBase::StaticProp { .. }))
 }
 
@@ -2093,7 +2093,7 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, code: &OpArray, ip: usize) -> (
         if reload {
             reload = false;
             ip = f.ip();
-            code = Rc::as_ptr(&f.code);
+            code = Rc::as_ptr(f.code());
         }
         // SAFETY: as in `Vm::run`: the op array is owned by `Rc`s, one of
         // them held by the current frame, so its heap block stays where it
@@ -2515,7 +2515,7 @@ unsafe fn take_up(vm: &mut Vm) -> Option<(*const OpArray, *mut Frame, *const Ins
         return None;
     }
     let f = vm.frames.last_mut()?;
-    let code = Rc::as_ptr(&f.code);
+    let code = Rc::as_ptr(f.code());
     // SAFETY: held by the frame.
     let c: &OpArray = unsafe { &*code };
     let tape = c.tape.insts.get()?;
@@ -2664,7 +2664,7 @@ fn run_call(
             let (site_user, site_accessor) = vm
                 .frames
                 .last()
-                .map_or((false, 1), |f| crate::call::method_site_kind(&f.code, at));
+                .map_or((false, 1), |f| crate::call::method_site_kind(f.code(), at));
             let resolved = if site_accessor == 1 {
                 None
             } else {
@@ -2908,7 +2908,7 @@ fn init_dyn_method_call_vm(vm: &mut Vm, obj: Operand, name: Operand, at: usize) 
         o => matches!(peek(o), Some(Value::Object(_))),
     };
     let name_ok = match name {
-        Operand::Lit(l) => matches!(f.code.literals.get(l as usize), Some(Value::Str(_))),
+        Operand::Lit(l) => matches!(f.code().literals.get(l as usize), Some(Value::Str(_))),
         n => matches!(peek(n), Some(Value::Str(_))),
     };
     if !obj_ok || !name_ok {
@@ -3409,7 +3409,7 @@ fn run_vm_op(vm: &mut Vm, ops: &[Op], at: usize) -> usize {
             if f.symtab_attached {
                 return DECLINED;
             }
-            let Some(func) = f.code.decls.functions.borrow().get(idx as usize).cloned() else {
+            let Some(func) = f.code().decls.functions.borrow().get(idx as usize).cloned() else {
                 return DECLINED;
             };
             let undefined = |cv: u32| {
@@ -3609,10 +3609,10 @@ fn bind_target_plain(vm: &Vm, cv: u32) -> bool {
 /// replaces the main frame's variables.
 pub(super) fn global_slot_addr(vm: &Vm, f: &Frame, at: usize) -> usize {
     use crate::rtcache::GlobalSlot;
-    let store_slot = match f.code.ops.get(at) {
+    let store_slot = match f.code().ops.get(at) {
         Some(&Op::FetchGlobal { place, .. }) => {
             let cached = f
-                .code
+                .code()
                 .rt_cache
                 .globals
                 .try_borrow()
@@ -3634,7 +3634,7 @@ pub(super) fn global_slot_addr(vm: &Vm, f: &Frame, at: usize) -> usize {
             place,
             mode: FetchMode::Read,
             ..
-        }) => auto_global_of(&f.code, place)
+        }) => auto_global_of(f.code(), place)
             .and_then(|i| vm.ext.auto_globals.cached_slots.get(i).copied().flatten()),
         _ => None,
     };

@@ -348,7 +348,7 @@ fn source_arg(vm: &Vm, r: &AttrRef, i: usize) -> Option<Vec<u8>> {
             .iter()
             .rev()
             .find(|f| f.kind() != crate::vm::FrameKind::Builtin)
-            .map(|f| f.code.filename.clone())
+            .map(|f| f.code().filename.clone())
     })?;
     let args =
         super::source::attribute_args(vm, file.as_bytes(), r.info.line, r.info.name.as_bytes())?;

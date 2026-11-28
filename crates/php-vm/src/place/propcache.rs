@@ -873,7 +873,7 @@ impl Vm {
         if frame.kind() == FrameKind::Builtin {
             return Probe::Slow;
         }
-        let code: &OpArray = &frame.code;
+        let code: &OpArray = frame.code();
         let Some(key) = Key::of(code, pid as usize) else {
             return Probe::Miss;
         };
@@ -1040,7 +1040,7 @@ impl Vm {
         if frame.kind() == FrameKind::Builtin {
             return false;
         }
-        let code: &OpArray = &frame.code;
+        let code: &OpArray = frame.code();
         let Some(place) = code.places.get(pid as usize) else {
             return false;
         };
@@ -1074,7 +1074,7 @@ impl Vm {
 
     /// The literal property name of cacheable place `pid`.
     fn prop_cache_name(&self, pid: PlaceId) -> ZStr {
-        let code = &self.frame().code;
+        let code = &self.frame().code();
         match code.places[pid as usize].segs.first() {
             Some(Seg::Prop(Operand::Lit(lit))) => match code.literals.get(*lit as usize) {
                 Some(Value::Str(name)) => name.clone(),
@@ -1092,7 +1092,7 @@ impl Vm {
     #[inline]
     fn nested(&self, pid: PlaceId) -> Option<Nested> {
         let frame = self.frame();
-        let code: &OpArray = &frame.code;
+        let code: &OpArray = frame.code();
         match code.places.get(pid as usize)?.segs.as_slice() {
             [Seg::Prop(Operand::Lit(_)), Seg::Dim(op)] => match *op {
                 Operand::Lit(lit) => code.literals.get(lit as usize).and_then(simple_key),
@@ -1139,7 +1139,7 @@ impl Vm {
     pub(crate) fn prop_cache_read(&self, pid: PlaceId) -> Option<Value> {
         let frame = self.frame();
         if frame.kind() != FrameKind::Builtin {
-            if let Ok(cache) = frame.code.prop_cache.try_borrow() {
+            if let Ok(cache) = frame.code().prop_cache.try_borrow() {
                 if let Some(entry) = cache.get(pid as usize) {
                     if entry.class_addr != 0 && (entry.flags & (PC_READ | PC_DYN) == PC_READ) {
                         let scope = scope_addr(frame);
@@ -1234,7 +1234,7 @@ impl Vm {
         if frame.kind() == FrameKind::Builtin {
             return None;
         }
-        let code: &OpArray = &frame.code;
+        let code: &OpArray = frame.code();
         let idx = tail_index(code, pid)?;
         let data = object::data(obj);
         let key = match Key::of(code, idx) {
@@ -1256,7 +1256,7 @@ impl Vm {
     #[inline(never)]
     fn prop_cache_fill_tail(&self, pid: PlaceId, idx: usize, obj: &Obj, lit: u32) -> Option<Key> {
         let frame = self.frame();
-        let code: &OpArray = &frame.code;
+        let code: &OpArray = frame.code();
         let place = code.places.get(pid as usize)?;
         // A one-segment head place has its own entry: its generic read
         // only runs when that entry declined.
@@ -1364,7 +1364,7 @@ impl Vm {
         }
         let frame = self.frame();
         if frame.kind() != FrameKind::Builtin {
-            if let Ok(cache) = frame.code.prop_cache.try_borrow() {
+            if let Ok(cache) = frame.code().prop_cache.try_borrow() {
                 if let Some(entry) = cache.get(pid as usize) {
                     if entry.class_addr != 0 && (entry.flags & (PC_WRITE | PC_DYN) == PC_WRITE) {
                         let scope = scope_addr(frame);
@@ -1640,7 +1640,7 @@ impl Vm {
         // store needs the property as it was, anything else goes through
         // the property handlers.
         if accepts(key.accept, &new) && object::data(&obj).lazy.borrow().is_none() {
-            let code: &OpArray = &self.frame().code;
+            let code: &OpArray = self.frame().code();
             let stored = with_value_mut(&key, object::data(&obj), code, |slot| {
                 store_over(slot, &new)
             });

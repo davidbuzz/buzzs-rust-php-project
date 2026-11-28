@@ -194,7 +194,7 @@ const DETACHED_FRAME: &str = "{detached fiber}";
 /// `prev_execute_data` is `NULL`).
 pub(crate) fn ends_backtrace(f: &Frame) -> bool {
     f.kind() == FrameKind::Builtin
-        && f.func.is_none()
+        && f.func_ref().is_none()
         && f.builtin_name
             .as_ref()
             .is_some_and(|n| n.as_bytes() == DETACHED_FRAME.as_bytes())
@@ -280,7 +280,7 @@ impl Vm {
             FrameKind::ConstExpr
         };
         let mut f = Frame::with_vars(self.empty_code.clone(), kind, self.empty_vars.clone(), None);
-        f.set_code(Rc::clone(&model.code));
+        f.set_code(Rc::clone(model.code()));
         f.set_ip(model.ip());
         f
     }

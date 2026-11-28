@@ -194,7 +194,7 @@ fn current_func_name(vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
     let n = vm.frames.len();
     let name = if n >= 2 {
         let f = &vm.frames[n - 2];
-        match (&f.func, f.kind()) {
+        match (&f.func_ref(), f.kind()) {
             (Some(func), FrameKind::Function | FrameKind::Builtin) => {
                 let fname = func.name().to_string_lossy();
                 match f.scope_ref() {

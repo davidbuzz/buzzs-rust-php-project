@@ -1436,7 +1436,7 @@ unsafe extern "C" fn jit_row_dim_keyed(
                 // the frame has ended.
                 let f = unsafe { &mut *frame };
                 let quiet = matches!(
-                    f.code.ops.get(at as usize),
+                    f.code().ops.get(at as usize),
                     Some(Op::FetchDimCv {
                         mode: crate::opcode::FetchMode::Is,
                         ..
@@ -3572,7 +3572,7 @@ unsafe extern "C" fn jit_row_vm_read(
     let (place, dst, to, mode) = {
         // SAFETY: the caller's contract: the frame the trace runs in.
         let f = unsafe { &*frame };
-        match f.code.ops.get(at) {
+        match f.code().ops.get(at) {
             Some(&Op::FetchGlobal {
                 place,
                 dst,
@@ -8998,7 +8998,7 @@ fn attempt(st: &St, ctx: &JitCtx, head: usize, close: usize) -> usize {
     let tape = unsafe { std::slice::from_raw_parts(ctx.tbase, ctx.tlen) };
     // The op array (for the inlined calls' raw shapes and callee codes).
     // SAFETY: `st.f` is the running frame, alive through the compile.
-    let code = unsafe { &*std::rc::Rc::as_ptr(&(*st.f).code) };
+    let code = unsafe { &*std::rc::Rc::as_ptr((*st.f).code()) };
     if debug_on() {
         eprintln!("jit: region {head}..={close} of tape len {}", ctx.tlen);
         // Small tapes dump whole (the region alone hides where a

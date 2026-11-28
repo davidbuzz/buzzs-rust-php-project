@@ -160,7 +160,7 @@ fn active_function_origin(vm: &Vm) -> String {
     let name = match vm.frames.last() {
         Some(f) if f.kind() == php_vm::vm::FrameKind::Function => {
             let n = f
-                .func
+                .func_ref()
                 .as_ref()
                 .map_or_else(|| "main".to_string(), |func| func.name().to_string_lossy());
             match f.scope_ref() {

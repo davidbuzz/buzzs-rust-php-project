@@ -328,9 +328,9 @@ struct GenFrame {
 impl GenFrame {
     fn of(f: &crate::vm::Frame) -> Self {
         GenFrame {
-            file: f.code.filename.clone(),
+            file: f.code().filename.clone(),
             line: f.line(),
-            func: f.func.clone(),
+            func: f.func_ref().clone(),
             this: f.this().cloned(),
             closure: f.closure.clone(),
             scope: f.scope().cloned(),
@@ -377,7 +377,9 @@ fn gen_frame(vm: &Vm, g: &Obj) -> Option<GenFrame> {
                             .rev()
                             .find(|f| {
                                 f.generator().is_none()
-                                    && f.func.as_ref().is_some_and(|x| Func::ptr_eq(x, &func))
+                                    && f.func_ref()
+                                        .as_ref()
+                                        .is_some_and(|x| Func::ptr_eq(x, &func))
                             })
                             .map(GenFrame::of)
                     })
@@ -624,7 +626,7 @@ fn fiber_location(vm: &Vm, f: &Obj) -> Option<(ZStr, u32)> {
                     .iter()
                     .rev()
                     .find(|fr| fr.kind() != crate::vm::FrameKind::Builtin)
-                    .map(|fr| (fr.code.filename.clone(), fr.line()))
+                    .map(|fr| (fr.code().filename.clone(), fr.line()))
             })
             .flatten()
         }
@@ -634,7 +636,7 @@ fn fiber_location(vm: &Vm, f: &Obj) -> Option<(ZStr, u32)> {
                 .iter()
                 .rev()
                 .find(|fr| fr.kind() != crate::vm::FrameKind::Builtin)?;
-            Some((fr.code.filename.clone(), fr.line()))
+            Some((fr.code().filename.clone(), fr.line()))
         }
         _ => None,
     }

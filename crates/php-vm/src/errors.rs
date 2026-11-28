@@ -89,7 +89,7 @@ impl Vm {
             if f.kind() == FrameKind::Builtin {
                 continue;
             }
-            return (f.code.filename.clone(), f.line());
+            return (f.code().filename.clone(), f.line());
         }
         // `php_error_cb` with nothing executing.
         (ZStr::from("Unknown"), 0)

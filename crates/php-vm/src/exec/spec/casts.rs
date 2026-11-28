@@ -91,7 +91,7 @@ pub(in crate::exec) fn cast_in(f: &mut Frame, kind: CastKind, a: Operand, dst: u
             Some(v) => cast_of(kind, v),
             None => return false,
         },
-        Operand::Lit(l) => match f.code.literals.get(l as usize) {
+        Operand::Lit(l) => match f.code().literals.get(l as usize) {
             Some(v) => cast_of(kind, v),
             None => return false,
         },

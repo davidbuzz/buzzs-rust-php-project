@@ -63,12 +63,12 @@ impl Vm {
     /// Reads a literal of the current frame.
     #[inline]
     pub(crate) fn lit(&self, i: u32) -> Value {
-        self.frame().code.literals[i as usize].clone()
+        self.frame().code().literals[i as usize].clone()
     }
 
     /// Reads a literal as a string.
     pub(crate) fn lit_str(&self, i: u32) -> ZStr {
-        match &self.frame().code.literals[i as usize] {
+        match &self.frame().code().literals[i as usize] {
             Value::Str(s) => s.clone(),
             other => ZStr::from(format!("{other:?}")),
         }
@@ -88,7 +88,7 @@ impl Vm {
                 Some(Value::Float(x)) => Some(Num::Float(*x)),
                 _ => None,
             }),
-            Operand::Lit(i) => match f.code.literals.get(i as usize) {
+            Operand::Lit(i) => match f.code().literals.get(i as usize) {
                 Some(Value::Int(v)) => Some(Num::Int(*v)),
                 Some(Value::Float(v)) => Some(Num::Float(*v)),
                 _ => None,
@@ -290,7 +290,7 @@ impl Vm {
         if let Some(Func::Builtin(b)) = self.functions.get(b"abs".as_slice()).cloned() {
             let mut call = PendingCall::new(Func::Builtin(b.clone()));
             call.args.push(Some(arg));
-            let strict = self.frame().code.strict_types;
+            let strict = self.frame().code().strict_types;
             self.call_builtin(&b, call, strict)
         } else {
             match arg {
@@ -406,7 +406,7 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn read_undefined_cv(&mut self, cv: u32) -> VmResult<Value> {
-        let name = self.frame().code.cv_names[cv as usize].clone();
+        let name = self.frame().code().cv_names[cv as usize].clone();
         self.warning(&crate::exec::undefined_var_msg(&name))?;
         Ok(Value::Null)
     }
@@ -722,7 +722,7 @@ impl Vm {
             return false;
         }
         let other = match val {
-            Operand::Lit(l) => f.code.literals.get(l as usize),
+            Operand::Lit(l) => f.code().literals.get(l as usize),
             Operand::Cv(c) if c != cv => f
                 .slots
                 .cvs()
@@ -770,7 +770,7 @@ impl Vm {
     pub(crate) fn static_dim_fast(&mut self, place: PlaceId, isset: bool) -> Option<Value> {
         use crate::opcode::{PlaceBase, Seg};
         let f = self.frames.last()?;
-        let p = f.code.places.get(place as usize)?;
+        let p = f.code().places.get(place as usize)?;
         let (
             PlaceBase::StaticProp {
                 class,
@@ -786,7 +786,7 @@ impl Vm {
         }
         let dim = *dim;
         let key = match dim {
-            Operand::Lit(i) => f.code.literals.get(i as usize)?,
+            Operand::Lit(i) => f.code().literals.get(i as usize)?,
             Operand::Cv(cv) => f.slots.cvs().get(cv as usize)?.get()?,
             Operand::Tmp(t) => f.slots.tmps().get(t as usize)?,
             _ => return None,
@@ -840,7 +840,7 @@ impl Vm {
         }
         let kind = {
             let f = self.frames.last()?;
-            let p = f.code.places.get(place as usize)?;
+            let p = f.code().places.get(place as usize)?;
             // `A::$p[k]` (`ZEND_FETCH_STATIC_PROP_R` + `ZEND_FETCH_DIM_R`).
             if !p.segs.is_empty() && matches!(p.base, crate::opcode::PlaceBase::StaticProp { .. }) {
                 return self.static_dim_fast(place, false);
@@ -848,7 +848,7 @@ impl Vm {
             if p.segs.is_empty() {
                 match &p.base {
                     crate::opcode::PlaceBase::Global(crate::opcode::Operand::Lit(lit)) => {
-                        let val = f.code.literals.get(*lit as usize)?;
+                        let val = f.code().literals.get(*lit as usize)?;
                         if let Value::Str(s) = val {
                             let b = s.as_bytes();
                             if b == b"_GET" {
@@ -1167,7 +1167,7 @@ impl Vm {
         // the base frame returns (below, after the last use of `code`) or
         // the execution throws (`Vm::run_tape` does not pop it: it never
         // returns from the frame `base`).
-        let code: &crate::opcode::OpArray = unsafe { &*Rc::as_ptr(&top.code) };
+        let code: &crate::opcode::OpArray = unsafe { &*Rc::as_ptr(top.code()) };
         if !tape::worth_entering(code, ip) {
             return None;
         }
@@ -1202,7 +1202,7 @@ impl Vm {
         // stays current until `Vm::run` takes over (the safe point below
         // runs nested executions above it only).
         let code: &crate::opcode::OpArray = if switched {
-            unsafe { &*Rc::as_ptr(&self.frame().code) }
+            unsafe { &*Rc::as_ptr(self.frame().code()) }
         } else {
             code
         };
@@ -1266,7 +1266,7 @@ impl Vm {
                     self.error_reporting = silence_restore(self.error_reporting, old);
                 }
             }
-            if !self.frame().code.live_tmps.is_empty() {
+            if !self.frame().code().live_tmps.is_empty() {
                 exc = match self.release_live_tmps(exc) {
                     Ok(e) => e,
                     Err(t) => return Err(self.abandon_unwinding(t, base)),
@@ -1274,7 +1274,7 @@ impl Vm {
             }
             let f = self.frames.last_mut().expect("frame");
             let throw_ip = u32::try_from(f.ip().saturating_sub(1)).unwrap_or(u32::MAX);
-            let code = f.code.clone();
+            let code = f.code().clone();
             for entry in &code.try_table {
                 let in_try = throw_ip >= entry.try_start && throw_ip < entry.try_end;
                 if in_try {
@@ -1389,7 +1389,7 @@ impl Vm {
         let f = self.frame_mut();
         #[allow(clippy::cast_possible_truncation)]
         let throw_ip = f.ip().saturating_sub(1) as u32;
-        let code = f.code.clone();
+        let code = f.code().clone();
         let mut dead = Vec::new();
         for l in &code.live_tmps {
             if (l.start..l.end).contains(&throw_ip) {
@@ -1598,7 +1598,7 @@ impl Vm {
             // `ops` are reloaded from that frame below, before any use, as
             // here (the frame it left may have been freed with its op
             // array; `op` is not read again either).
-            let mut code: &crate::opcode::OpArray = unsafe { &*Rc::as_ptr(&top.code) };
+            let mut code: &crate::opcode::OpArray = unsafe { &*Rc::as_ptr(top.code()) };
             let mut ops: &[Op] = &code.ops;
             'ops: loop {
                 let at = ip;
@@ -1674,7 +1674,7 @@ impl Vm {
                             next &= !hot::SWITCHED;
                             // SAFETY: as for `code` above; the current
                             // frame holds this op array.
-                            code = unsafe { &*Rc::as_ptr(&self.frame().code) };
+                            code = unsafe { &*Rc::as_ptr(self.frame().code()) };
                             ops = &code.ops;
                         }
                         if last != hot::NO_SAFE_POINT {
@@ -2720,10 +2720,12 @@ impl Vm {
                                 Some(Value::Str(z)) => Some(z.len()),
                                 _ => None,
                             }),
-                            Operand::Lit(i) => match self.frame().code.literals.get(*i as usize) {
-                                Some(Value::Str(s)) => Some(s.len()),
-                                _ => None,
-                            },
+                            Operand::Lit(i) => {
+                                match self.frame().code().literals.get(*i as usize) {
+                                    Some(Value::Str(s)) => Some(s.len()),
+                                    _ => None,
+                                }
+                            }
                             _ => None,
                         };
                         let r = match len {
@@ -2742,10 +2744,12 @@ impl Vm {
                                 Some(Value::Array(arr)) => Some(arr.len()),
                                 _ => None,
                             }),
-                            Operand::Lit(i) => match self.frame().code.literals.get(*i as usize) {
-                                Some(Value::Array(arr)) => Some(arr.len()),
-                                _ => None,
-                            },
+                            Operand::Lit(i) => {
+                                match self.frame().code().literals.get(*i as usize) {
+                                    Some(Value::Array(arr)) => Some(arr.len()),
+                                    _ => None,
+                                }
+                            }
                             _ => None,
                         };
                         let r = match len {
@@ -2774,7 +2778,7 @@ impl Vm {
                             }
                             Operand::Lit(i) => self
                                 .frame()
-                                .code
+                                .code()
                                 .literals
                                 .get(*i as usize)
                                 .map(|v| crate::opcode::type_mask::matches(*mask, v)),
@@ -2834,11 +2838,13 @@ impl Vm {
                                 Some(Value::Str(s)) => Some(Err(s.clone())),
                                 _ => None,
                             }),
-                            Operand::Lit(i) => match self.frame().code.literals.get(*i as usize) {
-                                Some(Value::Int(i)) => Some(Ok(*i)),
-                                Some(Value::Str(s)) => Some(Err(s.clone())),
-                                _ => None,
-                            },
+                            Operand::Lit(i) => {
+                                match self.frame().code().literals.get(*i as usize) {
+                                    Some(Value::Int(i)) => Some(Ok(*i)),
+                                    Some(Value::Str(s)) => Some(Err(s.clone())),
+                                    _ => None,
+                                }
+                            }
                             _ => None,
                         };
                         match fast {
@@ -3519,7 +3525,7 @@ impl Vm {
     /// to `ZEND_FETCH_LIST_R`; the element then becomes a fresh reference.
     #[cold]
     fn list_fetch_ref(&mut self, pid: crate::opcode::PlaceId, dst: Option<u32>) -> VmResult<()> {
-        let referenceable = match self.frame().code.places[pid as usize].base {
+        let referenceable = match self.frame().code().places[pid as usize].base {
             crate::opcode::PlaceBase::Value(
                 crate::opcode::Operand::Tmp(t) | crate::opcode::Operand::TmpKeep(t),
             ) => matches!(self.frame().slots.tmps()[t as usize], Value::Reference(_)),

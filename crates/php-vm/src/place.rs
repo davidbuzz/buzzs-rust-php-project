@@ -1404,7 +1404,7 @@ fn concat_cv_in_place(
     rhs: &Value,
     want_result: bool,
 ) -> Option<Value> {
-    let p = &f.code.places[pid as usize];
+    let p = &f.code().places[pid as usize];
     let (PlaceBase::Cv(cv), true) = (&p.base, p.segs.is_empty()) else {
         return None;
     };
@@ -1742,7 +1742,7 @@ impl Vm {
         {
             return None;
         }
-        let p = f.code.places.get(pid as usize)?;
+        let p = f.code().places.get(pid as usize)?;
         matches!(p.base, PlaceBase::Cv(_))
             .then_some((self.frames.len() - 1, Rc::as_ptr(&f.vars_store)))
     }
@@ -1766,7 +1766,7 @@ impl Vm {
         Some(
             match f.slots.cvs().get(cv).and_then(crate::vm::CvSlot::get) {
                 Some(v) => RBase::Value(v.deref()),
-                None => RBase::Undef(f.code.cv_names.get(cv)?.clone()),
+                None => RBase::Undef(f.code().cv_names.get(cv)?.clone()),
             },
         )
     }
@@ -1902,7 +1902,7 @@ impl Vm {
         if f.kind() != crate::vm::FrameKind::Function {
             return None;
         }
-        let place = f.code.places.get(pid as usize)?;
+        let place = f.code().places.get(pid as usize)?;
         let PlaceBase::Cv(cv) = &place.base else {
             return None;
         };
@@ -1954,7 +1954,7 @@ impl Vm {
         if f.symtab_attached {
             return None;
         }
-        let code = f.code.clone();
+        let code = f.code().clone();
         let vars = Rc::as_ptr(&f.vars_store);
         let slot = f.slots.cvs_mut().get_mut(cv as usize)?;
         let (r, wrapped) = match slot.get()? {
@@ -2073,7 +2073,7 @@ impl Vm {
         if f.symtab_attached || f.kind() != crate::vm::FrameKind::Function {
             return;
         }
-        let Some(p) = f.code.places.get(pid as usize) else {
+        let Some(p) = f.code().places.get(pid as usize) else {
             return;
         };
         let (PlaceBase::Cv(cv), Some(Seg::Dim(_) | Seg::Append)) = (&p.base, p.segs.first()) else {
@@ -2132,7 +2132,7 @@ impl Vm {
         if f.symtab_attached || f.kind() != crate::vm::FrameKind::Function {
             return Err(Value::Reference(r));
         }
-        let cv = match f.code.places.get(pid as usize) {
+        let cv = match f.code().places.get(pid as usize) {
             Some(p) if p.segs.is_empty() => match p.base {
                 PlaceBase::Cv(cv) => cv as usize,
                 _ => return Err(Value::Reference(r)),
@@ -2178,7 +2178,7 @@ impl Vm {
         {
             return None;
         }
-        let p = f.code.places.get(pid as usize)?;
+        let p = f.code().places.get(pid as usize)?;
         let (PlaceBase::Cv(cv), true) = (&p.base, p.segs.is_empty()) else {
             return None;
         };
@@ -2217,7 +2217,7 @@ impl Vm {
             {
                 return None;
             }
-            let p = f.code.places.get(pid as usize)?;
+            let p = f.code().places.get(pid as usize)?;
             match (&p.base, p.segs.as_slice()) {
                 (PlaceBase::Cv(_) | PlaceBase::This, [Seg::Prop(Operand::Lit(_))]) => Shape::Prop,
                 (PlaceBase::Cv(cv), [Seg::Dim(k)]) => Shape::CvDim(*cv, quiet_key(f, *k)?),
@@ -2286,7 +2286,7 @@ impl Vm {
         if f.symtab_attached || f.kind() != crate::vm::FrameKind::Function {
             return None;
         }
-        let p = f.code.places.get(pid as usize)?;
+        let p = f.code().places.get(pid as usize)?;
         match (&p.base, p.segs.is_empty()) {
             (PlaceBase::Cv(cv), true) => Some(*cv),
             _ => None,
@@ -2450,7 +2450,7 @@ impl Vm {
         if f.symtab_attached {
             return None;
         }
-        let p = f.code.places.get(pid as usize)?;
+        let p = f.code().places.get(pid as usize)?;
         let (PlaceBase::Cv(cv), []) = (&p.base, p.segs.as_slice()) else {
             return None;
         };
@@ -2517,7 +2517,7 @@ impl Vm {
     /// undefined compiled variable ([`Vm::place_assign_op_undef_cv`]).
     pub(crate) fn assign_op_reads_value_late(&self, pid: PlaceId) -> bool {
         matches!(
-            self.frame().code.places[pid as usize].segs.last(),
+            self.frame().code().places[pid as usize].segs.last(),
             Some(Seg::Dim(_) | Seg::Append)
         )
     }
@@ -2545,7 +2545,7 @@ impl Vm {
         quiet: bool,
         op: PlaceOp,
     ) -> VmResult<(RBase, Segs)> {
-        let code = self.frame().code.clone();
+        let code = self.frame().code().clone();
         let p = &code.places[pid as usize];
         let sw = match (write, p.segs.is_empty(), op) {
             (true, true, PlaceOp::Assign) => Some(StaticWrite::Assign),
@@ -2615,7 +2615,7 @@ impl Vm {
                     f.attach_symbol_table();
                 }
                 let f = self.frame();
-                let idx = if let Some(name) = f.code.cv_names.get(*cv as usize) {
+                let idx = if let Some(name) = f.code().cv_names.get(*cv as usize) {
                     let mut st = f.vars().borrow_mut();
                     st.find_or_add_cv(*cv as usize, name.as_bytes()) as usize
                 } else {
@@ -3341,7 +3341,7 @@ impl Vm {
             .iter()
             .filter(|f| Rc::ptr_eq(&f.vars_store, &self.globals))
             .filter(|f| {
-                f.code
+                f.code()
                     .cv_names
                     .iter()
                     .position(|n| n.as_bytes() == name.as_bytes())
@@ -3365,7 +3365,7 @@ impl Vm {
             let Ok(mut st) = f.vars().try_borrow_mut() else {
                 continue;
             };
-            for (i, name) in f.code.cv_names.iter().enumerate() {
+            for (i, name) in f.code().cv_names.iter().enumerate() {
                 if !holds(f.slots.cvs().get(i).and_then(crate::vm::CvSlot::get)) {
                     continue;
                 }
@@ -4140,7 +4140,7 @@ impl Vm {
         // `$a[] = $a` (`zend_is_assign_to_self`): php-src copies the value
         // into a temporary before fetching the container.
         let to_self = matches!(
-            self.frame().code.places[pid as usize].base,
+            self.frame().code().places[pid as usize].base,
             PlaceBase::Cv(b) if b == cv
         );
         let src = match self.cv_get(cv) {
@@ -4232,7 +4232,7 @@ impl Vm {
     /// `place = v`
     fn place_assign_impl(&mut self, pid: PlaceId, v: Value) -> VmResult<Value> {
         let (single, head) = {
-            let p = &self.frame().code.places[pid as usize];
+            let p = &self.frame().code().places[pid as usize];
             (propcache::cacheable(p), propcache::cacheable_head(p))
         };
         // Fast paths: ASSIGN_OBJ to a cached property, ASSIGN_DIM to an
@@ -4267,7 +4267,7 @@ impl Vm {
     /// property and more segments follow (see
     /// [`Vm::write_cached_container`]).
     fn cached_container_of(&mut self, pid: PlaceId, segs: &[RSeg]) -> Option<(Obj, usize)> {
-        if segs.len() > 1 && propcache::cacheable_head(&self.frame().code.places[pid as usize]) {
+        if segs.len() > 1 && propcache::cacheable_head(&self.frame().code().places[pid as usize]) {
             self.prop_cache_container(pid)
         } else {
             None
@@ -4398,7 +4398,7 @@ impl Vm {
         // stops before the name is read. Resolving the place would read a
         // dynamic name first, so raise the value's warning before it.
         let value_first = {
-            let p = &self.frame().code.places[pid as usize];
+            let p = &self.frame().code().places[pid as usize];
             matches!(p.base, PlaceBase::Cv(_) | PlaceBase::This)
                 && matches!(
                     p.segs.as_slice(),
@@ -4408,7 +4408,7 @@ impl Vm {
                 )
         };
         if value_first {
-            let name = self.frame().code.cv_names[cv as usize].clone();
+            let name = self.frame().code().cv_names[cv as usize].clone();
             self.warning(&crate::exec::undefined_var_msg(&name))?;
             let (base, segs) = self.resolve_place_ex(pid, true, false, PlaceOp::Assign)?;
             return self.write_place(base, &segs, WOp::Assign(Value::Null));
@@ -4418,7 +4418,7 @@ impl Vm {
             let v = self.read_cv(cv)?;
             return self.write_place(base, &segs, WOp::Assign(v));
         }
-        let name = self.frame().code.cv_names[cv as usize].clone();
+        let name = self.frame().code().cv_names[cv as usize].clone();
         segs.add_read(VALUE, name);
         self.write_place(base, &segs, WOp::Assign(Value::Null))
     }
@@ -4597,7 +4597,7 @@ impl Vm {
         undef_value: Option<u32>,
     ) -> VmResult<Value> {
         let (single, head) = {
-            let p = &self.frame().code.places[pid as usize];
+            let p = &self.frame().code().places[pid as usize];
             let fast = undef_value.is_none();
             (
                 fast && propcache::cacheable(p),
@@ -4626,7 +4626,7 @@ impl Vm {
         }
         let (base, mut segs) = self.resolve_place(pid, true)?;
         if matches!(
-            self.frame().code.places[pid as usize].base,
+            self.frame().code().places[pid as usize].base,
             PlaceBase::Global(_)
         ) {
             self.rw_undefined_global(pid, &base)?;
@@ -4635,7 +4635,7 @@ impl Vm {
             if segs.is_empty() {
                 v = self.read_cv(cv)?;
             } else {
-                let name = self.frame().code.cv_names[cv as usize].clone();
+                let name = self.frame().code().cv_names[cv as usize].clone();
                 segs.add_read(VALUE, name);
             }
         }
@@ -4754,7 +4754,7 @@ impl Vm {
     #[inline]
     fn rw_undef_cv_container(&self, pid: PlaceId) -> Option<u32> {
         let f = self.frame();
-        let p = &f.code.places[pid as usize];
+        let p = &f.code().places[pid as usize];
         let PlaceBase::Cv(cv) = p.base else {
             return None;
         };
@@ -4805,7 +4805,7 @@ impl Vm {
     /// `old` (displayed as "Next TypeError"), else `old`.
     #[cold]
     fn rw_illegal_first_offset(&mut self, pid: PlaceId, old: Obj) -> Throw {
-        let key = match self.frame().code.places[pid as usize].segs.first() {
+        let key = match self.frame().code().places[pid as usize].segs.first() {
             Some(Seg::Dim(Operand::Lit(i))) => Some(self.lit(*i)),
             Some(Seg::Dim(Operand::Cv(cv))) => self.cv_get(*cv),
             Some(Seg::Dim(Operand::Tmp(t) | Operand::TmpKeep(t))) => {
@@ -4910,7 +4910,8 @@ impl Vm {
             return false;
         };
         let f = self.frame();
-        let Some(result) = concat_cv_in_place(f, pid, &f.code.literals[l as usize], dst.is_some())
+        let Some(result) =
+            concat_cv_in_place(f, pid, &f.code().literals[l as usize], dst.is_some())
         else {
             return false;
         };
@@ -4925,7 +4926,7 @@ impl Vm {
     #[inline]
     fn incdec_cv_int_fast(&mut self, pid: PlaceId, kind: IncDecKind) -> Option<Value> {
         let f = self.frame_mut();
-        let p = &f.code.places[pid as usize];
+        let p = &f.code().places[pid as usize];
         let (PlaceBase::Cv(cv), true) = (&p.base, p.segs.is_empty()) else {
             return None;
         };
@@ -4954,7 +4955,7 @@ impl Vm {
         // Fast paths: PRE/POST_INC/DEC_OBJ on a cached property, and the
         // element of a cached array property (`$this->a[$k]++`).
         let (single, head, stat) = {
-            let p = &self.frame().code.places[pid as usize];
+            let p = &self.frame().code().places[pid as usize];
             (
                 propcache::cacheable(p),
                 propcache::cacheable_head(p),
@@ -4989,7 +4990,7 @@ impl Vm {
         }
         let (base, segs) = self.resolve_place(pid, true)?;
         if matches!(
-            self.frame().code.places[pid as usize].base,
+            self.frame().code().places[pid as usize].base,
             PlaceBase::Global(_)
         ) {
             self.rw_undefined_global(pid, &base)?;
@@ -5118,7 +5119,7 @@ impl Vm {
         let v = match v {
             Value::Reference(r) => Value::Reference(r),
             other => {
-                let segs = &self.frame().code.places[pid as usize].segs;
+                let segs = &self.frame().code().places[pid as usize].segs;
                 let to_prop = matches!(segs.last(), Some(Seg::Prop(_)));
                 let to_dim = !segs.is_empty() && !segs.iter().any(|s| matches!(s, Seg::Prop(_)));
                 if to_prop {
@@ -5173,7 +5174,7 @@ impl Vm {
     /// Makes a place a reference.
     fn place_make_ref_impl(&mut self, pid: PlaceId) -> VmResult<PhpRef> {
         // Fast path: `&$this->p` on a cached declared slot.
-        if propcache::cacheable(&self.frame().code.places[pid as usize]) {
+        if propcache::cacheable(&self.frame().code().places[pid as usize]) {
             if let Some(rf) = self.prop_cache_make_ref(pid) {
                 return Ok(rf);
             }
@@ -5188,7 +5189,7 @@ impl Vm {
 
     /// `unset(place)`
     fn place_unset_impl(&mut self, pid: PlaceId) -> VmResult<()> {
-        let code = self.frame().code.clone();
+        let code = self.frame().code().clone();
         let p = &code.places[pid as usize];
         if let (PlaceBase::StaticProp { class, name }, true) = (&p.base, p.segs.is_empty()) {
             return Err(self.unset_static_prop(class, *name));
@@ -5213,7 +5214,7 @@ impl Vm {
             if warns
                 && store.borrow().slots[*idx].is_none()
                 && matches!(
-                    self.frame().code.places[pid as usize].base,
+                    self.frame().code().places[pid as usize].base,
                     PlaceBase::Cv(_)
                 )
             {
@@ -5242,7 +5243,7 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn unset_after_offset_threw(&mut self, pid: PlaceId, t: Throw) -> Throw {
-        let code = self.frame().code.clone();
+        let code = self.frame().code().clone();
         let Some(p) = code.places.get(pid as usize) else {
             return t;
         };
@@ -5286,7 +5287,7 @@ impl Vm {
     #[cold]
     fn undefined_place_var_msg(&self, pid: PlaceId, name: &ZStr) -> String {
         if matches!(
-            self.frame().code.places[pid as usize].base,
+            self.frame().code().places[pid as usize].base,
             PlaceBase::Global(_)
         ) {
             format!("Undefined global variable ${name}")
@@ -5307,16 +5308,16 @@ impl Vm {
             return Ok(v);
         }
         if matches!(
-            self.frame().code.places[pid as usize].base,
+            self.frame().code().places[pid as usize].base,
             PlaceBase::Global(_) | PlaceBase::GlobalsArray
         ) {
             self.attach_globals_symbol_table();
         }
         if mode == FetchMode::Read {
             let direct_auto_global = {
-                let p = &self.frame().code.places[pid as usize];
+                let p = &self.frame().code().places[pid as usize];
                 if let (PlaceBase::Global(Operand::Lit(lit)), true) = (&p.base, p.segs.is_empty()) {
-                    match self.frame().code.literals.get(*lit as usize) {
+                    match self.frame().code().literals.get(*lit as usize) {
                         Some(Value::Str(s)) if s.as_bytes() == b"_GET" => Some(0),
                         Some(Value::Str(s)) if s.as_bytes().first() == Some(&b'_') => {
                             crate::auto_globals::index(s.as_bytes())
@@ -5350,7 +5351,7 @@ impl Vm {
             }
         }
         let head = {
-            let p = &self.frame().code.places[pid as usize];
+            let p = &self.frame().code().places[pid as usize];
             // Fast path: reading a plain compiled variable (`f($x)`).
             if mode == FetchMode::Read {
                 if let (PlaceBase::Cv(cv), true) = (&p.base, p.segs.is_empty()) {
@@ -5386,7 +5387,7 @@ impl Vm {
         if let Some(v) = self.fetch_global_fast(pid, mode) {
             return Ok(v);
         }
-        let code = self.frame().code.clone();
+        let code = self.frame().code().clone();
         let place = &code.places[pid as usize];
         let segs = &place.segs;
         let (mut cur, rest) = if let Some(v) = head {
@@ -5670,7 +5671,7 @@ impl Vm {
             return None;
         }
         let f = self.frame();
-        let p = f.code.places.get(pid as usize)?;
+        let p = f.code().places.get(pid as usize)?;
         let PlaceBase::Global(name) = p.base else {
             return None;
         };
@@ -5683,7 +5684,7 @@ impl Vm {
                 .cvs()
                 .get(cv as usize)
                 .and_then(crate::vm::CvSlot::get)?,
-            Operand::Lit(l) => f.code.literals.get(l as usize)?,
+            Operand::Lit(l) => f.code().literals.get(l as usize)?,
             _ => return None,
         };
         let Value::Str(name) = k else {
@@ -5714,7 +5715,7 @@ impl Vm {
             return Ok(r);
         }
         let (single, head) = {
-            let p = &self.frame().code.places[pid as usize];
+            let p = &self.frame().code().places[pid as usize];
             (propcache::cacheable(p), propcache::cacheable_head(p))
         };
         // Fast paths: ISSET_ISEMPTY_PROP_OBJ on a cached property, and
@@ -5735,7 +5736,7 @@ impl Vm {
         } else {
             None
         };
-        let code = self.frame().code.clone();
+        let code = self.frame().code().clone();
         let place = &code.places[pid as usize];
         if matches!(place.base, PlaceBase::Global(_) | PlaceBase::GlobalsArray) {
             self.attach_globals_symbol_table();
@@ -5989,7 +5990,7 @@ impl Vm {
         let top = self.global_scope_top().and_then(|t| self.frames.pooled(t));
         if let Some(f) = top {
             if let Some(cv) = f
-                .code
+                .code()
                 .cv_names
                 .iter()
                 .position(|n| n.as_bytes() == &name_bytes[..])
@@ -6139,7 +6140,7 @@ pub(crate) mod propcache;
 /// holding one (not through a reference). `None` otherwise.
 fn quiet_key(f: &crate::vm::Frame, k: Operand) -> Option<ArrayKey> {
     let v = match k {
-        Operand::Lit(i) => f.code.literals.get(i as usize)?,
+        Operand::Lit(i) => f.code().literals.get(i as usize)?,
         Operand::Cv(cv) => f.slots.cvs().get(cv as usize)?.get()?,
         _ => return None,
     };

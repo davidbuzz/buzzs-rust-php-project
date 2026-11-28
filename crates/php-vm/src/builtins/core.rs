@@ -1966,7 +1966,7 @@ fn get_defined_vars(vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
         let v = match v {
             Value::Reference(r) => {
                 let mirrored = frame
-                    .code
+                    .code()
                     .cv_names
                     .iter()
                     .position(|n| n.as_bytes() == name.as_bytes())

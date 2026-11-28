@@ -1816,7 +1816,7 @@ pub struct Frame {
     /// The function (None for top-level code). Written through
     /// [`Frame::set_func`] and [`Frame::take_func`] only, which keep `ufn`
     /// in step.
-    pub func: Option<Func>,
+    func: Option<Func>,
     /// The user function `func` holds, uncounted (stage 3.1,
     /// `perf/REDESIGN-FRAMES.md`): `func`'s own handle keeps it alive, so
     /// the frame holds one counted handle, not two. Read by
@@ -3523,6 +3523,24 @@ impl Frame {
         }
         clear_opt(&mut self.builtin_name);
         clear_opt(&mut self.magic_name);
+    }
+
+    /// The function (`None` for top-level code). Written through
+    /// [`Frame::set_func`] and [`Frame::take_func`].
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a field read
+    #[must_use]
+    pub fn func_ref(&self) -> &Option<Func> {
+        &self.func
+    }
+
+    /// The op array the frame runs (owned, or borrowed from its function:
+    /// [`CodeHandle`]). Written through [`Frame::set_code`].
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a field read
+    #[must_use]
+    pub fn code(&self) -> &Rc<OpArray> {
+        &self.code
     }
 
     /// The user function of a user frame: the one `func` holds (stage

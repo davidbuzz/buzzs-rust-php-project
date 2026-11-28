@@ -69,7 +69,7 @@ fn write_hit_key(f: &Frame, pid: PlaceId) -> Option<Hit> {
     if f.kind() == FrameKind::Builtin {
         return None;
     }
-    let cache = f.code.prop_cache.try_borrow().ok()?;
+    let cache = f.code().prop_cache.try_borrow().ok()?;
     let e = cache.get(pid as usize)?;
     if e.class_addr == 0 || e.flags & (PC_WRITE | PC_INIT) == 0 || e.scope_addr != scope_addr(f) {
         return None;
@@ -94,7 +94,7 @@ fn hit_key(f: &Frame, pid: PlaceId, want: u8, refuse: u8) -> Option<Hit> {
     if f.kind() == FrameKind::Builtin {
         return None;
     }
-    let cache = f.code.prop_cache.try_borrow().ok()?;
+    let cache = f.code().prop_cache.try_borrow().ok()?;
     let e = cache.get(pid as usize)?;
     if e.class_addr == 0 || e.flags & (want | refuse) != want || e.scope_addr != scope_addr(f) {
         return None;
@@ -188,7 +188,7 @@ fn dyn_name<'a>(f: &'a Frame, hit: &Hit) -> Option<&'a ZStr> {
     if hit.flags & PC_DYN == 0 {
         return None;
     }
-    match f.code.literals.get(hit.lit as usize) {
+    match f.code().literals.get(hit.lit as usize) {
         Some(Value::Str(name)) => Some(name),
         _ => None,
     }
@@ -293,7 +293,7 @@ pub(in crate::exec) fn is_miss_hit(f: &Frame, pid: PlaceId) -> bool {
 /// `ZVAL_NULL(EX_VAR(opline->result.var))` for a non-object container).
 #[inline]
 fn is_of_non_object(f: &Frame, pid: PlaceId) -> bool {
-    let Some(place) = f.code.places.get(pid as usize) else {
+    let Some(place) = f.code().places.get(pid as usize) else {
         return false;
     };
     let (PlaceBase::Cv(cv), [Seg::Prop(Operand::Lit(_))]) = (&place.base, place.segs.as_slice())
@@ -988,7 +988,7 @@ fn assign_hit(f: &mut Frame, pid: PlaceId, val: Operand, dst: Option<u32>) -> bo
     let src = match val {
         Operand::Tmp(t) | Operand::TmpKeep(t) => f.slots.tmps().get(t as usize),
         Operand::Cv(cv) => f.slots.cvs().get(cv as usize).and_then(CvSlot::get),
-        Operand::Lit(lit) => f.code.literals.get(lit as usize),
+        Operand::Lit(lit) => f.code().literals.get(lit as usize),
         Operand::Unused => None,
     };
     let Some(src) = src else {
@@ -996,7 +996,7 @@ fn assign_hit(f: &mut Frame, pid: PlaceId, val: Operand, dst: Option<u32>) -> bo
     };
     if matches!(src, Value::Reference(_))
         || !(hit_accepts(&hit, src)
-            || crate::place::propcache::learn_accepted_class(&f.code, pid as usize, src))
+            || crate::place::propcache::learn_accepted_class(f.code(), pid as usize, src))
     {
         return false;
     }
@@ -1239,7 +1239,7 @@ pub(in crate::exec) fn concat_prop_in(
     }
     let res = {
         let rhs = match val {
-            Operand::Lit(l) => f.code.literals.get(l as usize),
+            Operand::Lit(l) => f.code().literals.get(l as usize),
             Operand::Tmp(t) => f.slots.tmps().get(t as usize),
             Operand::Cv(cv) => f.slots.cvs().get(cv as usize).and_then(CvSlot::get),
             _ => None,
@@ -1353,7 +1353,7 @@ fn plain_write_key(f: &Frame, pid: PlaceId) -> Option<(usize, usize, u32, u32, u
     if f.kind() == FrameKind::Builtin {
         return None;
     }
-    let cache = f.code.prop_cache.try_borrow().ok()?;
+    let cache = f.code().prop_cache.try_borrow().ok()?;
     let e = entry_for_base(f, cache.get(pid as usize)?);
     if e.flags & (PC_WRITE | PC_INIT) == 0 || e.flags & PC_DYN != 0 || e.scope_addr != scope_addr(f)
     {
@@ -1375,7 +1375,7 @@ fn plain_key(f: &Frame, pid: PlaceId, want: u8) -> Option<(usize, usize, u32, u3
     if f.kind() == FrameKind::Builtin {
         return None;
     }
-    let cache = f.code.prop_cache.try_borrow().ok()?;
+    let cache = f.code().prop_cache.try_borrow().ok()?;
     let e = entry_for_base(f, cache.get(pid as usize)?);
     if e.flags & (want | PC_DYN) != want || e.scope_addr != scope_addr(f) {
         return None;
@@ -1395,7 +1395,7 @@ fn plain_key_lean(f: &Frame, pid: PlaceId, want: u8) -> Option<(usize, usize, u3
     }
     // SAFETY: the shared reference lives for the copies below only; no
     // exclusive borrow of the cache can start meanwhile.
-    let cache = unsafe { f.code.prop_cache.try_borrow_unguarded() }.ok()?;
+    let cache = unsafe { f.code().prop_cache.try_borrow_unguarded() }.ok()?;
     let e = entry_for_base(f, cache.get(pid as usize)?);
     if e.flags & (want | PC_DYN) != want || e.scope_addr != scope_addr(f) {
         return None;
@@ -1440,7 +1440,7 @@ fn assign_plain(f: &mut Frame, pid: PlaceId, val: Operand, dst: Option<u32>) -> 
     let src = match val {
         Operand::Tmp(t) | Operand::TmpKeep(t) => f.slots.tmps().get(t as usize),
         Operand::Cv(cv) => f.slots.cvs().get(cv as usize).and_then(CvSlot::get),
-        Operand::Lit(lit) => f.code.literals.get(lit as usize),
+        Operand::Lit(lit) => f.code().literals.get(lit as usize),
         Operand::Unused => None,
     };
     let Some(src) = src else {
@@ -1665,7 +1665,7 @@ pub(in crate::exec) fn prop_op_in(f: &mut Frame, op: &Op, ip: &mut usize) -> boo
 /// further effects).
 #[inline(always)]
 fn cached_class(f: &Frame, lit: u32) -> Option<Rc<crate::class::Class>> {
-    f.code
+    f.code()
         .class_cache
         .try_borrow()
         .ok()?
@@ -2232,7 +2232,7 @@ fn prop_dim_keys_in(
     f: &Frame,
     pid: PlaceId,
 ) -> Option<([Option<ArrayKey>; super::MAX_WRITE_DIMS], usize)> {
-    let segs = f.code.places.get(pid as usize)?.segs.get(1..)?;
+    let segs = f.code().places.get(pid as usize)?.segs.get(1..)?;
     dim_keys_in(f, segs)
 }
 
@@ -2316,7 +2316,7 @@ pub(super) fn unset_prop_dims_in(f: &mut Frame, pid: PlaceId) -> bool {
 /// `[]`).
 #[inline(always)]
 fn prop_dim_segs(f: &Frame, pid: PlaceId) -> Option<&[crate::opcode::Seg]> {
-    let segs = f.code.places.get(pid as usize)?.segs.get(1..)?;
+    let segs = f.code().places.get(pid as usize)?.segs.get(1..)?;
     (!segs.is_empty()).then_some(segs)
 }
 
@@ -2610,7 +2610,7 @@ fn dims_to_object(f: &Frame, cur: &Value, segs: &[crate::opcode::Seg]) -> Option
 fn read_tail_hit(f: &Frame, idx: usize, lit: u32, obj: &Obj) -> Option<Value> {
     let od = object::data(obj);
     let (slot, flags) = {
-        let cache = f.code.prop_cache.try_borrow().ok()?;
+        let cache = f.code().prop_cache.try_borrow().ok()?;
         let e = cache.get(idx)?;
         if e.class_addr == 0
             || e.lit != lit
@@ -2628,7 +2628,7 @@ fn read_tail_hit(f: &Frame, idx: usize, lit: u32, obj: &Obj) -> Option<Value> {
     let dyn_prop = if flags & PC_DYN == 0 {
         None
     } else {
-        match f.code.literals.get(lit as usize) {
+        match f.code().literals.get(lit as usize) {
             Some(Value::Str(name)) => Some(name),
             _ => return None,
         }
@@ -2648,7 +2648,7 @@ fn read_tail_hit(f: &Frame, idx: usize, lit: u32, obj: &Obj) -> Option<Value> {
 #[inline]
 fn chain_object(f: &Frame, pid: PlaceId) -> Option<(Obj, usize, u32)> {
     use crate::opcode::Seg;
-    let p = f.code.places.get(pid as usize)?;
+    let p = f.code().places.get(pid as usize)?;
     let (Seg::Prop(Operand::Lit(lit)), mid) = p.segs.split_last()? else {
         return None;
     };
@@ -2661,7 +2661,7 @@ fn chain_object(f: &Frame, pid: PlaceId) -> Option<(Obj, usize, u32)> {
         let slots = od.slots.try_borrow().ok()?;
         let o = dims_to_object(f, slots.get(hit.slot)?.as_ref()?, dims);
         drop(slots);
-        return Some((o?, f.code.places.len() + pid as usize, *lit));
+        return Some((o?, f.code().places.len() + pid as usize, *lit));
     }
     let PlaceBase::Cv(cv) = p.base else {
         return None;
@@ -2699,7 +2699,7 @@ fn read_chain_is_miss_in(f: &mut Frame, pid: PlaceId) -> Option<Value> {
     if hit.flags & PC_DYN == 0 {
         return None;
     }
-    let Some(Value::Str(name)) = f.code.literals.get(lit as usize) else {
+    let Some(Value::Str(name)) = f.code().literals.get(lit as usize) else {
         return None;
     };
     let od = object::data(&obj);
@@ -2727,7 +2727,7 @@ fn read_chain_is_miss_in(f: &mut Frame, pid: PlaceId) -> Option<Value> {
 fn tail_hit(f: &Frame, idx: usize, lit: u32, obj: &Obj, want: u8) -> Option<Hit> {
     let od = object::data(obj);
     let hit = {
-        let cache = f.code.prop_cache.try_borrow().ok()?;
+        let cache = f.code().prop_cache.try_borrow().ok()?;
         let e = cache.get(idx)?;
         if e.class_addr == 0
             || e.lit != lit
@@ -2774,7 +2774,7 @@ fn assign_chain_in(f: &mut Frame, pid: PlaceId, v: Value) -> Option<Option<Value
     let dyn_key = if hit.flags & PC_DYN == 0 {
         None
     } else {
-        match f.code.literals.get(lit as usize) {
+        match f.code().literals.get(lit as usize) {
             Some(Value::Str(name)) => Some(ArrayKey::Str(name.clone())),
             _ => return None,
         }
@@ -2790,7 +2790,7 @@ fn assign_chain_in(f: &mut Frame, pid: PlaceId, v: Value) -> Option<Option<Value
 /// after it.
 #[inline]
 fn is_prop_dims_place(f: &Frame, pid: PlaceId) -> bool {
-    f.code.places.get(pid as usize).is_some_and(|p| {
+    f.code().places.get(pid as usize).is_some_and(|p| {
         matches!(p.base, PlaceBase::This | PlaceBase::Cv(_))
             && matches!(
                 p.segs.as_slice(),
@@ -2816,7 +2816,7 @@ impl Vm {
     fn prop_head_refill(&self, pid: PlaceId) -> bool {
         let stale = {
             let f = self.frame();
-            let Ok(cache) = f.code.prop_cache.try_borrow() else {
+            let Ok(cache) = f.code().prop_cache.try_borrow() else {
                 return false;
             };
             match cache.get(pid as usize) {
@@ -2932,7 +2932,10 @@ impl Vm {
         if !is_prop_dims_place(f, pid) {
             // `$this->a->b = v`, `$list[$k]->name = v`.
             if matches!(
-                f.code.places.get(pid as usize).and_then(|p| p.segs.last()),
+                f.code()
+                    .places
+                    .get(pid as usize)
+                    .and_then(|p| p.segs.last()),
                 Some(crate::opcode::Seg::Prop(_))
             ) {
                 let ret = v.clone();

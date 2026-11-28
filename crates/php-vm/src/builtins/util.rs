@@ -118,7 +118,7 @@ fn builtin_display(vm: &Vm, a: &Args) -> String {
             && f.builtin_name.as_ref().is_some_and(|n| n == &b.name)
             && f.scope().is_some()
         {
-            if let Some(func) = &f.func {
+            if let Some(func) = &f.func_ref() {
                 return vm.func_display(func, f.scope());
             }
         }

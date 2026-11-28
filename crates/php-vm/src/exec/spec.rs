@@ -161,7 +161,7 @@ fn string_offset_char(s: &ZStr, offset: i64) -> Option<Value> {
 pub(super) fn operand_simple(f: &Frame, op: Operand) -> Option<&Value> {
     let v = match op {
         Operand::Cv(cv) => f.slots.cvs().get(cv as usize).and_then(CvSlot::get)?,
-        Operand::Lit(i) => f.code.literals.get(i as usize)?,
+        Operand::Lit(i) => f.code().literals.get(i as usize)?,
         Operand::Tmp(t) => {
             let v = f.slots.tmps().get(t as usize)?;
             return is_plain_value(v).then_some(v);
@@ -271,7 +271,7 @@ fn dim_int_in(f: &Frame, dim: Operand) -> Option<i64> {
             Some(Value::Int(i)) => Some(*i),
             _ => None,
         },
-        Operand::Lit(i) => match f.code.literals.get(i as usize) {
+        Operand::Lit(i) => match f.code().literals.get(i as usize) {
             Some(Value::Int(i)) => Some(*i),
             _ => None,
         },
@@ -291,7 +291,7 @@ fn dim_int_in(f: &Frame, dim: Operand) -> Option<i64> {
 fn dim_key_in(f: &Frame, dim: Operand) -> Option<ArrayKey> {
     match dim {
         Operand::Tmp(t) | Operand::TmpKeep(t) => plain_key(f.slots.tmps().get(t as usize)),
-        Operand::Lit(i) => plain_key(f.code.literals.get(i as usize)),
+        Operand::Lit(i) => plain_key(f.code().literals.get(i as usize)),
         Operand::Cv(cv) => f.peek_cv(cv, plain_key),
         Operand::Unused => None,
     }
@@ -313,7 +313,7 @@ enum DimRef<'a> {
 fn dim_ref_in(f: &Frame, dim: Operand) -> Option<DimRef<'_>> {
     let v = match dim {
         Operand::Tmp(t) | Operand::TmpKeep(t) => f.slots.tmps().get(t as usize)?,
-        Operand::Lit(i) => f.code.literals.get(i as usize)?,
+        Operand::Lit(i) => f.code().literals.get(i as usize)?,
         Operand::Cv(cv) => f.slots.cvs().get(cv as usize).and_then(CvSlot::get)?,
         Operand::Unused => return None,
     };
@@ -428,7 +428,7 @@ pub(in crate::exec) fn store_fetched_in(
 /// string ([`dim_ref_in`]); dereferenced and cloned.
 #[inline]
 fn dims_value_in(f: &Frame, cv: u32, place: PlaceId) -> Option<Value> {
-    let segs = &f.code.places.get(place as usize)?.segs;
+    let segs = &f.code().places.get(place as usize)?.segs;
     let slot = f.slots.cvs().get(cv as usize).and_then(CvSlot::get)?;
     let guard;
     let mut cur = match slot {
@@ -503,7 +503,7 @@ impl ArgPlace {
     /// reads (a plain variable is the caller's).
     #[inline]
     fn of(f: &Frame, pid: PlaceId) -> Option<Self> {
-        let p = f.code.places.get(pid as usize)?;
+        let p = f.code().places.get(pid as usize)?;
         let all_dims = |segs: &[Seg]| segs.iter().all(|s| matches!(s, Seg::Dim(_)));
         let cv_base = matches!(p.base, PlaceBase::Cv(_));
         // A variable of a frame with an attached symbol table is left to
@@ -579,7 +579,7 @@ impl Frame {
                     if a.refcount() < 2 {
                         return None;
                     }
-                    let segs = &self.code.places.get(pid as usize)?.segs;
+                    let segs = &self.code().places.get(pid as usize)?.segs;
                     dims_value_of(self, &self.slots.tmps()[t as usize], segs)?
                 };
                 release_place_str_tmps(self, pid);
@@ -604,7 +604,7 @@ fn plain_value_in(f: &Frame, op: Operand) -> Option<Value> {
             is_plain_value(v).then(|| copy_value(v))
         }
         Operand::Lit(i) => {
-            let v = f.code.literals.get(i as usize)?;
+            let v = f.code().literals.get(i as usize)?;
             is_plain_value(v).then(|| copy_value(v))
         }
         Operand::Cv(cv) => f.peek_cv(cv, |s| match s {
@@ -645,7 +645,7 @@ const MAX_WRITE_DIMS: usize = 4;
 /// ([`dim_key_in`]), at most [`MAX_WRITE_DIMS`] of them. All are computed
 /// before a write walk changes anything.
 fn write_keys_in(f: &Frame, place: PlaceId) -> Option<([Option<ArrayKey>; MAX_WRITE_DIMS], usize)> {
-    let segs = &f.code.places.get(place as usize)?.segs;
+    let segs = &f.code().places.get(place as usize)?.segs;
     if segs.len() > MAX_WRITE_DIMS {
         return None;
     }
@@ -996,7 +996,7 @@ impl Vm {
     fn fetch_global_cached(&self, pid: PlaceId, mode: FetchMode) -> Option<Option<Value>> {
         let slot = *self
             .frame()
-            .code
+            .code()
             .rt_cache
             .globals
             .try_borrow()
@@ -1054,7 +1054,7 @@ impl Vm {
         let slot = *self
             .frames
             .pooled(live.checked_sub(1)?)?
-            .code
+            .code()
             .rt_cache
             .globals
             .try_borrow()
@@ -1123,7 +1123,7 @@ impl Vm {
         if f.kind() == FrameKind::Builtin {
             return None;
         }
-        let p = f.code.places.get(pid as usize)?;
+        let p = f.code().places.get(pid as usize)?;
         let (lit, segs) = match (&p.base, p.segs.as_slice()) {
             (PlaceBase::Global(Operand::Lit(lit)), segs @ [Seg::Dim(_), ..]) => (*lit, segs),
             (PlaceBase::GlobalsArray, [Seg::Dim(Operand::Lit(lit)), segs @ ..])
@@ -1133,13 +1133,20 @@ impl Vm {
             }
             _ => return None,
         };
-        let idx = f.code.places.len() + pid as usize;
-        let cached = f.code.rt_cache.globals.try_borrow().ok()?.get(idx).copied();
+        let idx = f.code().places.len() + pid as usize;
+        let cached = f
+            .code()
+            .rt_cache
+            .globals
+            .try_borrow()
+            .ok()?
+            .get(idx)
+            .copied();
         let main = self.frames.first()?;
         let cv = match cached {
             Some(GlobalSlot::GlobalCv(cv)) => cv,
             _ => {
-                let Some(Value::Str(name)) = f.code.literals.get(lit as usize) else {
+                let Some(Value::Str(name)) = f.code().literals.get(lit as usize) else {
                     return None;
                 };
                 if main.kind() != FrameKind::Main
@@ -1148,12 +1155,12 @@ impl Vm {
                     return None;
                 }
                 let cv = main
-                    .code
+                    .code()
                     .cv_names
                     .iter()
                     .position(|n| n.as_bytes() == name.as_bytes())?;
                 let cv = u32::try_from(cv).ok()?;
-                let mut cache = f.code.rt_cache.globals.try_borrow_mut().ok()?;
+                let mut cache = f.code().rt_cache.globals.try_borrow_mut().ok()?;
                 if cache.len() <= idx {
                     crate::rtcache::grow_slots(&mut cache, idx + 1, || GlobalSlot::Empty);
                 }
@@ -1176,13 +1183,13 @@ impl Vm {
         }
         let (name_op, code) = {
             let f = self.frame();
-            let p = f.code.places.get(pid as usize)?;
+            let p = f.code().places.get(pid as usize)?;
             let op = match (&p.base, p.segs.as_slice()) {
                 (PlaceBase::Global(op), []) => *op,
                 (PlaceBase::GlobalsArray, [Seg::Dim(op)]) => *op,
                 _ => return None,
             };
-            (op, f.code.clone())
+            (op, f.code().clone())
         };
 
         // Only a literal name can be cached per instruction: `$GLOBALS[$k]`
@@ -1259,7 +1266,7 @@ impl Vm {
         if let Some(main_frame) = self.frames.first() {
             if main_frame.kind() == FrameKind::Main {
                 let cv = main_frame
-                    .code
+                    .code()
                     .cv_names
                     .iter()
                     .position(|n| n.as_bytes() == &name_bytes[..]);
@@ -1331,7 +1338,7 @@ impl Vm {
         let Some(f) = self.frames.last_mut() else {
             return false;
         };
-        let Some(p) = f.code.places.get(place as usize) else {
+        let Some(p) = f.code().places.get(place as usize) else {
             return false;
         };
         let crate::opcode::PlaceBase::Cv(cv) = p.base else {

@@ -334,7 +334,7 @@ fn access_ok_in(scope: Option<&Rc<Class>>, access: &Access) -> bool {
 #[allow(clippy::inline_always)]
 fn spec_class_in(f: &Frame, spec: &ClassSpec) -> Option<Rc<Class>> {
     match spec {
-        ClassSpec::Named(l) => f.code.class_cache.borrow().get(*l as usize)?.upgrade(),
+        ClassSpec::Named(l) => f.code().class_cache.borrow().get(*l as usize)?.upgrade(),
         ClassSpec::SelfClass => f.scope().cloned(),
         ClassSpec::Parent => f.scope()?.parent.clone(),
         ClassSpec::Static => f.called().cloned(),
@@ -350,7 +350,7 @@ fn spec_class_in(f: &Frame, spec: &ClassSpec) -> Option<Rc<Class>> {
 #[inline(always)]
 #[allow(clippy::inline_always)]
 pub(crate) fn const_hit_in(f: &Frame, name: u32) -> Option<Value> {
-    let cache = f.code.rt_cache.consts.try_borrow().ok()?;
+    let cache = f.code().rt_cache.consts.try_borrow().ok()?;
     match cache.get(name as usize)? {
         ConstSlot::Direct(v) => Some(cached_copy(v)),
         _ => None,
@@ -365,7 +365,7 @@ pub(crate) fn const_hit_in(f: &Frame, name: u32) -> Option<Value> {
 #[inline(always)]
 #[allow(clippy::inline_always)]
 pub(crate) fn class_const_hit_in(f: &Frame, spec: &ClassSpec, name: u32) -> Option<Value> {
-    let cache = f.code.rt_cache.class_consts.try_borrow().ok()?;
+    let cache = f.code().rt_cache.class_consts.try_borrow().ok()?;
     let entries = cache.get(name as usize)?;
     // `A::X` of a public scalar constant: the class itself is not needed,
     // only alive.
@@ -450,7 +450,7 @@ pub(crate) fn class_const_hit_obj_in(
     name: u32,
 ) -> Option<Value> {
     let cls = object::class_of(obj);
-    let cache = f.code.rt_cache.class_consts.try_borrow().ok()?;
+    let cache = f.code().rt_cache.class_consts.try_borrow().ok()?;
     let entries = cache.get(name as usize)?;
     let scope = f.scope();
     let e = entries
@@ -494,7 +494,7 @@ fn static_prop_cached_in(
     spec: &ClassSpec,
     name: u32,
 ) -> Option<(Rc<RefCell<Value>>, bool)> {
-    let cache = f.code.rt_cache.static_props.try_borrow().ok()?;
+    let cache = f.code().rt_cache.static_props.try_borrow().ok()?;
     let entries = cache.get(name as usize)?;
     if let ClassSpec::Named(l) = spec {
         if let Some(e) = entries
@@ -552,7 +552,7 @@ pub(crate) fn static_place_cell_in(f: &Frame, pid: PlaceId) -> Option<(Rc<RefCel
     let PlaceBase::StaticProp {
         class,
         name: Operand::Lit(name),
-    } = &f.code.places.get(pid as usize)?.base
+    } = &f.code().places.get(pid as usize)?.base
     else {
         return None;
     };
@@ -583,7 +583,7 @@ fn static_prop_cache_fill_in(
             .and_then(|s| s.parent.as_ref())
             .map_or(0, |p| Rc::as_ptr(p) as usize),
         ClassSpec::Named(l) => f
-            .code
+            .code()
             .class_cache
             .borrow()
             .get(*l as usize)
@@ -607,7 +607,7 @@ fn static_prop_cache_fill_in(
         accept,
         class_lc,
     };
-    let Ok(mut entries) = f.code.rt_cache.static_prop_entries.try_borrow_mut() else {
+    let Ok(mut entries) = f.code().rt_cache.static_prop_entries.try_borrow_mut() else {
         return;
     };
     let idx = pid as usize;
@@ -632,13 +632,13 @@ pub(crate) fn static_prop_entry_in<R>(
     if f.kind() == FrameKind::Builtin {
         return None;
     }
-    let cache = f.code.rt_cache.static_prop_entries.try_borrow().ok()?;
+    let cache = f.code().rt_cache.static_prop_entries.try_borrow().ok()?;
     let entry = cache.get(pid as usize)?;
     if entry.class_ptr == 0 {
         return None;
     }
     let scope_ptr = f.scope().map_or(0, |s| Rc::as_ptr(s) as usize);
-    let PlaceBase::StaticProp { class, .. } = &f.code.places.get(pid as usize)?.base else {
+    let PlaceBase::StaticProp { class, .. } = &f.code().places.get(pid as usize)?.base else {
         return None;
     };
     let ok = match class {
@@ -685,7 +685,7 @@ impl Vm {
     #[inline]
     pub(crate) fn peek_named_class(&self, lit: u32) -> Option<Rc<Class>> {
         self.frame()
-            .code
+            .code()
             .class_cache
             .borrow()
             .get(lit as usize)
@@ -694,7 +694,7 @@ impl Vm {
 
     /// Records `cls` as the class literal `lit` resolves to.
     pub(crate) fn remember_named_class(&self, lit: u32, cls: &Rc<Class>) {
-        let code = &self.frame().code;
+        let code = &self.frame().code();
         let mut cache = code.class_cache.borrow_mut();
         let slot = lit as usize;
         if cache.len() <= slot {
@@ -795,7 +795,7 @@ impl Vm {
 
     /// The name literal `lit` of the running op array, if a string.
     fn rt_lit_str(&self, lit: u32) -> Option<ZStr> {
-        match self.frame().code.literals.get(lit as usize) {
+        match self.frame().code().literals.get(lit as usize) {
             Some(Value::Str(s)) => Some(s.clone()),
             _ => None,
         }
@@ -836,7 +836,7 @@ impl Vm {
     /// uncached fetch.
     #[inline]
     fn const_probe(&self, name: u32, has_fallback: bool) -> Result<Value, bool> {
-        let cache = self.frame().code.rt_cache.consts.borrow();
+        let cache = self.frame().code().rt_cache.consts.borrow();
         match cache.get(name as usize) {
             Some(ConstSlot::Direct(v)) => Ok(v.clone()),
             Some(ConstSlot::Fallback { value, epoch })
@@ -855,7 +855,7 @@ impl Vm {
     #[inline(never)]
     fn const_fill(&self, name: u32, fallback: Option<u32>) {
         let slot = self.const_slot(name, fallback);
-        put(&self.frame().code.rt_cache.consts, name as usize, slot);
+        put(&self.frame().code().rt_cache.consts, name as usize, slot);
     }
 
     fn const_slot(&self, name: u32, fallback: Option<u32>) -> ConstSlot {
@@ -920,7 +920,7 @@ impl Vm {
     /// otherwise.
     #[inline]
     pub(crate) fn defined_hit(&self, name: u32) -> Option<bool> {
-        let cache = self.frame().code.rt_cache.defined.try_borrow().ok()?;
+        let cache = self.frame().code().rt_cache.defined.try_borrow().ok()?;
         match *cache.get(name as usize)? {
             DefinedSlot::Found => Some(true),
             DefinedSlot::Absent(n) if n == self.constants.len() => Some(false),
@@ -944,7 +944,7 @@ impl Vm {
         } else {
             DefinedSlot::Absent(self.constants.len())
         };
-        put(&self.frame().code.rt_cache.defined, name as usize, slot);
+        put(&self.frame().code().rt_cache.defined, name as usize, slot);
     }
 
     // ------------------------------------------------------------------
@@ -1022,7 +1022,7 @@ impl Vm {
         name: u32,
         dyn_class: Option<&Option<Rc<Class>>>,
     ) -> Option<Value> {
-        let cache = self.frame().code.rt_cache.class_consts.borrow();
+        let cache = self.frame().code().rt_cache.class_consts.borrow();
         let entries = cache.get(name as usize)?;
         if let Some(cls) = dyn_class {
             let cls = cls.as_ref()?;
@@ -1107,7 +1107,7 @@ impl Vm {
             target,
         };
         put_member(
-            &self.frame().code.rt_cache.class_consts,
+            &self.frame().code().rt_cache.class_consts,
             name as usize,
             slot,
         );
@@ -1144,7 +1144,7 @@ impl Vm {
         spec: &ClassSpec,
         name: u32,
     ) -> Option<(Rc<RefCell<Value>>, bool)> {
-        let cache = self.frame().code.rt_cache.static_props.borrow();
+        let cache = self.frame().code().rt_cache.static_props.borrow();
         let entries = cache.get(name as usize)?;
         if let ClassSpec::Named(l) = spec {
             if let Some(e) = entries
@@ -1227,7 +1227,7 @@ impl Vm {
                 idx,
             },
         };
-        put_member(&self.frame().code.rt_cache.static_props, l as usize, slot);
+        put_member(&self.frame().code().rt_cache.static_props, l as usize, slot);
     }
 
     /// Monomorphic probe of the static property cache for place `pid`
@@ -1261,7 +1261,7 @@ impl Vm {
         if f.kind() == FrameKind::Builtin {
             return None;
         }
-        let cache = f.code.rt_cache.static_calls.try_borrow().ok()?;
+        let cache = f.code().rt_cache.static_calls.try_borrow().ok()?;
         let entries = cache.get(l as usize)?;
         let owned;
         let (cls, e) = match spec {
@@ -1359,7 +1359,7 @@ impl Vm {
             access,
             target: Target::Method(Rc::downgrade(m)),
         };
-        put_member(&self.frame().code.rt_cache.static_calls, l as usize, slot);
+        put_member(&self.frame().code().rt_cache.static_calls, l as usize, slot);
     }
 
     /// Whether two function handles are the same function.

@@ -406,7 +406,7 @@ impl Vm {
         }
 
         // Type-check bound and literal arguments (`zp_bind`).
-        let strict = self.frame().code.strict_types;
+        let strict = self.frame().code().strict_types;
         for i in 0..new_argc {
             let v = match &mut slots[i] {
                 Slot::Bound(v) | Slot::Const(v) => v,
@@ -728,7 +728,7 @@ impl Vm {
         {
             let set = |f: &mut Frame, name: &str, v: Value| {
                 if let Some(idx) = f
-                    .code
+                    .code()
                     .cv_names
                     .iter()
                     .position(|n| n.as_bytes() == name.as_bytes())

@@ -98,7 +98,7 @@ impl Vm {
 
     #[allow(dead_code)]
     fn frame_func_display(&self, f: &Frame) -> String {
-        match &f.func {
+        match &f.func_ref() {
             Some(func) => {
                 let mut n = self.func_display(func, f.scope());
                 if let Some(m) = &f.magic_name {
@@ -248,7 +248,7 @@ impl Vm {
         }
         let frame = self.frames.last_mut().expect("active frame");
         let cached = frame
-            .code
+            .code()
             .fcall_cache
             .borrow()
             .get(name as usize)
@@ -290,8 +290,8 @@ impl Vm {
             // cache `init_func_run_time_cache()` allocates up front: later
             // call sites never grow it while the code runs (which
             // `memory_get_usage()` deltas would show, bug #81142).
-            let size = self.frame().code.literals.len().max(slot + 1);
-            let mut cache = self.frame().code.fcall_cache.borrow_mut();
+            let size = self.frame().code().literals.len().max(slot + 1);
+            let mut cache = self.frame().code().fcall_cache.borrow_mut();
             if cache.len() <= slot {
                 crate::rtcache::grow_slots(&mut cache, size, || None);
             }
@@ -310,14 +310,14 @@ impl Vm {
     /// Slots past the literals are indexed by op.
     fn fallback_site_slot(&self) -> usize {
         let f = self.frame();
-        f.code.literals.len() + f.ip()
+        f.code().literals.len() + f.ip()
     }
 
     #[inline]
     fn fallback_site_cached(&self) -> Option<Func> {
         let slot = self.fallback_site_slot();
         self.frame()
-            .code
+            .code()
             .fcall_cache
             .borrow()
             .get(slot)
@@ -327,7 +327,7 @@ impl Vm {
     #[cold]
     fn cache_fallback_site(&self, func: &Func) {
         let slot = self.fallback_site_slot();
-        let code = &self.frame().code;
+        let code = &self.frame().code();
         let size = (code.literals.len() + code.ops.len()).max(slot + 1);
         let mut cache = code.fcall_cache.borrow_mut();
         if cache.len() <= slot {
@@ -340,7 +340,7 @@ impl Vm {
     fn static_site_cached(&self) -> Option<(Func, Option<Rc<Class>>, Option<Rc<Class>>)> {
         let slot = self.fallback_site_slot();
         self.frame()
-            .code
+            .code()
             .fcall_cache
             .borrow()
             .get(slot)
@@ -355,7 +355,7 @@ impl Vm {
         called: Option<&Rc<Class>>,
     ) {
         let slot = self.fallback_site_slot();
-        let code = &self.frame().code;
+        let code = &self.frame().code();
         let size = (code.literals.len() + code.ops.len()).max(slot + 1);
         let mut cache = code.fcall_cache.borrow_mut();
         if cache.len() <= slot {
@@ -657,7 +657,7 @@ impl Vm {
         let cls_addr = Rc::as_ptr(cls) as usize;
         let scope_addr = f.scope().map_or(0, |s| Rc::as_ptr(s) as usize);
 
-        let hit = method_entry_hit(&f.code, slot, cls_addr, scope_addr, lit);
+        let hit = method_entry_hit(f.code(), slot, cls_addr, scope_addr, lit);
 
         if let Some((func, scope, is_static)) = hit {
             let called = cls.clone();
@@ -671,7 +671,7 @@ impl Vm {
             return Ok(());
         }
 
-        let Some(Value::Str(name)) = f.code.literals.get(lit as usize) else {
+        let Some(Value::Str(name)) = f.code().literals.get(lit as usize) else {
             return Err(Value::Object(o));
         };
         if name.eq_ignore_ascii_case(b"__invoke") {
@@ -697,16 +697,16 @@ impl Vm {
             name: name.clone(),
             accessor: std::cell::Cell::new(0),
         };
-        let mut cache = f.code.method_cache.borrow_mut();
+        let mut cache = f.code().method_cache.borrow_mut();
         if cache.len() <= slot {
-            let size = f.code.ops.len().max(slot + 1);
+            let size = f.code().ops.len().max(slot + 1);
             crate::rtcache::grow_slots(&mut cache, size, || None);
         }
         // The entry of another class this one replaces becomes the site's
         // second entry ([`method_entry_hit`]).
         if let Some(old) = cache[slot].replace(entry) {
             if old.class_addr != cls_addr {
-                let second = second_method_slot(&f.code, slot);
+                let second = second_method_slot(f.code(), slot);
                 if cache.len() <= second {
                     crate::rtcache::grow_slots(&mut cache, second + 1, || None);
                 }
@@ -753,7 +753,7 @@ impl Vm {
         let scope_addr = scope.as_ref().map_or(0, |s| Rc::as_ptr(s) as usize);
 
         let hit = if !has_get_method {
-            if let Some(Some(cached)) = self.frame().code.method_cache.borrow().get(slot) {
+            if let Some(Some(cached)) = self.frame().code().method_cache.borrow().get(slot) {
                 if cached.class_addr == cls_addr
                     && cached.scope_addr == scope_addr
                     && cached.name.as_bytes().eq_ignore_ascii_case(name.as_bytes())
@@ -802,7 +802,7 @@ impl Vm {
                     method_scope: Some(Rc::downgrade(&m.scope())),
                     func: crate::opcode::CachedFunc::new(&m.func),
                     is_static,
-                    name_lit: match self.frame().code.ops.get(slot) {
+                    name_lit: match self.frame().code().ops.get(slot) {
                         Some(Op::InitMethodCall {
                             name: Operand::Lit(lit),
                             ..
@@ -812,9 +812,9 @@ impl Vm {
                     name: name.clone(),
                     accessor: std::cell::Cell::new(0),
                 };
-                let mut cache = self.frame().code.method_cache.borrow_mut();
+                let mut cache = self.frame().code().method_cache.borrow_mut();
                 if cache.len() <= slot {
-                    let size = self.frame().code.ops.len().max(slot + 1);
+                    let size = self.frame().code().ops.len().max(slot + 1);
                     crate::rtcache::grow_slots(&mut cache, size, || None);
                 }
                 cache[slot] = Some(entry);
@@ -839,7 +839,7 @@ impl Vm {
                 method_scope: call.scope.as_ref().map(Rc::downgrade),
                 func: crate::opcode::CachedFunc::new(&call.func),
                 is_static,
-                name_lit: match self.frame().code.ops.get(slot) {
+                name_lit: match self.frame().code().ops.get(slot) {
                     Some(Op::InitMethodCall {
                         name: Operand::Lit(lit),
                         ..
@@ -849,9 +849,9 @@ impl Vm {
                 name,
                 accessor: std::cell::Cell::new(0),
             };
-            let mut cache = self.frame().code.method_cache.borrow_mut();
+            let mut cache = self.frame().code().method_cache.borrow_mut();
             if cache.len() <= slot {
-                let size = self.frame().code.ops.len().max(slot + 1);
+                let size = self.frame().code().ops.len().max(slot + 1);
                 crate::rtcache::grow_slots(&mut cache, size, || None);
             }
             cache[slot] = Some(entry);
@@ -1275,12 +1275,12 @@ impl Vm {
         let f = self.frame();
         let (Some(cls), Some(Value::Str(name))) = (
             relative_spec_class(f, spec),
-            f.code.literals.get(lit as usize),
+            f.code().literals.get(lit as usize),
         ) else {
             return;
         };
         let slot = f.ip().wrapping_sub(1);
-        if slot >= f.code.ops.len() {
+        if slot >= f.code().ops.len() {
             return;
         }
         let entry = MethodCallCacheEntry {
@@ -1294,11 +1294,11 @@ impl Vm {
             name: name.clone(),
             accessor: std::cell::Cell::new(0),
         };
-        let Ok(mut cache) = f.code.method_cache.try_borrow_mut() else {
+        let Ok(mut cache) = f.code().method_cache.try_borrow_mut() else {
             return;
         };
         if cache.len() <= slot {
-            let size = f.code.ops.len();
+            let size = f.code().ops.len();
             crate::rtcache::grow_slots(&mut cache, size, || None);
         }
         cache[slot] = Some(entry);
@@ -1410,12 +1410,12 @@ impl Vm {
         if cls.magic.construct.is_none() {
             let skip = match self
                 .frame()
-                .code
+                .code()
                 .ops
                 .get(self.frame().ip().saturating_sub(1))
             {
                 Some(Op::New { skip, .. }) => *skip,
-                _ => match self.frame().code.ops.get(self.frame().ip()) {
+                _ => match self.frame().code().ops.get(self.frame().ip()) {
                     Some(Op::New { skip, .. }) => *skip,
                     _ => 0,
                 },
@@ -1839,7 +1839,7 @@ impl Vm {
     /// [`Vm::place_fetch`] reads with [`Vm::read_cv`] in `Read` mode.
     #[inline]
     fn plain_cv_place(&self, pid: crate::opcode::PlaceId) -> Option<u32> {
-        let p = self.frame().code.places.get(pid as usize)?;
+        let p = self.frame().code().places.get(pid as usize)?;
         match (&p.base, p.segs.is_empty()) {
             (crate::opcode::PlaceBase::Cv(cv), true) => Some(*cv),
             _ => None,
@@ -1896,7 +1896,7 @@ impl Vm {
             ArgSrc::Place(pid) => {
                 let globals = {
                     let frame = self.frames.last().ok_or(Throw::Fatal)?;
-                    let p = frame.code.places.get(*pid as usize).ok_or(Throw::Fatal)?;
+                    let p = frame.code().places.get(*pid as usize).ok_or(Throw::Fatal)?;
                     matches!(p.base, crate::opcode::PlaceBase::GlobalsArray) && p.segs.is_empty()
                 };
                 if by_ref && globals && !prefer_ref {
@@ -2264,7 +2264,7 @@ impl Vm {
             return Ok(false);
         }
         let frame = self.frames.last_mut().expect("active frame");
-        let strict = frame.code.strict_types;
+        let strict = frame.code().strict_types;
         let mut call = frame.calls.pop().expect("pending call");
         // `ZEND_DO_UCALL`: a user function that is neither deprecated, nor
         // `#[\NoDiscard]`, nor a body-less constructor. The call's parts
@@ -2365,7 +2365,7 @@ impl Vm {
             let Some((caller, frame)) = self.frames.both_mut(live) else {
                 return false;
             };
-            let caller_strict = caller.code.strict_types;
+            let caller_strict = caller.code().strict_types;
             let pending = caller.calls.len();
             let Some(call) = caller.calls.last_mut() else {
                 return false;
@@ -2602,7 +2602,15 @@ impl Vm {
             {
                 return None;
             }
-            let uf = crate::vm::user_fn(frame.func.as_ref())?;
+            // The user function, through the frame's uncounted address of
+            // it (`Frame::ufn`): its slots change below while it is read.
+            let ufp = frame.ufn?;
+            // SAFETY: `ufn` is the function `func` holds (`set_func` and
+            // `take_func` keep it in step), and nothing below changes
+            // `func` before the last use of `uf` (only the slots and the
+            // caller's result slot are written), so the function lives
+            // and is not mutated while `uf` is used.
+            let uf = unsafe { &*ufp.as_ptr() };
             if uf.flags & (flags::RETURN_REF | flags::GENERATOR) != 0 {
                 return None;
             }
@@ -3179,7 +3187,7 @@ impl Vm {
             let ArgSrc::Place(pid) = src else {
                 return None;
             };
-            let p = &self.frame().code.places[*pid as usize];
+            let p = &self.frame().code().places[*pid as usize];
             let crate::opcode::PlaceBase::Cv(cv) = &p.base else {
                 return None;
             };
@@ -4566,7 +4574,7 @@ impl Vm {
         let spare_args = std::mem::replace(&mut frame.args, pushed_args);
         set_opt(frame.this_mut(), call.this.clone());
         set_opt(&mut frame.closure, call.closure.clone());
-        set_opt(&mut frame.func, Some(call.func.clone()));
+        drop(frame.set_func(Some(call.func.clone())));
         set_opt(frame.scope_mut(), call.scope.clone());
         set_opt(frame.called_mut(), call.called.clone());
         set_opt(&mut frame.builtin_name, builtin_name);
@@ -5088,9 +5096,12 @@ impl Vm {
     /// An argument error raised before a builtin's handler ran: the
     /// internal-leave notification, then the frame pop.
     fn builtin_arg_error(&mut self, depth: usize, e: Throw) -> VmResult<Value> {
-        if let (Throw::Exception(o), Some(Func::Builtin(b))) =
-            (&e, self.frames.get(depth - 1).and_then(|f| f.func.as_ref()))
-        {
+        if let (Throw::Exception(o), Some(Func::Builtin(b))) = (
+            &e,
+            self.frames
+                .get(depth - 1)
+                .and_then(|f| f.func_ref().as_ref()),
+        ) {
             if b.flags & flags::SCRUB_ARG_ERROR_TRACE != 0 {
                 scrub_trace_args(o);
             }
@@ -5135,7 +5146,7 @@ impl Vm {
 
     fn recv_type_error(&mut self, n: u32, v: &Value) -> Throw {
         let f = self.frame();
-        let func = f.func.clone();
+        let func = f.func_ref().clone();
         let uf = f.ufunc().cloned();
         let scope = f.scope().cloned();
         let called = f.called().cloned();
@@ -5174,7 +5185,7 @@ impl Vm {
         );
         let through_call_user_func = self.frames.iter().rev().nth(1).is_some_and(|caller| {
             caller.builtin_name.is_none()
-                && caller.func.as_ref().is_some_and(|func| {
+                && caller.func_ref().as_ref().is_some_and(|func| {
                     let name = func.name();
                     matches!(name.as_bytes(), b"call_user_func" | b"call_user_func_array")
                 })
@@ -5203,7 +5214,7 @@ impl Vm {
             if let Some(caller) = caller {
                 msg.push_str(&format!(
                     ", called in {} on line {}",
-                    caller.code.filename,
+                    caller.code().filename,
                     caller.line()
                 ));
             }
@@ -5362,7 +5373,7 @@ impl Vm {
     fn missing_arg_error(&mut self, n: u32) -> Throw {
         let f = self.frame();
         let uf = f.ufunc().cloned().expect("user frame");
-        let func = f.func.clone().expect("func");
+        let func = f.func_ref().clone().expect("func");
         let scope = f.scope().cloned();
         let passed = f.num_args();
         let internal = f.called_from_internal;
@@ -5388,7 +5399,7 @@ impl Vm {
             .find(|caller| caller.kind() != FrameKind::Builtin);
         let through_call_user_func = self.frames.iter().rev().nth(1).is_some_and(|caller| {
             caller.builtin_name.is_none()
-                && caller.func.as_ref().is_some_and(|func| {
+                && caller.func_ref().as_ref().is_some_and(|func| {
                     let name = func.name();
                     matches!(name.as_bytes(), b"call_user_func" | b"call_user_func_array")
                 })
@@ -5399,7 +5410,7 @@ impl Vm {
             if let Some(caller) = caller {
                 msg.push_str(&format!(
                     " in {} on line {}",
-                    caller.code.filename,
+                    caller.code().filename,
                     caller.line()
                 ));
             }
@@ -5561,8 +5572,8 @@ impl Vm {
         let (strict, func, scope, called) = {
             let f = self.frame();
             (
-                f.code.strict_types,
-                f.func.clone(),
+                f.code().strict_types,
+                f.func_ref().clone(),
                 f.scope().cloned(),
                 f.called().cloned(),
             )
@@ -6959,7 +6970,7 @@ pub(crate) fn init_relative_static_in(
         return false;
     };
     let scope_addr = f.scope().map_or(0, |s| Rc::as_ptr(s) as usize);
-    let hit = match f.code.method_cache.borrow().get(slot) {
+    let hit = match f.code().method_cache.borrow().get(slot) {
         Some(Some(e))
             if e.class_addr == Rc::as_ptr(cls) as usize
                 && e.scope_addr == scope_addr
@@ -7040,7 +7051,7 @@ pub(crate) fn init_method_call_in(frame: &mut Frame, obj: Operand, lit: u32, slo
     let cls_addr = Rc::as_ptr(cls) as usize;
     let scope_addr = frame.scope().map_or(0, |s| Rc::as_ptr(s) as usize);
     let Some((func, scope, is_static)) =
-        method_entry_hit(&frame.code, slot, cls_addr, scope_addr, lit)
+        method_entry_hit(frame.code(), slot, cls_addr, scope_addr, lit)
     else {
         return false;
     };
@@ -7240,7 +7251,7 @@ fn push_call_in_place(calls: &mut Vec<PendingCall>, make: impl FnOnce() -> Pendi
 /// the tape starts such calls without leaving.
 pub(crate) fn init_ns_fcall_in(frame: &mut Frame, name: u32, site: usize) -> bool {
     let cached = {
-        let cache = frame.code.fcall_cache.borrow();
+        let cache = frame.code().fcall_cache.borrow();
         match cache.get(site).and_then(Option::as_ref) {
             Some(entry) => entry.get(),
             None => cache
@@ -7264,7 +7275,7 @@ pub(crate) fn init_ns_fcall_in(frame: &mut Frame, name: u32, site: usize) -> boo
 #[allow(clippy::inline_always)] // one cache probe and an in-place push per call site
 pub(crate) fn init_fcall_in(frame: &mut Frame, name: u32) -> bool {
     let cached = frame
-        .code
+        .code()
         .fcall_cache
         .borrow()
         .get(name as usize)
@@ -7688,7 +7699,7 @@ pub(crate) fn user_call_static_hit(
     method: &[u8],
 ) -> Option<(Func, Option<Rc<Class>>, Rc<Class>)> {
     let class = class.strip_prefix(b"\\").unwrap_or(class);
-    let cache = f.code.method_cache.try_borrow().ok()?;
+    let cache = f.code().method_cache.try_borrow().ok()?;
     let e = cache.get(slot)?.as_ref()?;
     let scope_addr = f.scope().map_or(0, |s| Rc::as_ptr(s) as usize);
     if !e.is_static || e.scope_addr != scope_addr || !e.name.as_bytes().eq_ignore_ascii_case(method)
@@ -7819,8 +7830,8 @@ impl Vm {
                 if let Some(p) = find_double_colon(name) {
                     return user_call_static_call(f, &name[..p], &name[p + 2..]);
                 }
-                let slot = f.code.literals.len() + f.ip();
-                let cache = f.code.fcall_cache.borrow();
+                let slot = f.code().literals.len() + f.ip();
+                let cache = f.code().fcall_cache.borrow();
                 let func = cache.get(slot)?.as_ref()?.get()?;
                 let name = name.strip_prefix(b"\\").unwrap_or(name);
                 if !func.name().as_bytes().eq_ignore_ascii_case(name) {
@@ -7844,7 +7855,7 @@ impl Vm {
                 };
                 let cls = object::class_of(&o);
                 let slot = f.ip().checked_sub(1)?;
-                let cache = f.code.method_cache.borrow();
+                let cache = f.code().method_cache.borrow();
                 let e = cache.get(slot)?.as_ref()?;
                 let scope_addr = f.scope().map_or(0, |s| Rc::as_ptr(s) as usize);
                 if e.class_addr != Rc::as_ptr(cls) as usize
@@ -7929,7 +7940,7 @@ impl Vm {
                 {
                     return;
                 }
-                let code = &f.code;
+                let code = &f.code();
                 let slot = code.literals.len() + f.ip();
                 let mut cache = code.fcall_cache.borrow_mut();
                 if cache.len() <= slot {
@@ -7983,11 +7994,11 @@ impl Vm {
                     name: m.clone(),
                     accessor: std::cell::Cell::new(0),
                 };
-                let Ok(mut cache) = f.code.method_cache.try_borrow_mut() else {
+                let Ok(mut cache) = f.code().method_cache.try_borrow_mut() else {
                     return;
                 };
                 if cache.len() <= slot {
-                    let size = f.code.ops.len().max(slot + 1);
+                    let size = f.code().ops.len().max(slot + 1);
                     crate::rtcache::grow_slots(&mut cache, size, || None);
                 }
                 cache[slot] = Some(entry);
@@ -8036,11 +8047,11 @@ impl Vm {
             name: method,
             accessor: std::cell::Cell::new(0),
         };
-        let Ok(mut cache) = f.code.method_cache.try_borrow_mut() else {
+        let Ok(mut cache) = f.code().method_cache.try_borrow_mut() else {
             return;
         };
         if cache.len() <= slot {
-            let size = f.code.ops.len().max(slot + 1);
+            let size = f.code().ops.len().max(slot + 1);
             crate::rtcache::grow_slots(&mut cache, size, || None);
         }
         cache[slot] = Some(entry);
@@ -8147,7 +8158,7 @@ impl Vm {
             Value::Int(l) => l,
             Value::Null => i64::try_from(count.wrapping_sub(skip)).unwrap_or(i64::MAX),
             other => {
-                let parsed = if self.frame().code.strict_types {
+                let parsed = if self.frame().code().strict_types {
                     None
                 } else {
                     self.parse_arg_long_weak(&other)?

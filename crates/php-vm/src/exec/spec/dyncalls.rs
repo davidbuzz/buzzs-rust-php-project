@@ -79,7 +79,7 @@ pub(in crate::exec) fn init_dyn_method_call_in(
         }
         let cls_addr = Rc::as_ptr(cls) as usize;
         let scope_addr = f.scope().map_or(0, |s| Rc::as_ptr(s) as usize);
-        let Ok(cache) = f.code.method_cache.try_borrow() else {
+        let Ok(cache) = f.code().method_cache.try_borrow() else {
             return false;
         };
         let Some(Some(e)) = cache.get(slot) else {
