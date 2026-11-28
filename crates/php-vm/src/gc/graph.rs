@@ -87,8 +87,8 @@ impl Handle {
 
 /// A candidate node: its handle and its children. What every edge into
 /// it reads or writes (the count of such edges, the marks) is kept beside
-/// the node list, in [`Graph::internal`] and [`Graph::flags`]: a few
-/// bytes a node, in one block each, where the nodes are 32 bytes each in
+/// the node list, in [`Graph::marks`]: four bytes a node, in one block,
+/// where the nodes are several times larger, in
 /// chunks. Those are the random accesses of a run (one per edge while the
 /// graph is built, one per edge while liveness spreads).
 pub(super) struct Node {
@@ -98,15 +98,18 @@ pub(super) struct Node {
     len: u32,
 }
 
-/// [`Graph::flags`]: for objects, an edge to the object was seen (objects
+/// [`Graph::marks`]: for objects, an edge to the object was seen (objects
 /// found only through the object store were not; every reference to them
 /// is external).
-const REACHED: u8 = 1;
-/// [`Graph::flags`]: must be considered live whatever the counts say
+const REACHED: u32 = 1;
+/// [`Graph::marks`]: must be considered live whatever the counts say
 /// (contents could not be enumerated).
-const PINNED: u8 = 2;
-/// [`Graph::flags`]: scanned black.
-pub(super) const LIVE: u8 = 4;
+const PINNED: u32 = 2;
+/// [`Graph::marks`]: scanned black.
+pub(super) const LIVE: u32 = 4;
+/// [`Graph::marks`]: one reference from a candidate node (or the pass);
+/// the count of them is the mark word above the three flags.
+const EDGE: u32 = 8;
 
 impl Node {
     /// Whether php-src counts this node in `gc_collect_cycles()`'s result
@@ -201,10 +204,11 @@ impl std::ops::IndexMut<usize> for Nodes {
 #[derive(Default)]
 pub(super) struct Graph {
     pub nodes: Nodes,
-    /// Per node: `REACHED`, `PINNED`, `LIVE`.
-    flags: Vec<u8>,
-    /// Per node: the references from candidate nodes (edges into it).
-    internal: Vec<u32>,
+    /// Per node: `REACHED`, `PINNED`, `LIVE`, and above them (in units of
+    /// `EDGE`) the references from candidate nodes (edges into it) and
+    /// from the pass: one word, so making a node is one push and counting
+    /// an edge one access.
+    marks: Vec<u32>,
     /// Object nodes by object handle (`NONE`: not in the graph). Handles
     /// are dense and cannot be reused while the graph holds the objects;
     /// this costs 4 bytes per handle instead of a hash entry per node.
@@ -281,8 +285,7 @@ impl Graph {
             start: 0,
             len: 0,
         });
-        self.flags.push(if reached { REACHED } else { 0 });
-        self.internal.push(0);
+        self.marks.push(if reached { REACHED } else { 0 });
         i
     }
 
@@ -308,8 +311,8 @@ impl Graph {
         // collector knows about: leaves.
         let d = o.downcast_ref::<ObjectData>()?;
         if let Some(i) = self.obj_node(d.handle.get()) {
-            if let Some(f) = self.flags.get_mut(i as usize) {
-                *f |= REACHED;
+            if let Some(m) = self.marks.get_mut(i as usize) {
+                *m |= REACHED;
             }
             return Some(i);
         }
@@ -370,28 +373,29 @@ impl Graph {
     /// One more edge into node `t`.
     #[inline]
     fn count_edge(&mut self, t: u32) {
-        if let Some(n) = self.internal.get_mut(t as usize) {
-            *n += 1;
+        if let Some(m) = self.marks.get_mut(t as usize) {
+            // Saturating: a count that cannot grow keeps the node live.
+            *m = m.saturating_add(EDGE);
         }
     }
 
     /// Whether node `i` was scanned black (after [`Graph::analyze`]).
     #[inline]
     pub fn live(&self, i: usize) -> bool {
-        self.flags.get(i).is_some_and(|f| f & LIVE != 0)
+        self.marks.get(i).is_some_and(|m| m & LIVE != 0)
     }
 
     /// Hands the marks over (the free phase reads them while it empties
     /// the node list); every node then reads as not live.
-    pub fn take_marks(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.flags)
+    pub fn take_marks(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.marks)
     }
 
     /// The object handle of node `i`, if it is an object reached through
     /// an edge.
     pub fn obj(&self, i: usize) -> Option<&Obj> {
         match &self.nodes[i].handle {
-            Handle::Obj(o) if self.flags.get(i).is_some_and(|f| f & REACHED != 0) => Some(&**o),
+            Handle::Obj(o) if self.marks.get(i).is_some_and(|m| m & REACHED != 0) => Some(&**o),
             _ => None,
         }
     }
@@ -411,8 +415,8 @@ impl Graph {
 
     /// Marks the node being expanded as live.
     pub(super) fn pin(&mut self, i: u32) {
-        if let Some(f) = self.flags.get_mut(i as usize) {
-            *f |= PINNED;
+        if let Some(m) = self.marks.get_mut(i as usize) {
+            *m |= PINNED;
         }
     }
 
@@ -495,9 +499,8 @@ impl Graph {
         // Counted as they are marked: no pass over the nodes for the sum.
         let mut live_nodes = 0usize;
         let mut i: u32 = 0;
-        let marks = self.flags.iter_mut().zip(&self.internal);
-        for (node, (mark, &internal)) in self.nodes.iter().zip(marks) {
-            if *mark & PINNED != 0 || external_refs(node, *mark, internal) != Some(0) {
+        for (node, mark) in self.nodes.iter().zip(self.marks.iter_mut()) {
+            if *mark & PINNED != 0 || external_refs(node, *mark) != Some(0) {
                 *mark |= LIVE;
                 live_nodes += 1;
                 work.push(i);
@@ -509,7 +512,7 @@ impl Graph {
                 let node = &self.nodes[i as usize];
                 let (start, len) = (node.start as usize, node.len as usize);
                 for &t in self.edges.get(start..start + len).unwrap_or_default() {
-                    let Some(mark) = self.flags.get_mut(t as usize) else {
+                    let Some(mark) = self.marks.get_mut(t as usize) else {
                         continue;
                     };
                     if *mark & LIVE == 0 {
@@ -523,7 +526,7 @@ impl Graph {
             for c in &self.cond {
                 let key_live = c.key == NONE || self.live(c.key as usize);
                 if key_live && self.live(c.map as usize) && !self.live(c.value as usize) {
-                    if let Some(mark) = self.flags.get_mut(c.value as usize) {
+                    if let Some(mark) = self.marks.get_mut(c.value as usize) {
                         *mark |= LIVE;
                     }
                     live_nodes += 1;
@@ -545,7 +548,6 @@ impl Graph {
         self.cond = Vec::new();
         self.obj_index = Vec::new();
         self.index = FxHashMap::default();
-        self.internal = Vec::new();
     }
 
     /// Children of `i` (edges plus the `WeakMap` values it holds or keys).
@@ -569,10 +571,10 @@ fn obj_node_in(obj_index: &[u32], h: u32) -> Option<u32> {
 
 /// References to `n` from outside the candidate subgraph, or `None` when
 /// they cannot be determined (the node is then live).
-fn external_refs(n: &Node, flags: u8, internal: u32) -> Option<usize> {
+fn external_refs(n: &Node, mark: u32) -> Option<usize> {
     let strong = match &n.handle {
         // Reached through no edge: every reference to it is external.
-        Handle::Obj(_) if flags & REACHED == 0 => return None,
+        Handle::Obj(_) if mark & REACHED == 0 => return None,
         Handle::Obj(o) => o.refcount(),
         Handle::Arr(a) => a.refcount(),
         Handle::Ref(r) => r.refcount(),
@@ -580,5 +582,6 @@ fn external_refs(n: &Node, flags: u8, internal: u32) -> Option<usize> {
     };
     // The handles the pass holds are counted in `internal`; a negative
     // remainder would mean an edge was enumerated twice — treat as live.
-    strong.checked_sub(internal as usize).or(Some(1))
+    let internal = (mark / EDGE) as usize;
+    strong.checked_sub(internal).or(Some(1))
 }
