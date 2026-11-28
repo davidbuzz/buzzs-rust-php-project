@@ -1224,10 +1224,10 @@ fn call_planned(
 /// takes a call only when the callee has that many, `plan_takes`): moved
 /// to the frame's argument buffer, after an empty entry for each bound
 /// argument, where `RECV_VARIADIC` collects them (as after the prepared
-/// call: `variadic_extras`), those variables left empty. The buffer is
-/// not the plain release's to empty: the frame loses its mark
-/// (`return_simple` releases it). Out of line: a call without extras pays
-/// one test.
+/// call: `variadic_extras`), those variables left empty. The plain
+/// release frees them after the compiled variables
+/// (`Frame::release_plain`). Out of line: a call without extras pays one
+/// test.
 #[cold]
 #[inline(never)]
 fn variadic_extras_of(plan: &Plan, frame: &mut crate::vm::Frame) {
@@ -1243,7 +1243,6 @@ fn variadic_extras_of(plan: &Plan, frame: &mut crate::vm::Frame) {
             .and_then(|slot| slot.as_mut().take());
         frame.args.push(v);
     }
-    frame.plain = false;
 }
 
 /// The most sums [`new_stored`] computes between the sends of one `new`.
