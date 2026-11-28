@@ -22,6 +22,10 @@ use std::mem::ManuallyDrop;
 
 /// No node.
 pub(super) const NONE: u32 = u32::MAX;
+/// Tags an edge to a leaf array that has no node (see [`Graph::leaves`]):
+/// the edge holds `LEAF | k` for the `k`-th leaf array reached. No node
+/// has an index this large (leaves are elided only while that holds).
+const LEAF: u32 = 1 << 31;
 
 /// A handle the graph does not own: a bitwise copy of one the program
 /// holds, which never changes the count (no clone when a node is made, no
@@ -220,9 +224,48 @@ pub(super) struct Graph {
     pub cond: Vec<CondEdge>,
     /// Nodes before this index have been expanded.
     expanded: usize,
+    /// Leaf arrays reached: an array with one handle whose elements are
+    /// all scalars and strings, found among a node's contents. It has no
+    /// edge and that node is its only holder, so it is live exactly when
+    /// the node is and garbage exactly when the node is: it gets no node,
+    /// only an edge tagged [`LEAF`] in the holder's list. It is counted in
+    /// [`Graph::visited`] and, when the holder is garbage, in
+    /// [`Graph::leaves_of`]; the destructor phase sees it as the node
+    /// `nodes.len() + k` ([`Graph::ids`], [`Graph::children`]), with no
+    /// children, never live, counted, and no object.
+    leaves: usize,
 }
 
 impl Graph {
+    /// `GC_G(visited)`: the nodes php-src reaches, leaf arrays included.
+    pub fn visited(&self) -> usize {
+        self.nodes.len() + self.leaves
+    }
+
+    /// The number of node ids: the nodes, then the leaf arrays (see
+    /// [`Graph::leaves`]).
+    pub fn ids(&self) -> usize {
+        self.nodes.len() + self.leaves
+    }
+
+    /// Whether php-src counts node or leaf `i` in `gc_collect_cycles()`'s
+    /// result ([`Node::counted`]; a leaf array is counted).
+    pub fn counted(&self, i: usize) -> bool {
+        i >= self.nodes.len() || self.nodes[i].counted()
+    }
+
+    /// The leaf arrays node `i` holds (none once the edges are dropped).
+    pub fn leaves_of(&self, i: usize) -> usize {
+        let n = &self.nodes[i];
+        let (s, l) = (n.start as usize, n.len as usize);
+        self.edges
+            .get(s..s + l)
+            .unwrap_or_default()
+            .iter()
+            .filter(|&&t| t & LEAF != 0)
+            .count()
+    }
+
     /// Adds a candidate root, a handle the pass holds while the graph is
     /// used.
     pub fn add_root(&mut self, v: &Value) {
@@ -357,7 +400,18 @@ impl Graph {
                 Some(t) => t,
                 None => return,
             },
-            Value::Array(a) => self.intern_arr(a),
+            Value::Array(a) => {
+                if a.refcount() == 1 && self.nodes.len() < LEAF as usize && is_leaf(a) {
+                    if let Ok(k) = u32::try_from(self.leaves) {
+                        if k < LEAF {
+                            self.leaves += 1;
+                            self.edges.push(LEAF | k);
+                            return;
+                        }
+                    }
+                }
+                self.intern_arr(a)
+            }
             Value::Reference(r) => self.intern_ref(r),
             _ => return,
         };
@@ -379,7 +433,9 @@ impl Graph {
         }
     }
 
-    /// Whether node `i` was scanned black (after [`Graph::analyze`]).
+    /// Whether node `i` was scanned black (after [`Graph::analyze`]). A
+    /// leaf array's id reads as not live: it is only reached from its
+    /// holder, in walks over garbage.
     #[inline]
     pub fn live(&self, i: usize) -> bool {
         self.marks.get(i).is_some_and(|m| m & LIVE != 0)
@@ -394,6 +450,10 @@ impl Graph {
     /// The object handle of node `i`, if it is an object reached through
     /// an edge.
     pub fn obj(&self, i: usize) -> Option<&Obj> {
+        if i >= self.nodes.len() {
+            // A leaf array.
+            return None;
+        }
         match &self.nodes[i].handle {
             Handle::Obj(o) if self.marks.get(i).is_some_and(|m| m & REACHED != 0) => Some(&**o),
             _ => None,
@@ -552,16 +612,32 @@ impl Graph {
 
     /// Children of `i` (edges plus the `WeakMap` values it holds or keys).
     pub fn children(&self, i: u32) -> impl Iterator<Item = u32> + '_ {
-        let n = &self.nodes[i as usize];
-        let (s, l) = (n.start as usize, n.len as usize);
-        let own = self.edges.get(s..s + l).unwrap_or_default();
-        own.iter().copied().chain(
-            self.cond
-                .iter()
-                .filter(move |c| c.map == i || c.key == i)
-                .map(|c| c.value),
-        )
+        // A leaf array (an id past the nodes) has none.
+        let own = match self.nodes.len().checked_sub(1) {
+            Some(last) if i as usize <= last => {
+                let n = &self.nodes[i as usize];
+                let (s, l) = (n.start as usize, n.len as usize);
+                self.edges.get(s..s + l).unwrap_or_default()
+            }
+            _ => &[],
+        };
+        let base = u32::try_from(self.nodes.len()).unwrap_or(LEAF);
+        own.iter()
+            .map(move |&t| if t & LEAF != 0 { base + (t & !LEAF) } else { t })
+            .chain(
+                self.cond
+                    .iter()
+                    .filter(move |c| c.map == i || c.key == i)
+                    .map(|c| c.value),
+            )
     }
+}
+
+/// Whether `a`'s elements are all scalars and strings (see
+/// [`Graph::leaves`]). Stops at the first that is not.
+fn is_leaf(a: &ZArray) -> bool {
+    a.values()
+        .all(|v| !matches!(v, Value::Array(_) | Value::Object(_) | Value::Reference(_)))
 }
 
 /// [`Graph::obj_node`] over the index alone (while `cond` is borrowed).

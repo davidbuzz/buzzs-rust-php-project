@@ -79,6 +79,51 @@ fn has_pending_dtor(d: &ObjectData) -> bool {
     d.flags.get() & oflags::DESTRUCTED == 0 && d.class.magic.destruct.is_some()
 }
 
+/// Whether node `i` is a garbage object whose destructor has to run first.
+fn dtor_first(g: &Graph, i: usize, n: &Node) -> bool {
+    !g.live(i) && n.data().is_some_and(has_pending_dtor) && g.obj(i).is_some()
+}
+
+/// The node of each object root (by slot), if it got one.
+type RootNodes = Vec<(usize, Option<u32>)>;
+
+/// The handles a pass takes itself (see `graph::Unowned`): they keep the
+/// roots alive while the graph is used, and are counted in it as the
+/// pass's own.
+struct Held {
+    /// The object roots in slot order, with their slots.
+    roots: Vec<(usize, Obj)>,
+    /// The roots of the providers (references and arrays).
+    refs: Vec<Value>,
+    /// The zombies of the previous pass.
+    extra: Vec<Value>,
+    /// The registered self-containing arrays.
+    self_arrays: Vec<php_runtime::ZArray>,
+    /// Every live object (full runs).
+    live: Vec<Obj>,
+}
+
+impl Held {
+    /// Builds the graph from the roots; returns it with the root objects'
+    /// nodes (by slot) and the self-containing arrays' nodes.
+    fn graph(&self) -> (Graph, RootNodes, Vec<u32>) {
+        let mut g = Graph::default();
+        let mut root_nodes: RootNodes = Vec::with_capacity(self.roots.len());
+        for (slot, o) in &self.roots {
+            root_nodes.push((*slot, g.add_root_obj(o)));
+        }
+        for r in self.refs.iter().chain(&self.extra) {
+            g.add_root(r);
+        }
+        let self_nodes: Vec<u32> = self.self_arrays.iter().map(|a| g.add_root_arr(a)).collect();
+        for o in &self.live {
+            g.add_object(o);
+        }
+        g.build();
+        (g, root_nodes, self_nodes)
+    }
+}
+
 impl Vm {
     /// Runs a collection; returns the number of freed objects and arrays.
     pub(super) fn gc_run(&mut self, mode: Mode) -> VmResult<i64> {
@@ -211,24 +256,18 @@ impl Vm {
         } else {
             Vec::new()
         };
-        let mut g = Graph::default();
-        let mut root_nodes: Vec<(usize, Option<u32>)> = Vec::with_capacity(roots.len());
-        for (slot, o) in &roots {
-            root_nodes.push((*slot, g.add_root_obj(o)));
-        }
-        for r in refs.iter().chain(&extra) {
-            g.add_root(r);
-        }
-        let self_nodes: Vec<u32> = self_arrays.iter().map(|a| g.add_root_arr(a)).collect();
-        for o in &live {
-            g.add_object(o);
-        }
-        let held = (roots, refs, extra, self_arrays, live);
-        g.build();
-        // `GC_G(visited)`: the nodes `gc_mark_grey` reached in this pass.
-        let visited = g.nodes.len();
-        with_state(|s| s.visited = visited);
+        let held = Held {
+            roots,
+            refs,
+            extra,
+            self_arrays,
+            live,
+        };
+        let (mut g, root_nodes, self_nodes) = held.graph();
         let garbage = g.analyze();
+        // `GC_G(visited)`: the nodes `gc_mark_grey` reached in this pass.
+        let visited = g.visited();
+        with_state(|s| s.visited = visited);
         // `gc_collect_roots`: the live (black) roots leave the buffer, which
         // is compacted (its last roots move into the holes); the garbage
         // roots, in their new slot order, come first in the buffer order.
@@ -258,28 +297,30 @@ impl Vm {
             drop(held);
             return Ok(res);
         }
-        let n = g.nodes.len();
-        // Garbage objects whose destructor has to run first.
-        let dtor_first = |g: &Graph, i: usize, n: &Node| {
-            !g.live(i) && n.data().is_some_and(has_pending_dtor) && g.obj(i).is_some()
-        };
-        // One pass for the count and for whether any destructor is due;
-        // the per-node tables of the destructor phase are made only then
-        // (most runs free garbage that has none).
+        // Nodes and leaf arrays: the ids of the destructor phase's tables.
+        let n = g.ids();
+        // One pass for the count (leaf arrays without a node included)
+        // and for whether any destructor is due; the per-node tables of
+        // the destructor phase are made only then (most runs free garbage
+        // that has none).
         let mut count: i64 = 0;
         let mut any_dtor = false;
         for (i, node) in g.nodes.iter().enumerate() {
             if !g.live(i) {
                 count += i64::from(node.counted());
+                count += i64::try_from(g.leaves_of(i)).unwrap_or(0);
                 any_dtor = any_dtor || dtor_first(&g, i, node);
             }
         }
         let in_d: Vec<bool> = if any_dtor {
-            g.nodes
+            let mut v: Vec<bool> = g
+                .nodes
                 .iter()
                 .enumerate()
                 .map(|(i, n)| dtor_first(&g, i, n))
-                .collect()
+                .collect();
+            v.resize(n, false);
+            v
         } else {
             Vec::new()
         };
@@ -535,7 +576,7 @@ fn remove_nested(
         let xi = x as usize;
         if !removed[xi] && !g.live(xi) && (x == start || !in_d[xi]) {
             removed[xi] = true;
-            if g.nodes[xi].counted() {
+            if g.counted(xi) {
                 count += 1;
             }
             out.push(x);
@@ -561,7 +602,7 @@ fn remove_nested(
 /// references take no slot. Garbage no root reaches (found by the
 /// object-store scan of `gc_collect_cycles()`) follows, walked the same way.
 fn white_order(g: &Graph, roots: &[u32]) -> Vec<u32> {
-    let n = g.nodes.len();
+    let n = g.ids();
     let mut seen = vec![false; n];
     let mut buffered = vec![false; n];
     for &r in roots {
@@ -569,7 +610,9 @@ fn white_order(g: &Graph, roots: &[u32]) -> Vec<u32> {
     }
     let mut added = Vec::new();
     let mut stack: Vec<u32> = Vec::new();
-    let rest = (0..n)
+    // Nodes only: a leaf array is reached from its holder (it reads as
+    // not live whatever its holder is).
+    let rest = (0..g.nodes.len())
         .filter(|&i| !g.live(i))
         .filter_map(|i| u32::try_from(i).ok());
     for start in roots.iter().copied().chain(rest) {
@@ -580,7 +623,7 @@ fn white_order(g: &Graph, roots: &[u32]) -> Vec<u32> {
         let mut x = start;
         loop {
             let xi = x as usize;
-            if !buffered[xi] && g.nodes[xi].counted() {
+            if !buffered[xi] && g.counted(xi) {
                 buffered[xi] = true;
                 added.push(x);
             }
