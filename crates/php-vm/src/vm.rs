@@ -2235,7 +2235,64 @@ pub(crate) fn move_last_frame(from: &mut Vec<Frame>, to: &mut Vec<Frame>) -> boo
 /// A frame's code handle ([`Frame::code`]): an `Rc` that the frame may
 /// hold uncounted (borrowed from its function). Not `Clone`: `.clone()`
 /// goes through `Deref` to `Rc::clone`, a counted handle of its own.
+///
+/// **The invariant of a borrowed code** (`Frame::code_borrowed`): the
+/// function whose `code` handle it copies, which owns the counted handle,
+/// outlives the borrow. The frame's `func` holds that function for as long
+/// as the code is borrowed: every write of `func` other than
+/// `Frame::borrow_user_code` makes the code owned first (`own_code`). The
+/// function's code is also not mutated while borrowed: nothing changes an
+/// op array a function holds once it is declared (the optimizer's
+/// `Rc::get_mut` runs on a freshly compiled unit, before any frame can
+/// borrow its code; [`code_is_borrowed`] asserts it in debug builds).
 pub struct CodeHandle(ManuallyDrop<Rc<OpArray>>);
+
+#[cfg(debug_assertions)]
+thread_local! {
+    /// The op arrays borrowed by frames, with the number of borrows (debug
+    /// builds: `code_is_borrowed`).
+    static BORROWED_CODE: std::cell::RefCell<HashMap<usize, usize>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// Counts a borrow of `code` taken (`+1`) or given up (`-1`), in debug
+/// builds.
+#[inline(always)]
+#[allow(clippy::inline_always)] // nothing in a release build
+fn note_borrow(code: &Rc<OpArray>, taken: bool) {
+    #[cfg(debug_assertions)]
+    BORROWED_CODE.with(|b| {
+        let mut b = b.borrow_mut();
+        let key = Rc::as_ptr(code) as usize;
+        let n = b.entry(key).or_insert(0);
+        if taken {
+            *n += 1;
+        } else {
+            *n -= 1;
+            if *n == 0 {
+                b.remove(&key);
+            }
+        }
+    });
+    #[cfg(not(debug_assertions))]
+    let _ = (code, taken);
+}
+
+/// Whether a frame holds `code` borrowed ([`CodeHandle`]): always `false`
+/// in a release build, where it is not tracked. For the debug assertion of
+/// code that mutates an op array in place.
+#[must_use]
+pub fn code_is_borrowed(code: *const OpArray) -> bool {
+    #[cfg(debug_assertions)]
+    {
+        BORROWED_CODE.with(|b| b.borrow().contains_key(&(code as usize)))
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = code;
+        false
+    }
+}
 
 impl CodeHandle {
     #[inline(always)]
@@ -2262,7 +2319,11 @@ impl std::fmt::Debug for CodeHandle {
 
 impl Drop for Frame {
     fn drop(&mut self) {
-        if !self.code_borrowed {
+        if self.code_borrowed {
+            // Borrowed: not released (the function owns the counted
+            // handle, and `func`, dropped after this, still holds it).
+            note_borrow(&self.code, false);
+        } else {
             // SAFETY: an owned `code` is dropped once, here; the field is
             // not used again.
             unsafe { ManuallyDrop::drop(&mut self.code.0) };
@@ -2275,7 +2336,10 @@ impl Frame {
     #[inline]
     pub fn set_code(&mut self, code: Rc<OpArray>) {
         let old = std::mem::replace(&mut self.code, CodeHandle::new(code));
-        if !std::mem::replace(&mut self.code_borrowed, false) {
+        if std::mem::replace(&mut self.code_borrowed, false) {
+            // Borrowed: forgotten, never counted.
+            note_borrow(&old, false);
+        } else {
             drop(ManuallyDrop::into_inner(old.0));
         }
     }
@@ -2286,14 +2350,20 @@ impl Frame {
     #[inline(always)]
     #[allow(clippy::inline_always)] // once per changed callee
     pub(crate) fn borrow_user_code(&mut self, uf: &Rc<UserFunction>) {
-        // SAFETY: a bitwise copy of the function's own code handle, never
-        // dropped (`CodeHandle`, `code_borrowed`): it stands for
-        // the handle the function holds, which lives as long as `func`
-        // holds the function (set right below; `set_func` and `take_func`
-        // make the code owned first whenever `func` changes otherwise).
+        // SAFETY: a bitwise copy of the function's own code handle that is
+        // never dropped (`CodeHandle` is `ManuallyDrop`, and
+        // `code_borrowed` keeps the frame's drop and `set_code` from
+        // releasing it): it stands for the handle the function owns. The
+        // invariant of a borrowed code (`CodeHandle`): the function, which
+        // owns the counted handle, outlives the borrow. `func` holds the
+        // function from right below on, and `set_func`/`take_func` make
+        // the code owned before `func` lets the function go.
         let borrowed = unsafe { std::ptr::read(&raw const uf.code) };
+        note_borrow(&borrowed, true);
         let old = std::mem::replace(&mut self.code, CodeHandle::new(borrowed));
-        if !std::mem::replace(&mut self.code_borrowed, true) {
+        if std::mem::replace(&mut self.code_borrowed, true) {
+            note_borrow(&old, false);
+        } else {
             drop(ManuallyDrop::into_inner(old.0));
         }
         let new = Func::User(Rc::clone(uf));
@@ -2316,6 +2386,7 @@ impl Frame {
     #[inline(never)]
     fn own_code_slow(&mut self) {
         let owned = Rc::clone(&self.code);
+        note_borrow(&owned, false);
         // (The borrowed handle is forgotten: it was never counted.)
         self.code = CodeHandle::new(owned);
         self.code_borrowed = false;

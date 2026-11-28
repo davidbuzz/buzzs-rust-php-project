@@ -612,6 +612,11 @@ pub fn optimize_unit(unit: &mut CompiledUnit, level: u32) {
         return;
     }
     if let Some(user_fn) = Rc::get_mut(&mut unit.main) {
+        // In place only on a freshly compiled unit: a frame may hold a
+        // declared function's code borrowed, uncounted (`vm::CodeHandle`),
+        // so `get_mut` succeeding proves nothing about frames. This runs
+        // before any frame can borrow the unit's code.
+        debug_assert!(!crate::vm::code_is_borrowed(Rc::as_ptr(&user_fn.code)));
         if let Some(code) = Rc::get_mut(&mut user_fn.code) {
             let ctx = OptContext {
                 is_main: true,
