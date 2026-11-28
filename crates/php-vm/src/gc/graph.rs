@@ -4,32 +4,85 @@
 //! (trial deletion), `gc_scan_roots` (scan black/white) and
 //! `gc_collect_roots` (collect white), restated over `Rc` counts.
 //!
-//! Every node is held by exactly one handle owned by the graph, so
-//! `strong_count - 1` is the number of references the rest of the program
-//! holds. Edges are recorded with multiplicity while each node's contents
-//! are enumerated (each owned handle once), giving `internal`: the
-//! references coming from candidate nodes. `external = strong - 1 -
-//! internal > 0` makes a node live; liveness then propagates along edges.
+//! The graph owns no handle of its nodes (see [`Unowned`]): building and
+//! analysing it changes no count, which php-src's in-place marking does
+//! not either. The handles the pass itself holds while the graph is built
+//! (the roots it upgraded from the buffers, the live objects of a full
+//! run) are counted with the edges ([`Graph::held`]). Edges are recorded
+//! with multiplicity while each node's contents are enumerated (each owned
+//! handle once), giving `internal`: the references coming from candidate
+//! nodes and from the pass. `external = strong - internal > 0` makes a
+//! node live; liveness then propagates along edges.
 
 use super::traverse::{lookup, GcVisitor};
 use crate::object::{self, ObjectData};
 use php_runtime::{Obj, ObjWeak, PhpRef, Value, ZArray};
 use rustc_hash::FxHashMap;
+use std::mem::ManuallyDrop;
 
 /// No node.
 pub(super) const NONE: u32 = u32::MAX;
 
-/// The graph's handle on a node (the one reference the collector owns).
+/// A handle the graph does not own: a bitwise copy of one the program
+/// holds, which never changes the count (no clone when a node is made, no
+/// release when the graph is dropped: about 50 instructions a node).
+///
+/// A graph of them is valid while nothing can release a value: a pass
+/// builds and analyses it without running PHP code (traversals may not
+/// mutate, see [`super::GcTraverse`]), so every node stays held by what
+/// held it when it was found, and the pass turns the garbage nodes into
+/// owned handles ([`Handle::Owned`]) before it runs a destructor.
+pub(super) struct Unowned<T>(ManuallyDrop<T>);
+
+impl<T> Unowned<T> {
+    /// A copy of `h` that the graph may read while `h`'s target is alive.
+    #[inline]
+    fn of(h: &T) -> Self {
+        // SAFETY: `T` is one of the handle types (`Obj`, `ZArray`,
+        // `PhpRef`), each a single pointer to a counted allocation; the
+        // copy is never dropped (`ManuallyDrop`), so the count it does
+        // not hold is never released, and it is read only while the
+        // target is alive (the type's contract above: no value is released
+        // while the graph is used).
+        Unowned(ManuallyDrop::new(unsafe { std::ptr::read(h) }))
+    }
+}
+
+impl<T> std::ops::Deref for Unowned<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+/// The graph's handle on a node.
 pub(super) enum Handle {
     /// An object.
-    Obj(Obj),
+    Obj(Unowned<Obj>),
     /// An array table.
-    Arr(ZArray),
+    Arr(Unowned<ZArray>),
     /// A PHP reference.
-    Ref(PhpRef),
+    Ref(Unowned<PhpRef>),
+    /// A garbage node, owned for the free phase ([`Handle::own`]).
+    Owned(Value),
     /// Placeholder while the node is being expanded / after it was moved
     /// out.
     Taken,
+}
+
+impl Handle {
+    /// An owned handle of the same node (a count taken).
+    pub fn own(&self) -> Handle {
+        match self {
+            Handle::Obj(o) => Handle::Owned(Value::Object(Obj::clone(o))),
+            Handle::Arr(a) => Handle::Owned(Value::Array(ZArray::clone(a))),
+            Handle::Ref(r) => Handle::Owned(Value::Reference(PhpRef::clone(r))),
+            Handle::Owned(v) => Handle::Owned(v.clone()),
+            Handle::Taken => Handle::Taken,
+        }
+    }
 }
 
 /// A candidate node: its handle and its children. What every edge into
@@ -59,7 +112,10 @@ impl Node {
     /// Whether php-src counts this node in `gc_collect_cycles()`'s result
     /// (objects and arrays; "don't count references for compatibility").
     pub fn counted(&self) -> bool {
-        !matches!(self.handle, Handle::Ref(_))
+        !matches!(
+            self.handle,
+            Handle::Ref(_) | Handle::Owned(Value::Reference(_))
+        )
     }
 
     /// The object data, if this is an object.
@@ -163,18 +219,43 @@ pub(super) struct Graph {
 }
 
 impl Graph {
-    /// Adds a candidate root.
+    /// Adds a candidate root, a handle the pass holds while the graph is
+    /// used.
     pub fn add_root(&mut self, v: &Value) {
-        self.intern(v);
+        if let Some(i) = self.intern(v) {
+            self.held(i);
+        }
     }
 
-    /// Adds a live object from the object store as a candidate root.
-    pub fn add_object(&mut self, o: Obj) {
-        if self.obj_node(object::data(&o).handle.get()).is_some() {
+    /// [`Graph::add_root`] of an object handle the pass holds.
+    pub fn add_root_obj(&mut self, o: &Obj) -> Option<u32> {
+        let i = self.intern_obj(o)?;
+        self.held(i);
+        Some(i)
+    }
+
+    /// [`Graph::add_root`] of an array handle the pass holds.
+    pub fn add_root_arr(&mut self, a: &ZArray) -> u32 {
+        let i = self.intern_arr(a);
+        self.held(i);
+        i
+    }
+
+    /// Adds a live object from the object store as a candidate root; the
+    /// pass holds `o` while the graph is used.
+    pub fn add_object(&mut self, o: &Obj) {
+        if let Some(i) = self.obj_node(object::data(o).handle.get()) {
+            self.held(i);
             return;
         }
-        let i = self.push_node(Handle::Obj(o), false);
-        self.set_obj_node(i);
+        let i = self.push_obj(o, object::data(o).handle.get(), false);
+        self.held(i);
+    }
+
+    /// The pass holds one handle of node `i`: counted like an edge, so
+    /// that only the program's other handles are external.
+    fn held(&mut self, i: u32) {
+        self.count_edge(i);
     }
 
     /// The node of the object with handle `h` (unique among live objects).
@@ -182,18 +263,15 @@ impl Graph {
         obj_node_in(&self.obj_index, h)
     }
 
-    /// Indexes object node `i` by its handle.
-    fn set_obj_node(&mut self, i: u32) {
-        let Some(h) = self.nodes[i as usize]
-            .data()
-            .map(|d| d.handle.get() as usize)
-        else {
-            return;
-        };
+    /// Adds the node of object `o`, whose handle is `h`, and indexes it.
+    fn push_obj(&mut self, o: &Obj, h: u32, reached: bool) -> u32 {
+        let i = self.push_node(Handle::Obj(Unowned::of(o)), reached);
+        let h = h as usize;
         if self.obj_index.len() <= h {
             self.obj_index.resize(h + 1, NONE);
         }
         self.obj_index[h] = i;
+        i
     }
 
     fn push_node(&mut self, handle: Handle, reached: bool) -> u32 {
@@ -235,23 +313,22 @@ impl Graph {
             }
             return Some(i);
         }
-        let i = self.push_node(Handle::Obj(o.clone()), true);
-        self.set_obj_node(i);
-        Some(i)
+        Some(self.push_obj(o, d.handle.get(), true))
     }
 
     /// The node of an array table. A table with one handle (the array a
     /// property or an element holds for itself: most of a heap's arrays)
     /// is reached through that handle and no other, so it is neither
-    /// looked up nor indexed: the node is made at once. (The graph's own
-    /// handle is the second; nothing else makes one while it is built.)
+    /// looked up nor indexed: the node is made at once. (The graph holds
+    /// no handle, and nothing makes one while it is built; a root the pass
+    /// holds has a second.)
     pub(super) fn intern_arr(&mut self, a: &ZArray) -> u32 {
         if a.refcount() == 1 {
-            return self.push_node(Handle::Arr(a.clone()), true);
+            return self.push_node(Handle::Arr(Unowned::of(a)), true);
         }
         match self.index.get(&a.addr()) {
             Some(&i) => i,
-            None => self.push(a.addr(), Handle::Arr(a.clone())),
+            None => self.push(a.addr(), Handle::Arr(Unowned::of(a))),
         }
     }
 
@@ -259,21 +336,32 @@ impl Graph {
     /// ([`Graph::intern_arr`]).
     pub(super) fn intern_ref(&mut self, r: &PhpRef) -> u32 {
         if r.refcount() == 1 {
-            return self.push_node(Handle::Ref(r.clone()), true);
+            return self.push_node(Handle::Ref(Unowned::of(r)), true);
         }
         match self.index.get(&r.addr()) {
             Some(&i) => i,
-            None => self.push(r.addr(), Handle::Ref(r.clone())),
+            None => self.push(r.addr(), Handle::Ref(Unowned::of(r))),
         }
     }
 
-    /// Records an edge from the node being expanded to `v`.
+    /// Records an edge from the node being expanded to `v`. Inline: the
+    /// tag test is all a scalar or a string costs.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // every value of every node expanded
     pub(super) fn edge(&mut self, v: &Value) {
-        if let Some(t) = self.intern(v) {
-            self.link(t);
-        }
+        let t = match v {
+            Value::Object(o) => match self.intern_obj(o) {
+                Some(t) => t,
+                None => return,
+            },
+            Value::Array(a) => self.intern_arr(a),
+            Value::Reference(r) => self.intern_ref(r),
+            _ => return,
+        };
+        self.link(t);
     }
 
+    #[inline]
     pub(super) fn link(&mut self, t: u32) {
         self.edges.push(t);
         self.count_edge(t);
@@ -303,7 +391,7 @@ impl Graph {
     /// an edge.
     pub fn obj(&self, i: usize) -> Option<&Obj> {
         match &self.nodes[i].handle {
-            Handle::Obj(o) if self.flags.get(i).is_some_and(|f| f & REACHED != 0) => Some(o),
+            Handle::Obj(o) if self.flags.get(i).is_some_and(|f| f & REACHED != 0) => Some(&**o),
             _ => None,
         }
     }
@@ -352,7 +440,7 @@ impl Graph {
                 Some(v) => self.edge(&v),
                 None => self.pin(me),
             },
-            Handle::Taken => {}
+            Handle::Owned(_) | Handle::Taken => {}
         }
         let n = &mut self.nodes[i];
         n.handle = handle;
@@ -488,9 +576,9 @@ fn external_refs(n: &Node, flags: u8, internal: u32) -> Option<usize> {
         Handle::Obj(o) => o.refcount(),
         Handle::Arr(a) => a.refcount(),
         Handle::Ref(r) => r.refcount(),
-        Handle::Taken => return None,
+        Handle::Owned(_) | Handle::Taken => return None,
     };
-    // The graph holds one handle; a negative remainder would mean an edge
-    // was enumerated twice — treat as live.
-    strong.checked_sub(1 + internal as usize).or(Some(1))
+    // The handles the pass holds are counted in `internal`; a negative
+    // remainder would mean an edge was enumerated twice — treat as live.
+    strong.checked_sub(internal as usize).or(Some(1))
 }

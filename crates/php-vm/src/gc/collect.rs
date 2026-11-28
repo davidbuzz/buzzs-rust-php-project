@@ -203,24 +203,27 @@ impl Vm {
         if had_roots {
             with_state(|s| s.runs += 1);
         }
+        // The graph owns no handle: the handles taken here keep the roots
+        // alive while it is used (see `graph::Unowned`), and are counted
+        // in it as the pass's own.
+        let live = if full {
+            object::live_objects()
+        } else {
+            Vec::new()
+        };
         let mut g = Graph::default();
         let mut root_nodes: Vec<(usize, Option<u32>)> = Vec::with_capacity(roots.len());
         for (slot, o) in &roots {
-            root_nodes.push((*slot, g.intern_obj(o)));
+            root_nodes.push((*slot, g.add_root_obj(o)));
         }
         for r in refs.iter().chain(&extra) {
             g.add_root(r);
         }
-        let self_nodes: Vec<u32> = self_arrays.iter().map(|a| g.intern_arr(a)).collect();
-        drop(roots);
-        drop(refs);
-        drop(extra);
-        drop(self_arrays);
-        if full {
-            for d in object::live_objects() {
-                g.add_object(d);
-            }
+        let self_nodes: Vec<u32> = self_arrays.iter().map(|a| g.add_root_arr(a)).collect();
+        for o in &live {
+            g.add_object(o);
         }
+        let held = (roots, refs, extra, self_arrays, live);
         g.build();
         // `GC_G(visited)`: the nodes `gc_mark_grey` reached in this pass.
         let visited = g.nodes.len();
@@ -251,6 +254,8 @@ impl Vm {
             ..PassResult::default()
         };
         if garbage == 0 {
+            drop(g);
+            drop(held);
             return Ok(res);
         }
         let n = g.nodes.len();
@@ -344,25 +349,29 @@ impl Vm {
             .filter(|&x| !g.live(x) && !removed.get(x).copied().unwrap_or(false))
             .filter_map(|x| match &g.nodes[x].handle {
                 Handle::Arr(a) => Some(a.addr()),
+                Handle::Owned(Value::Array(a)) => Some(a.addr()),
                 _ => None,
             })
             .collect();
-        // Keep the handles of the nodes to free; release everything else
-        // (no destructor can run before the destructor phase below, and
-        // nothing here can reach a zero count: every node is still held by
-        // its cycle). The edges and indexes are done with, and the node
-        // list itself keeps the handles (no second list: peak memory on
-        // large heaps).
+        // Own the handles of the nodes to free and forget everything else,
+        // before the handles the pass held are released and before a
+        // destructor runs (nothing here can reach a zero count: every
+        // garbage node is still held by its cycle). The edges and indexes
+        // are done with, and the node list itself keeps the handles (no
+        // second list: peak memory on large heaps).
         g.drop_edges();
         let marks = g.take_marks();
         for (i, node) in g.nodes.iter_mut().enumerate() {
-            if marks.get(i).is_none_or(|f| f & LIVE != 0)
+            node.handle = if marks.get(i).is_none_or(|f| f & LIVE != 0)
                 || removed.get(i).copied().unwrap_or(false)
             {
-                node.handle = Handle::Taken;
-            }
+                Handle::Taken
+            } else {
+                node.handle.own()
+            };
         }
         drop(marks);
+        drop(held);
         let to_free = g.nodes;
         drop(quiet);
 
@@ -382,17 +391,17 @@ impl Vm {
         let mut states: Vec<Box<dyn Any>> = Vec::new();
         for node in to_free.iter() {
             // Most of the list: the live nodes, emptied above.
-            if matches!(node.handle, Handle::Taken) {
+            let Handle::Owned(v) = &node.handle else {
                 continue;
-            }
-            match &node.handle {
-                Handle::Obj(o) => clear_object(object::data(o), &mut trash, &mut states),
-                Handle::Ref(r) => {
+            };
+            match v {
+                Value::Object(o) => clear_object(object::data(o), &mut trash, &mut states),
+                Value::Reference(r) => {
                     if let Some(mut v) = r.try_borrow_mut() {
                         trash.push(std::mem::take(&mut *v));
                     }
                 }
-                Handle::Arr(a) if self_garbage.contains(&a.addr()) => {
+                Value::Array(a) if self_garbage.contains(&a.addr()) => {
                     // SAFETY: the analysis found every handle of this table
                     // owned by garbage (nothing outside the collector can
                     // reach it), and no PHP code runs in this phase: the
@@ -401,7 +410,7 @@ impl Vm {
                     let t = unsafe { a.gc_take_contents() };
                     trash.push(Value::Array(php_runtime::ZArray::from_table(t)));
                 }
-                Handle::Arr(_) | Handle::Taken => {}
+                _ => {}
             }
             // Released in batches (bounded memory on large heaps):
             // `to_free` still holds every node being freed, so this only
