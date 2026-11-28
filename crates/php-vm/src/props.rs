@@ -1404,7 +1404,7 @@ impl Vm {
                 let (typed_ref, v) = self.typed_prop_write(o, &pi, v)?;
                 if release_check {
                     let rc_after = o.refcount();
-                    if rc_after < rc_before && rc_after <= temps {
+                    if rc_after < rc_before && (rc_after as usize) <= temps {
                         return Err(self.released_while_assigning(&pi));
                     }
                 }
@@ -1417,7 +1417,7 @@ impl Vm {
                     let d = object::data(o);
                     let mut slots = d.slots.borrow_mut();
                     match &mut slots[idx] {
-                        Some(Value::Reference(r)) => Some(r.set(v.clone())),
+                        Some(Value::Reference(r)) => Some(r.replace(v.clone())),
                         slot => slot.replace(v.clone()),
                     }
                 };
@@ -1470,7 +1470,7 @@ impl Vm {
                     let mut dynp = d.dynamic.borrow_mut();
                     let t = dynp.get_or_insert_with(Box::default);
                     match t.get_mut(&key) {
-                        Some(Value::Reference(r)) => Some(r.set(v.clone())),
+                        Some(Value::Reference(r)) => Some(r.replace(v.clone())),
                         _ => t.insert(key, v.clone()),
                     }
                 };
@@ -1521,7 +1521,7 @@ impl Vm {
                 name.to_string_lossy()
             ))?;
             let rc_after = o.refcount();
-            if temps > 0 && rc_after < rc_before && rc_after <= temps {
+            if temps > 0 && rc_after < rc_before && (rc_after as usize) <= temps {
                 return Err(self.make_throw(
                     "Error",
                     &format!(
@@ -2857,7 +2857,7 @@ fn parent_backing_set(vm: &mut Vm, a: &mut crate::func::Args) -> VmResult<Value>
             let d = object::data(&o);
             let mut slots = d.slots.borrow_mut();
             match &mut slots[pi.slot as usize] {
-                Some(Value::Reference(r)) => Some(r.set(v.clone())),
+                Some(Value::Reference(r)) => Some(r.replace(v.clone())),
                 slot => slot.replace(v.clone()),
             }
         };

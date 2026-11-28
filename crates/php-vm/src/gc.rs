@@ -62,9 +62,9 @@ pub use traverse::{register_traverse, register_traverse_with, GcTraverse, GcVisi
 
 use crate::object::ObjectData;
 use crate::vm::{Vm, VmResult};
-use php_runtime::{Obj, PhpObject, Value};
+use php_runtime::{Obj, Value};
 use std::cell::{Cell, RefCell};
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 /// `GC_DEFAULT_BUF_SIZE`.
@@ -156,7 +156,7 @@ struct RootBuffer {
 
 /// A buffered object.
 struct Root {
-    weak: Weak<dyn PhpObject>,
+    weak: php_runtime::ObjWeak,
     /// Its handle (0 for a garbage placeholder: handles start at 1).
     handle: u32,
 }
@@ -212,8 +212,8 @@ impl Drop for RootBuffer {
 }
 
 /// The address of a buffered weak handle ([`Obj::addr`]).
-fn weak_addr(w: &Weak<dyn PhpObject>) -> usize {
-    w.as_ptr().cast::<u8>() as usize
+fn weak_addr(w: &php_runtime::ObjWeak) -> usize {
+    w.addr()
 }
 
 impl RootBuffer {
@@ -305,7 +305,7 @@ impl RootBuffer {
         let i = self.fetch();
         if let Some(slot) = self.slots.get_mut(i) {
             *slot = Some(Root {
-                weak: Rc::downgrade(o.rc()),
+                weak: o.downgrade(),
                 handle,
             });
         }
@@ -319,7 +319,7 @@ impl RootBuffer {
     /// place in the buffer until the garbage is freed.
     fn push_garbage(&mut self) -> usize {
         let i = self.fetch();
-        let empty: Weak<dyn PhpObject> = Weak::<crate::object::ObjectBlock<0>>::new();
+        let empty: php_runtime::ObjWeak = php_runtime::ObjWeak::new();
         self.slots[i] = Some(Root {
             weak: empty,
             handle: 0,
@@ -437,11 +437,7 @@ impl RootBuffer {
         self.slots
             .iter()
             .enumerate()
-            .filter_map(|(i, s)| {
-                s.as_ref()
-                    .and_then(|r| r.weak.upgrade())
-                    .map(|rc| (i, Obj::from_rc(rc)))
-            })
+            .filter_map(|(i, s)| s.as_ref().and_then(|r| r.weak.upgrade()).map(|rc| (i, rc)))
             .collect()
     }
 
@@ -945,7 +941,7 @@ pub fn self_array_created(a: &php_runtime::ZArray) {
             s.self_arrays.retain(php_runtime::WeakZArray::is_alive);
             s.self_arrays_prune_at = (s.self_arrays.len() * 2).max(16);
         }
-        s.self_arrays.push(a.downgrade());
+        s.self_arrays.push(a.watch());
     });
 }
 

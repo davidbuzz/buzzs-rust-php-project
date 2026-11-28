@@ -109,9 +109,7 @@ fn get_debug_type(_vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
             } else {
                 format!(
                     "resource ({})",
-                    r.type_name()
-                        .map(|t| t.to_string_lossy())
-                        .unwrap_or_default()
+                    r.type_name().map(str::to_string).unwrap_or_default()
                 )
             }
         }

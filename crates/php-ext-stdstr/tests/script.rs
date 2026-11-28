@@ -340,8 +340,10 @@ fn str_repeat_one_is_a_new_string_of_the_same_size() {
     let mut vm = Vm::with_extensions(&VmOptions::default(), Box::new(std::io::sink()), &exts);
     for input in [
         ZStr::new(b"binary\0\xff".to_vec()),
-        ZStr::new(b"literal".to_vec()),
-        ZStr::intern(b"literal"),
+        // (Past 7 bytes: a shorter string is kept in its handle, which is
+        // its identity.)
+        ZStr::new(b"literal string".to_vec()),
+        ZStr::intern(b"literal string"),
     ] {
         let repeated = vm
             .call_function("str_repeat", vec![Value::Str(input.clone()), Value::Int(1)])

@@ -169,7 +169,7 @@ impl CallerSymbols {
                 _ => None,
             };
             let old = match held {
-                Some(r) => Some(r.set(value)),
+                Some(r) => Some(r.replace(value)),
                 None => slot.set(Some(value)),
             };
             if let Some(old) = &old {

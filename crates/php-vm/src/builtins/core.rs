@@ -1972,7 +1972,7 @@ fn get_defined_vars(vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
                     .position(|n| n.as_bytes() == name.as_bytes())
                     .and_then(|i| frame.cvs.get(i).and_then(crate::vm::CvSlot::get))
                     .is_some_and(|cv| matches!(cv, Value::Reference(c) if PhpRef::ptr_eq(c, r)));
-                if r.refcount() <= 1 + usize::from(mirrored) {
+                if r.refcount() as usize <= 1 + usize::from(mirrored) {
                     r.get()
                 } else {
                     v.clone()
@@ -2554,10 +2554,9 @@ fn resource_arg(vm: &mut Vm, a: &Args) -> VmResult<php_runtime::Resource> {
 
 fn get_resource_type(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     let r = resource_arg(vm, a)?;
-    Ok(sv(r.type_name().map_or_else(
-        || "Unknown".to_string(),
-        |t| t.to_string_lossy(),
-    )))
+    Ok(sv(r
+        .type_name()
+        .map_or_else(|| "Unknown".to_string(), str::to_string)))
 }
 
 fn get_resource_id(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {

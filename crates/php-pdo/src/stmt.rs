@@ -19,12 +19,12 @@ use crate::error::{
 };
 use crate::fetch::FetchUnion;
 use crate::host::{Ctx, PdoHost};
-use php_runtime::{ArrayKey, HashTable, Obj, PhpObject, RtResult, Value, ZArray, ZStr};
+use php_runtime::{ArrayKey, HashTable, Obj, RtResult, Value, ZArray, ZStr};
 use php_sqlite::pdo::parser::{
     parse_params, ParamMapKey, ParseContext, ParseError, Parsed, ParserParam, PLACEHOLDER_NONE,
 };
 use std::cell::{Cell, RefCell};
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
 /// A key of `bound_params` / `bound_columns`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,7 +84,7 @@ pub(crate) type ParamMap = Vec<(ParamMapKey, Vec<u8>)>;
 
 /// `pdo_stmt_t`.
 pub(crate) struct Stmt {
-    pub object: RefCell<Option<Weak<dyn PhpObject>>>,
+    pub object: RefCell<Option<php_runtime::ObjWeak>>,
     pub class_name: RefCell<ZStr>,
     pub driver: RefCell<Option<Rc<dyn StmtDriver>>>,
     /// `stmt->dbh` (`None`: uninitialized object).
@@ -104,7 +104,7 @@ pub(crate) struct Stmt {
     pub column_count: Cell<i64>,
     pub default_fetch_type: Cell<i64>,
     pub fetch: RefCell<FetchUnion>,
-    pub lazy_object: RefCell<Option<Weak<dyn PhpObject>>>,
+    pub lazy_object: RefCell<Option<php_runtime::ObjWeak>>,
     pub row_count: Cell<i64>,
     pub query_string: RefCell<Option<ZStr>>,
     /// `active_query_string`, with whether it is a different string than
@@ -155,7 +155,7 @@ impl Stmt {
     /// The statement's own object, if still alive.
     pub fn object(&self) -> Option<Value> {
         let w = self.object.borrow().clone()?;
-        w.upgrade().map(|rc| Value::Object(Obj::from_rc(rc)))
+        w.upgrade().map(Value::Object)
     }
 
     /// Installs what the driver's `preparer` produced.
@@ -708,7 +708,7 @@ impl PdoStatement {
 
     /// Associates the handle with its PHP object.
     pub fn attach_object(&self, obj: &Obj) {
-        *self.0.object.borrow_mut() = Some(Rc::downgrade(obj.rc()));
+        *self.0.object.borrow_mut() = Some(obj.downgrade());
         *self.0.class_name.borrow_mut() = obj.class_name();
     }
 

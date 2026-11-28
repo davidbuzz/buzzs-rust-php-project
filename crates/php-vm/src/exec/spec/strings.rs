@@ -25,7 +25,7 @@
 use crate::opcode::Operand;
 use crate::vm::{CvSlot, Frame};
 use php_runtime::convert::long_to_zstr;
-use php_runtime::string::{class_capacity, long_str_len, ZStrBuf};
+use php_runtime::string::{long_str_len, ZStrBuilder};
 use php_runtime::{Value, ZStr};
 
 /// The value operand `op` of frame `f` holds when it is a string or an
@@ -57,9 +57,9 @@ fn part_len(v: &Value) -> usize {
 /// Appends the string form of a string or integer part.
 #[inline(always)]
 #[allow(clippy::inline_always)]
-fn push_part(out: &mut ZStrBuf, v: &Value) {
+fn push_part(out: &mut ZStrBuilder, v: &Value) {
     match v {
-        Value::Str(s) => out.push_str(s),
+        Value::Str(s) => out.push_bytes(s.as_bytes()),
         Value::Int(i) => out.push_long(*i),
         _ => {}
     }
@@ -103,7 +103,7 @@ pub(in crate::exec) fn rope_in(f: &mut Frame, lits: &[Value], parts: &[Operand])
     }
     // One allocation, of the size class of the result (`ROPE_END`'s
     // `zend_string_alloc`), so a concatenation onto it grows in place.
-    let mut out = ZStrBuf::with_capacity(class_capacity(len));
+    let mut out = ZStrBuilder::with_capacity(len);
     if parts.len() <= ROPE_PARTS {
         for v in seen.iter().take(parts.len()).flatten() {
             push_part(&mut out, v);
@@ -192,7 +192,7 @@ pub(in crate::exec) fn concat_in(
         }
         _ => {
             let len = part_len(x).saturating_add(part_len(y));
-            let mut out = ZStrBuf::with_capacity(class_capacity(len));
+            let mut out = ZStrBuilder::with_capacity(len);
             push_part(&mut out, x);
             push_part(&mut out, y);
             out.finish()

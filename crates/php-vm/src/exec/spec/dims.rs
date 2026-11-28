@@ -505,7 +505,7 @@ fn assign_str_dim(tbl: &mut HashTable, s: &ZStr, v: Value) -> bool {
     let found = if ArrayKey::surely_str(s.as_bytes()) {
         tbl.lean_find_mut(s, s.hash_now())
     } else {
-        tbl.get_sym_zstr_mut(s)
+        tbl.get_sym_mut(s)
     };
     if let Some(slot) = found {
         if matches!(slot, Value::Reference(_)) {

@@ -768,9 +768,9 @@ pub(super) unsafe fn fetch_dim_key(frame: *mut Frame, inst: &Inst) -> Br {
 
 /// The commonest `$cv[$key]` read with a string key, without a call until
 /// the key is released: the key in a consumed temporary or a variable,
-/// surely no integer in digits (`ArrayKey::surely_str`) and hashed here
-/// when it was just built, the array held directly, its table a hash that
-/// has the key, the element a plain value (a scalar or a string) copied
+/// the int key when it is an integer in digits (`ArrayKey::small_int`),
+/// else hashed here when it was just built, the array held directly, its
+/// table has the key, the element a plain value (a scalar or a string) copied
 /// into the result temporary, which holds a scalar. The string of a
 /// consumed key temporary is released (`FREE_OP2`). `false`, nothing
 /// changed, for anything else.
@@ -797,14 +797,11 @@ fn fetch_str_lean(f: &mut Frame, inst: &Inst) -> bool {
     let Some(Value::Array(arr)) = f.cvs.get(inst.a as usize).and_then(CvSlot::get) else {
         return false;
     };
-    let found = if ArrayKey::surely_str(key.as_bytes()) {
-        arr.lean_find(key, key.hash_now())
-    } else {
-        // An integer in digits is the int key (`ZEND_HANDLE_NUMERIC_STR`).
-        match ArrayKey::small_int(key.as_bytes()) {
-            Some(i) => arr.lean_get_int(i),
-            None => return false,
-        }
+    // An integer in digits is the int key (`ZEND_HANDLE_NUMERIC_STR`);
+    // anything else, a key that starts with a digit included, is the string.
+    let found = match ArrayKey::small_int(key.as_bytes()) {
+        Some(i) => arr.lean_get_int(i),
+        None => arr.lean_find(key, key.hash_now()),
     };
     let Some(found) = found else {
         return false;
@@ -904,10 +901,9 @@ fn fetch_to_lean(f: &mut Frame, inst: &Inst) -> Option<Br> {
         let Value::Array(arr) = f.cvs.get(inst.a as usize)?.get()? else {
             return None;
         };
-        let el = if ArrayKey::surely_str(key.as_bytes()) {
-            arr.lean_find(key, key.hash_now())
-        } else {
-            arr.lean_get_int(ArrayKey::small_int(key.as_bytes())?)
+        let el = match ArrayKey::small_int(key.as_bytes()) {
+            Some(i) => arr.lean_get_int(i),
+            None => arr.lean_find(key, key.hash_now()),
         };
         elem_copy(el?)?
     };
@@ -994,9 +990,9 @@ fn fetch_key(f: &mut Frame, inst: &Inst) -> Option<Br> {
     let v = {
         let key = key_str(f, kind, inst.b)?;
         match f.cvs.get(inst.a as usize)?.get()? {
-            Value::Array(arr) => elem_copy(arr.sym_zstr_probe(key)?)?,
+            Value::Array(arr) => elem_copy(arr.get_sym(key)?)?,
             Value::Reference(r) => match &*r.try_borrow()? {
-                Value::Array(arr) => elem_copy(arr.get_sym_zstr(key)?)?,
+                Value::Array(arr) => elem_copy(arr.get_sym(key)?)?,
                 _ => return None,
             },
             _ => return None,
@@ -1030,7 +1026,7 @@ pub(super) fn fetch_key_missing(f: &mut Frame, inst: &Inst) -> Option<Br> {
         let Value::Array(arr) = f.cvs.get(inst.a as usize)?.get()? else {
             return None;
         };
-        if arr.get_sym_zstr(key).is_some() {
+        if arr.get_sym(key).is_some() {
             return None;
         }
     }
@@ -1296,7 +1292,7 @@ fn fetch_str_into_cv(f: &mut Frame, inst: &Inst) -> Option<Br> {
     let Value::Array(arr) = f.cvs.get(inst.a as usize)?.get()? else {
         return None;
     };
-    let v = plain_copy(arr.get_zstr(k)?)?;
+    let v = plain_copy(arr.get_str(k)?)?;
     store_plain_into(f, inst.d, v)
 }
 
@@ -1421,7 +1417,7 @@ fn write_plain(f: &mut Frame, cv: u32, i: Option<i64>, v: Value) -> Result<(), V
         return Err(v);
     };
     let Some(i) = i else {
-        return tbl.push(v).map(|_| ());
+        return tbl.try_push(v);
     };
     if let Some(slot) = tbl.get_packed_mut(i) {
         if !slot.is_plain() {
@@ -1675,8 +1671,9 @@ pub(super) unsafe fn assign_dim_key(frame: *mut Frame, inst: &Inst) -> bool {
 }
 
 /// The commonest `$cv[$key] = value` with a string key, without a call
-/// until a key is released: the key in a consumed temporary, surely no
-/// integer in digits and hashed here when it was just built, the value a
+/// until a key is released: the key in a consumed temporary, the int key
+/// when it is an integer in digits, else hashed here when it was just
+/// built, the value a
 /// scalar in a variable or a literal, the table the variable holds
 /// directly and alone, a hash. The element is a scalar written over, or a
 /// new bucket in a table with room, which takes the temporary's string
@@ -1692,15 +1689,9 @@ fn assign_str_lean(f: &mut Frame, inst: &Inst) -> bool {
     let Some(Value::Str(key)) = f.tmps.get(inst.b as usize) else {
         return false;
     };
-    // An integer in digits is the int key (`ZEND_HANDLE_NUMERIC_STR`).
-    let int_key = if ArrayKey::surely_str(key.as_bytes()) {
-        None
-    } else {
-        match ArrayKey::small_int(key.as_bytes()) {
-            Some(i) => Some(i),
-            None => return false,
-        }
-    };
+    // An integer in digits is the int key (`ZEND_HANDLE_NUMERIC_STR`);
+    // anything else is the string.
+    let int_key = ArrayKey::small_int(key.as_bytes());
     let v = match val_kind(inst) {
         KIND_CV => f.cvs.get(inst.p).and_then(CvSlot::get),
         KIND_LIT => f.code.literals.get(inst.p),
@@ -2030,7 +2021,7 @@ fn write_into(arr: &mut ZArray, i: Option<i64>, v: Value) -> Result<(), Value> {
         return Err(v);
     };
     match i {
-        None => tbl.push(v).map(|_| ()),
+        None => tbl.try_push(v),
         Some(i) => store_int(tbl, i, v),
     }
 }
@@ -2227,7 +2218,7 @@ fn assign_op_int(f: &mut Frame, inst: &Inst) -> Option<()> {
     /// instructions an element, zend:ary3 without the JIT).
     #[inline(never)]
     fn str_element<'t>(tbl: &'t mut HashTable, s: &ZStr) -> Option<&'t mut Value> {
-        tbl.sym_zstr_probe_mut(s)
+        tbl.get_sym_mut(s)
     }
     /// The variables `a` (to write) and `b` (to read) of `cvs`, when they
     /// are two: what `<[T]>::get_disjoint_mut` gives (Rust 1.86; the
@@ -2890,8 +2881,8 @@ unsafe fn array_add_next(frame: *mut Frame, inst: &Inst) -> bool {
     let Err(v) = table.lean_push(v) else {
         return true;
     };
-    match table.push(v) {
-        Ok(_) => true,
+    match table.try_push(v) {
+        Ok(()) => true,
         Err(v) => literal_decline(f, inst, v),
     }
 }

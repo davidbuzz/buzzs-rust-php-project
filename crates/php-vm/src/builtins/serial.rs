@@ -1015,7 +1015,7 @@ impl Unserializer<'_> {
         let tag = self.cur.data[start];
         let loc = loc.filter(|c| !self.d.borrow().shared.contains(&c.addr()));
         if let Some(c) = &loc {
-            let old = c.set(Value::Null);
+            let old = c.replace(Value::Null);
             self.push_dtor(Dtor::Keep(old));
         }
         if tag == b'R' {
@@ -1892,13 +1892,13 @@ impl Unwrapper {
         match v {
             Value::Reference(r) => {
                 let in_table = self.slot_counts.get(&r.addr()).copied().unwrap_or(0);
-                if r.refcount() <= in_table + 1 {
-                    let mut inner = r.set(Value::Null);
+                if r.refcount() as usize <= in_table + 1 {
+                    let mut inner = r.replace(Value::Null);
                     self.value(&mut inner);
                     r.set(inner.clone());
                     without_root_recording(|| *v = inner);
                 } else if self.seen_refs.insert(r.addr()) {
-                    let mut inner = r.set(Value::Null);
+                    let mut inner = r.replace(Value::Null);
                     self.value(&mut inner);
                     r.set(inner);
                 }

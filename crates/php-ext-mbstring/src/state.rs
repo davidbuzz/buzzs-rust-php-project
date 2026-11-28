@@ -97,7 +97,15 @@ pub(crate) fn call<T>(
 
 /// A byte string value.
 pub(crate) fn bytes(v: impl Into<Vec<u8>>) -> Value {
-    Value::Str(ZStr::new(v.into()))
+    let v = v.into();
+    // The result's own buffer crossed `memory_limit` already: no copy of it
+    // (which could cross the hard ceiling first); the VM raises the
+    // pending "Allowed memory size" fatal at its next safe point, as
+    // php-src fails the allocation of the result.
+    if php_memlimit::is_pending() {
+        return Value::Null;
+    }
+    Value::Str(ZStr::new(v))
 }
 
 /// `?string` argument `n` (passed and not null).
@@ -124,7 +132,7 @@ pub(crate) fn rt_throw(vm: &mut Vm, e: php_runtime::RuntimeError) -> php_vm::Thr
     if let Some(t) = vm.pending_throw.take() {
         return t;
     }
-    let class = e.class_name().unwrap_or("Error");
+    let class = e.builtin_class();
     match e {
         E::Thrown(Value::Object(o)) => php_vm::Throw::Exception(o),
         E::Thrown(_) => php_vm::Throw::Fatal,

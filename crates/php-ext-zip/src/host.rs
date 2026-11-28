@@ -49,7 +49,7 @@ pub(crate) fn rt_throw(vm: &mut Vm, e: RuntimeError) -> Throw {
     if let Some(t) = vm.pending_throw.take() {
         return t;
     }
-    let class = e.class_name().unwrap_or("Error");
+    let class = e.builtin_class();
     match e {
         RuntimeError::Thrown(Value::Object(o)) => Throw::Exception(o),
         RuntimeError::Thrown(_) => Throw::Fatal,
@@ -97,7 +97,7 @@ impl RuntimeContext for VmHost {
     fn diagnostic(&mut self, level: ErrorLevel, message: &str) -> RtResult<()> {
         bridge::with_vm(|vm| {
             bridge::flush_diags(vm);
-            let r = vm.error(level.bits(), message);
+            let r = vm.error(i64::from(level.bits()), message);
             r.map_err(|t| callback_error(vm, t))
         })
         .unwrap_or(Ok(()))

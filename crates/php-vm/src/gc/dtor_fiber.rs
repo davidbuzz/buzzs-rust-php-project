@@ -11,14 +11,13 @@
 
 use crate::func::Args;
 use crate::vm::{Throw, Vm, VmResult};
-use php_runtime::{Obj, PhpObject, Value};
+use php_runtime::{Obj, Value};
 use std::cell::{Cell, RefCell};
-use std::rc::Weak;
 
 /// The destructor queue shared with the destructor fiber.
 #[derive(Default)]
 struct Queue {
-    dtors: Vec<Weak<dyn PhpObject>>,
+    dtors: Vec<php_runtime::ObjWeak>,
     next: usize,
     /// Generation of the fiber currently owned by the collector.
     owner: u64,
@@ -83,7 +82,7 @@ impl Vm {
     /// called (or handed to a suspended fiber).
     pub(super) fn gc_call_destructors_in_fiber(
         &mut self,
-        dtors: &[Weak<dyn PhpObject>],
+        dtors: &[php_runtime::ObjWeak],
         err: &mut Option<Throw>,
         zombies: &mut Vec<Obj>,
     ) -> VmResult<()> {

@@ -157,7 +157,7 @@ fn fclose(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
             result = res::fclosing(id, || {
                 bridge::run(vm, || {
                     s.close_ex_then(false, &mut || {
-                        drop(rr.close());
+                        rr.close();
                     })
                 })
             })?;

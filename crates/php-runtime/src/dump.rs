@@ -157,11 +157,9 @@ fn var_dump_level(
         Value::Object(o) => return var_dump_object(out, o, common, level, visiting, ctx),
         Value::Resource(r) => {
             out.extend_from_slice(common);
-            let t = r
-                .type_name()
-                .map_or_else(|| b"Unknown".to_vec(), |t| t.as_bytes().to_vec());
+            // `Unknown` once closed (`zend_rsrc_list_get_rsrc_type`).
             out.extend_from_slice(format!("resource({}) of type (", r.handle()).as_bytes());
-            out.extend_from_slice(&t);
+            out.extend_from_slice(r.kind().as_bytes());
             out.extend_from_slice(b")\n");
         }
         Value::Reference(_) => unreachable!("references never nest"),

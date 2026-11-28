@@ -286,8 +286,8 @@ impl Vm {
 impl RuntimeContext for Vm {
     fn diagnostic(&mut self, level: ErrorLevel, message: &str) -> RtResult<()> {
         let r = match self.origin_with_args(message) {
-            Some(m) => self.error(level.bits(), &m),
-            None => self.error(level.bits(), message),
+            Some(m) => self.error(i64::from(level.bits()), &m),
+            None => self.error(i64::from(level.bits()), message),
         };
         r.map_err(|t| self.to_rt(t))
     }

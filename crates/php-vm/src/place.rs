@@ -513,8 +513,8 @@ fn undefined_key_msg(k: &ArrayKey) -> String {
 /// The handles of a refcounted string or array (0 for other values).
 fn shared_handles(v: &Value) -> usize {
     match v {
-        Value::Str(s) => s.refcount(),
-        Value::Array(a) => a.refcount(),
+        Value::Str(s) => s.refcount() as usize,
+        Value::Array(a) => a.refcount() as usize,
         _ => 0,
     }
 }
@@ -1500,8 +1500,7 @@ fn rw_container_changed(wop: &WOp) -> bool {
 pub(crate) fn flush_deferred_ref_assigns() {
     let pending = DEFERRED_REF_ASSIGNS.with(|d| std::mem::take(&mut *d.borrow_mut()));
     for (r, v) in pending {
-        let old = r.set(v);
-        drop(old);
+        r.set(v);
     }
 }
 
@@ -1530,7 +1529,7 @@ pub(crate) fn apply_final(v: &mut Value, wop: &mut WOp) -> Step {
                             .with(|d| d.borrow_mut().push((r.clone(), val.clone())));
                         return Step::Done(val);
                     }
-                    let old = r.set(val.clone());
+                    let old = r.replace(val.clone());
                     crate::gc::possible_root(&old);
                     drop(old);
                 }
@@ -1663,7 +1662,7 @@ fn store_self_reference(segs: &[RSeg], src: &PhpRef) -> Option<Value> {
     let mut b = src.try_borrow_mut()?;
     let stored = match &mut *b {
         Value::Array(a) => {
-            let stored = a.store_self_at(&path);
+            let stored = a.store_self_at(&path).map(|()| Value::Array(a.clone()));
             if stored.is_some() {
                 // The collector tracks arrays that contain themselves, so
                 // the cycle is freed like php-src's array roots.
@@ -1695,8 +1694,7 @@ fn finish_deferred(
             if crate::typed_refs::has_type_sources(&r) {
                 Step::TypedRefAssign(r, v)
             } else {
-                let old = r.set(v.clone());
-                drop(old);
+                r.set(v.clone());
                 crate::gc::release_duplicate(Value::Reference(r));
                 Step::Done(v)
             }
@@ -2024,14 +2022,13 @@ impl Vm {
                 if !wrapped || !ours || r.refcount() != 3 {
                     return;
                 }
-                let v = r.set(Value::Null);
+                let v = r.replace(Value::Null);
                 drop(now);
                 Some(v)
             }
             other => other,
         };
-        let old = slot.set(new);
-        drop(old);
+        slot.set(new);
     }
 
     /// `place = $cv` where `$cv` may hold a reference ([`Vm::place_assign_cv_ref_impl`]).
@@ -2396,7 +2393,7 @@ impl Vm {
             }
             // The table, if user code attached it meanwhile, holds the
             // same reference.
-            Some(r) => Some(r.set(nv.clone())),
+            Some(r) => Some(r.replace(nv.clone())),
             None => {
                 let old = slot.set(Some(nv.clone()));
                 // Attached by user code meanwhile: the table mirrors the slot.
@@ -3246,7 +3243,7 @@ impl Vm {
                     check,
                 } => (seg, phase, level, msg, held, check),
             };
-            let owners = |vm: &Self| held.refcount() - vm.symtab_mirrors(&held);
+            let owners = |vm: &Self| held.refcount() as usize - vm.symtab_mirrors(&held);
             let before = owners(self);
             let raised = self.error(level, &msg);
             let gone = match check {
@@ -3293,7 +3290,8 @@ impl Vm {
             let Some(v) = v else { continue };
             let v = match v {
                 Value::Reference(r)
-                    if r.refcount() == 1 || r.refcount() == 1 + self.global_ref_mirrors(n, r) =>
+                    if r.refcount() == 1
+                        || r.refcount() as usize == 1 + self.global_ref_mirrors(n, r) =>
                 {
                     r.get()
                 }
@@ -3587,7 +3585,7 @@ impl Vm {
                     }
                 }
                 let old = match &mut st.slots[idx] {
-                    Some(Value::Reference(r)) => Some(r.set(v.clone())),
+                    Some(Value::Reference(r)) => Some(r.replace(v.clone())),
                     slot => slot.replace(v.clone()),
                 };
                 drop(st);

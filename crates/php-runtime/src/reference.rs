@@ -1,1006 +1,496 @@
 // buzzs-rust-php-project - Copyright (c) 2025-2026 David Buzz <davidbuzz@gmail.com>
 // Licensed under the BSD-3-Clause, the license PHP master uses; see LICENSE.
-//! PHP references (`zend_reference`): the shared mutable slot behind `&`.
+//! PHP references: [`PhpRef`], the `zend_reference` of this runtime
+//! (`Zend/zend_types.h`).
 //!
-//! php-src's `zend_reference` is 32 bytes: the refcounted header (refcount
-//! and type info, 8), the `zval` (16) and `sources` (8), a tagged pointer to
-//! the typed properties the reference is bound to. A [`PhpRef`] is one thin
-//! pointer to a [`RefBox`] of 32 bytes as well: a `u32` strong count and a
-//! `u32` weak-count word (8), then the value in a `RefCell` (24). The
-//! `RefCell`'s borrow flag, which makes [`PhpRef::borrow_mut`] and
-//! [`PhpRef::try_borrow`] checked and lets them hand out std's `Ref` and
-//! `RefMut`, takes the word php-src spends on `sources`.
+//! As in php-src a reference is one block: a refcount and the value. The
+//! handle is one pointer, the count is not atomic, and reading the value
+//! through the handle is one load.
 //!
-//! So the VM's metadata (the type sources of typed references,
-//! `ZEND_REF_HAS_TYPE_SOURCES`) lives in a thread-local side table keyed by
-//! the reference's address, and one bit of the weak-count word says whether
-//! the reference has an entry there. An untyped reference, nearly every one,
-//! is told apart with one load and never touches the table; only typed
-//! references pay a hash lookup where php-src loads `sources`.
+//! php-src reads and writes `Z_REFVAL_P(ref)` with nothing in between, and
+//! so does a release build here: [`PhpRef::borrow`] and
+//! [`PhpRef::borrow_mut`] cost nothing. The rule C code follows without
+//! writing it down (do not keep a pointer into a reference across something
+//! that writes the reference) is checked in debug builds, where a word at
+//! the end of the block counts the borrows and a violation panics, as a
+//! `RefCell` would. Measured against C by `perf/bench/value-bench`.
 //!
-//! The counts are kept by hand rather than by `Rc`, which spends two words
-//! on them. The weak count exists for the cycle collector's root buffer
-//! ([`crate::ref_roots`]), which holds possible roots without keeping them
-//! alive, like php-src's root buffer holds them by address.
+//! The word after the count is `GC_INFO`: the reference's slot in the
+//! possible-root buffer ([`crate::ref_roots`]), 0 while it is not buffered.
+//! Releasing a handle while others remain is `gc_check_possible_root`;
+//! freeing a buffered reference takes it out (`GC_REMOVE_FROM_BUFFER`).
 
 use crate::value::Value;
-use rustc_hash::FxBuildHasher;
+use std::alloc::{self, Layout};
 use std::any::Any;
-use std::cell::{Cell, Ref, RefCell, RefMut};
-use std::collections::HashMap;
+use std::cell::{Cell, UnsafeCell};
 use std::fmt;
-use std::marker::PhantomData;
-use std::mem::ManuallyDrop;
+use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
 use std::rc::Rc;
 
-/// The allocation behind a [`PhpRef`] (`zend_reference`), also known as [`RefInner`].
-///
-/// `repr(C)` fixes the layout: the two count words (4 + 4), then the value
-/// cell (24), 32 bytes in all.
+/// `zend_reference`: the refcount and `GC_INFO`, then the value at offset 8.
 #[repr(C)]
-pub struct RefBox {
-    /// Number of [`PhpRef`] handles (`GC_REFCOUNT`).
-    pub strong: Cell<u32>,
-    /// The [`WEAK_COUNT`] bits: the number of [`WeakRef`] handles, plus one
-    /// held by the strong handles collectively while any exists (as in
-    /// `Rc`). The [`HAS_META`] bit: the reference has an entry in [`META`].
-    /// The [`BUFFERED`] bit: the reference is in the cycle collector's
-    /// possible-root buffer ([`crate::ref_roots`]; php-src: `GC_INFO`).
-    pub weak: Cell<u32>,
-    /// Dropped when the last strong handle goes; the allocation itself stays
-    /// until the last weak handle goes.
-    pub value: ManuallyDrop<RefCell<Value>>,
+pub(crate) struct RefBox {
+    count: Cell<u32>,
+    /// `GC_INFO`: the root-buffer slot + 1 while buffered, else 0.
+    gc: Cell<u32>,
+    value: UnsafeCell<Value>,
+    /// `sources`: what the VM keeps about the typed properties bound to
+    /// the reference (`ZEND_REF_HAS_TYPE_SOURCES`), boxed to one word.
+    sources: UnsafeCell<Option<Box<PropRefSource>>>,
+    /// 0 = not borrowed, `u32::MAX` = borrowed writable, else the number of
+    /// readers.
+    #[cfg(debug_assertions)]
+    borrows: Cell<u32>,
 }
 
-/// Alias for [`RefBox`] (the reference allocation, matching php-src's 32-byte `zend_reference`).
-#[allow(dead_code)]
-pub type RefInner = RefBox;
-
-/// Alias for property reference sources attached as metadata.
-#[allow(dead_code)]
+/// What [`PhpRef::meta`] holds.
 pub type PropRefSource = Rc<dyn Any>;
 
-#[allow(dead_code)]
-impl RefBox {
-    /// Borrows the referenced value.
-    #[inline]
-    #[must_use]
-    pub fn val(&self) -> Ref<'_, Value> {
-        self.value.borrow()
-    }
+/// The offset of a reference's value in its block (`Z_REFVAL`), which the
+/// JIT reads directly.
+pub const CELL_OFFSET: usize = std::mem::offset_of!(RefBox, value);
+const _: () = assert!(CELL_OFFSET == 8);
 
-    /// Borrows the referenced value.
-    #[inline]
-    #[must_use]
-    pub fn borrow(&self) -> Ref<'_, Value> {
-        self.value.borrow()
-    }
+#[cfg(debug_assertions)]
+const WRITING: u32 = u32::MAX;
 
-    /// Mutably borrows the referenced value.
-    #[inline]
-    #[must_use]
-    pub fn borrow_mut(&self) -> RefMut<'_, Value> {
-        self.value.borrow_mut()
-    }
-}
-
-/// The bit of [`RefBox::weak`] set while the reference has VM metadata in
-/// [`META`] (php-src: `ZEND_REF_HAS_TYPE_SOURCES`, a non-null `sources`).
-const HAS_META: u32 = 1 << 31;
-
-/// The bit of [`RefBox::weak`] set while the reference is in the cycle
-/// collector's possible-root buffer ([`crate::ref_roots`]), held there by a
-/// [`WeakRef`] (php-src: a non-zero `GC_INFO`, the root buffer slot). The
-/// buffer's weak handle keeps the allocation, so the bit stays readable
-/// until the buffer lets go of it, which clears it first.
-const BUFFERED: u32 = 1 << 30;
-
-/// The weak count's bits of [`RefBox::weak`].
-const WEAK_COUNT: u32 = BUFFERED - 1;
-
-/// A PHP reference (`zend_reference`): a shared mutable slot holding a value.
+/// A PHP reference (`&$x`): a shared, mutable slot holding one [`Value`].
 ///
-/// Cloning a `PhpRef` creates another handle to the *same* slot (it is how
-/// `$a = &$b` is represented); [`PhpRef::refcount`] reports the number of
-/// handles, which `var_dump` uses to decide whether to print `&`.
-///
-/// The handle is one thin pointer (8 bytes, with a niche for `Option`) to a
-/// 32-byte allocation, like the `zend_reference *` in a zval. Like `Rc`, it
-/// is neither `Send` nor `Sync`.
-pub struct PhpRef {
-    ptr: NonNull<RefBox>,
-    _owns: PhantomData<RefBox>,
-}
+/// Not `Send` or `Sync`: the count is not atomic.
+#[repr(transparent)]
+pub struct PhpRef(NonNull<RefBox>);
+
+const _: () = assert!(size_of::<PhpRef>() == 8 && size_of::<Option<PhpRef>>() == 8);
 
 impl PhpRef {
-    /// The byte offset of the value's cell (its borrow word, then the
-    /// value) from the address a handle holds: what machine code that
-    /// reads through a reference without a call starts from (php-vm's
-    /// trace JIT, whose layout test pins the cell's two parts).
-    pub const CELL_OFFSET: usize = std::mem::offset_of!(RefBox, value);
-
-    /// Creates a new reference holding `value`. A reference never directly
-    /// contains another reference: nested references are unwrapped.
+    /// `ZVAL_NEW_REF`: a new reference holding `value`, count 1.
+    #[inline]
     #[must_use]
-    pub fn new(value: Value) -> Self {
-        let value = match value {
-            Value::Reference(r) => r.get(),
-            v => v,
-        };
-        let b = Box::new(RefBox {
-            strong: Cell::new(1),
-            weak: Cell::new(1),
-            value: ManuallyDrop::new(RefCell::new(value)),
-        });
-        PhpRef {
-            ptr: NonNull::from(Box::leak(b)),
-            _owns: PhantomData,
+    pub fn new(value: Value) -> PhpRef {
+        let layout = Layout::new::<RefBox>();
+        // SAFETY: `RefBox` is not zero-sized; the block is initialised
+        // before the handle exists.
+        unsafe {
+            let p = alloc::alloc(layout).cast::<RefBox>();
+            let Some(p) = NonNull::new(p) else {
+                alloc::handle_alloc_error(layout)
+            };
+            p.as_ptr().write(RefBox {
+                count: Cell::new(1),
+                gc: Cell::new(0),
+                value: UnsafeCell::new(value),
+                sources: UnsafeCell::new(None),
+                #[cfg(debug_assertions)]
+                borrows: Cell::new(0),
+            });
+            PhpRef(p)
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn inner(&self) -> &RefBox {
-        // SAFETY: this handle owns one strong count, so the allocation is
-        // alive and its value initialised: the value is dropped only once
-        // the strong count is zero, when no handle is left to get here.
-        // Every byte of the box is inside a `Cell` or the `RefCell`, so a
-        // shared reference to it may coexist with the mutable access those
-        // cells hand out (a `RefMut` of the value); nothing else makes a
-        // `&mut` into a box before its value is dropped.
-        unsafe { self.ptr.as_ref() }
+        // SAFETY: the block lives while a handle does.
+        unsafe { self.0.as_ref() }
     }
 
-    #[inline]
-    fn cell(&self) -> &RefCell<Value> {
-        &self.inner().value
+    /// Debug builds: a writer may not start while the value is borrowed.
+    #[inline(always)]
+    fn check_writable(&self) {
+        #[cfg(debug_assertions)]
+        assert!(
+            self.inner().borrows.get() == 0,
+            "PHP reference written while it is borrowed"
+        );
     }
 
-    /// Returns a clone of the referenced value.
-    #[inline]
+    /// The value, readable (`Z_REFVAL_P`). Nothing may write this reference
+    /// while the borrow lives; a debug build panics if something does.
+    #[inline(always)]
     #[must_use]
-    pub fn get(&self) -> Value {
-        self.cell().borrow().clone()
+    pub fn borrow(&self) -> RefBorrow<'_> {
+        #[cfg(debug_assertions)]
+        {
+            let b = &self.inner().borrows;
+            assert!(
+                b.get() != WRITING,
+                "PHP reference read while it is borrowed writable"
+            );
+            b.set(b.get() + 1);
+        }
+        // SAFETY: no writer is active (checked in debug builds, the caller's
+        // rule in release builds).
+        RefBorrow {
+            value: unsafe { &*self.inner().value.get() },
+            owner: self.inner(),
+        }
     }
 
-    /// Returns a clone of the referenced value (alias for [`get`]).
-    #[inline]
+    /// The value, writable. Nothing else may read or write this reference
+    /// while the borrow lives; a debug build panics if something does.
+    #[inline(always)]
     #[must_use]
-    pub fn val(&self) -> Value {
-        self.get()
+    pub fn borrow_mut(&self) -> RefBorrowMut<'_> {
+        #[cfg(debug_assertions)]
+        {
+            let b = &self.inner().borrows;
+            assert!(
+                b.get() == 0,
+                "PHP reference borrowed writable while it is borrowed"
+            );
+            b.set(WRITING);
+        }
+        // SAFETY: as in `borrow`.
+        RefBorrowMut {
+            value: unsafe { &mut *self.inner().value.get() },
+            owner: self.inner(),
+        }
     }
 
-    /// Replaces the referenced value, returning the old one.
-    #[inline]
-    pub fn set(&self, value: Value) -> Value {
-        let value = match value {
-            Value::Reference(r) if !PhpRef::ptr_eq(&r, self) => r.get(),
-            Value::Reference(_) => return self.get(),
-            v => v,
-        };
-        std::mem::replace(&mut *self.cell().borrow_mut(), value)
-    }
-
-    /// Borrows the referenced value.
-    ///
-    /// # Panics
-    /// Panics if the value is currently mutably borrowed.
-    #[inline]
+    /// [`borrow`](Self::borrow), or `None` where a debug build would panic
+    /// (the value is borrowed writable). A release build does not track
+    /// borrows and always succeeds.
+    #[inline(always)]
     #[must_use]
-    pub fn borrow(&self) -> Ref<'_, Value> {
-        self.cell().borrow()
-    }
-
-    /// Mutably borrows the referenced value.
-    ///
-    /// # Panics
-    /// Panics if the value is currently borrowed.
-    #[inline]
-    #[must_use]
-    pub fn borrow_mut(&self) -> RefMut<'_, Value> {
-        self.cell().borrow_mut()
-    }
-
-    /// Borrows the referenced value unless it is currently mutably borrowed.
-    #[inline]
-    #[must_use]
-    pub fn try_borrow(&self) -> Option<Ref<'_, Value>> {
-        self.cell().try_borrow().ok()
-    }
-
-    /// Mutably borrows the referenced value unless it is currently borrowed.
-    #[inline]
-    #[must_use]
-    pub fn try_borrow_mut(&self) -> Option<RefMut<'_, Value>> {
-        self.cell().try_borrow_mut().ok()
-    }
-
-    /// Whether two handles denote the same reference.
-    #[inline]
-    #[must_use]
-    pub fn ptr_eq(a: &Self, b: &Self) -> bool {
-        a.ptr == b.ptr
-    }
-
-    /// Number of handles to this reference (`GC_REFCOUNT`).
-    #[inline]
-    #[must_use]
-    pub fn refcount(&self) -> usize {
-        self.inner().strong.get() as usize
-    }
-
-    /// An address usable as an identity key (for recursion detection and
-    /// serialization back-references).
-    #[inline]
-    #[must_use]
-    pub fn addr(&self) -> usize {
-        addr_of(self.ptr)
-    }
-
-    /// The VM's metadata attached to this reference, if any (one load when
-    /// there is none).
-    #[inline]
-    #[must_use]
-    pub fn meta(&self) -> Option<Rc<dyn Any>> {
-        if self.inner().weak.get() & HAS_META == 0 {
+    pub fn try_borrow(&self) -> Option<RefBorrow<'_>> {
+        #[cfg(debug_assertions)]
+        if self.inner().borrows.get() == WRITING {
             return None;
         }
-        meta_get(self.addr())
+        Some(self.borrow())
     }
 
-    /// Attaches (or clears) VM metadata. Replacing or clearing drops the
-    /// previous metadata; freeing the reference drops it too.
-    pub fn set_meta(&self, meta: Option<Rc<dyn Any>>) {
-        let word = &self.inner().weak;
-        let old = match meta {
-            Some(m) => {
-                word.set(word.get() | HAS_META);
-                meta_insert(self.addr(), m)
-            }
-            None if word.get() & HAS_META != 0 => {
-                word.set(word.get() & !HAS_META);
-                meta_remove(self.addr())
-            }
-            None => None,
-        };
-        // Only now, with the table released: dropping metadata may run code
-        // that uses it.
+    /// [`borrow_mut`](Self::borrow_mut), or `None` where a debug build would
+    /// panic (the value is borrowed). A release build does not track borrows
+    /// and always succeeds.
+    #[inline(always)]
+    #[must_use]
+    pub fn try_borrow_mut(&self) -> Option<RefBorrowMut<'_>> {
+        #[cfg(debug_assertions)]
+        if self.inner().borrows.get() != 0 {
+            return None;
+        }
+        Some(self.borrow_mut())
+    }
+
+    /// A copy of the value (`ZVAL_COPY(&v, Z_REFVAL_P(ref))`).
+    #[inline(always)]
+    #[must_use]
+    pub fn get(&self) -> Value {
+        // SAFETY: the copy is finished before anything else runs.
+        unsafe { (*self.inner().value.get()).clone() }
+    }
+
+    /// Replaces the value; the old one is dropped after the new one is in
+    /// place, so a destructor it runs sees the reference updated.
+    #[inline(always)]
+    pub fn set(&self, value: Value) {
+        drop(self.replace(value));
+    }
+
+    /// Replaces the value and returns the old one.
+    #[inline(always)]
+    #[must_use]
+    pub fn replace(&self, value: Value) -> Value {
+        self.check_writable();
+        // SAFETY: a plain move in and out; nothing borrows the value.
+        unsafe { std::ptr::replace(self.inner().value.get(), value) }
+    }
+
+    /// Takes the value, leaving `null`.
+    #[inline(always)]
+    #[must_use]
+    pub fn take(&self) -> Value {
+        self.replace(Value::Null)
+    }
+
+    /// Runs `f` on the value.
+    #[inline(always)]
+    pub fn with<R>(&self, f: impl FnOnce(&Value) -> R) -> R {
+        f(&self.borrow())
+    }
+
+    /// Runs `f` on the value, writable.
+    #[inline(always)]
+    pub fn with_mut<R>(&self, f: impl FnOnce(&mut Value) -> R) -> R {
+        f(&mut self.borrow_mut())
+    }
+
+    /// The address of the value slot (`Z_REFVAL_P`), for code that reads or
+    /// writes through it directly.
+    #[inline(always)]
+    #[must_use]
+    pub fn as_ptr(&self) -> *mut Value {
+        self.inner().value.get()
+    }
+
+    /// `GC_REFCOUNT`.
+    #[inline(always)]
+    #[must_use]
+    pub fn refcount(&self) -> u32 {
+        self.inner().count.get()
+    }
+
+    /// Whether the two handles are the same reference.
+    #[inline(always)]
+    #[must_use]
+    pub fn ptr_eq(a: &PhpRef, b: &PhpRef) -> bool {
+        a.0 == b.0
+    }
+
+    /// The reference's address: its identity.
+    #[inline(always)]
+    #[must_use]
+    pub fn addr(&self) -> usize {
+        self.0.as_ptr() as usize
+    }
+
+    /// The offset of the value in the block (`Z_REFVAL`).
+    pub const CELL_OFFSET: usize = CELL_OFFSET;
+
+    /// Debug builds: the offset of the `u32` that counts the borrows (0
+    /// none, `u32::MAX` one writer). Release builds keep no such word.
+    #[cfg(debug_assertions)]
+    pub const BORROWS_OFFSET: Option<usize> = Some(std::mem::offset_of!(RefBox, borrows));
+    /// Debug builds: the offset of the `u32` that counts the borrows (0
+    /// none, `u32::MAX` one writer). Release builds keep no such word.
+    #[cfg(not(debug_assertions))]
+    pub const BORROWS_OFFSET: Option<usize> = None;
+
+    /// What the VM keeps about the typed properties bound to the reference
+    /// (`ref->sources`), if anything.
+    #[inline]
+    #[must_use]
+    pub fn meta(&self) -> Option<PropRefSource> {
+        // SAFETY: the slot is only replaced by `set_meta`, which no borrow
+        // of it outlives.
+        unsafe { (*self.inner().sources.get()).as_deref().cloned() }
+    }
+
+    /// Sets (or clears) [`meta`](Self::meta).
+    pub fn set_meta(&self, meta: Option<PropRefSource>) {
+        // SAFETY: as in `meta`; the old one is dropped after the new one is
+        // in place.
+        let old = unsafe { std::ptr::replace(self.inner().sources.get(), meta.map(Box::new)) };
         drop(old);
     }
 
-    /// Attaches a property source to this reference (for typed references).
-    #[inline]
-    pub fn add_source(&self, source: Rc<dyn Any>) {
-        self.set_meta(Some(source));
-    }
-
-    /// Whether the reference is in the cycle collector's possible-root
-    /// buffer (`GC_INFO(ref) != 0`): one load and test.
-    #[inline]
+    /// Whether the reference is in the possible-root buffer (`GC_INFO`).
+    #[inline(always)]
     #[must_use]
-    pub(crate) fn is_buffered(&self) -> bool {
-        self.inner().weak.get() & BUFFERED != 0
+    pub fn is_buffered(&self) -> bool {
+        self.inner().gc.get() != 0
     }
 
-    /// A weak handle (for the cycle collector's root buffer).
-    pub(crate) fn downgrade(&self) -> WeakRef {
-        inc_weak(&self.inner().weak);
-        WeakRef { ptr: self.ptr }
+    /// `GC_INFO`: the root-buffer slot + 1, or 0.
+    #[inline(always)]
+    pub(crate) fn gc_mark(&self) -> u32 {
+        self.inner().gc.get()
+    }
+
+    /// Sets `GC_INFO`.
+    #[inline(always)]
+    pub(crate) fn set_gc_mark(&self, mark: u32) {
+        self.inner().gc.set(mark);
+    }
+
+    /// The block, as the root buffer records it.
+    #[inline(always)]
+    pub(crate) fn block(&self) -> *const RefBox {
+        self.0.as_ptr()
+    }
+
+    /// A new handle to the buffered reference at `p` (`GC_ADDREF`).
+    ///
+    /// # Safety
+    ///
+    /// `p` is the block of a live reference.
+    #[inline]
+    pub(crate) unsafe fn from_block(p: *const RefBox) -> PhpRef {
+        // SAFETY: the caller's; a live block is never null.
+        let r = PhpRef(unsafe { NonNull::new_unchecked(p.cast_mut()) });
+        let c = &r.inner().count;
+        c.set(c.get() + 1);
+        r
+    }
+
+    /// Sets `GC_INFO` of the reference at `p`.
+    ///
+    /// # Safety
+    ///
+    /// `p` is the block of a live reference.
+    #[inline]
+    pub(crate) unsafe fn set_block_mark(p: *const RefBox, mark: u32) {
+        // SAFETY: the caller's; only a `Cell` is written.
+        unsafe { (*p).gc.set(mark) }
+    }
+
+    /// Whether what the reference holds can close a cycle (an array or an
+    /// object: `Z_COLLECTABLE`). Reads the tag only.
+    #[inline(always)]
+    pub(crate) fn holds_collectable(&self) -> bool {
+        // SAFETY: the tag byte of a live value is read and nothing else;
+        // whoever borrows the value cannot change its type meanwhile, as
+        // nothing runs between this load and its use.
+        matches!(
+            unsafe { &*self.as_ptr() },
+            Value::Array(_) | Value::Object(_)
+        )
+    }
+}
+
+/// A [`PhpRef`]'s value, borrowed for reading: a plain `&Value` in a
+/// release build.
+pub struct RefBorrow<'a> {
+    value: &'a Value,
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    owner: &'a RefBox,
+}
+
+impl Deref for RefBorrow<'_> {
+    type Target = Value;
+    #[inline(always)]
+    fn deref(&self) -> &Value {
+        self.value
+    }
+}
+
+impl Drop for RefBorrow<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        #[cfg(debug_assertions)]
+        {
+            let b = &self.owner.borrows;
+            b.set(b.get() - 1);
+        }
+    }
+}
+
+/// A [`PhpRef`]'s value, borrowed for writing: a plain `&mut Value` in a
+/// release build.
+pub struct RefBorrowMut<'a> {
+    value: &'a mut Value,
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    owner: &'a RefBox,
+}
+
+impl Deref for RefBorrowMut<'_> {
+    type Target = Value;
+    #[inline(always)]
+    fn deref(&self) -> &Value {
+        self.value
+    }
+}
+
+impl DerefMut for RefBorrowMut<'_> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Value {
+        self.value
+    }
+}
+
+impl Drop for RefBorrowMut<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        #[cfg(debug_assertions)]
+        self.owner.borrows.set(0);
     }
 }
 
 impl Clone for PhpRef {
-    #[inline]
-    fn clone(&self) -> Self {
-        let strong = &self.inner().strong;
-        let n = strong.get();
-        // Like `Rc`: a count that wrapped would free the reference while
-        // handles to it remain.
-        if n == u32::MAX {
-            std::process::abort();
-        }
-        strong.set(n + 1);
-        PhpRef {
-            ptr: self.ptr,
-            _owns: PhantomData,
-        }
+    /// `GC_ADDREF`.
+    #[inline(always)]
+    fn clone(&self) -> PhpRef {
+        let c = &self.inner().count;
+        debug_assert!(c.get() != u32::MAX, "reference count overflow");
+        c.set(c.get().wrapping_add(1));
+        PhpRef(self.0)
     }
 }
 
-/// Releasing a handle while others remain (`GC_DELREF` to a non-zero
-/// count) makes the reference a possible cycle root
-/// (`gc_check_possible_root`). Releasing the last one frees the value.
 impl Drop for PhpRef {
-    #[inline]
+    /// `GC_DELREF`, and `efree_size(ref, sizeof(zend_reference))` at zero.
+    #[inline(always)]
     fn drop(&mut self) {
-        if self.inner().strong.get() > 1 {
-            // May run the collector, which may release other handles of
-            // this reference: the count is read again below. This handle
-            // still holds its count meanwhile, so the allocation stays.
+        let c = &self.inner().count;
+        let n = c.get() - 1;
+        c.set(n);
+        if n == 0 {
+            free_ref(self.0);
+        } else if self.inner().gc.get() == 0 && self.holds_collectable() {
+            // `gc_check_possible_root`: only a reference to an array or an
+            // object can close a cycle, which the tag beside the count says
+            // before the recording flag is read.
             crate::ref_roots::released(self);
         }
-        let strong = &self.inner().strong;
-        let n = strong.get() - 1;
-        strong.set(n);
-        if n == 0 {
-            // SAFETY: this was the last strong handle, and `self` is not
-            // used afterwards.
-            unsafe { release_last(self.ptr) }
-        }
     }
 }
 
-/// Like `Value`'s, does not panic while the value is mutably borrowed.
+#[inline(never)]
+fn free_ref(p: NonNull<RefBox>) {
+    // SAFETY: the last handle is gone; a buffered reference leaves the
+    // buffer first, then the value is dropped, then the block.
+    unsafe {
+        let mark = (*p.as_ptr()).gc.get();
+        if mark != 0 {
+            crate::ref_roots::ref_freed(p.as_ptr(), mark);
+        }
+        std::ptr::drop_in_place(p.as_ptr());
+        alloc::dealloc(p.as_ptr().cast(), Layout::new::<RefBox>());
+    }
+}
+
+impl fmt::Debug for RefBorrow<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.value, f)
+    }
+}
+
+impl fmt::Debug for RefBorrowMut<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&*self.value, f)
+    }
+}
+
 impl fmt::Debug for PhpRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.try_borrow() {
-            Some(v) => write!(f, "PhpRef({:?})", &*v),
-            None => f.write_str("PhpRef(<borrowed>)"),
-        }
+        write!(f, "PhpRef({:#x}, count {})", self.addr(), self.refcount())
     }
-}
-
-/// The address of the allocation at `ptr`: [`PhpRef::addr`], and the key of
-/// its [`META`] entry.
-#[inline]
-fn addr_of(ptr: NonNull<RefBox>) -> usize {
-    ptr.as_ptr().cast::<u8>() as usize
-}
-
-/// Adds a weak handle to the count in `word`. Like `Rc`, aborts rather than
-/// let the count run into [`HAS_META`] (a wrapped count would free the
-/// allocation while handles to it remain).
-#[inline]
-fn inc_weak(word: &Cell<u32>) {
-    let n = word.get();
-    if n & WEAK_COUNT == WEAK_COUNT {
-        std::process::abort();
-    }
-    word.set(n + 1);
-}
-
-/// Frees the value of the allocation at `ptr`, whose strong count has just
-/// reached zero, releases the strong handles' collective weak count, then
-/// drops its metadata.
-///
-/// # Safety
-/// `ptr` must be a live reference allocation whose strong count is zero and
-/// whose value has not been dropped yet (this runs once per allocation).
-#[inline(never)]
-unsafe fn release_last(ptr: NonNull<RefBox>) {
-    /// Finishes the release after the value's drop, also when that drop
-    /// panics (as `Rc` still frees its allocation then).
-    struct Rest(NonNull<RefBox>);
-    impl Drop for Rest {
-        fn drop(&mut self) {
-            // SAFETY: `release_last`'s contract, now that the value is
-            // dropped (or was being dropped by a destructor that panicked:
-            // nothing reads it again either way); this runs once.
-            unsafe { release_meta_and_weak(self.0) }
-        }
-    }
-    // SAFETY: the allocation is alive (the strong handles' collective weak
-    // count); a reference to the count word only.
-    let buffered = unsafe { &(*ptr.as_ptr()).weak }.get() & BUFFERED != 0;
-    if buffered {
-        // `GC_REMOVE_FROM_BUFFER`: its root buffer slot is free again (the
-        // dead entry itself goes when the buffer is next emptied).
-        crate::ref_roots::buffered_freed();
-    }
-    let rest = Rest(ptr);
-    // SAFETY: no strong handle is left, so nothing else reaches the value;
-    // weak handles only touch the count words (`upgrade` sees the zero
-    // strong count). The strong handles' weak count keeps the allocation
-    // alive while the value drops, so the PHP destructors that drop may run
-    // can clone, upgrade and drop weak handles to it freely. The `&mut` (and
-    // the protected one of the drop glue) covers the value field only, never
-    // the count words in front of it, as `Rc`'s covers only its value.
-    unsafe { ManuallyDrop::drop(&mut (*ptr.as_ptr()).value) };
-    drop(rest);
-}
-
-/// Releases the strong handles' collective weak count of the allocation at
-/// `ptr`, whose value is gone, then drops its metadata.
-///
-/// # Safety
-/// As for [`release_last`], once the value is dropped; this runs once per
-/// allocation.
-unsafe fn release_meta_and_weak(ptr: NonNull<RefBox>) {
-    // SAFETY: the collective weak count keeps the allocation alive; a
-    // reference to the count word only.
-    let word = unsafe { &(*ptr.as_ptr()).weak };
-    // The entry goes while the allocation still holds the address, so no
-    // later reference can find it.
-    let meta = if word.get() & HAS_META != 0 {
-        word.set(word.get() & !HAS_META);
-        meta_remove(addr_of(ptr))
-    } else {
-        None
-    };
-    // SAFETY: the strong handles' collective weak count, released exactly
-    // once (a strong count never comes back from zero).
-    unsafe { release_weak(ptr) };
-    // The value first, then the metadata, as when both were fields of the
-    // payload. Nothing in the metadata reaches the allocation without a weak
-    // count of its own (no strong handle is left), so it may be freed by
-    // now; dropping the metadata last, with the table released, leaks
-    // nothing else if that drop panics.
-    drop(meta);
-}
-
-/// Releases one weak count of the allocation at `ptr`, freeing the
-/// allocation when it was the last.
-///
-/// # Safety
-/// `ptr` must be a live reference allocation of which the caller owns one
-/// weak count. When the count reaches zero the value must already have been
-/// dropped, which holds because the strong handles' collective weak count is
-/// released only after it ([`release_meta_and_weak`]).
-unsafe fn release_weak(ptr: NonNull<RefBox>) {
-    // SAFETY: the allocation is alive (caller contract); a reference to the
-    // count word only, so this is fine while the value is being dropped.
-    let word = unsafe { &(*ptr.as_ptr()).weak };
-    // (`- 1` would borrow from the flag bit, not underflow.)
-    debug_assert_ne!(word.get() & WEAK_COUNT, 0, "weak count released twice");
-    let n = word.get() - 1;
-    word.set(n);
-    if n & WEAK_COUNT == 0 {
-        debug_assert_eq!(n & HAS_META, 0, "metadata outlived its reference");
-        debug_assert_eq!(n & BUFFERED, 0, "root buffer let go without clearing");
-        // SAFETY: no handle of any kind is left and the value is dropped;
-        // the box was allocated by `Box::new` in `PhpRef::new`, and
-        // `ManuallyDrop` keeps `Box`'s drop glue off the value.
-        drop(unsafe { Box::from_raw(ptr.as_ptr()) });
-    }
-}
-
-/// A weak handle to a reference (the cycle collector's root buffer): it
-/// does not keep the reference alive, and [`WeakRef::upgrade`] returns a
-/// handle to it while it is.
-///
-/// A weak handle only touches the two count words, never the value, so it
-/// may be used (cloned, dropped, upgraded) while the value is being dropped,
-/// which PHP destructors running then may do through the root buffer.
-pub(crate) struct WeakRef {
-    ptr: NonNull<RefBox>,
-}
-
-impl WeakRef {
-    #[inline]
-    fn strong(&self) -> &Cell<u32> {
-        // SAFETY: this handle owns one weak count, so the allocation is
-        // alive; a reference to the count word only (see the type's doc).
-        unsafe { &(*self.ptr.as_ptr()).strong }
-    }
-
-    #[inline]
-    fn weak(&self) -> &Cell<u32> {
-        // SAFETY: as in `strong`.
-        unsafe { &(*self.ptr.as_ptr()).weak }
-    }
-
-    /// The reference, if it is still alive.
-    #[must_use]
-    pub(crate) fn upgrade(&self) -> Option<PhpRef> {
-        let strong = self.strong();
-        let n = strong.get();
-        if n == 0 {
-            return None;
-        }
-        if n == u32::MAX {
-            std::process::abort();
-        }
-        strong.set(n + 1);
-        Some(PhpRef {
-            ptr: self.ptr,
-            _owns: PhantomData,
-        })
-    }
-
-    /// Number of strong handles to the reference (`0` once it is freed).
-    #[must_use]
-    pub(crate) fn strong_count(&self) -> usize {
-        self.strong().get() as usize
-    }
-
-    /// The [`PhpRef::addr`] of the reference (valid as a key even after the
-    /// reference is freed, while this handle exists).
-    #[must_use]
-    pub(crate) fn addr(&self) -> usize {
-        addr_of(self.ptr)
-    }
-
-    /// Whether the reference's [`BUFFERED`] bit is set (also readable once
-    /// the reference is freed, while this handle exists).
-    #[inline]
-    #[must_use]
-    pub(crate) fn is_buffered(&self) -> bool {
-        self.weak().get() & BUFFERED != 0
-    }
-
-    /// Sets or clears the reference's [`BUFFERED`] bit: the possible-root
-    /// buffer, which holds this handle, has taken or let go of it.
-    #[inline]
-    pub(crate) fn set_buffered(&self, on: bool) {
-        let word = self.weak();
-        let n = word.get();
-        word.set(if on { n | BUFFERED } else { n & !BUFFERED });
-    }
-}
-
-impl Clone for WeakRef {
-    fn clone(&self) -> Self {
-        inc_weak(self.weak());
-        WeakRef { ptr: self.ptr }
-    }
-}
-
-impl Drop for WeakRef {
-    fn drop(&mut self) {
-        // SAFETY: this handle owns one weak count.
-        unsafe { release_weak(self.ptr) }
-    }
-}
-
-impl fmt::Debug for WeakRef {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "WeakRef({:#x})", self.addr())
-    }
-}
-
-// ---------------------------------------------------------------------------
-// The metadata side table
-// ---------------------------------------------------------------------------
-
-/// VM metadata by reference address.
-type MetaMap = HashMap<usize, Rc<dyn Any>, FxBuildHasher>;
-
-thread_local! {
-    /// The metadata of the live references whose [`HAS_META`] bit is set,
-    /// by address (a reference never leaves its thread). An entry goes with
-    /// `set_meta(None)` or right after its reference's value, while the
-    /// allocation still holds the address; the last one to go frees the
-    /// table's buffer.
-    ///
-    /// `ManuallyDrop`: no thread-exit destructor. One would drop the
-    /// metadata of references still alive at exit before the thread-locals
-    /// holding those references, and leave the table unusable for their
-    /// drops.
-    static META: RefCell<ManuallyDrop<MetaMap>> = const {
-        RefCell::new(ManuallyDrop::new(HashMap::with_hasher(FxBuildHasher)))
-    };
-}
-
-/// The metadata of the reference at `addr`, whose [`HAS_META`] bit is set.
-#[inline(never)]
-fn meta_get(addr: usize) -> Option<Rc<dyn Any>> {
-    META.with(|t| t.borrow().get(&addr).cloned())
-}
-
-/// Stores the metadata of the reference at `addr`. Returns the entry it
-/// replaces, for the caller to drop once the table is released (dropping
-/// metadata may run code that uses the table).
-#[inline(never)]
-fn meta_insert(addr: usize, meta: Rc<dyn Any>) -> Option<Rc<dyn Any>> {
-    META.with(|t| t.borrow_mut().insert(addr, meta))
-}
-
-/// Removes the metadata of the reference at `addr`, returned as by
-/// [`meta_insert`]. The last entry's removal frees the table's buffer.
-#[inline(never)]
-fn meta_remove(addr: usize) -> Option<Rc<dyn Any>> {
-    META.with(|t| {
-        let mut t = t.borrow_mut();
-        let old = t.remove(&addr);
-        if t.is_empty() {
-            t.shrink_to_fit();
-        }
-        old
-    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::value::{Obj, PhpObject};
-    use crate::ZStr;
-    use std::collections::HashSet;
-    use std::hash::BuildHasher;
-    use std::mem::{align_of, offset_of, size_of};
-
-    /// Entries and capacity of this thread's metadata table.
-    fn meta_table() -> (usize, usize) {
-        META.with(|t| {
-            let t = t.borrow();
-            (t.len(), t.capacity())
-        })
-    }
-
-    /// php-src's `zend_reference` is 32 bytes (refcounted header 8, zval 16,
-    /// sources 8), and so is ours: the counts (8) and the value cell (24),
-    /// whose borrow flag takes the word of `sources` (the metadata is in the
-    /// side table).
-    #[test]
-    fn reference_allocation_is_32_bytes() {
-        assert_eq!(size_of::<PhpRef>(), 8);
-        assert_eq!(size_of::<Option<PhpRef>>(), 8);
-        assert_eq!(size_of::<WeakRef>(), 8);
-        assert_eq!(size_of::<Option<WeakRef>>(), 8);
-        assert_eq!(size_of::<RefCell<Value>>(), 24);
-        assert_eq!(size_of::<RefBox>(), 32);
-        assert_eq!(size_of::<RefInner>(), 32);
-        assert_eq!(align_of::<RefBox>(), 8);
-        assert_eq!(align_of::<RefInner>(), 8);
-        assert_eq!(offset_of!(RefBox, weak), 4);
-        assert_eq!(offset_of!(RefBox, value), 8);
-    }
+    use crate::string::ZStr;
 
     #[test]
-    fn handles_share_one_slot_and_count() {
+    fn get_set_and_counts() {
         let r = PhpRef::new(Value::Int(1));
         assert_eq!(r.refcount(), 1);
-        let r2 = r.clone();
+        let s = r.clone();
         assert_eq!(r.refcount(), 2);
-        assert!(PhpRef::ptr_eq(&r, &r2));
-        assert_eq!(r.addr(), r2.addr());
-        r2.set(Value::Int(5));
-        assert_eq!(r.get().as_int(), Some(5));
-        assert_eq!(r.val().as_int(), Some(5));
-        drop(r2);
+        assert!(PhpRef::ptr_eq(&r, &s));
+        s.set(Value::Str(ZStr::from("a value that needs a block")));
+        assert!(matches!(r.get(), Value::Str(x) if x == "a value that needs a block"));
+        assert!(matches!(&*r.borrow(), Value::Str(_)));
+        *r.borrow_mut() = Value::Int(7);
+        assert!(matches!(s.take(), Value::Int(7)));
+        assert!(matches!(r.get(), Value::Null));
+        drop(s);
         assert_eq!(r.refcount(), 1);
-        let other = PhpRef::new(Value::Int(0));
-        assert!(!PhpRef::ptr_eq(&r, &other));
-        assert_ne!(r.addr(), other.addr());
-        // Storing a handle to itself keeps the value; another reference is
-        // looked through, and a nested reference is flattened on creation.
-        assert_eq!(r.set(Value::Reference(r.clone())).as_int(), Some(5));
-        assert_eq!(r.refcount(), 1);
-        assert_eq!(
-            r.set(Value::Reference(PhpRef::new(Value::Int(9)))).as_int(),
-            Some(5)
-        );
-        assert_eq!(r.get().as_int(), Some(9));
-        let nested = PhpRef::new(Value::Reference(r.clone()));
-        assert!(!PhpRef::ptr_eq(&nested, &r));
-        assert_eq!(nested.get().as_int(), Some(9));
-        assert_eq!(r.refcount(), 1);
+        assert_eq!(r.with(|v| v.is_null()), true);
+        r.with_mut(|v| *v = Value::Bool(true));
+        assert!(matches!(r.replace(Value::Null), Value::Bool(true)));
     }
 
     #[test]
-    fn borrows_are_checked() {
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "written while it is borrowed")]
+    fn a_write_under_a_borrow_is_caught_in_debug_builds() {
         let r = PhpRef::new(Value::Int(1));
-        assert_eq!(format!("{r:?}"), "PhpRef(Int(1))");
-        let v = Value::Reference(r.clone());
-        assert_eq!(format!("{v:?}"), "Reference(Int(1))");
-        {
-            let guard = r.borrow();
-            assert!(r.try_borrow().is_some());
-            assert!(r.try_borrow_mut().is_none());
-            assert_eq!(guard.as_int(), Some(1));
-        }
-        {
-            let mut guard = r.borrow_mut();
-            *guard = Value::Int(2);
-            assert!(r.try_borrow().is_none());
-            assert!(r.try_borrow_mut().is_none());
-            assert_eq!(format!("{v:?}"), "Reference(<borrowed>)");
-            assert_eq!(format!("{r:?}"), "PhpRef(<borrowed>)");
-        }
-        assert_eq!(r.get().as_int(), Some(2));
-        assert!(r.try_borrow_mut().is_some());
-    }
-
-    #[test]
-    fn meta_is_shared_by_handles_and_freed_with_the_reference() {
-        let r = PhpRef::new(Value::Int(1));
-        assert!(r.meta().is_none());
-        // Clearing what is not there is a no-op.
-        r.set_meta(None);
-        assert_eq!(meta_table(), (0, 0));
-        let m: Rc<dyn Any> = Rc::new(7u8);
-        r.set_meta(Some(m.clone()));
-        assert_eq!(Rc::strong_count(&m), 2);
-        assert_eq!(meta_table().0, 1);
-        let got = r.meta().expect("meta");
-        assert!(Rc::ptr_eq(&got, &m));
-        assert_eq!(got.downcast_ref::<u8>(), Some(&7));
-        assert_eq!(Rc::strong_count(&m), 3);
-        drop(got);
-        // Reading leaves the entry in place.
-        assert!(r.meta().is_some());
-        assert_eq!(Rc::strong_count(&m), 2);
-        // A clone of the handle sees the same entry; replacing drops the old.
-        let r2 = r.clone();
-        let m2: Rc<dyn Any> = Rc::new(8u8);
-        r2.set_meta(Some(m2.clone()));
-        assert_eq!(Rc::strong_count(&m), 1);
-        assert_eq!(meta_table().0, 1);
-        assert_eq!(
-            r.meta().and_then(|x| x.downcast_ref::<u8>().copied()),
-            Some(8)
-        );
-        r2.set_meta(None);
-        assert!(r.meta().is_none());
-        assert_eq!(Rc::strong_count(&m2), 1);
-        // The last entry's removal gives the table's buffer back.
-        assert_eq!(meta_table(), (0, 0));
-        // Freeing the reference frees its metadata.
-        r.set_meta(Some(m2.clone()));
-        assert_eq!(Rc::strong_count(&m2), 2);
-        drop((r, r2));
-        assert_eq!(Rc::strong_count(&m2), 1);
-        assert_eq!(meta_table(), (0, 0));
-    }
-
-    #[test]
-    fn meta_entries_are_per_reference() {
-        let byte = |r: &PhpRef| r.meta().and_then(|m| m.downcast_ref::<u8>().copied());
-        let a = PhpRef::new(Value::Null);
-        let b = PhpRef::new(Value::Null);
-        let c = PhpRef::new(Value::Null);
-        a.set_meta(Some(Rc::new(1u8)));
-        b.set_meta(Some(Rc::new(2u8)));
-        assert_eq!((byte(&a), byte(&b), byte(&c)), (Some(1), Some(2), None));
-        assert_eq!(meta_table().0, 2);
-        drop(a);
-        assert_eq!((byte(&b), byte(&c)), (Some(2), None));
-        assert_eq!(meta_table().0, 1);
-        b.set_meta(None);
-        assert_eq!(meta_table(), (0, 0));
-        drop((b, c));
-    }
-
-    #[test]
-    fn weak_count_and_meta_bit_share_a_word() {
-        let word = Cell::new(HAS_META | 5);
-        inc_weak(&word);
-        assert_eq!(word.get(), HAS_META | 6);
-        let word = Cell::new(HAS_META | BUFFERED | 5);
-        inc_weak(&word);
-        assert_eq!(word.get(), HAS_META | BUFFERED | 6);
-        let word = Cell::new(WEAK_COUNT - 1);
-        inc_weak(&word);
-        assert_eq!(word.get(), WEAK_COUNT);
-    }
-
-    /// Counts drops of a value held by a reference.
-    struct Counted(Rc<Cell<u32>>);
-    impl PhpObject for Counted {
-        fn handle(&self) -> u32 {
-            1
-        }
-        fn class_name(&self) -> ZStr {
-            ZStr::from("Counted")
-        }
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
-    }
-    impl Drop for Counted {
-        fn drop(&mut self) {
-            self.0.set(self.0.get() + 1);
-        }
-    }
-
-    /// The buffered bit is shared by every handle, leaves the counts and
-    /// the metadata bit alone, and stays readable through a weak handle
-    /// after the reference is freed.
-    #[test]
-    fn buffered_bit_is_independent_of_counts_and_meta() {
-        let r = PhpRef::new(Value::Int(1));
-        let r2 = r.clone();
-        assert!(!r.is_buffered());
-        let w = r.downgrade();
-        w.set_buffered(true);
-        assert!(r.is_buffered() && r2.is_buffered() && w.is_buffered());
-        r.set_meta(Some(Rc::new(1u8)));
-        assert!(r.is_buffered());
-        let w2 = w.clone();
-        drop(w2);
-        assert!(r.is_buffered());
-        assert_eq!(r.refcount(), 2);
-        r.set_meta(None);
-        assert!(r.is_buffered());
-        drop((r, r2));
-        assert_eq!(w.strong_count(), 0);
-        assert!(w.is_buffered());
-        w.set_buffered(false);
-        assert!(!w.is_buffered());
-        assert!(w.upgrade().is_none());
-    }
-
-    #[test]
-    fn last_handle_frees_the_value() {
-        let drops = Rc::new(Cell::new(0));
-        let r = PhpRef::new(Value::Object(Obj::new(Counted(drops.clone()))));
-        let copies: Vec<PhpRef> = (0..5).map(|_| r.clone()).collect();
-        assert_eq!(r.refcount(), 6);
-        drop(copies);
-        assert_eq!(r.refcount(), 1);
-        assert_eq!(drops.get(), 0);
-        drop(r);
-        assert_eq!(drops.get(), 1);
-    }
-
-    #[test]
-    fn weak_handles_do_not_keep_the_value_alive() {
-        let drops = Rc::new(Cell::new(0));
-        let r = PhpRef::new(Value::Object(Obj::new(Counted(drops.clone()))));
-        let w = r.downgrade();
-        assert_eq!(w.strong_count(), 1);
-        assert_eq!(w.addr(), r.addr());
-        assert_eq!(format!("{w:?}"), format!("WeakRef({:#x})", r.addr()));
-        let r2 = w.upgrade().expect("alive");
-        assert!(PhpRef::ptr_eq(&r, &r2));
-        assert_eq!(r.refcount(), 2);
-        drop(r2);
-        assert_eq!(w.strong_count(), 1);
-        drop(r);
-        // The value went with the last strong handle; the allocation stays
-        // for the weak handles, which now see a dead reference.
-        assert_eq!(drops.get(), 1);
-        assert_eq!(w.strong_count(), 0);
-        assert!(w.upgrade().is_none());
-        let w2 = w.clone();
-        drop(w);
-        assert_eq!(w2.strong_count(), 0);
-        assert!(w2.upgrade().is_none());
-        drop(w2);
-        assert_eq!(drops.get(), 1);
-    }
-
-    #[test]
-    fn weak_handles_outlived_by_the_reference() {
-        let drops = Rc::new(Cell::new(0));
-        let r = PhpRef::new(Value::Object(Obj::new(Counted(drops.clone()))));
-        let w = r.downgrade();
-        let w2 = w.clone();
-        drop(w);
-        drop(w2);
-        assert_eq!(drops.get(), 0);
-        assert_eq!(r.get().type_name(), "Counted");
-        drop(r);
-        assert_eq!(drops.get(), 1);
-    }
-
-    #[test]
-    fn weak_handles_leave_the_meta_bit_alone() {
-        let drops = Rc::new(Cell::new(0));
-        let r = PhpRef::new(Value::Object(Obj::new(Counted(drops.clone()))));
-        let m: Rc<dyn Any> = Rc::new(3u8);
-        r.set_meta(Some(m.clone()));
-        let w = r.downgrade();
-        let w2 = w.clone();
-        drop(w);
-        let w3 = r.downgrade();
-        assert!(r.meta().is_some_and(|x| Rc::ptr_eq(&x, &m)));
-        // Freeing the value takes the metadata with it, though weak handles
-        // keep the allocation.
-        drop(r);
-        assert_eq!(drops.get(), 1);
-        assert_eq!(Rc::strong_count(&m), 1);
-        assert_eq!(meta_table(), (0, 0));
-        assert_eq!((w2.strong_count(), w3.strong_count()), (0, 0));
-        assert!(w3.upgrade().is_none());
-        drop((w2, w3));
-    }
-
-    /// A value whose drop upgrades, clones and drops weak handles to the
-    /// reference being freed (as PHP destructors may through the root
-    /// buffer).
-    struct TouchesWeak(Cell<Option<WeakRef>>, Rc<Cell<bool>>);
-    impl PhpObject for TouchesWeak {
-        fn handle(&self) -> u32 {
-            2
-        }
-        fn class_name(&self) -> ZStr {
-            ZStr::from("TouchesWeak")
-        }
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
-    }
-    impl Drop for TouchesWeak {
-        fn drop(&mut self) {
-            if let Some(w) = self.0.take() {
-                assert_eq!(w.strong_count(), 0);
-                assert!(w.upgrade().is_none());
-                let w2 = w.clone();
-                drop(w);
-                assert!(w2.upgrade().is_none());
-                drop(w2);
-                self.1.set(true);
-            }
-        }
-    }
-
-    #[test]
-    fn weak_handles_usable_while_the_value_drops() {
-        let ran = Rc::new(Cell::new(false));
-        let r = PhpRef::new(Value::Null);
-        let w = r.downgrade();
-        r.set(Value::Object(Obj::new(TouchesWeak(
-            Cell::new(Some(w)),
-            ran.clone(),
-        ))));
-        // With metadata, too: it is dropped after the value.
-        r.set_meta(Some(Rc::new(0u8)));
-        drop(r);
-        assert!(ran.get());
-        assert_eq!(meta_table(), (0, 0));
-    }
-
-    /// Logs its drop (as a value held by a reference, or as metadata).
-    struct Logs(&'static str, Rc<RefCell<Vec<&'static str>>>);
-    impl PhpObject for Logs {
-        fn handle(&self) -> u32 {
-            3
-        }
-        fn class_name(&self) -> ZStr {
-            ZStr::from("Logs")
-        }
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
-    }
-    impl Drop for Logs {
-        fn drop(&mut self) {
-            self.1.borrow_mut().push(self.0);
-        }
-    }
-
-    #[test]
-    fn value_is_freed_before_its_meta() {
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let r = PhpRef::new(Value::Object(Obj::new(Logs("value", log.clone()))));
-        r.set_meta(Some(Rc::new(Logs("meta", log.clone()))));
-        drop(r);
-        assert_eq!(*log.borrow(), ["value", "meta"]);
-    }
-
-    /// Metadata whose drop sets and reads another reference's metadata.
-    struct SetsOther(PhpRef, Rc<Cell<u32>>);
-    impl Drop for SetsOther {
-        fn drop(&mut self) {
-            self.0.set_meta(Some(Rc::new(1u8)));
-            assert!(self.0.meta().is_some());
-            self.0.set_meta(None);
-            self.1.set(self.1.get() + 1);
-        }
-    }
-
-    #[test]
-    fn metadata_drop_may_use_the_table() {
-        let drops = Rc::new(Cell::new(0));
-        let other = PhpRef::new(Value::Null);
-        let r = PhpRef::new(Value::Null);
-        r.set_meta(Some(Rc::new(SetsOther(other.clone(), drops.clone()))));
-        // Replaced,
-        r.set_meta(Some(Rc::new(SetsOther(other.clone(), drops.clone()))));
-        assert_eq!(drops.get(), 1);
-        // cleared,
-        r.set_meta(None);
-        assert_eq!(drops.get(), 2);
-        // and freed with the reference.
-        r.set_meta(Some(Rc::new(SetsOther(other.clone(), drops.clone()))));
-        drop(r);
-        assert_eq!(drops.get(), 3);
-        assert!(other.meta().is_none());
-        assert_eq!(other.refcount(), 1);
-        assert_eq!(meta_table(), (0, 0));
-    }
-
-    #[test]
-    fn addresses_spread_over_buckets() {
-        // `rustc-hash`'s FxHasher multiplies, then rotates the product's
-        // best-mixed high bits down to the low ones that pick the bucket.
-        let s = FxBuildHasher;
-        // 64 allocations 32 bytes apart (one allocator bin), as indices into
-        // a 64-bucket table: 57 distinct (a bare product gives 2, its low
-        // five bits being zero).
-        let buckets: HashSet<u64> = (0..64usize)
-            .map(|i| s.hash_one(0x7f12_3456_7000 + i * 32) & 63)
-            .collect();
-        assert!(buckets.len() >= 48, "{}", buckets.len());
+        let held = r.borrow();
+        r.set(Value::Int(2));
+        drop(held);
     }
 }

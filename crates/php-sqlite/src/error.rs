@@ -87,7 +87,7 @@ impl PhpError {
     pub fn class_name(&self) -> Option<String> {
         match self {
             PhpError::Exception(e) => Some(e.class.name().to_string()),
-            PhpError::Runtime(r) => r.exception_class(),
+            PhpError::Runtime(r) => r.class_name().map(str::to_string),
         }
     }
 

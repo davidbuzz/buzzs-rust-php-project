@@ -70,7 +70,7 @@ fn from_value(v: &Value) -> V {
                 .collect(),
         ),
         Value::Reference(r) => from_value(&r.get()),
-        other => V::Raw(other.type_name()),
+        other => V::Raw(other.type_name().to_string()),
     }
 }
 

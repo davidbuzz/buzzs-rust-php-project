@@ -138,46 +138,61 @@ const CLASS_FIELD: u32 = std::mem::offset_of!(crate::object::ObjectData, class) 
 const RC_VALUE_OFFSET: u32 = 2 * std::mem::size_of::<usize>() as u32;
 /// A list's table as a trace reads an element of it in place
 /// ([`Emitter::emit_list_read`]), by byte offset from the handle word of a
-/// `Value::Array`: the word that says how the table holds its elements
-/// (`LIST_KIND`: [`LIST_PACKED`] for a list, bare values at their
-/// positions), the address of the first element and their count. The
-/// compiler lays the store and its vector out: the layout tests'
+/// `Value::Array` (the address of the array's block: its 32-bit count, its
+/// `GC_INFO`, then the table, as `zend_array`; the empty array's handle is
+/// [`EMPTY_ARRAY`], no address): the table's flags, whose
+/// [`LIST_PACKED_BIT`] says a list (bare values at their positions, a hole
+/// reading as `None`), the address of the first element (`LIST_ELEMS`) and
+/// the number of positions used (`LIST_LEN`, a `u32`). The layout tests'
 /// `list_layout` pins all of it.
+#[allow(clippy::cast_possible_truncation)] // offsets inside a block
+const ARR_TABLE: u32 = php_runtime::ZArray::TABLE_OFFSET as u32;
 #[allow(clippy::cast_possible_truncation)] // an offset inside a table
-const LIST_KIND: u32 = RC_VALUE_OFFSET + php_runtime::HashTable::STORE_OFFSET as u32;
-const LIST_PACKED: i64 = i64::MIN + 1;
-const LIST_ELEMS: u32 = LIST_KIND + 16;
-const LIST_LEN: u32 = LIST_KIND + 24;
+const LIST_FLAGS: u32 = ARR_TABLE + php_runtime::HashTable::FLAGS_OFFSET as u32;
+#[allow(clippy::cast_possible_truncation)] // the flag is bit 0
+const LIST_PACKED_BIT: u8 = php_runtime::HashTable::PACKED_FLAG as u8;
+#[allow(clippy::cast_possible_truncation)] // an offset inside a table
+const LIST_ELEMS: u32 = ARR_TABLE + php_runtime::HashTable::DATA_OFFSET as u32;
+#[allow(clippy::cast_possible_truncation)] // an offset inside a table
+const LIST_LEN: u32 = ARR_TABLE + php_runtime::HashTable::USED_OFFSET as u32;
+/// The empty array's handle word (`zend_empty_array`): odd, so `test al, 1`
+/// tells it from a block, which is never read through it.
+#[allow(clippy::cast_possible_truncation)] // 1
+const EMPTY_ARRAY: u8 = php_runtime::ZArray::EMPTY_HANDLE as u8;
 /// What an append to a list in place reads and writes besides: the room of
-/// the allocation (the word between the kind and the address), the table's
-/// size and its next free int key. Pinned by the layout tests'
+/// the block in elements (`LIST_CAP`, a `u32`) and the table's next free
+/// int key (`TABLE_NEXT`, an `i64`). Pinned by the layout tests'
 /// `list_append_layout`, with [`ARRAY_COUNT`].
-const LIST_CAP: u32 = LIST_KIND + 8;
 #[allow(clippy::cast_possible_truncation)] // an offset inside a table
-const TABLE_SIZE: u32 = RC_VALUE_OFFSET + php_runtime::HashTable::TABLE_SIZE_OFFSET as u32;
+const LIST_CAP: u32 = ARR_TABLE + php_runtime::HashTable::CAP_OFFSET as u32;
 #[allow(clippy::cast_possible_truncation)] // an offset inside a table
-const TABLE_NEXT: u32 = RC_VALUE_OFFSET + php_runtime::HashTable::NEXT_FREE_OFFSET as u32;
+const TABLE_NEXT: u32 = ARR_TABLE + php_runtime::HashTable::NEXT_FREE_OFFSET as u32;
 /// A reference as a trace reads through it in place, by byte offset from
-/// the payload word of a `Value::Reference`: the cell's borrow word
-/// (negative while the value is being written) and the value. Pinned by
-/// the layout tests' `reference_layout`.
-#[allow(clippy::cast_possible_truncation)] // an offset inside a 32-byte box
-const REF_BORROW: u32 = php_runtime::PhpRef::CELL_OFFSET as u32;
-const REF_VALUE: u32 = REF_BORROW + 8;
+/// the payload word of a `Value::Reference` (the block: its 32-bit count,
+/// its `GC_INFO`, then the value, as `zend_reference`): the value. A debug
+/// build of the runtime also counts the borrows of the value in a `u32` at
+/// `REF_BORROWS` (0: none, `u32::MAX`: being written); a release build
+/// keeps no such word. Pinned by the layout tests' `reference_layout`.
+#[allow(clippy::cast_possible_truncation)] // an offset inside a block
+const REF_VALUE: u32 = php_runtime::PhpRef::CELL_OFFSET as u32;
+#[allow(clippy::cast_possible_truncation)] // an offset inside a block
+const REF_BORROWS: Option<u32> = match php_runtime::PhpRef::BORROWS_OFFSET {
+    Some(o) => Some(o as u32),
+    None => None,
+};
 /// The tag of a `Value::Reference`.
 const TAG_REF: u8 = 8;
 /// Byte offset of an array's element count (a `u32`) from the handle word
-/// of a `Value::Array` (the `Rc` allocation: its two count words, then the
-/// table). The strong count is the word at the handle itself. Pinned by
-/// the layout tests' `array_handle_layout`.
+/// of a `Value::Array`. The count of handles is the `u32` at the handle
+/// itself. Pinned by the layout tests' `array_handle_layout`.
 #[allow(clippy::cast_possible_truncation)] // an offset inside a table
-const ARRAY_COUNT: u32 = RC_VALUE_OFFSET + php_runtime::HashTable::NUM_ELEMENTS_OFFSET as u32;
+const ARRAY_COUNT: u32 = ARR_TABLE + php_runtime::HashTable::NUM_ELEMENTS_OFFSET as u32;
 /// Byte offset of an array's root buffer mark (a `u32`; 0: not buffered,
 /// so a release to a non-zero count must buffer it, as
 /// `gc_check_possible_root` does in `i_zval_ptr_dtor`) from the handle
 /// word. Pinned by the layout tests' `array_handle_layout`.
-#[allow(clippy::cast_possible_truncation)] // an offset inside a table
-const ARRAY_GC_ROOT: u32 = RC_VALUE_OFFSET + php_runtime::HashTable::GC_ROOT_OFFSET as u32;
+#[allow(clippy::cast_possible_truncation)] // an offset inside a block
+const ARRAY_GC_ROOT: u32 = php_runtime::ZArray::GC_ROOT_OFFSET as u32;
 /// Byte offset of `Frame::this`, the `Option<Obj>`: `None` is a null
 /// pointer (`Option<NonNull>`'s niche, pinned by the layout tests'
 /// `option_pointers_are_null`).
@@ -3078,8 +3093,8 @@ unsafe extern "C" fn jit_dim_get(
             TAG_STR => match &*idx.cast::<Value>() {
                 // A literal key the tape already found to be no integer
                 // key (`FetchDimSC`) is looked up as it is.
-                Value::Str(s) if flags & DIM_GET_EXACT_KEY != 0 => a.get_zstr(s),
-                Value::Str(s) => a.get_sym_zstr(s),
+                Value::Str(s) if flags & DIM_GET_EXACT_KEY != 0 => a.get_str(s),
+                Value::Str(s) => a.get_sym(s),
                 _ => None,
             },
             _ => None,
@@ -3307,7 +3322,7 @@ unsafe extern "C" fn jit_dim_get_key(
         let (Some(Value::Array(a)), Value::Str(k)) = ((*arr).get(), &*key) else {
             return 1;
         };
-        let Some(Value::Int(v)) = a.get_zstr(k) else {
+        let Some(Value::Int(v)) = a.get_str(k) else {
             return 1;
         };
         let v = *v;
@@ -5723,21 +5738,6 @@ impl Emitter {
         self.put(&off.wrapping_add(PAYLOAD).to_le_bytes());
     }
 
-    /// `cmp qword [rax + off], imm8` (`48 83 B8 d32 ib`, the immediate
-    /// sign-extended).
-    fn cmpq_rax(&mut self, off: u32, imm: i8) {
-        self.put(&[REX_W, 0x83, 0xB8]);
-        self.put(&off.to_le_bytes());
-        self.put(&imm.to_le_bytes());
-    }
-
-    /// `cmp [rax + off], rcx` (`48 39 88 d32`: `39 /r` with `reg` =
-    /// `rcx`, `rm` = `rax`).
-    fn cmp_at_rax_rcx(&mut self, off: u32) {
-        self.put(&[REX_W, 0x39, 0x88]);
-        self.put(&off.to_le_bytes());
-    }
-
     /// `cmp r9, [rax + off]` (`4C 3B 88 d32`: `3B /r` with `reg` = `r9`
     /// through `REX.R`, `rm` = `rax`).
     fn cmp_r9_at_rax(&mut self, off: u32) {
@@ -6211,13 +6211,16 @@ impl Emitter {
                     self.cmpb(KC, inst.a, TAG_ARRAY);
                     self.jcc(0x85, jo); // jne
                     self.load_int(KC, inst.a);
-                    self.count_op(7, 1); // cmp qword [rax], 1
+                    // The empty array: no count to change.
+                    self.test_al(EMPTY_ARRAY);
+                    self.jcc(0x85, Target::Label(store)); // jnz
+                    self.count_op(7, 1); // cmp dword [rax], 1
                     self.jcc(0x84, jo); // je: the last handle
                                         // Not in the root buffer yet: the interpreted row
                                         // buffers it (`gc_check_possible_root`).
                     self.cmpl_rax(ARRAY_GC_ROOT, 0);
                     self.jcc(0x84, jo); // je
-                    self.count_op(5, 1); // sub qword [rax], 1
+                    self.count_op(5, 1); // sub dword [rax], 1
                     self.set_label(store);
                     self.copy_slot(m.kb, inst.b, m.ka, inst.a);
                 } else {
@@ -6537,11 +6540,47 @@ impl Emitter {
         self.put(&[imm.to_le_bytes()[0]]);
     }
 
-    /// `add` (`ext` 0), `sub` (5) or `cmp` (7) `qword [rax], imm8`
-    /// (`REX.W 83 /ext ib`, mod `00`, rm `000`): the strong count of the
-    /// array whose handle is in `rax`.
+    /// `add` (`ext` 0), `sub` (5) or `cmp` (7) `dword [rax], imm8` (`83
+    /// /ext ib`, mod `00`, rm `000`): the 32-bit count at the head of the
+    /// block of the array whose handle is in `rax` (never the empty
+    /// array's, which has no block: the callers test it first).
     fn count_op(&mut self, ext: u8, imm: i8) {
-        self.put(&[REX_W, 0x83, ext << 3, imm.to_le_bytes()[0]]);
+        self.put(&[0x83, ext << 3, imm.to_le_bytes()[0]]);
+    }
+
+    /// `test al, imm8` (`A8 ib`).
+    fn test_al(&mut self, imm: u8) {
+        self.put(&[0xA8, imm]);
+    }
+
+    /// `test byte [rax + off], imm8` (`F6 /0 ib`, modrm `10 000 000`).
+    fn testb_rax(&mut self, off: u32, imm: u8) {
+        self.put(&[0xF6, 0x80]);
+        self.put(&off.to_le_bytes());
+        self.put(&[imm]);
+    }
+
+    /// `mov dword [rax + off], ecx` (`89 88 d32`: `89 /r` with `reg` =
+    /// `ecx`, `rm` = `rax`, no REX).
+    fn store_ecx_at_rax(&mut self, off: u32) {
+        self.put(&[0x89, 0x88]);
+        self.put(&off.to_le_bytes());
+    }
+
+    /// The tests that the reference whose block `rax` holds is not being
+    /// written (and, `for_write`, not read either), leaving through `slow`
+    /// otherwise; nothing in a release build of the runtime, which keeps
+    /// no borrow count.
+    fn ref_not_borrowed(&mut self, for_write: bool, slow: Target) {
+        if let Some(b) = REF_BORROWS {
+            if for_write {
+                self.cmpl_rax(b, 0);
+                self.jcc(0x85, slow); // jne: borrowed
+            } else {
+                self.cmpl_rax(b, -1);
+                self.jcc(0x84, slow); // je: being written
+            }
+        }
     }
 
     /// Emit one [`C_GREAD`] row: the global's slot (its address in the
@@ -6577,19 +6616,24 @@ impl Emitter {
             self.cmpb(KC, m.db, TAG_ARRAY);
             self.jcc(0x85, side); // jne
             self.load_int(KC, m.db);
-            self.count_op(7, 1); // cmp qword [rax], 1
+            // The empty array: no count to change.
+            self.test_al(EMPTY_ARRAY);
+            self.jcc(0x85, Target::Label(store)); // jnz
+            self.count_op(7, 1); // cmp dword [rax], 1
             self.jcc(0x84, side); // je: the last handle
                                   // Not in the root buffer yet: the interpreted row buffers it.
             self.cmpl_rax(ARRAY_GC_ROOT, 0);
             self.jcc(0x84, side); // je
-            self.count_op(5, 1); // sub qword [rax], 1
+            self.count_op(5, 1); // sub dword [rax], 1
             self.set_label(store);
         }
         let copy = self.synth_label();
         self.put(&[0x80, 0xF9, TAG_ARRAY]); // cmp cl, TAG_ARRAY
         self.jcc(0x85, Target::Label(copy)); // jne
         self.put(&[REX_W | REX_B, 0x8B, 0x41, 0x08]); // mov rax, [r9 + 8]
-        self.count_op(0, 1); // add qword [rax], 1
+        self.test_al(EMPTY_ARRAY);
+        self.jcc(0x85, Target::Label(copy)); // jnz: the empty array, not counted
+        self.count_op(0, 1); // add dword [rax], 1
         self.set_label(copy);
         self.put(&[REX_W | REX_B, 0x8B, 0x01]); // mov rax, [r9]
         self.put(&[REX_W | REX_B, 0x8B, 0x49, 0x08]); // mov rcx, [r9 + 8]
@@ -6611,7 +6655,9 @@ impl Emitter {
             self.cmpb(KC, from, TAG_ARRAY);
             self.jcc(0x85, Target::Label(other)); // jne
             self.load_int(KC, from);
-            self.count_op(0, 1); // add qword [rax], 1
+            self.test_al(EMPTY_ARRAY);
+            self.jcc(0x85, Target::Label(copy)); // jnz: the empty array, not counted
+            self.count_op(0, 1); // add dword [rax], 1
             self.jmp(Target::Label(copy));
             self.set_label(other);
         }
@@ -6641,6 +6687,8 @@ impl Emitter {
             self.cmpb(KC, off, TAG_ARRAY);
             self.jcc(0x85, Target::Label(other)); // jne
             self.load_int(KC, off);
+            self.test_al(EMPTY_ARRAY);
+            self.jcc(0x85, on_false); // jnz: the empty array
             self.cmpl_rax(ARRAY_COUNT, 0);
             self.jcc(0x85, on_true); // jne: not empty
             self.jmp(on_false);
@@ -7697,24 +7745,22 @@ impl Emitter {
         self.jcc(0x84, Target::Label(direct)); // je
         self.cmpb(KC, m.sb, TAG_REF);
         self.jcc(0x85, slow); // jne
-        self.cmpq_rax(REF_BORROW, 0);
-        self.jcc(0x85, slow); // jne
+        self.ref_not_borrowed(true, slow);
         self.cmpb_rax(REF_VALUE, TAG_ARRAY);
         self.jcc(0x85, slow); // jne
         self.mov_rax_rax(REF_VALUE + PAYLOAD);
         self.set_label(direct);
-        // A list.
-        self.movabs_rcx(LIST_PACKED);
-        self.cmp_at_rax_rcx(LIST_KIND);
-        self.jcc(0x85, slow); // jne
-                              // The table is this handle's alone: one strong handle, and the
-                              // one weak count the strong ones hold together.
-        self.cmpq_rax(0, 1);
-        self.jcc(0x85, slow); // jne
-        self.cmpq_rax(8, 1);
+        // A table of its own (the empty array has none), and a list.
+        self.test_al(EMPTY_ARRAY);
+        self.jcc(0x85, slow); // jnz
+        self.testb_rax(LIST_FLAGS, LIST_PACKED_BIT);
+        self.jcc(0x84, slow); // jz
+                              // The table is this handle's alone.
+        self.cmpl_rax(0, 1);
         self.jcc(0x85, slow); // jne
                               // The offset inside the list, or at its end.
-        self.cmp_r9_at_rax(LIST_LEN);
+        self.mov_ecx_at_rax(LIST_LEN);
+        self.cmp_r9_rcx();
         self.jcc(0x83, Target::Label(append)); // jae
         self.mov_rax_rax(LIST_ELEMS);
         self.shl_r9(4);
@@ -7734,18 +7780,18 @@ impl Emitter {
         self.store_r9_at_rax(PAYLOAD);
         self.jmp(Target::Label(done));
         // The list's next element (the flags are the length test's: past
-        // the end is the helper's): room in the allocation and in the
-        // table's size, then the counts, and the store above behind the
-        // last element.
+        // the end is the helper's): room in the block, the next free key
+        // the same position (`zend_hash_next_index_insert`'s packed case),
+        // then the counts, and the store above behind the last element.
         self.set_label(append);
         self.jcc(0x85, slow); // jne
-        self.cmp_r9_at_rax(LIST_CAP);
-        self.jcc(0x83, slow); // jae
-        self.mov_ecx_at_rax(TABLE_SIZE);
+        self.mov_ecx_at_rax(LIST_CAP);
         self.cmp_r9_rcx();
         self.jcc(0x83, slow); // jae
+        self.cmp_r9_at_rax(TABLE_NEXT);
+        self.jcc(0x85, slow); // jne
         self.lea_rcx_r9_next();
-        self.store_rcx_at_rax(LIST_LEN);
+        self.store_ecx_at_rax(LIST_LEN);
         self.store_rcx_at_rax(TABLE_NEXT);
         self.incl_at_rax(ARRAY_COUNT);
         self.mov_rax_rax(LIST_ELEMS);
@@ -7794,18 +7840,20 @@ impl Emitter {
         self.jcc(0x84, Target::Label(direct)); // je
         self.cmpb(KC, m.sb, TAG_REF);
         self.jcc(0x85, slow); // jne
-        self.cmpq_rax(REF_BORROW, 0);
-        self.jcc(0x8C, slow); // jl: being written
+        self.ref_not_borrowed(false, slow);
         self.cmpb_rax(REF_VALUE, TAG_ARRAY);
         self.jcc(0x85, slow); // jne
         self.mov_rax_rax(REF_VALUE + PAYLOAD);
         self.set_label(direct);
-        // A list, and the offset inside it (unsigned: a negative one is
-        // outside as well).
-        self.movabs_rcx(LIST_PACKED);
-        self.cmp_at_rax_rcx(LIST_KIND);
-        self.jcc(0x85, slow); // jne
-        self.cmp_r9_at_rax(LIST_LEN);
+        // A table of its own (the empty array has no element), a list, and
+        // the offset inside it (unsigned: a negative one is outside as
+        // well).
+        self.test_al(EMPTY_ARRAY);
+        self.jcc(0x85, slow); // jnz
+        self.testb_rax(LIST_FLAGS, LIST_PACKED_BIT);
+        self.jcc(0x84, slow); // jz
+        self.mov_ecx_at_rax(LIST_LEN);
+        self.cmp_r9_rcx();
         self.jcc(0x83, slow); // jae
         self.mov_rax_rax(LIST_ELEMS);
         self.shl_r9(4);
@@ -9720,26 +9768,42 @@ mod layout_tests {
         assert!(plan_row(&code, 0, &Inst::plain(TOp::FramelessQ)).is_none());
     }
 
-    /// What the element read in place relies on: from the handle of a
-    /// `Value::Array`, the word at `LIST_KIND` is `LIST_PACKED` for a list
-    /// and nothing else, the word at `LIST_ELEMS` the address of its first
-    /// element and the word at `LIST_LEN` their count; an element is a
-    /// 16-byte `Option<Value>` whose hole has a tag above every value's.
-    #[test]
-    fn list_layout() {
-        use php_runtime::{Value, ZArray};
-        // SAFETY: (all reads below) a `Value` is a tag byte and a payload
-        // word (`value_layout`); the words read are inside the live
-        // array's allocation.
-        let word = |v: &Value, off: u32| unsafe {
-            let handle = std::ptr::read_unaligned(
+    /// The payload word of a `Value::Array`: its block's address, or the
+    /// empty array's odd handle.
+    fn array_handle(v: &php_runtime::Value) -> *mut u8 {
+        // SAFETY: a `Value` is a tag byte and a payload word (`value_layout`).
+        unsafe {
+            std::ptr::read_unaligned(
                 std::ptr::from_ref(v)
                     .cast::<u8>()
                     .add(PAYLOAD as usize)
-                    .cast::<*const u8>(),
-            );
-            std::ptr::read_unaligned(handle.add(off as usize).cast::<i64>())
+                    .cast::<*mut u8>(),
+            )
+        }
+    }
+
+    /// What the element read in place relies on: from the handle of a
+    /// `Value::Array` with a table of its own, the flags at `LIST_FLAGS`
+    /// have `LIST_PACKED_BIT` for a list and only then, the word at
+    /// `LIST_ELEMS` is the address of its first element and the `u32` at
+    /// `LIST_LEN` the positions used; an element is a 16-byte
+    /// `Option<Value>` whose hole has a tag above every value's; the empty
+    /// array's handle is odd, so the trace never reads through it.
+    #[test]
+    fn list_layout() {
+        use php_runtime::{Value, ZArray};
+        // SAFETY: (all reads below) the words read are inside the live
+        // array's block.
+        let word = |v: &Value, off: u32| unsafe {
+            std::ptr::read_unaligned(array_handle(v).add(off as usize).cast::<i64>())
         };
+        // SAFETY: as above.
+        let half = |v: &Value, off: u32| unsafe {
+            std::ptr::read_unaligned(array_handle(v).add(off as usize).cast::<u32>())
+        };
+        // SAFETY: as above.
+        let packed =
+            |v: &Value| unsafe { *array_handle(v).add(LIST_FLAGS as usize) & LIST_PACKED_BIT != 0 };
         let address = |v: &Value| i64::try_from(std::ptr::from_ref(v) as usize).expect("fits");
         for n in [1i64, 2, 3, 8, 9, 100] {
             let a = ZArray::from_values((0..n).map(|i| {
@@ -9751,27 +9815,28 @@ mod layout_tests {
             }));
             let first = address(a.get_packed(0).expect("a list"));
             let slot = Value::Array(a.clone());
-            assert_eq!(word(&slot, LIST_KIND), LIST_PACKED, "{n} elements");
+            assert!(packed(&slot), "{n} elements");
             assert_eq!(word(&slot, LIST_ELEMS), first, "{n} elements");
-            assert_eq!(word(&slot, LIST_LEN), n, "{n} elements");
+            assert_eq!(i64::from(half(&slot, LIST_LEN)), n, "{n} elements");
             // The last element, where the read would find it.
             let last = address(a.get_packed(n - 1).expect("in range"));
             assert_eq!(last, first + 16 * (n - 1));
         }
-        // No list: nothing allocated yet, a string key, an int key far
-        // from the positions.
+        // The empty array: an odd handle.
+        let empty = Value::Array(ZArray::new());
+        assert_eq!(array_handle(&empty) as usize & usize::from(EMPTY_ARRAY), 1);
+        // No list: a string key, an int key far from the positions.
         let mut keyed = ZArray::new();
-        assert_ne!(word(&Value::Array(keyed.clone()), LIST_KIND), LIST_PACKED);
         keyed.make_mut().insert(
             php_runtime::ArrayKey::from_zstr(&php_runtime::ZStr::from("k")),
             Value::Int(1),
         );
-        assert_ne!(word(&Value::Array(keyed.clone()), LIST_KIND), LIST_PACKED);
+        assert!(!packed(&Value::Array(keyed.clone())));
         let mut sparse = ZArray::new();
         sparse
             .make_mut()
             .insert(php_runtime::ArrayKey::Int(1 << 40), Value::Int(1));
-        assert_ne!(word(&Value::Array(sparse), LIST_KIND), LIST_PACKED);
+        assert!(!packed(&Value::Array(sparse)));
         // A hole reads as `TAG_NONE`, above `TAG_FLOAT`.
         let hole: Option<Value> = None;
         // SAFETY: `hole` is a live 16-byte `Option<Value>`, whose first byte is its initialized
@@ -9780,97 +9845,61 @@ mod layout_tests {
         assert_eq!(std::mem::size_of::<Option<Value>>(), 16);
     }
 
-    /// What the element write in place relies on: the handle of a
-    /// `Value::Array` starts with its strong count and its weak count,
-    /// both 1 while this handle is the table's only one (`Rc::get_mut`'s
-    /// test, `ZArray::get_mut_unshared`).
+    /// What the element write in place relies on: the block of a
+    /// `Value::Array` starts with its 32-bit count, 1 while this handle is
+    /// the table's only one (`ZArray::get_mut_unshared`).
     #[test]
     fn unshared_table_counts() {
         use php_runtime::{Value, ZArray};
         let mut a = ZArray::from_values([Value::Int(7), Value::Int(8)]);
         let slot = Value::Array(a.clone());
-        // SAFETY: as in `list_layout`.
-        let counts = |v: &Value| unsafe {
-            let handle = std::ptr::read_unaligned(
-                std::ptr::from_ref(v)
-                    .cast::<u8>()
-                    .add(PAYLOAD as usize)
-                    .cast::<*const u64>(),
-            );
-            (
-                std::ptr::read_unaligned(handle),
-                std::ptr::read_unaligned(handle.add(1)),
-            )
-        };
-        assert_eq!(counts(&slot), (2, 1));
+        // SAFETY: the word is the head of the live block.
+        let count = |v: &Value| unsafe { std::ptr::read_unaligned(array_handle(v).cast::<u32>()) };
+        assert_eq!(count(&slot), 2);
         assert!(a.get_mut_unshared().is_none());
         drop(slot);
         let slot = Value::Array(a);
-        assert_eq!(counts(&slot), (1, 1));
+        assert_eq!(count(&slot), 1);
         let Value::Array(mut alone) = slot else {
             unreachable!()
         };
         assert!(alone.get_mut_unshared().is_some());
-        let weak = alone.downgrade();
-        assert_eq!(counts(&Value::Array(alone.clone())).1, 2);
-        drop(weak);
     }
 
     /// What the append in place relies on: from the handle of a
-    /// `Value::Array` holding a list, the word at `LIST_CAP` is the room
-    /// of its allocation in elements, the 32-bit words at `TABLE_SIZE` and
-    /// `ARRAY_COUNT` the table's size and its element count, the word at
-    /// `TABLE_NEXT` the next free int key; and an append made the way the
-    /// trace makes it (the element's words behind the last one, the three
-    /// counts one up) leaves the table `HashTable::set_int_plain` leaves.
+    /// `Value::Array` holding a list, the `u32` at `LIST_CAP` is the room
+    /// of its block in elements, the `u32` at `ARRAY_COUNT` its element
+    /// count, the word at `TABLE_NEXT` the next free int key; and an
+    /// append made the way the trace makes it (the element's words behind
+    /// the last one, the counts one up) leaves the table
+    /// `HashTable::push` leaves.
     #[test]
     fn list_append_layout() {
         use php_runtime::{Value, ZArray};
-        // SAFETY: (all reads and writes below) as in `list_layout`; the
-        // words are inside the live table's allocation, the element
-        // written is inside the list's (the room was just tested), and
-        // the table has no other handle.
-        let handle = |v: &Value| unsafe {
-            std::ptr::read_unaligned(
-                std::ptr::from_ref(v)
-                    .cast::<u8>()
-                    .add(PAYLOAD as usize)
-                    .cast::<*mut u8>(),
-            )
-        };
-        // SAFETY: see the note above `handle`: the word is inside the live table.
+        // SAFETY: (all reads and writes below) the words are inside the
+        // live table's block, the element written is inside the list's
+        // (the room was just tested), and the table has no other handle.
         let word = |v: &Value, off: u32| unsafe {
-            std::ptr::read_unaligned(handle(v).add(off as usize).cast::<i64>())
+            std::ptr::read_unaligned(array_handle(v).add(off as usize).cast::<i64>())
         };
-        // SAFETY: see the note above `handle`: the word is inside the live table.
+        // SAFETY: as above.
         let half = |v: &Value, off: u32| unsafe {
-            std::ptr::read_unaligned(handle(v).add(off as usize).cast::<u32>())
+            std::ptr::read_unaligned(array_handle(v).add(off as usize).cast::<u32>())
         };
-        for n in [1i64, 3, 8, 9, 100] {
-            let mut a = ZArray::from_values((0..n).map(Value::Int));
-            // Room for one more, the way the interpreter makes it.
-            a.make_mut()
-                .set_int_plain(n, Value::Int(-1))
-                .expect("appended");
-            let n = n + 1;
-            let (room, size) = {
-                let t = a.make_mut();
-                (t.packed_capacity().expect("a list"), t.table_size())
-            };
+        for n in [1i64, 3, 7, 8, 9, 100] {
+            let a = ZArray::from_values((0..n).map(Value::Int));
             let slot = Value::Array(a);
-            assert_eq!(word(&slot, LIST_CAP), i64::try_from(room).expect("fits"));
-            assert_eq!(half(&slot, TABLE_SIZE), size);
+            let room = half(&slot, LIST_CAP);
             assert_eq!(i64::from(half(&slot, ARRAY_COUNT)), n);
             assert_eq!(word(&slot, TABLE_NEXT), n);
-            assert_eq!(word(&slot, LIST_LEN), n);
-            if n >= i64::try_from(room).expect("fits") || n >= i64::from(size) {
+            assert_eq!(i64::from(half(&slot, LIST_LEN)), n);
+            if n >= i64::from(room) {
                 continue;
             }
             // The trace's append of `2.5` at offset `n`.
-            // SAFETY: see the note above `handle`: `n` is below the list's room, so the element
-            // written is inside its allocation, and the table has no other handle.
+            // SAFETY: see the note above `word`.
             unsafe {
-                let h = handle(&slot);
+                let h = array_handle(&slot);
                 let elems = std::ptr::read_unaligned(h.add(LIST_ELEMS as usize).cast::<*mut u8>());
                 let at = elems.add(16 * usize::try_from(n).expect("fits"));
                 std::ptr::write_unaligned(at.cast::<i64>(), i64::from(TAG_FLOAT));
@@ -9878,7 +9907,8 @@ mod layout_tests {
                     at.add(PAYLOAD as usize).cast::<i64>(),
                     i64::from_ne_bytes(2.5f64.to_ne_bytes()),
                 );
-                std::ptr::write_unaligned(h.add(LIST_LEN as usize).cast::<i64>(), n + 1);
+                let len = u32::try_from(n + 1).expect("fits");
+                std::ptr::write_unaligned(h.add(LIST_LEN as usize).cast::<u32>(), len);
                 std::ptr::write_unaligned(h.add(TABLE_NEXT as usize).cast::<i64>(), n + 1);
                 let count = h.add(ARRAY_COUNT as usize);
                 std::ptr::write_unaligned(
@@ -9889,20 +9919,14 @@ mod layout_tests {
             let Value::Array(mut made) = slot else {
                 unreachable!()
             };
-            let mut same = ZArray::from_values((0..n - 1).map(Value::Int));
-            same.make_mut()
-                .set_int_plain(n - 1, Value::Int(-1))
-                .expect("appended");
-            same.make_mut()
-                .set_int_plain(n, Value::Float(2.5))
-                .expect("appended");
+            let mut same = ZArray::from_values((0..n).map(Value::Int));
+            same.make_mut().push(Value::Float(2.5)).expect("appended");
             assert_eq!(made.len(), same.len(), "{n} elements");
             assert!(made.is_list() && made.is_without_holes());
             assert_eq!(made.next_free_element(), same.next_free_element());
             assert!(
                 matches!(made.get_packed(n), Some(Value::Float(x)) if x.to_bits() == 2.5f64.to_bits())
             );
-            assert!(matches!(made.get_packed(n - 1), Some(Value::Int(-1))));
             // And it goes on as a list.
             made.make_mut().push(Value::Int(5)).expect("appended");
             assert!(matches!(made.get_packed(n + 1), Some(Value::Int(5))));
@@ -9925,18 +9949,27 @@ mod layout_tests {
         em.code.clear();
         em.incl_at_rax(0x20);
         assert_eq!(em.code, vec![0xFF, 0x80, 0x20, 0x00, 0x00, 0x00]);
+        em.code.clear();
+        em.store_ecx_at_rax(0x18);
+        assert_eq!(em.code, vec![0x89, 0x88, 0x18, 0x00, 0x00, 0x00]);
+        em.code.clear();
+        em.testb_rax(0x24, 1);
+        assert_eq!(em.code, vec![0xF6, 0x80, 0x24, 0x00, 0x00, 0x00, 0x01]);
+        em.code.clear();
+        em.test_al(1);
+        assert_eq!(em.code, vec![0xA8, 0x01]);
     }
 
     /// What the read through a reference relies on: from the payload word
-    /// of a `Value::Reference`, the word at `REF_BORROW` counts the
-    /// readers and is negative while the value is being written, and the
-    /// value lies at `REF_VALUE`.
+    /// of a `Value::Reference`, the value lies at `REF_VALUE`; in a debug
+    /// build of the runtime the `u32` at `REF_BORROWS` counts the readers
+    /// and is `u32::MAX` while the value is being written.
     #[test]
     fn reference_layout() {
         use php_runtime::{PhpRef, Value};
         let r = PhpRef::new(Value::Int(0x0102_0304_0506_0708));
         let slot = Value::Reference(r.clone());
-        // SAFETY: as in `list_layout`; the box is alive.
+        // SAFETY: as in `list_layout`; the block is alive.
         let (tag, cell) = unsafe {
             let words = std::ptr::from_ref(&slot).cast::<u8>();
             (
@@ -9945,29 +9978,31 @@ mod layout_tests {
             )
         };
         assert_eq!(tag, TAG_REF);
-        // SAFETY: `cell` is the live box of `r` (held by the test); the offset is inside it.
-        let borrow =
-            || unsafe { std::ptr::read_unaligned(cell.add(REF_BORROW as usize).cast::<i64>()) };
-        // SAFETY: `cell` is the live box of `r` (held by the test); the offset is inside it.
+        // SAFETY: `cell` is the live block of `r` (held by the test); the offset is inside it.
         let value_tag = || unsafe { *cell.add(REF_VALUE as usize) };
-        // SAFETY: `cell` is the live box of `r` (held by the test); the offset is inside it.
+        // SAFETY: as above.
         let payload = || unsafe {
             std::ptr::read_unaligned(cell.add((REF_VALUE + PAYLOAD) as usize).cast::<i64>())
         };
-        assert_eq!(borrow(), 0);
         assert_eq!(value_tag(), TAG_INT);
         assert_eq!(payload(), 0x0102_0304_0506_0708);
-        {
-            let reading = r.try_borrow().expect("free");
-            assert_eq!(borrow(), 1);
-            drop(reading);
+        if let Some(b) = REF_BORROWS {
+            // SAFETY: as above.
+            let borrows =
+                || unsafe { std::ptr::read_unaligned(cell.add(b as usize).cast::<u32>()) };
+            assert_eq!(borrows(), 0);
+            {
+                let reading = r.try_borrow().expect("free");
+                assert_eq!(borrows(), 1);
+                drop(reading);
+            }
+            {
+                let writing = r.try_borrow_mut().expect("free");
+                assert_eq!(borrows(), u32::MAX);
+                drop(writing);
+            }
+            assert_eq!(borrows(), 0);
         }
-        {
-            let writing = r.try_borrow_mut().expect("free");
-            assert!(borrow() < 0);
-            drop(writing);
-        }
-        assert_eq!(borrow(), 0);
         r.set(Value::Array(php_runtime::ZArray::from_values([
             Value::Int(1),
         ])));
@@ -9975,9 +10010,10 @@ mod layout_tests {
     }
 
     /// What the rows that move an array rely on: the payload word of a
-    /// `Value::Array` is the handle of its `Rc` allocation, whose first
-    /// word is the strong count, and the table's element count is
-    /// `ARRAY_COUNT` bytes from the handle.
+    /// `Value::Array` is the address of its block, whose first `u32` is
+    /// the count of handles, and the table's element count is
+    /// `ARRAY_COUNT` bytes from the handle; the empty array's handle is
+    /// odd and counted by nothing.
     #[test]
     fn array_handle_layout() {
         use php_runtime::{Value, ZArray};
@@ -9986,11 +10022,11 @@ mod layout_tests {
         let words = std::ptr::from_ref(&slot).cast::<u8>();
         // SAFETY: a `Value` is a tag byte and a payload word
         // (`value_layout`); the words read are inside the live array's
-        // allocation.
+        // block.
         unsafe {
             assert_eq!(*words, TAG_ARRAY);
-            let handle = std::ptr::read_unaligned(words.add(PAYLOAD as usize).cast::<*const u8>());
-            let strong = || std::ptr::read_unaligned(handle.cast::<usize>());
+            let handle = array_handle(&slot);
+            let strong = || std::ptr::read_unaligned(handle.cast::<u32>());
             assert_eq!(strong(), a.refcount());
             assert_eq!(strong(), 2);
             let third = slot.clone();
@@ -10009,15 +10045,13 @@ mod layout_tests {
             php_runtime::ref_roots::set_recording(was);
             assert_eq!(mark(), a.gc_root_mark());
             assert_ne!(mark(), 0);
+            drop(php_runtime::ref_roots::take());
         }
         let empty = Value::Array(ZArray::new());
-        let words = std::ptr::from_ref(&empty).cast::<u8>();
-        // SAFETY: as above.
-        unsafe {
-            let handle = std::ptr::read_unaligned(words.add(PAYLOAD as usize).cast::<*const u8>());
-            let count = std::ptr::read_unaligned(handle.add(ARRAY_COUNT as usize).cast::<u32>());
-            assert_eq!(count, 0);
-        }
+        assert_eq!(
+            array_handle(&empty) as usize,
+            php_runtime::ZArray::EMPTY_HANDLE
+        );
     }
 
     /// Where two paths meet, a temporary is what both left in it: the
@@ -11026,7 +11060,9 @@ mod layout_tests {
         want.cmpb(KC, 0x10, TAG_ARRAY);
         want.put(&[0x0F, 0x85, 0, 0, 0, 0]); // jne to the scalar test
         want.put(&[0x48, 0x8B, 0x87, 0x18, 0, 0, 0]); // mov rax, [rdi + 0x18]
-        want.put(&[0x48, 0x83, 0x00, 0x01]); // add qword [rax], 1
+        want.put(&[0xA8, 0x01]); // test al, 1: the empty array
+        want.put(&[0x0F, 0x85, 0, 0, 0, 0]); // jnz to the copy
+        want.put(&[0x83, 0x00, 0x01]); // add dword [rax], 1
         want.put(&[0xE9, 0, 0, 0, 0]); // jmp to the copy
         want.cmpb(KC, 0x10, TAG_FLOAT);
         want.put(&[0x0F, 0x87, 0, 0, 0, 0]); // ja out
@@ -11039,8 +11075,8 @@ mod layout_tests {
         assert_eq!(
             em.code,
             [
-                0x48, 0x83, 0x38, 0x01, // cmp qword [rax], 1
-                0x48, 0x83, 0x28, 0x01, // sub qword [rax], 1
+                0x83, 0x38, 0x01, // cmp dword [rax], 1
+                0x83, 0x28, 0x01, // sub dword [rax], 1
                 0x83, 0xB8, 0x30, 0, 0, 0, 0, // cmp dword [rax + 0x30], 0
             ]
         );

@@ -40,7 +40,7 @@ pub fn rt_throw(vm: &mut Vm, e: RuntimeError) -> Throw {
     if let Some(t) = vm.pending_throw.take() {
         return t;
     }
-    let class = e.class_name().unwrap_or("Error");
+    let class = e.builtin_class();
     match e {
         RuntimeError::Thrown(Value::Object(o)) => Throw::Exception(o),
         RuntimeError::Thrown(_) => Throw::Fatal,
@@ -135,7 +135,7 @@ impl std::fmt::Debug for VmHost<'_> {
 
 impl RuntimeContext for VmHost<'_> {
     fn diagnostic(&mut self, level: ErrorLevel, message: &str) -> RtResult<()> {
-        let r = docref(self.vm, level.bits(), message.as_bytes());
+        let r = docref(self.vm, i64::from(level.bits()), message.as_bytes());
         r.map_err(|t| to_rt(self.vm, t))
     }
     fn precision(&self) -> i64 {

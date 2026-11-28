@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 
-use php_runtime::string::ZStrBuf;
+use php_runtime::string::ZStrBuilder;
 use php_runtime::{ArrayKey, HashTable, Value, ZArray, ZStr};
 use php_stdstr::analysis::{self, CharCounts, WordCount};
 use php_stdstr::error::Notices;
@@ -226,15 +226,15 @@ fn implode_zstr(vm: &mut Vm, glue: &ZStr, pieces: &ZArray) -> VmResult<ZStr> {
             .saturating_mul(pieces.len().saturating_sub(1)),
     );
     mem::check(vm, mem::zstr(total))?;
-    let mut out = ZStrBuf::with_capacity(total);
+    let mut out = ZStrBuilder::with_capacity(total);
     for (i, (_, v)) in pieces.iter().enumerate() {
         if i > 0 {
-            out.push_str(glue);
+            out.push_bytes(glue.as_bytes());
         }
         match &*deref_cow(v) {
-            Value::Str(s) => out.push_str(s),
+            Value::Str(s) => out.push_bytes(s.as_bytes()),
             Value::Int(n) => out.push_long(*n),
-            other => out.push(to_str(vm, other)?.as_bytes()),
+            other => out.push_bytes(to_str(vm, other)?.as_bytes()),
         }
     }
     let out = out.finish();
@@ -840,12 +840,12 @@ fn replace_cs(vm: &mut Vm, subject: ZStr, search: &[u8], replace: &[u8]) -> VmRe
     } else {
         hay.len() - count * (search.len() - replace.len())
     };
-    let mut out = ZStrBuf::with_capacity(size);
+    let mut out = ZStrBuilder::with_capacity(size);
     let mut p = 0;
     let mut at = Some(first);
     while let Some(r) = at {
-        out.push(&hay[p..p + r]);
-        out.push(replace);
+        out.push_bytes(&hay[p..p + r]);
+        out.push_bytes(replace);
         p += r + search.len();
         at = if p <= hay.len() {
             search::memnstr(&hay[p..], search)
@@ -853,7 +853,7 @@ fn replace_cs(vm: &mut Vm, subject: ZStr, search: &[u8], replace: &[u8]) -> VmRe
             None
         };
     }
-    out.push(&hay[p..]);
+    out.push_bytes(&hay[p..]);
     Ok((out.finish(), i64::try_from(count).unwrap_or(i64::MAX)))
 }
 
@@ -1092,19 +1092,19 @@ fn str_repeat(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
         // whole copies at a time (php-src: `memset` for one byte, else
         // copies doubling in size).
         let bytes = s.as_bytes();
-        let mut out = ZStrBuf::with_capacity(total);
+        let mut out = ZStrBuilder::with_capacity(total);
         if bytes.len() >= STR_REPEAT_BLOCK {
             for _ in 0..total / bytes.len() {
-                out.push(bytes);
+                out.push_bytes(bytes);
             }
         } else {
             let block = bytes.repeat((STR_REPEAT_BLOCK / bytes.len()).min(total / bytes.len()));
             let mut left = total;
             while left >= block.len() {
-                out.push(&block);
+                out.push_bytes(&block);
                 left -= block.len();
             }
-            out.push(&block[..left]);
+            out.push_bytes(&block[..left]);
         }
         let out = out.finish();
         // `ZSTR_COPY_CONCAT_PROPERTIES(result, input_str)`.

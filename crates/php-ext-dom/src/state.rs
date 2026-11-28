@@ -13,11 +13,11 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
 use php_dom::dispatch::{DomObject, IterHandle};
 use php_dom::{ArrayKey as DomKey, DomValue, NamespaceInfo, Node};
-use php_runtime::{ArrayKey, HashTable, Obj, PhpObject, Value, ZArray, ZStr};
+use php_runtime::{ArrayKey, HashTable, Obj, Value, ZArray, ZStr};
 use php_vm::ext::{NativeIterator, VmResult};
 use php_vm::object::{class_of, internal, set_internal};
 use php_vm::Vm;
@@ -39,7 +39,7 @@ thread_local! {
     static WRAPPING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Identity cache for collection objects PHP returns the same object
     /// for (`$el->children`, `$doc->implementation`).
-    static IDENTITY: RefCell<HashMap<usize, Weak<dyn PhpObject>>> = RefCell::new(HashMap::new());
+    static IDENTITY: RefCell<HashMap<usize, php_runtime::ObjWeak>> = RefCell::new(HashMap::new());
 }
 
 /// The php-dom object behind a PHP object, if any.
@@ -62,14 +62,14 @@ pub(crate) fn set_dom_object(o: &Obj, d: DomObject) {
 
 /// Records `o` as the PHP object of node `n`.
 pub(crate) fn bind_node_object(n: &Node, o: &Obj) {
-    *n.host_data() = Some(Box::new(Rc::downgrade(o.rc())));
+    *n.host_data() = Some(Box::new(o.downgrade()));
 }
 
 /// The live PHP object of node `n`, if any.
 pub(crate) fn existing_node_object(n: &Node) -> Option<Obj> {
     let slot = n.host_data();
-    let w = slot.as_ref()?.downcast_ref::<Weak<dyn PhpObject>>()?;
-    w.upgrade().map(Obj::from_rc)
+    let w = slot.as_ref()?.downcast_ref::<php_runtime::ObjWeak>()?;
+    w.upgrade()
 }
 
 /// The class to instantiate for `name`, falling back to `fallback`.
@@ -119,12 +119,7 @@ pub(crate) fn node_object(vm: &mut Vm, n: &Node) -> VmResult<Obj> {
 
 /// Looks up an identity-cached object.
 fn cached(id: usize) -> Option<Obj> {
-    IDENTITY.with(|m| {
-        m.borrow()
-            .get(&id)
-            .and_then(Weak::upgrade)
-            .map(Obj::from_rc)
-    })
+    IDENTITY.with(|m| m.borrow().get(&id).and_then(php_runtime::ObjWeak::upgrade))
 }
 
 /// Stores an identity-cached object.
@@ -134,7 +129,7 @@ fn cache(id: usize, o: &Obj) {
         if m.len() > 4096 {
             m.retain(|_, w| w.strong_count() > 0);
         }
-        m.insert(id, Rc::downgrade(o.rc()));
+        m.insert(id, o.downgrade());
     });
 }
 

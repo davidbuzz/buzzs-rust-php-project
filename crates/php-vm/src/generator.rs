@@ -23,9 +23,8 @@ use crate::exec::Flow;
 use crate::func::{flags, Args};
 use crate::object;
 use crate::vm::{Frame, FrameKind, RetTarget, Throw, Vm, VmResult};
-use php_runtime::{ArrayKey, HashTable, Obj, PhpObject, Value, ZArray, ZStr};
+use php_runtime::{ArrayKey, HashTable, Obj, Value, ZArray, ZStr};
 use std::cell::Cell;
-use std::rc::{Rc, Weak};
 
 /// Generator state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,9 +80,9 @@ pub struct GenData {
     /// The generator delegated to (`node.parent`).
     pub parent: Option<Obj>,
     /// Generators delegating to this one (`node.children`).
-    children: Vec<Weak<dyn PhpObject>>,
+    children: Vec<php_runtime::ObjWeak>,
     /// Cached root and the tree epoch it was computed in.
-    root: Option<(Weak<dyn PhpObject>, u64)>,
+    root: Option<(php_runtime::ObjWeak, u64)>,
     /// `ZEND_GENERATOR_DO_INIT`.
     do_init: bool,
     /// `ZEND_GENERATOR_AT_FIRST_YIELD`.
@@ -156,18 +155,17 @@ fn children_of(g: &Obj) -> Vec<Obj> {
     with(g, |d| {
         d.children
             .iter()
-            .filter_map(Weak::upgrade)
-            .map(Obj::from_rc)
+            .filter_map(php_runtime::ObjWeak::upgrade)
             .collect()
     })
     .unwrap_or_default()
 }
 
 fn remove_child(parent: &Obj, child: &Obj) {
-    let target = Rc::downgrade(child.rc());
+    let target = child.downgrade();
     with(parent, |d| {
         d.children
-            .retain(|w| !Weak::ptr_eq(w, &target) && w.strong_count() > 0)
+            .retain(|w| !php_runtime::ObjWeak::ptr_eq(w, &target) && w.strong_count() > 0)
     });
 }
 
@@ -524,7 +522,7 @@ impl Vm {
                     ));
                 }
                 // zend_generator_yield_from
-                let weak = Rc::downgrade(g.rc());
+                let weak = g.downgrade();
                 with(&o, |d| d.children.push(weak));
                 with(&g, |d| {
                     d.parent = Some(o.clone());
@@ -558,7 +556,7 @@ impl Vm {
         };
         let now = epoch();
         let cached = with(g, |d| match &d.root {
-            Some((w, e)) if *e == now => w.upgrade().map(Obj::from_rc),
+            Some((w, e)) if *e == now => w.upgrade(),
             _ => None,
         })
         .flatten();
@@ -566,7 +564,7 @@ impl Vm {
         while let Some(p) = parent_of(&root) {
             root = p;
         }
-        let w = Rc::downgrade(root.rc());
+        let w = root.downgrade();
         with(g, |d| d.root = Some((w, now)));
         if !finished(&root) {
             return Ok(root);
@@ -634,7 +632,7 @@ impl Vm {
             }
         }
         detach(&new_root);
-        let w = Rc::downgrade(new_root.rc());
+        let w = new_root.downgrade();
         let now = epoch();
         with(g, |d| d.root = Some((w, now)));
         if let Some(e) = closed_exc {
@@ -1108,7 +1106,7 @@ impl Vm {
         if let Some(p) = with(g, |d| d.parent.take()).flatten() {
             remove_child(&p, g);
             bump_epoch();
-            if Rc::strong_count(p.rc()) == 1 {
+            if (p.refcount() as usize) == 1 {
                 self.gen_destroy(&p)?;
             }
         }

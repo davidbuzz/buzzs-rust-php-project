@@ -424,6 +424,6 @@ pub fn show(v: &Value) -> String {
         Value::Float(f) => format!("float({f})"),
         Value::Str(s) => format!("string({}) \"{}\"", s.len(), s.to_string_lossy()),
         Value::Array(a) => format!("array({})", a.len()),
-        other => other.type_name(),
+        other => other.type_name().to_string(),
     }
 }

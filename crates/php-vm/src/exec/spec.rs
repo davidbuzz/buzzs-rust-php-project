@@ -333,7 +333,7 @@ fn table_dim<'t>(arr: &'t HashTable, d: DimRef<'_>) -> Option<&'t Value> {
         // A packed table indexes its values directly (inlined here).
         DimRef::Int(i) if arr.is_packed() => arr.get_packed(i),
         DimRef::Int(i) => arr.get_int(i),
-        DimRef::Str(s) => arr.get_sym_zstr(s),
+        DimRef::Str(s) => arr.get_sym(s),
     }
 }
 
@@ -344,7 +344,7 @@ fn table_dim_mut<'t>(arr: &'t mut HashTable, d: DimRef<'_>) -> Option<&'t mut Va
     match d {
         DimRef::Int(i) if arr.is_packed() => arr.get_packed_mut(i),
         DimRef::Int(i) => arr.get_int_mut(i),
-        DimRef::Str(s) => arr.get_sym_zstr_mut(s),
+        DimRef::Str(s) => arr.get_sym_mut(s),
     }
 }
 

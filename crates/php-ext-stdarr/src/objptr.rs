@@ -9,11 +9,10 @@
 //! `(array)`-style property table on every call.
 
 use crate::bridge::rt;
-use php_runtime::{ArrayKey, HashTable, Obj, PhpObject, PropertyPurpose, RuntimeContext, Value};
+use php_runtime::{ArrayKey, HashTable, Obj, PropertyPurpose, RuntimeContext, Value};
 use php_vm::ext::VmResult;
 use php_vm::Vm;
 use std::cell::RefCell;
-use std::rc::{Rc, Weak};
 
 /// The remembered pointer of one object.
 #[derive(Debug, Clone)]
@@ -25,14 +24,14 @@ enum Cursor {
 }
 
 thread_local! {
-    static CURSORS: RefCell<Vec<(Weak<dyn PhpObject>, Cursor)>> = const { RefCell::new(Vec::new()) };
+    static CURSORS: RefCell<Vec<(php_runtime::ObjWeak, Cursor)>> = const { RefCell::new(Vec::new()) };
 }
 
 fn load(obj: &Obj) -> Option<Cursor> {
     CURSORS.with(|c| {
         c.borrow()
             .iter()
-            .find(|(w, _)| w.upgrade().is_some_and(|rc| Rc::ptr_eq(&rc, obj.rc())))
+            .find(|(w, _)| w.upgrade().is_some_and(|rc| Obj::ptr_eq(&rc, obj)))
             .map(|(_, cur)| cur.clone())
     })
 }
@@ -43,10 +42,10 @@ fn store(obj: &Obj, cursor: Cursor) {
         c.retain(|(w, _)| w.strong_count() > 0);
         match c
             .iter_mut()
-            .find(|(w, _)| w.upgrade().is_some_and(|rc| Rc::ptr_eq(&rc, obj.rc())))
+            .find(|(w, _)| w.upgrade().is_some_and(|rc| Obj::ptr_eq(&rc, obj)))
         {
             Some(entry) => entry.1 = cursor,
-            None => c.push((Rc::downgrade(obj.rc()), cursor)),
+            None => c.push((obj.downgrade(), cursor)),
         }
     });
 }

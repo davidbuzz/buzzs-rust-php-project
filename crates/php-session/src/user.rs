@@ -226,7 +226,7 @@ pub fn callable_name(v: &Value) -> String {
                 .get_int(1)
                 .map(|m| match m.deref() {
                     Value::Str(s) => s.to_string_lossy(),
-                    other => other.type_name(),
+                    other => other.type_name().to_string(),
                 })
                 .unwrap_or_default();
             match first {
@@ -237,6 +237,6 @@ pub fn callable_name(v: &Value) -> String {
         }
         Value::Array(_) => "Array".to_string(),
         Value::Object(o) => format!("{}::__invoke", o.class_name().to_string_lossy()),
-        other => other.type_name(),
+        other => other.type_name().to_string(),
     }
 }

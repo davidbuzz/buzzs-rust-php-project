@@ -371,20 +371,20 @@ fn is_true<C: RuntimeContext + ?Sized>(ctx: &mut C, v: &Value) -> RtResult<bool>
 }
 
 /// `zend_hash_index_add_new` / `zend_hash_add_new` of a kept element: an
-/// integer key that is the next index of a list with room is appended in
-/// place ([`HashTable::lean_push`]); anything else takes the general add,
-/// which makes the table on the first element as php-src does.
+/// integer key that is the next index is appended
+/// ([`HashTable::push`]); anything else takes the general add, which
+/// makes the table on the first element as php-src does.
 #[inline]
 fn add_new(out: &mut HashTable, k: &ArrayKey, v: Value) {
-    if let ArrayKey::Int(i) = k {
-        if *i == out.next_index() {
-            if let Err(v) = out.lean_push(v) {
-                let _ = out.add(k.clone(), v);
-            }
-            return;
+    match k {
+        ArrayKey::Int(i) if *i == out.next_index() => {
+            let _ = out.push(v);
         }
+        ArrayKey::Int(i) => {
+            out.insert_int(*i, v);
+        }
+        ArrayKey::Str(s) => out.add_new_str(s.clone(), v),
     }
-    let _ = out.add(k.clone(), v);
 }
 
 /// `array_reduce(array $array, callable $callback, mixed $initial = null): mixed`.

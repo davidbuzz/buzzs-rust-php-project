@@ -402,7 +402,7 @@ fn write_dimension_ex(
         return Err(illegal_offset(this, &offset, DimKind::Write));
     };
     let garbage = with_ht(host, &tgt, |ht| match ht.get_mut(&key) {
-        Some(Value::Reference(r)) => Some(r.set(value)),
+        Some(Value::Reference(r)) => Some(r.replace(value)),
         Some(slot) => Some(std::mem::replace(slot, value)),
         None => {
             match &key {
@@ -1333,9 +1333,8 @@ fn sort_method(
     st.array(|s| s.apply_count -= 1)?;
     if let Value::Array(sorted) = r.get() {
         with_ht(host, &tgt, |ht| {
-            let mut new_table = (*sorted).clone();
-            new_table.take_iterators_from(ht);
-            *ht = new_table;
+            // The iterators of `foreach` by reference stay with the table.
+            drop(ht.replace_contents((*sorted).clone()));
         })?;
     }
     res?;

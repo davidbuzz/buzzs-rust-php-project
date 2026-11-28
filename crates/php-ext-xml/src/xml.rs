@@ -408,7 +408,11 @@ impl StructSink for RefSink {
             return None;
         }
         let v = entry_value(entry);
-        with_array(&self.data, |a| a.push(v).ok()).flatten()
+        with_array(&self.data, |a| {
+            let i = a.next_index();
+            a.push(v).ok().map(|()| i)
+        })
+        .flatten()
     }
 
     fn mark_complete(&mut self, index: i64) {

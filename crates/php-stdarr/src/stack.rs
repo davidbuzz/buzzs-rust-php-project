@@ -36,7 +36,7 @@ pub fn array_pop(array: &PhpRef) -> RtResult<Value> {
         if a.is_empty() {
             return Value::Null;
         }
-        a.make_mut().pop().unwrap_or_default()
+        a.make_mut().pop().map(|(_, v)| v).unwrap_or_default()
     })?;
     // Read after the borrow ends: the element may be a reference to the
     // array's own variable.

@@ -241,7 +241,7 @@ fn proc_open(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
         )
     })?;
     for w in std::mem::take(&mut host.warnings) {
-        vm.raise(ErrorLevel::Warning.bits(), &w)?;
+        vm.raise(i64::from(ErrorLevel::Warning.bits()), &w)?;
     }
     let Some((proc, parent_pipes)) = r.vm(vm)? else {
         return Ok(Value::Bool(false));

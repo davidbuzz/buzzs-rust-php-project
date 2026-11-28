@@ -1335,11 +1335,9 @@ impl Vm {
             a.set_ref(n, Value::Array(ZArray::new()));
             return Ok(());
         }
-        let old = r.set(Value::Null);
-        drop(old);
+        r.set(Value::Null);
         let destructed = self.run_released_destructors();
-        let old = r.set(Value::Array(ZArray::new()));
-        drop(old);
+        r.set(Value::Array(ZArray::new()));
         destructed
     }
 
@@ -1360,11 +1358,9 @@ impl Vm {
             a.set_ref(n, v);
             return Ok(());
         }
-        let old = r.set(Value::Null);
-        drop(old);
+        r.set(Value::Null);
         let destructed = self.run_released_destructors();
-        let old = r.set(v);
-        drop(old);
+        r.set(v);
         destructed
     }
 

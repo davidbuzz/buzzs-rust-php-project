@@ -20,12 +20,12 @@ use php_vm::vm::{FrameKind, PendingCall};
 use php_vm::{Throw, Vm};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
 /// The last property table handed out for a wrapped object, with the
 /// iterator positions `ArrayObject`/`ArrayIterator` registered on it.
 struct PropCache {
-    owner: Weak<dyn php_runtime::PhpObject>,
+    owner: php_runtime::ObjWeak,
     table: ZArray,
 }
 
@@ -83,7 +83,7 @@ pub fn rt_throw(vm: &mut Vm, e: RuntimeError) -> Throw {
     if let Some(t) = vm.pending_throw.take() {
         return t;
     }
-    let class = e.class_name().unwrap_or("Error");
+    let class = e.builtin_class();
     match e {
         RuntimeError::Thrown(Value::Object(o)) => Throw::Exception(o),
         RuntimeError::Thrown(_) => Throw::Fatal,
@@ -181,7 +181,7 @@ pub fn std_properties(obj: &Obj) -> ZArray {
     let cached = PROP_CACHE.with(|c| {
         c.borrow()
             .get(&obj.handle())
-            .filter(|e| e.owner.upgrade().is_some_and(|o| Rc::ptr_eq(&o, obj.rc())))
+            .filter(|e| e.owner.upgrade().is_some_and(|o| Obj::ptr_eq(&o, obj)))
             .map(|e| e.table.clone())
     });
     let Some(mut cached) = cached else {
@@ -253,7 +253,7 @@ fn remember(obj: &Obj, table: &ZArray) {
         c.insert(
             obj.handle(),
             PropCache {
-                owner: Rc::downgrade(obj.rc()),
+                owner: obj.downgrade(),
                 table,
             },
         );

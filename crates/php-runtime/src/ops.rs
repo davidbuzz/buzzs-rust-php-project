@@ -1632,7 +1632,9 @@ mod tests {
         let invalid = Value::Str(ZStr::new(b"\xc3\x28".to_vec()));
         assert!(!flag(&concat(&fo, &invalid, &mut c).unwrap()));
         assert!(!flag(&concat(&Value::Int(2563), &invalid, &mut c).unwrap()));
-        assert!(!flag(&concat(&f, &Value::from("unknown"), &mut c).unwrap()));
+        assert!(!flag(
+            &concat(&f, &Value::from("unknown text"), &mut c).unwrap()
+        ));
         // `.=` in place and on a shared string.
         let mut s = Value::Str(ZStr::from_byte(b'a'));
         for _ in 1..100 {

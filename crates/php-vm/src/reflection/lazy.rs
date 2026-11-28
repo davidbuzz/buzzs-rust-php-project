@@ -186,7 +186,7 @@ pub(crate) fn init(vm: &mut Vm, o: &Obj) -> VmResult<Obj> {
     // php-src's `GC_ADDREF` around the initializer).
     let returned = usize::from(matches!(&r, Ok(x) if Obj::ptr_eq(x, o)));
     if initial_refs == 1
-        || o.refcount() - returned > 1
+        || o.refcount() as usize - returned > 1
         || matches!(&r, Err(e) if !matches!(e, Throw::Exception(_)))
     {
         return r;

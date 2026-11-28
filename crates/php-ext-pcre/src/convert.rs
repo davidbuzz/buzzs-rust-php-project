@@ -232,16 +232,19 @@ mod tests {
     /// strings keep their own flag.
     #[test]
     fn utf_captures_are_flagged() {
-        let re = php_pcre::Regex::compile(b"/([^ ]+) ([^ ]+)(*MARK:mk)/u").unwrap();
+        // (Captures and mark past 7 bytes: a shorter string is kept in its
+        // handle and answers from its bytes.)
+        let re = php_pcre::Regex::compile(b"/([^ ]+) ([^ ]+)(*MARK:mark_name)/u").unwrap();
         let cfg = php_pcre::MatchConfig::default();
-        let spans = php_pcre::match_one_spans(&re, &cfg, "h\u{e9}llo w".as_bytes(), true, 0, 0);
+        let spans =
+            php_pcre::match_one_spans(&re, &cfg, "h\u{e9}llo-world w".as_bytes(), true, 0, 0);
         let m = spans.matches().next().unwrap();
         for utf in [false, true] {
             let z = unnamed_subpats(m, re.capture_count() + 1, 0, utf);
             let Some(Value::Str(g1)) = z.get_int(1) else {
                 panic!("group 1 missing");
             };
-            assert_eq!(g1.as_bytes(), "h\u{e9}llo".as_bytes());
+            assert_eq!(g1.as_bytes(), "h\u{e9}llo-world".as_bytes());
             assert_eq!(g1.is_valid_utf8(), utf);
             let Some(Value::Str(mark)) = z.get_str(b"MARK") else {
                 panic!("MARK missing");
@@ -253,7 +256,7 @@ mod tests {
             assert!(g2.is_interned(), "one byte");
         }
         let mut general = MatchArray::new();
-        general.push(PValue::Str(b"abc".to_vec()));
+        general.push(PValue::Str(b"abcdefghij".to_vec()));
         let z = to_zarray(general.clone(), true);
         assert!(matches!(z.get_int(0), Some(Value::Str(s)) if s.is_valid_utf8()));
         let z = to_zarray(general, false);

@@ -392,7 +392,11 @@ pub fn get_functions(host: &mut dyn SoapHost, this: &Obj) -> RtResult<Value> {
     let s = service_snapshot(host, this)?;
     let names: Vec<ZStr> = match s.service_type {
         ServiceType::Object => {
-            let class = s.object.as_ref().map(Obj::class_name).unwrap_or_default();
+            let class = s
+                .object
+                .as_ref()
+                .map(|o| o.class_name())
+                .unwrap_or_default();
             host.class_methods(&class)
                 .into_iter()
                 .filter(|(_, p)| *p)

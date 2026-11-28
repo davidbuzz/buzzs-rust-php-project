@@ -667,16 +667,18 @@ try { mb_convert_encoding("abc", "UTF-8", [[1]]); } catch (ValueError $e) { echo
     #[test]
     fn utf8_checks_are_cached_on_the_string() {
         let utf8 = php_mbstring::encoding::utf8();
-        let s = ZStr::from("caf\u{e9}");
+        // (Past 7 bytes: a shorter string is kept in its handle and answers
+        // from its bytes.)
+        let s = ZStr::from("caf\u{e9} au lait");
         assert!(!s.is_valid_utf8());
         assert!(check_str(&s, utf8));
         assert!(s.is_valid_utf8());
         assert!(check_str(&s.clone(), utf8));
-        let bad = ZStr::new(b"caf\xe9".to_vec());
+        let bad = ZStr::new(b"caf\xe9 au lait".to_vec());
         assert!(!check_str(&bad, utf8));
         assert!(!bad.is_valid_utf8());
         let latin1 = php_mbstring::encoding::by_cname(b"ISO-8859-1").expect("ISO-8859-1");
-        let other = ZStr::from("abc");
+        let other = ZStr::from("abcdefghij");
         assert!(check_str(&other, latin1));
         assert!(!other.is_valid_utf8(), "only UTF-8 checks record the flag");
     }

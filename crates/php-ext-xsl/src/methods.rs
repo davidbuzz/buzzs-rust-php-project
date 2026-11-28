@@ -307,7 +307,7 @@ fn import_stylesheet(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     let source = if object::class_of(&target).magic.clone.is_some() {
         drop(source);
         let clone = clone_object(vm, &target)?;
-        if Rc::strong_count(clone.rc()) > 1 || provider.document_shared(&clone) {
+        if (clone.refcount() as usize) > 1 || provider.document_shared(&clone) {
             drop(clone);
             return Err(throw_xsl(vm, &XslError::clone_retained()));
         }

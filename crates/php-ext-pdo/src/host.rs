@@ -54,7 +54,7 @@ pub fn rt_throw(vm: &mut Vm, e: RuntimeError) -> Throw {
     if let Some(t) = vm.pending_throw.take() {
         return t;
     }
-    let class = e.class_name().unwrap_or("Error");
+    let class = e.builtin_class();
     match e {
         RuntimeError::Thrown(Value::Object(o)) => Throw::Exception(o),
         RuntimeError::Thrown(_) => Throw::Fatal,
@@ -319,7 +319,9 @@ impl<'a> VmHost<'a> {
     }
 
     fn docref_impl(&mut self, level: ErrorLevel, message: &str) -> RtResult<()> {
-        let r = self.vm.php_error_bytes(level.bits(), message.as_bytes());
+        let r = self
+            .vm
+            .php_error_bytes(i64::from(level.bits()), message.as_bytes());
         self.rt(r)
     }
 
@@ -477,7 +479,7 @@ impl PdoHost for VmHost<'_> {
                 .vm
                 .error_handlers
                 .last()
-                .is_some_and(|h| !h.callback.is_null() && h.mask & level.bits() != 0)
+                .is_some_and(|h| !h.callback.is_null() && h.mask & i64::from(level.bits()) != 0)
         {
             return Ok(());
         }

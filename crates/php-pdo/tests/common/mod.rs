@@ -306,9 +306,9 @@ impl TestHost {
         self.out.extend_from_slice(s.as_bytes());
     }
 
-    pub fn obj(v: &Value) -> Rc<dyn PhpObject> {
+    pub fn obj(v: &Value) -> php_runtime::Obj {
         match v.deref() {
-            Value::Object(o) => o.rc().clone(),
+            Value::Object(o) => o.clone(),
             other => panic!("not an object: {other:?}"),
         }
     }

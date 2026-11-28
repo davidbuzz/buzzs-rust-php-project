@@ -352,7 +352,7 @@ pub fn close_failed(v: &Value) {
     if let Some(mut s) = cell_of(r).and_then(|c| c.take()) {
         s.close();
     }
-    drop(r.close());
+    r.close();
 }
 
 /// `php_stream_from_persistent_id()`: the live stream opened with `pid`.

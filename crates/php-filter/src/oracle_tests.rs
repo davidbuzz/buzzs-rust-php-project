@@ -61,7 +61,8 @@ fn decode(v: Value) -> Value {
                 return Value::Array(a);
             }
             if let Some(Value::Str(t)) = marker_key(&a, "\0res") {
-                return Value::Resource(php_runtime::Resource::new(t, None));
+                let kind: &'static str = Box::leak(t.to_string_lossy().into_boxed_str());
+                return Value::Resource(php_runtime::Resource::new(kind, None));
             }
             let mut out = ZArray::new();
             for (k, v) in a.iter() {

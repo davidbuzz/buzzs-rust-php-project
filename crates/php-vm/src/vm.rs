@@ -683,7 +683,7 @@ pub enum ForeachIter {
         /// The object, or the reference holding it for by-reference iteration.
         subject: Value,
         /// Identity of the last property target, without keeping it alive.
-        target: std::rc::Weak<dyn php_runtime::PhpObject>,
+        target: php_runtime::ObjWeak,
         /// Snapshot of (key, name) pairs.
         keys: Vec<(Value, ZStr, Option<ZStr>)>,
         /// Next index.
@@ -4524,7 +4524,9 @@ mod tests {
         });
         let mut f = Frame::new_pooled(empty.clone());
         f.reinit_for_user(code.clone(), FrameKind::Function);
-        let s = ZStr::from("value");
+        // Longer than 7 bytes: a counted block (a shorter string is kept in
+        // its handle and has no count to watch).
+        let s = ZStr::from("a counted value");
         f.vars().borrow_mut().slots[0] = Some(Value::Str(s.clone()));
         f.tmps[0] = Value::Str(s.clone());
         f.args.push(Some(Value::Str(s.clone())));

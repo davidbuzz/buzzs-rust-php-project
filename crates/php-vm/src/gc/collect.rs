@@ -8,10 +8,9 @@ use super::traverse::is_traversed;
 use super::{take_self_arrays, with_state, RootProvider};
 use crate::object::{self, oflags, ObjectData};
 use crate::vm::{Throw, Vm, VmResult};
-use php_runtime::{Obj, PhpObject, Value};
+use php_runtime::{Obj, Value};
 use std::any::Any;
 use std::collections::HashSet;
-use std::rc::{Rc, Weak};
 use std::time::Instant;
 
 /// Values emptied out of garbage nodes are released this many at a time.
@@ -280,7 +279,7 @@ impl Vm {
         };
         // Empty without destructors: nothing is removed from the pass.
         let mut removed = if any_dtor { vec![false; n] } else { Vec::new() };
-        let mut dtors: Vec<Weak<dyn PhpObject>> = Vec::new();
+        let mut dtors: Vec<php_runtime::ObjWeak> = Vec::new();
         // Slots taken for garbage that is no root (`gc_add_garbage`).
         let mut placeholders: Vec<usize> = Vec::new();
         if any_dtor {
@@ -321,7 +320,7 @@ impl Vm {
                 }
                 count -= remove_nested(&g, x, &in_d, &mut removed, &mut nested);
                 if let Some(o) = g.obj(x as usize) {
-                    dtors.push(Rc::downgrade(o.rc()));
+                    dtors.push(o.downgrade());
                 }
             }
             // `GC_REMOVE_FROM_BUFFER` of the nested data, in removal order:
@@ -435,7 +434,7 @@ impl Vm {
     /// (`gc_call_destructors_in_fiber`).
     fn gc_call_destructors(
         &mut self,
-        dtors: &[Weak<dyn PhpObject>],
+        dtors: &[php_runtime::ObjWeak],
         err: &mut Option<Throw>,
         zombies: &mut Vec<Obj>,
     ) -> VmResult<()> {
@@ -456,13 +455,13 @@ impl Vm {
     /// the re-run frees it).
     pub(super) fn gc_destruct_one(
         &mut self,
-        w: &Weak<dyn PhpObject>,
+        w: &php_runtime::ObjWeak,
         err: &mut Option<Throw>,
     ) -> VmResult<Option<Obj>> {
         let Some(rc) = w.upgrade() else {
             return Ok(None);
         };
-        let o = Obj::from_rc(rc);
+        let o = rc;
         let d = object::data(&o);
         if d.flags.get() & oflags::DESTRUCTED != 0 {
             return Ok(None);
@@ -495,7 +494,7 @@ fn clear_object(d: &ObjectData, trash: &mut Vec<Value>, states: &mut Vec<Box<dyn
     }
     if let Ok(mut dynamic) = d.dynamic.try_borrow_mut() {
         if let Some(t) = dynamic.take() {
-            trash.push(Value::Array(php_runtime::ZArray::from_table(t)));
+            trash.push(Value::Array(php_runtime::ZArray::from_table(*t)));
         }
     }
     if let Ok(mut state) = d.internal.try_borrow_mut() {

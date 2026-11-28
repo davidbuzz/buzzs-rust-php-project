@@ -351,10 +351,10 @@ impl Vm {
             });
             *slot = v;
         }
-        let mut out = php_runtime::string::ZStrBuf::with_capacity(len);
+        let mut out = php_runtime::string::ZStrBuilder::with_capacity(len);
         for v in vals.iter() {
             match v {
-                Value::Str(s) => out.push_str(s),
+                Value::Str(s) => out.push_bytes(s.as_bytes()),
                 Value::Int(i) => out.push_long(*i),
                 _ => {}
             }
@@ -683,7 +683,7 @@ impl Vm {
             Some(Value::Reference(r)) if crate::typed_refs::has_type_sources(r) => {
                 return Some((r.clone(), v));
             }
-            Some(Value::Reference(r)) => Some(r.set(v.clone())),
+            Some(Value::Reference(r)) => Some(r.replace(v.clone())),
             _ => f.cvs[idx].set(Some(v.clone())),
         };
         if !is_ref {
@@ -784,7 +784,7 @@ impl Vm {
             return None;
         };
         let found = match key {
-            Value::Str(s) => arr.get_sym_zstr(s),
+            Value::Str(s) => arr.get_sym(s),
             Value::Int(i) => arr.get_int(*i),
             _ => return None,
         };
@@ -3578,7 +3578,7 @@ impl Vm {
                 t.insert(k, v);
             }
             None => {
-                if let Err(v) = t.push(v) {
+                if let Err(v) = t.try_push(v) {
                     // `zend_cannot_add_element()`, then the element is
                     // released.
                     let e = self.make_throw(
@@ -3852,17 +3852,17 @@ impl Vm {
 
     /// Reports an `E_WARNING`.
     pub(crate) fn warning(&mut self, msg: &str) -> VmResult<()> {
-        self.error(ErrorLevel::Warning.bits(), msg)
+        self.error(i64::from(ErrorLevel::Warning.bits()), msg)
     }
 
     /// Reports an `E_NOTICE`.
     pub(crate) fn notice(&mut self, msg: &str) -> VmResult<()> {
-        self.error(ErrorLevel::Notice.bits(), msg)
+        self.error(i64::from(ErrorLevel::Notice.bits()), msg)
     }
 
     /// Reports an `E_DEPRECATED`.
     pub(crate) fn deprecated(&mut self, msg: &str) -> VmResult<()> {
-        self.error(ErrorLevel::Deprecated.bits(), msg)
+        self.error(i64::from(ErrorLevel::Deprecated.bits()), msg)
     }
 
     /// The current class scope.

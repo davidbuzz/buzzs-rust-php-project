@@ -27,9 +27,7 @@ use crate::ext::{ClassHooks, NativeIterator};
 use crate::func::{flags, Args};
 use crate::object;
 use crate::vm::{Vm, VmResult};
-use php_runtime::{
-    ArrayKey, HashTable, Obj, ObjWeak, PhpObject, PhpRef, PropertyPurpose, Value, ZArray,
-};
+use php_runtime::{ArrayKey, HashTable, Obj, ObjWeak, PhpRef, PropertyPurpose, Value, ZArray};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
@@ -52,7 +50,7 @@ struct RefSlot {
     /// The referent (to detect a reused handle).
     referent: ObjWeak,
     /// The `WeakReference` object.
-    weakref: Weak<dyn PhpObject>,
+    weakref: php_runtime::ObjWeak,
 }
 
 thread_local! {
@@ -211,7 +209,7 @@ fn weakref_create(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
         })
     });
     if let Some(wr) = existing {
-        return Ok(Value::Object(Obj::from_rc(wr)));
+        return Ok(Value::Object(wr));
     }
     let Some(cls) = vm.find_class(b"WeakReference") else {
         return Ok(Value::Null);
@@ -220,7 +218,7 @@ fn weakref_create(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     let referent = WeakObj::new(&target);
     let slot = RefSlot {
         referent: referent.outer.clone(),
-        weakref: Rc::downgrade(wr.rc()),
+        weakref: wr.downgrade(),
     };
     object::set_internal(&wr, WeakRefData { referent });
     activate();

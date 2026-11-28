@@ -492,5 +492,7 @@ fn external_refs(n: &Node, flags: u8, internal: u32) -> Option<usize> {
     };
     // The graph holds one handle; a negative remainder would mean an edge
     // was enumerated twice — treat as live.
-    strong.checked_sub(1 + internal as usize).or(Some(1))
+    (strong as usize)
+        .checked_sub(1 + internal as usize)
+        .or(Some(1))
 }

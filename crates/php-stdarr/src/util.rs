@@ -86,7 +86,7 @@ pub fn cannot_add_element() -> RuntimeError {
 /// leaving `null` behind until [`put_array`] restores it. This avoids a
 /// copy-on-write separation while the function works on the table.
 pub fn take_array(r: &PhpRef, func: &str, n: usize, name: &str) -> RtResult<ZArray> {
-    let v = r.set(Value::Null);
+    let v = r.replace(Value::Null);
     match v {
         Value::Array(a) => Ok(a),
         other => {

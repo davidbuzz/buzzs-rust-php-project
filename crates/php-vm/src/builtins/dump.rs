@@ -658,7 +658,7 @@ pub(crate) fn var_dump(
     let value = match value {
         Value::Reference(r) => {
             if let Some(z) = zv {
-                let n = rc_of(r.refcount(), z, r.addr());
+                let n = rc_of(r.refcount() as usize, z, r.addr());
                 out.put(format!("reference refcount({n}) {{\n").as_bytes());
                 let inner = r.get();
                 var_dump(vm, out, &inner, level + 2, Some(Zval { extra: 1 }))?;
@@ -705,8 +705,8 @@ pub(crate) fn var_dump(
             match zv {
                 Some(z) if !s.is_interned() => {
                     let n = match identity(value) {
-                        Some(id) => rc_of(s.refcount(), z, id),
-                        None => rc(s.refcount(), z),
+                        Some(id) => rc_of(s.refcount() as usize, z, id),
+                        None => rc(s.refcount() as usize, z),
                     };
                     out.put(format!("\" refcount({n})\n").as_bytes());
                 }
@@ -726,7 +726,7 @@ pub(crate) fn var_dump(
                     if a.is_empty() {
                         out.put(b"array(0) interned {\n");
                     } else {
-                        let n = rc_of(a.refcount(), z, a.addr());
+                        let n = rc_of(a.refcount() as usize, z, a.addr());
                         out.put(format!("array({}) {packed}refcount({n}){{\n", a.len()).as_bytes());
                     }
                 }
@@ -842,7 +842,9 @@ fn var_dump_object(
         out.put(class.as_bytes());
         out.put(format!(")#{} ({count}) ", o.handle()).as_bytes());
         match zv {
-            Some(z) => out.put(format!("refcount({}){{\n", rc_of(refs, z, o.addr())).as_bytes()),
+            Some(z) => {
+                out.put(format!("refcount({}){{\n", rc_of(refs as usize, z, o.addr())).as_bytes())
+            }
             None => out.put(b"{\n"),
         }
     }

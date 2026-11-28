@@ -115,7 +115,7 @@ pub(crate) fn to_throw(vm: &mut Vm, e: RuntimeError) -> Throw {
     if let Some(t) = vm.pending_throw.take() {
         return t;
     }
-    let class = e.class_name().unwrap_or("Error");
+    let class = e.builtin_class();
     match e {
         RuntimeError::Thrown(Value::Object(o)) => Throw::Exception(o),
         RuntimeError::Thrown(_) => Throw::Fatal,
@@ -285,7 +285,9 @@ impl VmHost<'_> {
 
 impl RuntimeContext for VmHost<'_> {
     fn diagnostic(&mut self, level: ErrorLevel, message: &str) -> RtResult<()> {
-        self.parked(|vm| plain_error(vm, level.bits(), message).map_err(|t| to_rt(vm, t)))
+        self.parked(|vm| {
+            plain_error(vm, i64::from(level.bits()), message).map_err(|t| to_rt(vm, t))
+        })
     }
     fn precision(&self) -> i64 {
         self.vm.precision()
@@ -422,14 +424,16 @@ impl SessionHost for VmHost<'_> {
     }
 
     fn emit_diagnostic(&mut self, level: ErrorLevel, message: &str) -> RtResult<()> {
-        self.parked(|vm| docref(vm, level.bits(), message.as_bytes()).map_err(|t| to_rt(vm, t)))
+        self.parked(|vm| {
+            docref(vm, i64::from(level.bits()), message.as_bytes()).map_err(|t| to_rt(vm, t))
+        })
     }
 
     fn emit_diagnostic_after_bailout(&mut self, level: ErrorLevel, message: &str) -> RtResult<()> {
         self.parked(|vm| {
             let mut m = b"Unknown: ".to_vec();
             m.extend_from_slice(message.as_bytes());
-            vm.error_at_bytes(level.bits(), &m, &ZStr::from("Unknown"), 0)
+            vm.error_at_bytes(i64::from(level.bits()), &m, &ZStr::from("Unknown"), 0)
                 .map_err(|t| to_rt(vm, t))
         })
     }

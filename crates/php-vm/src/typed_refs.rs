@@ -283,7 +283,7 @@ fn zval_type_name(v: &Value) -> String {
     match v {
         Value::Reference(r) => zval_type_name(&r.get()),
         Value::Object(o) => o.class_name().to_string_lossy(),
-        other => other.simple_type_name().to_string(),
+        other => other.type_name().to_string(),
     }
 }
 
@@ -1308,7 +1308,7 @@ impl Vm {
                 }
                 let old = match cell.try_borrow_mut() {
                     Ok(mut c) => match &mut *c {
-                        Value::Reference(r) => r.set(v.clone()),
+                        Value::Reference(r) => r.replace(v.clone()),
                         slot => std::mem::replace(slot, v.clone()),
                     },
                     Err(_) => return Ok(None),

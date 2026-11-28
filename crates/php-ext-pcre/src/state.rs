@@ -32,9 +32,11 @@ pub(crate) fn known_valid_utf8(s: &ZStr) -> bool {
 /// Records that a `/u` match validated the whole subject
 /// (`MatchOutcome::subject_valid_utf8`: no error, offset 0), as
 /// `php_pcre_match_impl` adds `IS_STR_VALID_UTF8` to it; interned subjects
-/// are left alone (`!ZSTR_IS_INTERNED`), which `mark_valid_utf8` does.
+/// are left alone (`!ZSTR_IS_INTERNED`).
 pub(crate) fn remember_valid_utf8(s: &ZStr) {
-    s.mark_valid_utf8();
+    if !s.is_interned() {
+        s.mark_valid_utf8();
+    }
 }
 
 /// The match configuration for `subject`, carrying the UTF-8 validity hint.
@@ -123,9 +125,10 @@ fn is_c_locale(name: &[u8]) -> bool {
 /// from the cache), emitting PHP's warnings. `Ok(None)` means the pattern
 /// is invalid; the warning was emitted and `preg_last_error()` set.
 ///
-/// A hit (the common case) is one lookup by the hash the string already
-/// carries (`zend_hash_find(&PCRE_G(pcre_cache), regex)`): the pattern is
-/// not hashed again and nothing is allocated.
+/// A hit (the common case) is one lookup by the pattern's hash
+/// (`zend_hash_find(&PCRE_G(pcre_cache), regex)`), with nothing allocated.
+/// The cache keys by php-src's string hash ([`php_pcre::pattern_hash`]),
+/// which `ZStr::hash_value` is not.
 pub(crate) fn compile(vm: &mut Vm, pattern: &ZStr) -> VmResult<Option<Regex>> {
     if CONFIG_STALE.with(Cell::get) {
         sync_config(vm);
@@ -133,7 +136,7 @@ pub(crate) fn compile(vm: &mut Vm, pattern: &ZStr) -> VmResult<Option<Regex>> {
     let locale = ctype_locale();
     if locale.is_none() {
         let bytes = pattern.as_bytes();
-        let hash = pattern.hash_value();
+        let hash = php_pcre::pattern_hash(bytes);
         if let Some(re) = with(|p| p.cached(bytes, hash)) {
             return Ok(Some(re));
         }
@@ -184,8 +187,10 @@ mod tests {
     fn valid_utf8_hint_is_the_string_flag() {
         reset();
         let big = ZStr::from(vec![b'a'; 64 * 1024]);
-        let small = ZStr::from("abc");
-        let same_bytes = ZStr::from("abc");
+        // (Past 7 bytes: a shorter string is kept in its handle and answers
+        // from its bytes.)
+        let small = ZStr::from("abcdefghij");
+        let same_bytes = ZStr::from("abcdefghij");
         assert!(!known_valid_utf8(&big));
         remember_valid_utf8(&big);
         remember_valid_utf8(&small);
@@ -196,39 +201,17 @@ mod tests {
             "a flag, not a content cache"
         );
         assert_eq!(big.refcount(), 1, "no handle is kept");
+        // An interned string keeps the flag it was built with.
         let interned = ZStr::intern(b"interned subject");
+        let built = known_valid_utf8(&interned);
         remember_valid_utf8(&interned);
-        assert!(!known_valid_utf8(&interned));
+        assert_eq!(known_valid_utf8(&interned), built);
         reset();
         assert!(known_valid_utf8(&small));
         // A flagged string loses the flag when it changes in place.
         let mut grown = small;
         grown.append(b"\xff");
         assert!(!known_valid_utf8(&grown));
-    }
-
-    /// The cache is looked up by the string's own hash, so the two hashes
-    /// must be one function.
-    #[test]
-    fn string_hash_is_the_cache_hash() {
-        for p in [
-            &b""[..],
-            b"/",
-            b"/a+/",
-            b"/abcdefgh/",
-            b"/(\\d+)-(\\d+)/u",
-            b"\xff\x00",
-        ] {
-            assert_eq!(
-                ZStr::from(p).hash_value(),
-                php_pcre::pattern_hash(p),
-                "{p:?}"
-            );
-        }
-        assert_eq!(
-            ZStr::intern(b"/interned/i").hash_value(),
-            php_pcre::pattern_hash(b"/interned/i")
-        );
     }
 
     #[test]

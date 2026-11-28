@@ -377,7 +377,7 @@ impl Vm {
             return Ok(ForeachIter::Empty);
         }
         Ok(ForeachIter::Props {
-            target: std::rc::Rc::downgrade(o.rc()),
+            target: o.downgrade(),
             subject: Value::Object(o),
             keys,
             pos: 0,
@@ -518,8 +518,8 @@ impl Vm {
                         return Ok(false);
                     }
                 };
-                let current = std::rc::Rc::downgrade(obj.rc());
-                if !std::rc::Weak::ptr_eq(target, &current) {
+                let current = obj.downgrade();
+                if !php_runtime::ObjWeak::ptr_eq(target, &current) {
                     *keys = self.visible_props(&obj)?;
                     *pos = 0;
                     *target = current;

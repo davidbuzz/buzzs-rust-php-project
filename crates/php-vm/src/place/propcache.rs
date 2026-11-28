@@ -380,7 +380,7 @@ fn with_value<R>(
         return Probe::Slow;
     };
     let table = data.dynamic.borrow();
-    let res = match table.as_deref().and_then(|t| t.get_zstr(name)) {
+    let res = match table.as_deref().and_then(|t| t.get_str(name)) {
         Some(value) => access(value),
         None => Probe::Slow,
     };

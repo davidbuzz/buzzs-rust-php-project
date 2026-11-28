@@ -433,9 +433,8 @@ fn assign_ref(f: &mut Frame, cv: u32, val: Operand, dst: Option<u32>) -> bool {
         }
     }
     // Not borrowed: nothing that ran since the test above could borrow it.
-    let old = r.set(v);
     // Null, a bool, a number or a string: no destructor, no GC root.
-    drop(old);
+    r.set(v);
     true
 }
 

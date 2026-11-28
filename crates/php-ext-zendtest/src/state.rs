@@ -2,14 +2,13 @@
 // Licensed under the BSD-3-Clause, the license PHP master uses; see LICENSE.
 //! Per-request state (`ZT_G(...)` globals reset in `RINIT`/`RSHUTDOWN`).
 
-use php_runtime::{Obj, PhpObject, Value, ZArray};
+use php_runtime::{Obj, Value, ZArray};
 use php_vm::Vm;
 use std::cell::RefCell;
-use std::rc::{Rc, Weak};
 
 /// One entry of the global weak map (`ZT_G(global_weakmap)`).
 struct WeakEntry {
-    key: Weak<dyn PhpObject>,
+    key: php_runtime::ObjWeak,
     /// The key the dump uses (the object address, like
     /// `zend_object_to_weakref_key`).
     id: i64,
@@ -60,7 +59,7 @@ pub(crate) fn weakmap_attach(o: &Obj, v: Value) -> bool {
             return false;
         }
         st.weakmap.push(WeakEntry {
-            key: Rc::downgrade(o.rc()),
+            key: o.downgrade(),
             id,
             value: v,
         });

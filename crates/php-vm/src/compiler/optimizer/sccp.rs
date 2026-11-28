@@ -908,9 +908,9 @@ fn partial_array_builds(
                     let value = known.unwrap_or(Value::Null);
                     let table = arr.make_mut();
                     let at_key = match key {
-                        None => match table.push(value) {
-                            Ok(index) => ArrayKey::Int(index),
-                            Err(_) => break,
+                        None => match (table.next_index(), table.push(value)) {
+                            (index, Ok(())) => ArrayKey::Int(index),
+                            (_, Err(_)) => break,
                         },
                         Some(Operand::Lit(lit)) => {
                             let fixed = match op_array.literals.get(*lit as usize) {

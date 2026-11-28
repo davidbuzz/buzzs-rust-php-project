@@ -57,14 +57,8 @@ pub fn php_array_merge(dest: &mut HashTable, src: &HashTable) -> RtResult<()> {
 /// `zend_hash_update` releases it, before the call returns.
 #[inline]
 fn update_str(dest: &mut HashTable, s: &ZStr, v: Value) {
-    let h = s.hash_value();
-    if let Some(slot) = dest.lean_find_mut(s, h) {
-        *slot = v;
-        return;
-    }
-    if let Err((k, v)) = dest.lean_append(s.clone(), h, v) {
-        dest.insert(ArrayKey::Str(k), v);
-    }
+    // The replaced value is dropped here, before the call returns.
+    drop(dest.insert_str_raw(s.clone(), v));
 }
 
 /// `_zend_hash_append(dest, s, v)`: the string key `s` of another table,
@@ -72,9 +66,7 @@ fn update_str(dest: &mut HashTable, s: &ZStr, v: Value) {
 /// probe for it; the general add when the table is no hash with room.
 #[inline]
 fn append_str(dest: &mut HashTable, s: &ZStr, v: Value) {
-    if let Err((k, v)) = dest.lean_append(s.clone(), s.hash_value(), v) {
-        let _ = dest.add(ArrayKey::Str(k), v);
-    }
+    dest.add_new_str(s.clone(), v);
 }
 
 /// `php_array_merge_recursive`.

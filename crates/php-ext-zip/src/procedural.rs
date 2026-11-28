@@ -85,7 +85,9 @@ fn zip_close(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     let r = resource_arg(vm, a, 0)?;
     with_dir(vm, a, 0, |_| ())?;
     host::run(vm, |_| {
-        if let Some(d) = r.close() {
+        let data = r.data_mut().take();
+        r.close();
+        if let Some(d) = data {
             if let Some(d) = d.downcast_ref::<ZipDir>() {
                 d.close();
             }

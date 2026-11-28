@@ -702,6 +702,7 @@ impl A64 {
                     self.cmp_w_imm(T0, u32::from(TAG_ARRAY));
                     self.bcond(NE, jo);
                     self.load_payload(RA, KC, inst.a);
+                    self.if_empty_array(Target::Label(store));
                     self.count_dec_not_last(jo);
                     self.set_label(store);
                     self.copy_slot(m.kb, inst.b, m.ka, inst.a);
@@ -814,21 +815,33 @@ impl A64 {
         self.st(RC, to_base, to.wrapping_add(PAYLOAD));
     }
 
-    /// The strong count of the array whose handle is in `x9`: `+ 1`.
-    fn count_inc(&mut self) {
-        self.put(0xF940_0000 | (RA << 5) | T0); // ldr x16, [x9]
-        self.put(0x9100_0000 | (1 << 10) | (T0 << 5) | T0); // add x16, x16, #1
-        self.put(0xF900_0000 | (RA << 5) | T0); // str x16, [x9]
+    /// `tst x9, #1; b.ne t`: the empty array's handle (odd, no block,
+    /// no count) goes to `t`.
+    fn if_empty_array(&mut self, t: Target) {
+        self.put(0xF240_001F | (RA << 5)); // tst x9, #1
+        self.bcond(NE, t);
     }
 
-    /// The strong count of the array whose handle is in `x9`: `- 1`,
-    /// leaving through `jo` (nothing changed) when it is the last.
+    /// The 32-bit count of the array whose block is in `x9` (never the
+    /// empty array: the callers test it first): `+ 1`.
+    fn count_inc(&mut self) {
+        self.put(0xB940_0000 | (RA << 5) | T0); // ldr w16, [x9]
+        self.put(0x1100_0000 | (1 << 10) | (T0 << 5) | T0); // add w16, w16, #1
+        self.put(0xB900_0000 | (RA << 5) | T0); // str w16, [x9]
+    }
+
+    /// The 32-bit count of the array whose block is in `x9`: `- 1`,
+    /// leaving through `jo` (nothing changed) when it is the last, or when
+    /// the array is not in the root buffer yet (the interpreted row
+    /// buffers it, `gc_check_possible_root`).
     fn count_dec_not_last(&mut self, jo: Target) {
-        self.put(0xF940_0000 | (RA << 5) | T0); // ldr x16, [x9]
-        self.put(0xF100_001F | (1 << 10) | (T0 << 5)); // cmp x16, #1
+        self.mem(true, Width::W, T0, RA, ARRAY_GC_ROOT);
+        self.cbz_x(T0, jo);
+        self.put(0xB940_0000 | (RA << 5) | T0); // ldr w16, [x9]
+        self.put(0x7100_001F | (1 << 10) | (T0 << 5)); // cmp w16, #1
         self.bcond(EQ, jo);
-        self.put(0xD100_0000 | (1 << 10) | (T0 << 5) | T0); // sub x16, x16, #1
-        self.put(0xF900_0000 | (RA << 5) | T0); // str x16, [x9]
+        self.put(0x5100_0000 | (1 << 10) | (T0 << 5) | T0); // sub w16, w16, #1
+        self.put(0xB900_0000 | (RA << 5) | T0); // str w16, [x9]
     }
 
     /// `ldrb w11, [base + off]` / `strb w11, [base + off]`.
@@ -873,6 +886,7 @@ impl A64 {
             self.cmp_tag(KC, from, TAG_ARRAY);
             self.bcond(NE, Target::Label(other));
             self.load_payload(RA, KC, from);
+            self.if_empty_array(Target::Label(copy));
             self.count_inc();
             self.b(Target::Label(copy));
             self.set_label(other);
@@ -898,6 +912,7 @@ impl A64 {
             self.cmp_tag(KC, off, TAG_ARRAY);
             self.bcond(NE, Target::Label(other));
             self.load_payload(RA, KC, off);
+            self.if_empty_array(on_false);
             self.mem(true, Width::W, T0, RA, ARRAY_COUNT); // ldr w16, [x9 + count]
             self.cbnz_w(T0, on_true);
             self.b(on_false);
@@ -1217,23 +1232,27 @@ impl A64 {
         self.bcond(EQ, Target::Label(direct));
         self.cmp_w_imm(T0, u32::from(TAG_REF));
         self.bcond(NE, slow);
-        self.mem(true, Width::X, T0, RA, REF_BORROW);
-        if write {
-            self.cbnz_x(T0, slow);
-        } else {
-            self.cmp_x_imm(T0, 0);
-            self.bcond(LT, slow); // being written
+        // (A debug build of the runtime counts the borrows.)
+        if let Some(b) = REF_BORROWS {
+            self.mem(true, Width::W, T0, RA, b);
+            if write {
+                self.cbnz_x(T0, slow);
+            } else {
+                self.put(0x3100_001F | (1 << 10) | (T0 << 5)); // cmn w16, #1
+                self.bcond(EQ, slow); // being written
+            }
         }
         self.mem(true, Width::B, T0, RA, REF_VALUE);
         self.cmp_w_imm(T0, u32::from(TAG_ARRAY));
         self.bcond(NE, slow);
         self.mem(true, Width::X, RA, RA, REF_VALUE + PAYLOAD);
         self.set_label(direct);
-        // A list.
-        self.mov_imm(RC, LIST_PACKED);
-        self.mem(true, Width::X, T0, RA, LIST_KIND);
-        self.cmp_x(T0, RC);
-        self.bcond(NE, slow);
+        // A table of its own, and a list.
+        self.if_empty_array(slow);
+        self.mem(true, Width::W, T0, RA, LIST_FLAGS);
+        const _: () = assert!(LIST_PACKED_BIT == 1, "the encoding below tests bit 0");
+        self.put(0x7200_001F | (T0 << 5)); // tst w16, #1
+        self.bcond(EQ, slow);
     }
 
     /// The x86 `emit_list_read`, the same cases and order.
@@ -1243,7 +1262,7 @@ impl A64 {
             return false;
         }
         self.dim_table(m, false, slow);
-        self.mem(true, Width::X, T0, RA, LIST_LEN);
+        self.mem(true, Width::W, T0, RA, LIST_LEN);
         self.cmp_x(RB, T0);
         self.bcond(HS, slow); // unsigned: a negative offset is outside
         self.elem_addr();
@@ -1302,13 +1321,10 @@ impl A64 {
         let (store, append) = (self.synth_label(), self.synth_label());
         self.dim_table(m, true, slow);
         // The table is this handle's alone.
-        self.mem(true, Width::X, T0, RA, 0);
+        self.mem(true, Width::W, T0, RA, 0);
         self.cmp_x_imm(T0, 1);
         self.bcond(NE, slow);
-        self.mem(true, Width::X, T0, RA, 8);
-        self.cmp_x_imm(T0, 1);
-        self.bcond(NE, slow);
-        self.mem(true, Width::X, T0, RA, LIST_LEN);
+        self.mem(true, Width::W, T0, RA, LIST_LEN);
         self.cmp_x(RB, T0);
         self.bcond(HS, Target::Label(append));
         self.elem_addr();
@@ -1329,14 +1345,15 @@ impl A64 {
         // The next element: the flags are the length test's.
         self.set_label(append);
         self.bcond(NE, slow);
-        self.mem(true, Width::X, T0, RA, LIST_CAP);
+        self.mem(true, Width::W, T0, RA, LIST_CAP);
         self.cmp_x(RB, T0);
         self.bcond(HS, slow);
-        self.mem(true, Width::W, T0, RA, TABLE_SIZE);
+        // The next free key is this position (`zend_hash_next_index_insert`).
+        self.mem(true, Width::X, T0, RA, TABLE_NEXT);
         self.cmp_x(RB, T0);
-        self.bcond(HS, slow);
+        self.bcond(NE, slow);
         self.put(0x9100_0000 | (1 << 10) | (RB << 5) | RC); // add x11, x10, #1
-        self.mem(false, Width::X, RC, RA, LIST_LEN);
+        self.mem(false, Width::W, RC, RA, LIST_LEN);
         self.mem(false, Width::X, RC, RA, TABLE_NEXT);
         self.mem(true, Width::W, T0, RA, ARRAY_COUNT);
         self.put(0x1100_0000 | (1 << 10) | (T0 << 5) | T0); // add w16, w16, #1
@@ -1459,6 +1476,7 @@ impl A64 {
             self.cmp_w_imm(T0, u32::from(TAG_ARRAY));
             self.bcond(NE, side);
             self.load_payload(RA, KC, m.db);
+            self.if_empty_array(Target::Label(store));
             self.count_dec_not_last(side);
             self.set_label(store);
         }
@@ -1466,6 +1484,7 @@ impl A64 {
         self.cmp_w_imm(RC, u32::from(TAG_ARRAY));
         self.bcond(NE, Target::Label(copy));
         self.mem(true, Width::X, RA, RB, PAYLOAD);
+        self.if_empty_array(Target::Label(copy));
         self.count_inc();
         self.set_label(copy);
         self.mem(true, Width::X, RA, RB, 0);

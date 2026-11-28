@@ -780,7 +780,8 @@ fn array_keys_next_index() {
     t.remove(&ArrayKey::Int(123));
     for filter in [None, Some(&Value::Int(123))] {
         let mut k = basic::array_keys(&mut ctx, &t, filter, false).unwrap();
-        assert_eq!(k.make_mut().push(Value::Int(42)).unwrap(), 0);
+        assert_eq!(k.next_index(), 0);
+        k.make_mut().push(Value::Int(42)).unwrap();
     }
 }
 

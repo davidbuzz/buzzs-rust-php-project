@@ -654,7 +654,7 @@ fn set_local_var(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
         };
         let i = i as usize;
         match st.slots.get(i).cloned().flatten() {
-            Some(Value::Reference(r)) => Some(r.set(value)),
+            Some(Value::Reference(r)) => Some(r.replace(value)),
             other => {
                 if let Some(s) = st.slots.get_mut(i) {
                     *s = Some(value);

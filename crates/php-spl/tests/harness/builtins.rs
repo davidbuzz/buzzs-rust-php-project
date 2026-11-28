@@ -1118,7 +1118,7 @@ pub fn call(it: &mut Interp, name: &str, args: &[Value]) -> RtResult<Value> {
         "gettype" => Value::from(a0().legacy_type_name()),
         "get_debug_type" => Value::from(match a0() {
             Value::Object(o) => o.class_name().to_string_lossy(),
-            v => v.simple_type_name().to_string(),
+            v => v.type_name().to_string(),
         }),
         "get_class" => match a0() {
             Value::Object(o) => Value::Str(o.class_name()),

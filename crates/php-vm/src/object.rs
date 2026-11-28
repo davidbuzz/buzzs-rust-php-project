@@ -544,7 +544,7 @@ const STORE_INITIAL: usize = 1024;
 
 struct ObjectStore {
     /// Live objects by handle (index = handle - 1), as weak handles (the
-    /// allocation's `Weak<dyn PhpObject>`, two words: the slot is cleared
+    /// allocation's `php_runtime::ObjWeak`, two words: the slot is cleared
     /// from inside the object's own `Drop`, when the cell may not be read).
     objects: Vec<Option<ObjWeak>>,
     /// Free handles (LIFO, like Zend's free list).
@@ -664,7 +664,7 @@ pub(crate) fn free_object_storage() {
     }
     for r in &refs {
         if let Value::Reference(r) = r {
-            drop(r.set(Value::Null));
+            r.set(Value::Null);
         }
     }
     drop(refs);
@@ -907,11 +907,10 @@ pub(crate) struct Reused {
     pub(crate) buffered: bool,
 }
 
-/// The bytes of an object's block before its slots: the two counts of its
-/// `Rc`, the cell's header and the fixed part.
-const BLOCK_BASE: usize = 2 * std::mem::size_of::<usize>()
-    + php_runtime::value::obj_payload_offset::<ObjectData>()
-    + std::mem::size_of::<ObjectData>();
+/// The bytes of an object's block before its slots: the block's header
+/// (counts, vtable, type) and the fixed part.
+const BLOCK_BASE: usize =
+    php_runtime::value::obj_payload_offset::<ObjectData>() + std::mem::size_of::<ObjectData>();
 
 /// The most slots of an object [`reuse_for_new`] takes: up to here a
 /// block has room for exactly its slots (`create`'s exact size classes),
@@ -978,7 +977,7 @@ pub(crate) fn reuse_for_new(
         || d.unset_bits.get() != 0
         || n != defaults.len()
         || o.refcount() != 1
-        || Rc::weak_count(o.rc()) != 1 + usize::from(buffered)
+        || (o.weak_count() as usize) != 1 + usize::from(buffered)
         || cls.has_destructor()
         || crate::weakref::is_active()
         || d.dynamic.try_borrow().map_or(true, |t| t.is_some())
@@ -1804,8 +1803,8 @@ mod tests {
                 new_object(cls.clone(), defaults.clone()),
                 new_object_from_defaults(cls.clone(), &defaults),
             ] {
-                let cell = std::alloc::Layout::for_value::<dyn PhpObject>(&**o.rc());
-                let (block, _) = std::alloc::Layout::new::<[usize; 2]>()
+                let cell = std::alloc::Layout::for_value::<dyn PhpObject>(&*o);
+                let (block, _) = std::alloc::Layout::new::<[usize; 4]>()
                     .extend(cell)
                     .expect("a layout");
                 assert_eq!(block_layout(n), Some(block.pad_to_align()), "{n} slots");
@@ -1920,11 +1919,11 @@ mod tests {
                 })
                 .collect();
             let held = n / 3;
-            assert_eq!(shared.refcount(), 1 + held);
+            assert_eq!(shared.refcount() as usize, 1 + held);
             let o = new_object(cls.clone(), values);
             let d = data(&o);
             assert_eq!(d.slots.len(), n);
-            assert_eq!(shared.refcount(), 1 + held);
+            assert_eq!(shared.refcount() as usize, 1 + held);
             let payload = o.payload_ptr::<ObjectData>().expect("object");
             let first = d.slots.borrow().as_ptr() as usize;
             let inline = payload.as_ptr() as usize + std::mem::size_of::<ObjectData>();
@@ -1947,19 +1946,19 @@ mod tests {
                 assert!(matches!(d.slots.borrow()[n - 1], Some(Value::Int(-7))));
             }
             let held = held - usize::from(n > 0 && (n - 1) % 3 == 2);
-            assert_eq!(shared.refcount(), 1 + held);
+            assert_eq!(shared.refcount() as usize, 1 + held);
             // A copy from the object's slots as class defaults.
             let defaults = d.slots.borrow().clone();
             let copy = new_object_from_defaults(cls.clone(), &defaults);
             drop(defaults);
-            assert_eq!(shared.refcount(), 1 + 2 * held);
+            assert_eq!(shared.refcount() as usize, 1 + 2 * held);
             assert_eq!(data(&copy).slots.len(), n);
             if n > 0 {
                 data(&copy).slots.borrow_mut()[0] = Some(Value::Int(5));
                 assert!(!matches!(d.slots.borrow()[0], Some(Value::Int(5))));
             }
             drop(o);
-            assert_eq!(shared.refcount(), 1 + held);
+            assert_eq!(shared.refcount() as usize, 1 + held);
             drop(copy);
             assert_eq!(shared.refcount(), 1);
         }

@@ -34,18 +34,15 @@ impl StrSet {
 
     /// Whether `s` is in the set.
     fn contains(&self, s: &ZStr) -> bool {
-        self.0.lean_find(s, s.hash_value()).is_some()
+        self.0.get_str(s).is_some()
     }
 
     /// Adds `s`; `false` when it was there already.
     fn insert(&mut self, s: ZStr) -> bool {
-        let h = s.hash_value();
-        if self.0.lean_find(&s, h).is_some() {
+        if self.0.get_str(&s).is_some() {
             return false;
         }
-        if let Err((k, v)) = self.0.lean_append(s, h, Value::Null) {
-            let _ = self.0.insert_str_raw(k, v);
-        }
+        self.0.add_new_str(s, Value::Null);
         true
     }
 }

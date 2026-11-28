@@ -81,7 +81,7 @@ fn php_sort<C: ArrayContext + ?Sized>(
     // No PHP code can run and nothing can reach the array while it is
     // sorted, so it is sorted outside the reference, separated first when
     // shared (`Z_PARAM_ARRAY_HT_EX(array, 0, 1)`).
-    let mut work = match array.set(Value::Null) {
+    let mut work = match array.replace(Value::Null) {
         Value::Array(a) => a,
         other => {
             array.set(other);
@@ -106,9 +106,10 @@ fn can_observe_sort(a: &ZArray) -> bool {
 
 /// A value sort that PHP code or a self-reference may observe: php-src
 /// sorts the live table that the variable keeps holding, with its hash
-/// index reset (`zend_array_sort` on the by-reference argument), which
-/// [`HashTable::sort_in_ref`] reproduces. Comparisons reaching the array
-/// mid-sort see its current, half-sorted order and find none of its keys
+/// index reset (`zend_array_sort` on the by-reference argument). Here the
+/// contents are sorted as a copy while the live table, its index reset
+/// ([`ZArray::index_reset`]), stays visible: comparisons reaching the array
+/// mid-sort see its elements and find none of its keys
 /// (`Zend/tests/bug63882_2.phpt`); a write from PHP code separates it and
 /// the sorted table is dropped (`Zend/tests/gh16648.phpt`).
 #[inline(never)]
@@ -120,11 +121,44 @@ fn sort_live<C: ArrayContext + ?Sized>(
     renumber: bool,
 ) -> RtResult<()> {
     let mut slot = ErrSlot::default();
-    HashTable::sort_in_ref(
-        array,
+    // The table becomes the variable's alone (`Z_PARAM_ARRAY_EX(array, 0,
+    // 1)` separates it), then this call holds one more handle, as
+    // `zend_array_sort`'s `GC_ADDREF`: a write meanwhile separates it.
+    let orig = match &mut *array.borrow_mut() {
+        Value::Array(a) => {
+            a.make_mut();
+            a.clone()
+        }
+        _ => return Ok(()),
+    };
+    let mut work: HashTable = (*orig).clone();
+    // SAFETY: no borrow into the table is alive (the variable's ended
+    // above), and `orig` keeps it shared, so nothing writes it in place
+    // before the index is restored or the table freed.
+    unsafe { orig.index_reset() };
+    work.sort_by(
         |_, va, _, vb| slot.run(|| compare_data_by(ctx, kind, reverse, va, vb)),
         renumber,
     );
+    let unchanged = array
+        .try_borrow()
+        .is_some_and(|v| matches!(&*v, Value::Array(a) if ZArray::ptr_eq(a, &orig)));
+    if !unchanged {
+        // SAFETY: as above; whoever still holds the table finds its keys
+        // again.
+        unsafe { orig.index_restore() };
+    }
+    drop(orig);
+    if unchanged {
+        // Back into the same table, which keeps the positions of a
+        // `foreach` by reference over it (`zend_hash_sort` sorts in place).
+        let old = match &mut *array.borrow_mut() {
+            Value::Array(a) => Some(a.make_mut().replace_contents(work)),
+            _ => None,
+        };
+        // The old contents go after the borrow ends.
+        drop(old);
+    }
     slot.into_result()
 }
 

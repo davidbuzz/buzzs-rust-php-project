@@ -22,7 +22,7 @@ use crate::error::{Func, STMT_FETCH, STMT_FETCH_ALL, STMT_FETCH_OBJECT, STMT_SET
 use crate::host::{Ctx, PdoHost};
 use crate::row::PdoRow;
 use crate::stmt::{PdoStatement, Stmt};
-use php_runtime::{ArrayKey, ErrorLevel, Obj, RtResult, Value, ZArray, ZStr};
+use php_runtime::{ArrayKey, ErrorLevel, RtResult, Value, ZArray, ZStr};
 use std::rc::Rc;
 
 /// The mode bits of a fetch mode (`how & ~PDO_FETCH_FLAGS`).
@@ -251,13 +251,13 @@ fn call_ctor_failed(cx: &mut Ctx<'_>, obj: &Value, args: Option<&ZArray>) -> boo
 fn lazy_object(cx: &mut Ctx<'_>, st: &Rc<Stmt>) -> Option<Value> {
     let existing = st.lazy_object.borrow().clone().and_then(|w| w.upgrade());
     if let Some(rc) = existing {
-        return Some(Value::Object(Obj::from_rc(rc)));
+        return Some(Value::Object(rc));
     }
     let row = PdoRow::new(PdoStatement(st.clone()));
     let r = cx.host().create_row(row);
     let v = cx.check(r)?;
     if let Value::Object(o) = &v {
-        *st.lazy_object.borrow_mut() = Some(Rc::downgrade(o.rc()));
+        *st.lazy_object.borrow_mut() = Some(o.downgrade());
     }
     Some(v)
 }

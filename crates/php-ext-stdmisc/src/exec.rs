@@ -71,7 +71,7 @@ fn run_printing(vm: &mut Vm, a: &Args, f: Runner) -> VmResult<Value> {
     let r = f(cmd.as_bytes(), &mut |b: &[u8]| vm.output(b), &mut diags);
     pipe_read_done();
     for (level, message) in diags.0 {
-        vm.raise(level.bits(), &message)?;
+        vm.raise(i64::from(level.bits()), &message)?;
     }
     let r = r.vm(vm)?;
     if a.has(1) {

@@ -127,7 +127,7 @@ pub(crate) fn to_throw(vm: &mut Vm, e: RuntimeError) -> Throw {
     if let Some(msg) = OOM.with(|o| o.borrow_mut().take()) {
         return vm.fatal(&msg);
     }
-    let class = e.class_name().unwrap_or("Error");
+    let class = e.builtin_class();
     match e {
         RuntimeError::Thrown(Value::Object(o)) => Throw::Exception(o),
         RuntimeError::Thrown(_) => Throw::Fatal,
@@ -317,7 +317,8 @@ impl RuntimeContext for VmHost<'_> {
             return Ok(());
         }
         let vm = &mut *self.vm;
-        quiet_if_server(vm, |vm| vm.error(level.bits(), message)).map_err(|t| to_rt(self.vm, t))
+        quiet_if_server(vm, |vm| vm.error(i64::from(level.bits()), message))
+            .map_err(|t| to_rt(self.vm, t))
     }
     fn precision(&self) -> i64 {
         self.vm.precision()

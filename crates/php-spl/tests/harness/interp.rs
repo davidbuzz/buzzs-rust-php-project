@@ -904,7 +904,7 @@ impl Interp {
     // -----------------------------------------------------------------------
 
     pub fn emit(&mut self, level: ErrorLevel, msg: &str) -> RtResult<()> {
-        let bits = level.bits();
+        let bits = i64::from(level.bits());
         if !self.error_handlers.is_empty() && !self.in_error_handler {
             let h = self.error_handlers.last().cloned().unwrap_or_default();
             if !h.is_null() {

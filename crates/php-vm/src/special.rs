@@ -1270,10 +1270,15 @@ fn quick_pos(found: Option<i64>) -> Value {
 
 /// What `substr()` returns: `RETURN_STR_COPY(str)` for the whole string,
 /// else `RETURN_STRINGL_FAST` (the shared empty and one-byte strings).
-#[inline]
+///
+/// Always inlined into the two dispatchers: out of line, each call paid
+/// five register saves and decoded the handle twice (`as_bytes`, `len`).
+#[inline(always)]
+#[allow(clippy::inline_always)] // see above
 fn quick_substr(s: &ZStr, offset: i64, length: Option<i64>) -> Value {
-    let part = php_stdstr::search::substr(s.as_bytes(), offset, length);
-    Value::Str(if part.len() == s.len() {
+    let bytes = s.as_bytes();
+    let part = php_stdstr::search::substr(bytes, offset, length);
+    Value::Str(if part.len() == bytes.len() {
         s.clone()
     } else {
         ZStr::init_fast(part)
@@ -1311,7 +1316,7 @@ pub(crate) fn quick_eval_2(id: u8, a: &Value, b: &Value) -> Option<Value> {
         (QUICK_IN_ARRAY, needle, Value::Array(haystack)) => Bool(in_array_loose(needle, haystack)?),
         // (As `frameless_many`'s: a string key by the symbol table's rules,
         // `"1"` finding the int key.)
-        (QUICK_KEY_EXISTS, Str(k), Value::Array(a)) => Bool(a.get_sym_zstr(k).is_some()),
+        (QUICK_KEY_EXISTS, Str(k), Value::Array(a)) => Bool(a.get_sym(k).is_some()),
         (QUICK_KEY_EXISTS, Int(k), Value::Array(a)) => Bool(a.get_int(*k).is_some()),
         (QUICK_TRIM, Str(v), Str(chars)) if !has_char_range(chars.as_bytes()) => {
             Str(trim_chars(v, chars, TrimMode::Both))
@@ -1901,7 +1906,7 @@ impl Vm {
             // `array_key_exists()`'s lookups (a numeric string finds its int
             // key), by the key's cached hash.
             (fl::KEY_EXISTS, [Some(Value::Str(k)), Some(Value::Array(a))]) => {
-                Some(Ok(Value::Bool(a.get_sym_zstr(k).is_some())))
+                Some(Ok(Value::Bool(a.get_sym(k).is_some())))
             }
             (fl::KEY_EXISTS, [Some(Value::Int(k)), Some(Value::Array(a))]) => {
                 Some(Ok(Value::Bool(a.get_int(*k).is_some())))
@@ -1973,7 +1978,7 @@ impl Vm {
                     }))
                 }
                 (fl::KEY_EXISTS, [Value::Str(k), Value::Array(a)]) => {
-                    Got::Done(Value::Bool(a.get_sym_zstr(k).is_some()))
+                    Got::Done(Value::Bool(a.get_sym(k).is_some()))
                 }
                 (fl::KEY_EXISTS, [Value::Int(k), Value::Array(a)]) => {
                     Got::Done(Value::Bool(a.get_int(*k).is_some()))

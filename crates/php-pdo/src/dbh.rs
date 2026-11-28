@@ -28,10 +28,10 @@ use crate::error::{
 use crate::host::{Ctx, NullHost, PdoException, PdoHost};
 use crate::stmt::{PdoStatement, Stmt};
 use php_runtime::numeric::{is_numeric_string, Number};
-use php_runtime::{Obj, PhpObject, RtResult, Value, ZArray, ZStr};
+use php_runtime::{Obj, RtResult, Value, ZArray, ZStr};
 use std::any::Any;
 use std::cell::{Cell, RefCell};
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
 /// The name of the base statement class.
 pub(crate) const PDO_STATEMENT_CLASS: &str = "PDOStatement";
@@ -168,7 +168,7 @@ impl Dbh {
 /// The per-object state of a `PDO` instance (`pdo_dbh_object_t`).
 struct PdoObject {
     inner: RefCell<Rc<Dbh>>,
-    object: RefCell<Option<Weak<dyn PhpObject>>>,
+    object: RefCell<Option<php_runtime::ObjWeak>>,
     class_name: RefCell<ZStr>,
 }
 
@@ -300,14 +300,14 @@ impl Pdo {
     /// Associates the handle with its PHP object (used for the class name
     /// in messages and as the statements' `database_object_handle`).
     pub fn attach_object(&self, obj: &Obj) {
-        *self.0.object.borrow_mut() = Some(Rc::downgrade(obj.rc()));
+        *self.0.object.borrow_mut() = Some(obj.downgrade());
         *self.0.class_name.borrow_mut() = obj.class_name();
     }
 
     /// The PHP object of this handle, if it is still alive.
     pub fn object(&self) -> Option<Value> {
         let w = self.0.object.borrow().clone()?;
-        w.upgrade().map(|rc| Value::Object(Obj::from_rc(rc)))
+        w.upgrade().map(Value::Object)
     }
 
     pub(crate) fn dbh(&self) -> Rc<Dbh> {

@@ -239,7 +239,7 @@ fn base_is_ref(f: &Frame, hit: &Hit) -> bool {
 fn read_in(od: &ObjectData, slot: usize, dyn_prop: Option<&ZStr>) -> Option<Value> {
     if let Some(name) = dyn_prop {
         let table = od.dynamic.try_borrow().ok()?;
-        let v = match table.as_deref()?.get_zstr(name)? {
+        let v = match table.as_deref()?.get_str(name)? {
             Value::Reference(r) => r.try_borrow().map(|inner| copy_value(&inner)),
             v => Some(copy_value(v)),
         };
@@ -473,7 +473,7 @@ pub(in crate::exec) fn fetch_prop_dim_lean(
         _ => return None,
     };
     let el = match key {
-        super::DimRef::Str(s) => a.sym_zstr_probe(s),
+        super::DimRef::Str(s) => a.get_sym(s),
         k @ super::DimRef::Int(_) => super::table_dim(a, k),
     }?;
     if matches!(el, Value::Reference(_)) {
@@ -575,7 +575,7 @@ pub(in crate::exec) fn fetch_prop_dim_rest(
 #[inline(always)]
 fn elem_copy(a: &ZArray, key: super::DimRef<'_>) -> Option<Value> {
     let el = match key {
-        super::DimRef::Str(s) => a.sym_zstr_probe(s),
+        super::DimRef::Str(s) => a.get_sym(s),
         k => super::table_dim(a, k),
     }?;
     match el {
@@ -817,7 +817,7 @@ fn incdec_dim_hit(f: &mut Frame, pid: PlaceId, dim: Operand, kind: IncDecKind) -
 fn isset_in(od: &ObjectData, slot: usize, dyn_prop: Option<&ZStr>, empty: bool) -> Option<bool> {
     if let Some(name) = dyn_prop {
         let table = od.dynamic.try_borrow().ok()?;
-        let r = isset_deref(table.as_deref()?.get_zstr(name)?, empty);
+        let r = isset_deref(table.as_deref()?.get_str(name)?, empty);
         return r;
     }
     let slots = od.slots.try_borrow().ok()?;
@@ -2303,8 +2303,8 @@ pub(super) fn store_dims(
     if rest.is_empty() {
         let Some(key) = first else {
             let new = v.take()?;
-            return match tbl.push(new) {
-                Ok(_) => Some(Value::Null),
+            return match tbl.try_push(new) {
+                Ok(()) => Some(Value::Null),
                 Err(back) => {
                     *v = Some(back);
                     None
@@ -2346,7 +2346,7 @@ pub(super) fn read_prop_dims_in(f: &mut Frame, pid: PlaceId) -> Option<Value> {
     let v = with_hit_obj(f, &hit, |od| {
         if let Some(name) = dyn_prop {
             let table = od.dynamic.try_borrow().ok()?;
-            let r = dims_read(f, table.as_deref()?.get_zstr(name)?, segs);
+            let r = dims_read(f, table.as_deref()?.get_str(name)?, segs);
             drop(table);
             return r;
         }
@@ -2382,7 +2382,7 @@ pub(super) fn read_prop_dims_is_in(f: &mut Frame, pid: PlaceId) -> Option<Value>
     let v = with_hit_obj(f, &hit, |od| {
         if let Some(name) = dyn_prop {
             let table = od.dynamic.try_borrow().ok()?;
-            let r = super::dims::is_dims_value(f, Some(table.as_deref()?.get_zstr(name)?), segs);
+            let r = super::dims::is_dims_value(f, Some(table.as_deref()?.get_str(name)?), segs);
             drop(table);
             return r;
         }
@@ -2412,7 +2412,7 @@ pub(super) fn isset_prop_dims_in(f: &mut Frame, pid: PlaceId, empty: bool) -> Op
     let r = with_hit_obj(f, &hit, |od| {
         if let Some(name) = dyn_prop {
             let table = od.dynamic.try_borrow().ok()?;
-            let r = dims_isset(f, table.as_deref()?.get_zstr(name)?, segs, empty);
+            let r = dims_isset(f, table.as_deref()?.get_str(name)?, segs, empty);
             drop(table);
             return r;
         }

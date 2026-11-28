@@ -82,7 +82,12 @@ fn handler_interface_implemented(vm: &mut Vm, cls: &Rc<Class>) -> VmResult<()> {
         .clone()
         .unwrap_or_else(|| ZStr::from("Unknown"));
     for w in warnings {
-        vm.error_at(ErrorLevel::Warning.bits(), &w, &file, cls.line_start)?;
+        vm.error_at(
+            i64::from(ErrorLevel::Warning.bits()),
+            &w,
+            &file,
+            cls.line_start,
+        )?;
     }
     Ok(())
 }
