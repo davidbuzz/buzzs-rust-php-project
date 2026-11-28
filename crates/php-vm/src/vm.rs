@@ -3250,6 +3250,14 @@ impl Frame {
         if !self.vars_store_is_clean() {
             return false;
         }
+        // Left as a readying for another function wants it, so that one
+        // tests nothing there (`ready_released_for`): no slots (they ran
+        // parallel to the names of this code) and no shared names.
+        if let Some(rc_mut) = Rc::get_mut(&mut self.vars_store) {
+            let vs = rc_mut.get_mut();
+            forget_released(&mut vs.slots, 0);
+            clear_opt(&mut vs.names.shared);
+        }
         self.vars_used.set(false);
         true
     }
@@ -3718,13 +3726,23 @@ impl Frame {
     #[allow(clippy::inline_always)] // once per call of a changed callee
     pub(crate) fn ready_released_for(&mut self, uf: &Rc<UserFunction>) -> bool {
         debug_assert!(self.released_direct);
-        let Some(rc_mut) = Rc::get_mut(&mut self.vars_store) else {
-            return false;
-        };
-        let vs = rc_mut.get_mut();
-        // Every slot is undefined (the release left the store clean).
-        forget_released(&mut vs.slots, 0);
-        clear_opt(&mut vs.names.shared);
+        // The variable store: untouched since the release that left it
+        // without slots and shared names (`direct_releasable`), it is
+        // ready as it is; else it is emptied the same way here.
+        if self.vars_used.get() {
+            let Some(rc_mut) = Rc::get_mut(&mut self.vars_store) else {
+                return false;
+            };
+            let vs = rc_mut.get_mut();
+            // Every slot is undefined (the release left the store clean).
+            forget_released(&mut vs.slots, 0);
+            clear_opt(&mut vs.names.shared);
+        } else {
+            debug_assert!(Rc::get_mut(&mut self.vars_store).is_some_and(|vs| {
+                let vs = vs.get_mut();
+                vs.slots.is_empty() && vs.names.shared.is_none()
+            }));
+        }
         let code = &uf.code;
         self.slots.fit_tmps(code.num_tmps as usize);
         self.slots.fit_cvs(code.cv_names.len());
@@ -3834,6 +3852,9 @@ impl Frame {
             vs.slots.clear();
             vs.names.share(&code);
             refill_with(&mut vs.slots, ncv, || None);
+            // (The store has slots and names now: `ready_released_for`
+            // must look at it.)
+            self.vars_used.set(true);
         } else {
             let mut vs = VarStore::for_code(&code);
             refill_with(&mut vs.slots, ncv, || None);
@@ -5738,8 +5759,9 @@ mod tests {
             f.direct = true;
             assert!(f.release_direct());
         }
-        // A shared store is left to the general readying.
-        let shared = f.vars_store.clone();
+        // A shared store is left to the general readying. (Shared as the
+        // VM shares one: through `vars()`, which marks it used.)
+        let shared = f.vars().clone();
         assert!(!f.ready_released_for(&usmall));
         assert!(f.released_direct && f.is_released_for(&ubig));
         drop(shared);
