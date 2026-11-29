@@ -3066,6 +3066,9 @@ pub(super) unsafe fn fe_fetch_v(frame: *mut Frame, inst: &Inst) -> Br {
 unsafe fn fe_fetch_v_any(frame: *mut Frame, inst: &Inst) -> Br {
     // SAFETY: as in `fetch_dim`.
     let f = unsafe { &mut *frame };
+    if fe_step_counted(f, inst, false) {
+        return Br::Fall;
+    }
     if fe_at_end(f, inst.a) {
         return Br::Jump;
     }
@@ -3212,6 +3215,95 @@ fn fe_step_plain(f: &mut Frame, inst: &Inst, with_key: bool) -> bool {
     };
     release_plain(old);
     release_plain(old_key);
+    true
+}
+
+/// [`fe_step_plain`] for an element that is an object or an array (a
+/// handle of it, as `ZVAL_COPY`), out of the plain step's way: tried first
+/// where the plain step declined. The key variable holds nothing or a
+/// plain value; the value variable holds that, or an object or array
+/// still referenced elsewhere (the previous element, which the array still
+/// holds), whose release is a possible root and one handle fewer
+/// (`release_rooted` without anything that can run code). `false`, nothing
+/// changed, for anything else: a reference in a variable (`=&`, `global`,
+/// `static`) or the element, a variable whose old value's release may free
+/// it, a symbol table mirroring the variables, a hole or the end.
+#[inline(always)]
+#[allow(clippy::inline_always)] // the head of the two handlers' second steps
+fn fe_step_counted(f: &mut Frame, inst: &Inst, with_key: bool) -> bool {
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn plain_cell(cell: Option<&Value>) -> bool {
+        matches!(
+            cell,
+            None | Some(
+                Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Str(_)
+            )
+        )
+    }
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn held_cell(cell: Option<&Value>) -> bool {
+        match cell {
+            Some(Value::Object(o)) => o.refcount() >= 2,
+            Some(Value::Array(a)) => a.refcount() >= 2,
+            _ => false,
+        }
+    }
+    if f.symtab_attached {
+        return false;
+    }
+    let (to, key_to) = if with_key {
+        let Some((to, key_to)) = two_slots_mut(f.slots.cvs_mut(), inst.b as usize, inst.d as usize)
+        else {
+            return false;
+        };
+        (to.as_mut(), Some(key_to.as_mut()))
+    } else {
+        let Some(to) = f.slots.cvs_mut().get_mut(inst.b as usize) else {
+            return false;
+        };
+        (to.as_mut(), None)
+    };
+    if !(plain_cell(to.as_ref()) || held_cell(to.as_ref()))
+        || key_to.as_ref().is_some_and(|k| !plain_cell(k.as_ref()))
+    {
+        return false;
+    }
+    let Some(Some(ForeachIter::Array { arr, pos })) = f.iters.get_mut(inst.a as usize) else {
+        return false;
+    };
+    let at = *pos;
+    let Some((v, key)) = arr.entry_at(at) else {
+        return false;
+    };
+    let new = match v {
+        Value::Object(o) => Value::Object(o.clone()),
+        Value::Array(a) => Value::Array(a.clone()),
+        _ => return false,
+    };
+    *pos = at + 1;
+    let old_key = match key_to {
+        Some(key_to) => key_to.replace(match key {
+            Some(ArrayKey::Str(s)) => Value::Str(s.clone()),
+            Some(ArrayKey::Int(i)) => Value::Int(*i),
+            None => Value::Int(i64::from(at)),
+        }),
+        None => None,
+    };
+    match to.replace(new) {
+        Some(Value::Object(o)) => {
+            crate::gc::possible_root_obj(&o);
+            drop(o);
+        }
+        Some(Value::Array(a)) => {
+            crate::gc::possible_root_array(&a);
+            drop(a);
+        }
+        // A string by its own drop; a scalar owns nothing.
+        other => drop(other),
+    }
+    drop(old_key);
     true
 }
 
