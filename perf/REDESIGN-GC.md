@@ -395,3 +395,49 @@ of the MW Api ruler**. Laravel collects rarely: little change expected.
    falls back to the graph analysis: rare on both apps).
 5. **Cleanup**: drop the leaf ids and `Graph` parts only the old analysis
    used, keep the white graph.
+
+### Stage 1 result: no-go
+
+Measured, release build with line tables, `Graph::build`,
+`Graph::analyze`, `Graph::push_node` and `Held::graph` kept out of line
+(a local patch, not committed; three or four calls a pass, so no cost of
+its own), callgrind, exclusive costs by function with inlined code
+counted in the function it was inlined into.
+
+| Part | gcb, per collection | MW `ApiParseTest` slice |
+|---|---:|---:|
+| the walk: `build` (expansion, per-value dispatch, edge pushes and counts) | 46.8M | 448.3M |
+| interning: `intern_obj`, `intern_arr`, `Held::graph` (roots) | 15.6M | 251.1M |
+| node pushes (`push_node`) | 18.6M | 85.0M |
+| analysis (`analyze`: the strong/internal test and the spread) | 13.0M | 102.3M |
+| the rest of the pass (`gc_run` body: garbage, free; `live_objects`) | 8.0M | 67.2M |
+| attributed | 101.9M of 114.8M | 954M |
+
+The edge pushes and counts inside `build` are ~1.5 per node at ~8
+instructions (gcb ~6M; MW ~40M). The rest of gcb's 114.8M (~13M) is the
+vectors' growth (allocation, `memcpy`) and drops.
+
+What the in-place scheme removes: the node pushes, the analysis, the edge
+pushes and the vectors' growth: gcb ~45M (39%), MW slice ~230M (24%). What
+it adds: a second walk (scan black) over every live node's contents,
+which is the walk part of `build`: gcb ~40M, MW ~400M (MW's nodes carry
+more values and native state). Interning becomes an in-place mark for
+objects, but shared arrays keep their side table, which on MW is most of
+`intern_arr` (169M).
+
+So the gate fails on both rulers (39% and 24%, under the 40% asked), and
+the net is about zero on gcb and a loss on MW. The note's estimate
+assumed the walk is a small part of `build`; it is most of it. The
+scheme stays a non-goal while the walk costs what it does. What the split
+points at instead:
+
+* **Shared arrays' hash lookups** (`intern_arr`, 169M on the MW slice,
+  18% of a collection there): a node id in the table header, stamped with
+  the pass, instead of the `FxHashMap` (`HashTable` is 72 bytes against an
+  80-byte budget: +8 bytes an array), or a cheaper map.
+* **The release walk of arrays** (`released_array`, 304M on the slice,
+  0.7%): it walks the elements to buffer roots, then the drop walks them
+  again; one walk that offers and drops each element needs an owning
+  release in php-runtime and its callers (`release_rooted_cv`, vm.rs).
+* **`root_obj`'s inline test** (167M on the slice for ~12M calls, ~14
+  each against php-src's ~5).
