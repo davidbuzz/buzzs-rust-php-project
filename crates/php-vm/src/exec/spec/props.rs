@@ -152,8 +152,9 @@ fn with_hit_obj<R>(
     access(od)
 }
 
-/// `ZVAL_COPY` of a property or operand value: scalars are copied inline,
-/// without the out-of-line `Clone` call.
+/// `ZVAL_COPY` of a property or operand value: scalars are copied, and
+/// strings, arrays and objects get their handle's count incremented,
+/// inline, without the out-of-line `Value::clone` call.
 #[inline(always)]
 fn copy_value(v: &Value) -> Value {
     match v {
@@ -161,6 +162,9 @@ fn copy_value(v: &Value) -> Value {
         Value::Bool(b) => Value::Bool(*b),
         Value::Int(i) => Value::Int(*i),
         Value::Float(x) => Value::Float(*x),
+        Value::Str(s) => Value::Str(s.clone()),
+        Value::Array(a) => Value::Array(a.clone()),
+        Value::Object(o) => Value::Object(o.clone()),
         other => other.clone(),
     }
 }
