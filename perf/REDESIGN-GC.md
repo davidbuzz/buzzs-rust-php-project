@@ -120,7 +120,13 @@ order), `visited` (the threshold), the destructor order (`white_order`,
 | Step | gcb per run | MW Api (2 rounds) | Laravel unit (2 rounds) |
 |---|---:|---:|---:|
 | be87fb3f | 155.1M | 262.229G / 262.233G | 129.288G / 129.287G |
-| 1. unowned nodes (6e6b7b15) | 144.4M (-6.9%) | 260.565G / 260.591G (-0.63%) | 129.189G / 129.189G (-0.08%) |
+| 1. unowned nodes (b2bb2ab2) | 144.4M (-6.9%) | 260.565G / 260.591G (-0.63%) | 129.189G / 129.189G (-0.08%) |
+| 87b113e6 (step 1 + the frame header view) | 144.4M | 260.578G / 260.563G | 129.194G / 129.193G |
+| 2. one mark word (e1208216) | 140.75M (-2.5%) | 260.214G / 260.162G (-0.15%) | 129.172G / 129.143G (-0.03%) |
+| 3. object node index in the header | not done | | |
+| 4. leaf arrays without a node (37571551) | 125.5M (-10.8%) | 258.936G / 259.011G (-0.47%) | 129.173G / 129.170G (0) |
+
+C 8.5 on gcb: 35.3M a collection. After step 4 we are at 3.6x (from 4.4x).
 
 Step 1 first measured *worse* (165.1M): with the graph's `intern` no
 longer inlined into the expansion, every scalar property paid a call.
@@ -136,5 +142,38 @@ output identical; `cargo test -p php-vm`: only the known
 `float_math_matches_the_handlers` failure; no new clippy warning in the
 gc modules.
 
-Step 2 (the mark word) is written but not built or measured:
-`~/.cache/phprust-scratch/gcwork/step2-markword.diff` (on 6e6b7b15).
+The same checks passed for steps 2 and 4 (step 4's PHPT run covers
+Zend/tests/gc_*, Zend/tests/gc/ and ext/standard/tests/general_functions/gc_*),
+plus `gcwork/probe/leaf.php`: `gc_collect_cycles()` results, `gc_status()`
+without the times, destructor order and object ids, over leaf arrays
+under plain and destructor objects, in automatic and full runs.
+
+Step 3 was dropped. It saves about nothing: a header read in place of one
+bounds-checked load per object edge, paid back by a pass clearing the
+header after each run. `ObjectData` is at its 104-byte budget, so the
+index would live in `oflags`' 23 free bits, and a pass that unwinds
+without clearing them leaves indexes a later pass would trust (a memory
+safety risk unless every lookup is checked again, which costs the saving).
+
+Step 4's first version rebuilt the graph with a node per array whenever
+garbage had a pending destructor (the destructor phase walks garbage
+arrays for their buffer slots). On MW that is most runs: +4.5% on the
+ruler. The version committed gives each leaf an id after the nodes,
+used only by those walks, and needs no rebuild.
+
+## What is left (after step 4)
+
+perf on the MW Api ruler (`php-gc-4b`, `instructions:u` sampled; per-symbol
+shares, so skid within a function does not matter):
+
+| Symbol | Share |
+|---|---:|
+| `gc_run` (collection, everything inlined: build, analyze, free) | 7.05% |
+| `buffer_obj_data` (buffering an object root, mutator side) | 1.41% |
+| `released_array` + `ref_roots::array_released` | 0.40% |
+| `Graph::intern_arr` | 0.39% |
+| `root_shared_obj` + `RootBuffer::insert_new` + `RootBuffer::remove` | 0.56% |
+
+gcb per collection (callgrind): `gc_run` body 85.4M, `push_node` 17.5M,
+`RawVec<u32>::grow_one` 9.2M (callgrind's label for pushes inlined into
+the analysis), `intern_arr` 6.5M, `live_objects` 2.7M (full runs only).
