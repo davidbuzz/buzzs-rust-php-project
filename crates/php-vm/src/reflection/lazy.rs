@@ -109,7 +109,15 @@ pub(crate) fn force_init(vm: &mut Vm, o: &Obj) -> VmResult<Obj> {
 }
 
 fn set_info(o: &Obj, i: Option<LazyInfo>) {
-    *object::data(o).lazy.borrow_mut() = i.map(Box::new);
+    let d = object::data(o);
+    // `oflags::LAZY` covers the whole change: set before the state is
+    // stored, cleared only once the old state has been dropped (its drop
+    // may run code that reads the object's properties).
+    d.flags.set(d.flags.get() | oflags::LAZY);
+    *d.lazy.borrow_mut() = i.map(Box::new);
+    if d.lazy.borrow().is_none() {
+        d.flags.set(d.flags.get() & !oflags::LAZY);
+    }
 }
 
 fn with_info(o: &Obj, f: impl FnOnce(&mut LazyInfo)) {
