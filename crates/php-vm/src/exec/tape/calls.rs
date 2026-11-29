@@ -583,7 +583,14 @@ fn plan_takes(uf: &UserFunction, n: usize) -> bool {
 
 /// A call site's plan: unset until the site is looked at, then its plan
 /// or none.
-pub(super) type PlanSlot = std::cell::OnceCell<Option<Box<Plan>>>;
+/// A call site's plan: `None` until the site is looked at, then the plan
+/// or `Some(None)`, the mark that it gets none. Emptied between requests
+/// with the other run-time caches ([`Tape::clear_plans`]): a plan names
+/// classes and functions by address, and the next request declares them
+/// again, at addresses an earlier request's may have had.
+///
+/// [`Tape::clear_plans`]: super::Tape::clear_plans
+pub(super) type PlanSlot = std::cell::RefCell<Option<Option<Box<Plan>>>>;
 
 /// Gives every [`CALL_PLAN`] instruction of `tape` its site number in `p`
 /// (the index of its [`PlanSlot`]); returns how many there are.
@@ -612,14 +619,22 @@ fn plan_slot(code: &OpArray, site: usize) -> Option<&PlanSlot> {
 #[allow(clippy::inline_always)] // one test per call exit
 pub(super) fn has_plan(code: &OpArray, site: usize) -> bool {
     plan_slot(code, site)
-        .and_then(std::cell::OnceCell::get)
-        .is_some_and(Option::is_some)
+        .is_some_and(|slot| slot.try_borrow().is_ok_and(|p| matches!(*p, Some(Some(_)))))
 }
 
 /// Whether plan site `site` has not been looked at for a plan yet.
 #[inline]
 pub(super) fn plan_missing(code: &OpArray, site: usize) -> bool {
-    plan_slot(code, site).is_some_and(|slot| slot.get().is_none())
+    plan_slot(code, site).is_some_and(|slot| slot.try_borrow().is_ok_and(|p| p.is_none()))
+}
+
+/// Fills a site's slot that is still empty (a slot in use is left as it is).
+fn set_plan(slot: &PlanSlot, plan: Option<Box<Plan>>) {
+    if let Ok(mut p) = slot.try_borrow_mut() {
+        if p.is_none() {
+            *p = Some(plan);
+        }
+    }
 }
 
 /// Stores the plan of the call site at `at` for `callee`, or the mark
@@ -654,12 +669,12 @@ fn plan_store(code: &OpArray, at: usize, site: usize, callee: Option<PlanCallee>
             return;
         }
         if native > super::jit::NATIVE_REFUSED {
-            let _ = slot.set(None);
+            set_plan(slot, None);
             return;
         }
     }
     let Some(c) = callee.filter(|c| plan_takes(&c.uf, n)) else {
-        let _ = slot.set(None);
+        set_plan(slot, None);
         return;
     };
     let mut plan = Plan {
@@ -714,7 +729,7 @@ fn plan_store(code: &OpArray, at: usize, site: usize, callee: Option<PlanCallee>
     plan.method_scope = c.method_scope;
     plan.called = c.called;
     // (Kept out of `memory_get_usage()`, like the other run-time caches.)
-    let _ = slot.set(Some(php_memlimit::persistent(|| Box::new(plan))));
+    set_plan(slot, Some(php_memlimit::persistent(|| Box::new(plan))));
 }
 
 /// Works out the plan of the function call site at `at` once its
@@ -971,7 +986,16 @@ fn plan_static_handles(plan: &Plan, caller: &crate::vm::Frame) -> Option<PlanHan
 /// parameter takes as it is: the call is then made the usual way.
 #[inline(never)]
 pub(super) fn call_plain(vm: &mut Vm, code: &OpArray, at: usize, site: usize) -> bool {
-    let Some(Some(plan)) = plan_slot(code, site).and_then(std::cell::OnceCell::get) else {
+    let Some(slot) = plan_slot(code, site) else {
+        return false;
+    };
+    // Borrowed while the frame is set up only: no PHP code runs in between
+    // (a nested call of the same site finds the slot borrowed and is made
+    // the usual way).
+    let Ok(plan) = slot.try_borrow() else {
+        return false;
+    };
+    let Some(Some(plan)) = &*plan else {
         return false;
     };
     if plan.fetches {

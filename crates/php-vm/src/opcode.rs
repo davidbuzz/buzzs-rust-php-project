@@ -1844,6 +1844,9 @@ impl OpArray {
         self.rt_cache.clear();
         clear_if_used(&self.prop_cache);
         clear_if_used(&self.method_cache);
+        // The call plans name classes and functions by address, as the
+        // method cache does.
+        self.tape.clear_plans();
     }
 }
 
