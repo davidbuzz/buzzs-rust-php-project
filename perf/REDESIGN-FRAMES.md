@@ -787,3 +787,5 @@ calls through `run_call` instead: 10.3M / 2.4M (plus `new`).
   `FetchObjProp`): ~1.0M MW calls.
 - Method sites that never build a plan (`site_accessor != 1`), and the
   JIT wait, without a cost to Laravel.
+
+Measured apart on fa471d70 (29 Nov, evening): the class-constant argument kind alone gives Laravel unit 122.200G → 122.022G (−0.15%) and MW Api 238.401G → 237.604G (−0.33%), and it landed. Together with the polymorphic method plans the pair gave Laravel +0.013% and MW Api −0.18%, so the polymorphic plans cost both apps. They wait on `poly3b` (3276f783): find the cost first.
