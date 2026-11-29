@@ -320,6 +320,9 @@ impl Compiler<'_> {
             }
             ExprKind::MagicConst(m) => self.compile_magic(*m, line),
             ExprKind::ClassConst { class, name } => {
+                if let Some(v) = self.ct_eval_class_const(class, name) {
+                    return Ok(self.lit(v));
+                }
                 let spec = self.class_spec(class)?;
                 let n = self.member_name(name)?;
                 let t = self.tmp();
@@ -3884,6 +3887,50 @@ impl Compiler<'_> {
     /// unqualified name in a namespace resolves to the namespaced name, so
     /// it is not substituted (its global fallback is decided at runtime).
     /// Parameter defaults are compiled without substitution.
+    /// `zend_try_ct_eval_class_const()` for a class constant of the class
+    /// being compiled: `self::X` in one of its methods (not a closure,
+    /// whose scope can be rebound, nor a trait's, whose `self` is the
+    /// using class), or `ThisClass::X` by name, where `X` is one of the
+    /// class's constants declared before ([`ClassCtx::ct_consts`]) is its
+    /// value. Not in a parameter default (`no_const_subst`). Other
+    /// classes' constants are not substituted (the compiled code may be
+    /// kept by the bytecode cache, as php-src's opcache compiles with
+    /// `ZEND_COMPILE_NO_CONSTANT_SUBSTITUTION`).
+    fn ct_eval_class_const(&self, class: &ast::ClassRef, name: &MemberName) -> Option<Value> {
+        if self.no_const_subst {
+            return None;
+        }
+        let (ast::ClassRef::Name(n), MemberName::Ident(id)) = (class, name) else {
+            return None;
+        };
+        let cls = self.classes.last()?;
+        if cls.is_trait || cls.ct_consts.is_empty() {
+            return None;
+        }
+        let refers = if n.kind == ast::NameKind::Unqualified {
+            if n.name.eq_ignore_ascii_case(b"self") {
+                matches!(self.fns.last()?.kind, FnKind::Method)
+            } else if n.name.eq_ignore_ascii_case(b"parent")
+                || n.name.eq_ignore_ascii_case(b"static")
+            {
+                false
+            } else {
+                self.resolve_class_name(n)
+                    .eq_ignore_ascii_case(cls.name.as_bytes())
+            }
+        } else {
+            self.resolve_class_name(n)
+                .eq_ignore_ascii_case(cls.name.as_bytes())
+        };
+        if !refers {
+            return None;
+        }
+        cls.ct_consts
+            .iter()
+            .find(|(k, _)| k.as_bytes() == id.name.as_slice())
+            .map(|(_, v)| v.clone())
+    }
+
     fn ct_eval_const(&self, resolved: &[u8]) -> Option<Value> {
         if self.no_const_subst {
             return None;

@@ -152,8 +152,9 @@ fn with_hit_obj<R>(
     access(od)
 }
 
-/// `ZVAL_COPY` of a property or operand value: scalars are copied inline,
-/// without the out-of-line `Clone` call.
+/// `ZVAL_COPY` of a property or operand value: scalars are copied, and
+/// strings, arrays and objects get their handle's count incremented,
+/// inline, without the out-of-line `Value::clone` call.
 #[inline(always)]
 fn copy_value(v: &Value) -> Value {
     match v {
@@ -161,6 +162,9 @@ fn copy_value(v: &Value) -> Value {
         Value::Bool(b) => Value::Bool(*b),
         Value::Int(i) => Value::Int(*i),
         Value::Float(x) => Value::Float(*x),
+        Value::Str(s) => Value::Str(s.clone()),
+        Value::Array(a) => Value::Array(a.clone()),
+        Value::Object(o) => Value::Object(o.clone()),
         other => other.clone(),
     }
 }
@@ -1354,7 +1358,7 @@ fn entry_for_base<'c>(
 /// come with it.
 #[inline(always)]
 #[allow(clippy::inline_always)] // the key of every plain property write
-fn plain_write_key(f: &Frame, pid: PlaceId) -> Option<(usize, usize, u32, u32, u8)> {
+fn plain_write_key(f: &Frame, pid: PlaceId) -> Option<(usize, usize, u32, u32, u8, usize)> {
     if f.kind() == FrameKind::Builtin {
         return None;
     }
@@ -1364,7 +1368,14 @@ fn plain_write_key(f: &Frame, pid: PlaceId) -> Option<(usize, usize, u32, u32, u
     {
         return None;
     }
-    let key = (e.class_addr, e.slot as usize, e.base, e.accept, e.flags);
+    let key = (
+        e.class_addr,
+        e.slot as usize,
+        e.base,
+        e.accept,
+        e.flags,
+        e.ok_class_addr,
+    );
     drop(cache);
     Some(key)
 }
@@ -1439,19 +1450,34 @@ fn plain_obj(f: &Frame, base: u32, class: usize) -> Option<&ObjectData> {
 /// which [`assign_hit`] then tries.
 #[inline(always)]
 fn assign_plain(f: &mut Frame, pid: PlaceId, val: Operand, dst: Option<u32>) -> bool {
-    let Some((class, slot, base, accept, flags)) = plain_write_key(f, pid) else {
+    let Some((class, slot, base, accept, flags, ok_class)) = plain_write_key(f, pid) else {
         return false;
     };
+    // The temporaries, for the move out of a consumed one below.
+    let tmps_len = f.slots.tmps().len();
+    let tmps = f.slots.tmps_mut().as_mut_ptr();
     let src = match val {
-        Operand::Tmp(t) | Operand::TmpKeep(t) => f.slots.tmps().get(t as usize),
+        Operand::Tmp(t) | Operand::TmpKeep(t) if (t as usize) < tmps_len => {
+            // SAFETY: `t` is in bounds; the reference is read before the
+            // move below and not after it.
+            Some(unsafe { &*tmps.add(t as usize) })
+        }
         Operand::Cv(cv) => f.slots.cvs().get(cv as usize).and_then(CvSlot::get),
         Operand::Lit(lit) => f.code().literals.get(lit as usize),
-        Operand::Unused => None,
+        // (Out of range, or no operand.)
+        Operand::Tmp(_) | Operand::TmpKeep(_) | Operand::Unused => None,
     };
     let Some(src) = src else {
         return false;
     };
-    if matches!(src, Value::Reference(_)) || !accepts(accept, src) {
+    // `hit_accepts`: the builtin types the property takes as-is, or an
+    // object of exactly the class last accepted for a class-typed property
+    // (constructor promotion of `Foo $foo`); anything else (a subclass not
+    // yet seen, a union, a coercion) is the general hit's.
+    let accepted = accepts(accept, src)
+        || matches!(src, Value::Object(o)
+            if ok_class != 0 && Rc::as_ptr(object::class_of(o)) as usize == ok_class);
+    if matches!(src, Value::Reference(_)) || !accepted {
         return false;
     }
     let Some(od) = plain_obj(f, base, class) else {
@@ -1463,12 +1489,37 @@ fn assign_plain(f: &mut Frame, pid: PlaceId, val: Operand, dst: Option<u32>) -> 
     let Some(cell) = slots.get_mut(slot) else {
         return false;
     };
+    // A consumed temporary (`Operand::Tmp`, released right after the store)
+    // holding a counted value moves into a slot whose old value owns
+    // nothing: no handle taken and released, and nothing runs in between
+    // either way (no old value to release).
+    let take_tmp = |cur_owns_nothing: bool| -> Option<Value> {
+        match val {
+            Operand::Tmp(t)
+                if cur_owns_nothing
+                    && matches!(src, Value::Str(_) | Value::Array(_) | Value::Object(_)) =>
+            {
+                // SAFETY: `t` was bounds-checked above and `src`, the only
+                // reference into it, is not used after this; the slot
+                // gets `Null`, what the release below would leave in it.
+                Some(unsafe { std::ptr::replace(tmps.add(t as usize), Value::Null) })
+            }
+            _ => None,
+        }
+    };
     let old = match cell {
         // An initialized slot: a plain write.
         // (A reference nothing else holds is a plain value again: it is
         // replaced with the value itself, see `shared_ref`.)
         Some(cur) if flags & PC_WRITE != 0 && !shared_ref(cur) => {
-            let new_val = copy_value(src);
+            let owns_nothing = matches!(
+                cur,
+                Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            );
+            let new_val = match take_tmp(owns_nothing) {
+                Some(v) => v,
+                None => copy_value(src),
+            };
             let result = dst.map(|_| copy_value(&new_val));
             let old = std::mem::replace(cur, new_val);
             (Some(old), result)
@@ -1481,7 +1532,10 @@ fn assign_plain(f: &mut Frame, pid: PlaceId, val: Operand, dst: Option<u32>) -> 
         None if flags & PC_INIT != 0
             && (flags & PC_WRITE != 0 || od.flags.get() & crate::object::oflags::CLONING == 0) =>
         {
-            let new_val = copy_value(src);
+            let new_val = match take_tmp(true) {
+                Some(v) => v,
+                None => copy_value(src),
+            };
             let result = dst.map(|_| copy_value(&new_val));
             *cell = Some(new_val);
             // (As `store_in`: the slot is no longer one `unset()` left.)
@@ -3009,6 +3063,115 @@ mod tests {
         vm.run_script(src.as_bytes(), "test.php");
         let bytes = sink.0.borrow().clone();
         String::from_utf8(bytes).unwrap()
+    }
+
+    /// Class-typed property writes on the plain hit (the class last
+    /// accepted, exactly) and the cases it leaves to the general hit: a
+    /// subclass, an interface type, a union, a nullable type given null, a
+    /// mismatch, readonly modification and initialization out of scope.
+    /// Expected output from C PHP 8.5.
+    #[test]
+    fn class_typed_property_writes_match_php() {
+        let out = run(r#"<?php
+interface I {}
+class Foo implements I {}
+class Bar extends Foo {}
+class Baz implements I {}
+class Holder {
+    public Foo $f;
+    public ?Foo $n = null;
+    public I $i;
+    public Foo|Baz $u;
+    public function __construct(public readonly Foo $ro) {}
+    public function set($v) { $this->f = $v; }
+    public function setN($v) { $this->n = $v; }
+    public function setI($v) { $this->i = $v; }
+    public function setU($v) { $this->u = $v; }
+    public function setRo($v) { $this->ro = $v; }
+}
+$foo = new Foo; $bar = new Bar; $baz = new Baz;
+for ($k = 0; $k < 3; $k++) {
+    $h = new Holder($k % 2 ? $bar : $foo);
+    // exact class, then a subclass, then the exact class again
+    foreach ([$foo, $bar, $foo, $bar] as $v) { $h->set($v); echo get_class($h->f), ' '; }
+    try { $h->set($baz); } catch (TypeError $e) { echo "TE:", $e->getMessage(), ' '; }
+    foreach ([$foo, null, $bar, null] as $v) { $h->setN($v); echo $h->n ? get_class($h->n) : 'null', ' '; }
+    foreach ([$foo, $baz, $bar, $foo] as $v) { $h->setI($v); echo get_class($h->i), ' '; }
+    foreach ([$baz, $foo, $baz, $bar] as $v) { $h->setU($v); echo get_class($h->u), ' '; }
+    try { $h->setRo($foo); } catch (Error $e) { echo "E:", $e->getMessage(), ' '; }
+    try { $h->ro = $foo; } catch (Error $e) { echo "E2:", $e->getMessage(), ' '; }
+    echo get_class($h->ro), "\n";
+}
+// readonly initialized from outside its class scope
+class R { public readonly Foo $x; public function init(Foo $f) { $this->x = $f; } }
+$r = new R; 
+try { $r->x = $foo; } catch (Error $e) { echo "E3:", $e->getMessage(), "\n"; }
+$r->init($foo); echo get_class($r->x), "\n";
+try { $r->init($foo); } catch (Error $e) { echo "E4:", $e->getMessage(), "\n"; }
+$c = clone $r; echo get_class($c->x), "\n";
+"#);
+        assert_eq!(
+            out,
+            r"Foo Bar Foo Bar TE:Cannot assign Baz to property Holder::$f of type Foo Foo null Bar null Foo Baz Bar Foo Baz Foo Baz Bar E:Cannot modify readonly property Holder::$ro E2:Cannot modify readonly property Holder::$ro Foo
+Foo Bar Foo Bar TE:Cannot assign Baz to property Holder::$f of type Foo Foo null Bar null Foo Baz Bar Foo Baz Foo Baz Bar E:Cannot modify readonly property Holder::$ro E2:Cannot modify readonly property Holder::$ro Bar
+Foo Bar Foo Bar TE:Cannot assign Baz to property Holder::$f of type Foo Foo null Bar null Foo Baz Bar Foo Baz Foo Baz Bar E:Cannot modify readonly property Holder::$ro E2:Cannot modify readonly property Holder::$ro Foo
+E3:Cannot modify protected(set) readonly property R::$x from global scope
+Foo
+E4:Cannot modify readonly property R::$x
+Foo
+"
+        );
+    }
+
+    /// Writes from temporaries: moved into a slot whose old value owns
+    /// nothing, copied where the result is used (`$a->p = $a->q = $x`,
+    /// `return $this->p = $x`, an argument) or the old value is released
+    /// (its destructor's order). Expected output from C PHP 8.5.
+    #[test]
+    fn property_writes_from_temporaries_match_php() {
+        let out = run(r#"<?php
+class D { public function __construct(public string $n) {} public function __destruct() { echo "~", $this->n, " "; } }
+class P {
+    public $p = null; public $q = null; public string $s = '';
+    public function chain($x) { return $this->p = $this->q = $x . '!'; }
+    public function ret($x) { return $this->p = [$x, 1]; }
+    public function arg($x) { return strlen($this->s = $x . $x); }
+    public function obj($n) { $this->p = new D($n); }
+    public function strOverStr($x) { $this->s = $x . '-'; $this->s = $x . '+'; }
+}
+function f($v) { return is_array($v) ? count($v) : $v; }
+for ($i = 0; $i < 3; $i++) {
+    $o = new P;
+    echo $o->chain("c$i"), ' ', $o->p, ' ', $o->q, "\n";
+    $r = $o->ret("r$i"); $r[0] .= 'x'; echo $r[0], ' ', $o->p[0], ' ', f($o->p = ['a', 'b']), "\n";
+    echo $o->arg("a$i"), ' ', $o->s, "\n";
+    $o->obj("A$i"); $o->obj("B$i"); echo "| "; $o->p = null; echo "\n";
+    $o->strOverStr("s$i"); echo $o->s, "\n";
+    $t = new D("T$i"); $o->q = $t; unset($t); echo "kept "; $o->q = 1; echo "\n";
+}
+"#);
+        assert_eq!(
+            out,
+            r"c0! c0! c0!
+r0x r0 2
+4 a0a0
+~A0 | ~B0 
+s0+
+kept ~T0 
+c1! c1! c1!
+r1x r1 2
+4 a1a1
+~A1 | ~B1 
+s1+
+kept ~T1 
+c2! c2! c2!
+r2x r2 2
+4 a2a2
+~A2 | ~B2 
+s2+
+kept ~T2 
+"
+        );
     }
 
     #[test]

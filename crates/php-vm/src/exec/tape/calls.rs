@@ -399,6 +399,11 @@ const PLAN_TMP: u8 = 2;
 const PLAN_PLACE: u8 = 3;
 /// [`Plan::kinds`]: the argument is `$this`.
 const PLAN_THIS: u8 = 4;
+/// [`Plan::kinds`]: the argument is a class constant (`f(A::X)`,
+/// `$o->m(static::X)`), its `FetchClassConst` at op index [`Plan::idx`]
+/// between the call's start and its `Send`: read from the op's cache
+/// entry (`rtcache::class_const_hit_in`), a miss handing the call back.
+const PLAN_CCONST: u8 = 5;
 
 /// What a planned call site is.
 #[derive(Clone, PartialEq)]
@@ -499,19 +504,37 @@ struct PlanCallee {
 }
 
 /// The arguments of the call started at `i`, when a plan can pass them:
-/// each a compiled variable, a literal or a temporary, by value, at most
-/// [`PLAN_ARGS`], then the `DoCall`.
+/// each a compiled variable, a literal or a temporary, by value, or a
+/// class constant fetched into the temporary its `Send` passes, at most
+/// [`PLAN_ARGS`], then the `DoCall` (whose index is returned last).
 #[allow(clippy::type_complexity)]
 fn plan_sends(
     code: &OpArray,
     i: usize,
-) -> Option<(usize, [u8; PLAN_ARGS], [u32; PLAN_ARGS], Option<u32>)> {
+) -> Option<(usize, [u8; PLAN_ARGS], [u32; PLAN_ARGS], Option<u32>, usize)> {
     let mut kinds = [0u8; PLAN_ARGS];
     let mut idx = [0u32; PLAN_ARGS];
     let mut n = 0;
+    let mut j = i + 1;
     loop {
-        match code.ops.get(i + 1 + n)? {
-            Op::DoCall { dst } => return Some((n, kinds, idx, *dst)),
+        match code.ops.get(j)? {
+            Op::DoCall { dst } => return Some((n, kinds, idx, *dst, j)),
+            Op::FetchClassConst {
+                class:
+                    ClassSpec::Named(_) | ClassSpec::SelfClass | ClassSpec::Parent | ClassSpec::Static,
+                name: Operand::Lit(_),
+                dst,
+            } if n < PLAN_ARGS => match code.ops.get(j + 1)? {
+                Op::Send {
+                    src: ArgSrc::Val(Operand::Tmp(t)),
+                } if t == dst => {
+                    kinds[n] = PLAN_CCONST;
+                    idx[n] = u32::try_from(j).ok()?;
+                    n += 1;
+                    j += 2;
+                }
+                _ => return None,
+            },
             Op::Send { src } if n < PLAN_ARGS => {
                 let (k, x) = match src {
                     ArgSrc::Val(Operand::Cv(cv)) => (PLAN_CV, *cv),
@@ -530,6 +553,7 @@ fn plan_sends(
                 kinds[n] = k;
                 idx[n] = x;
                 n += 1;
+                j += 1;
             }
             _ => return None,
         }
@@ -579,6 +603,22 @@ fn plan_takes(uf: &UserFunction, n: usize) -> bool {
         // (A variadic call's extras pass through the compiled variables
         // after the bound ones: `variadic_extras_of`.)
         && uf.code.cv_names.len() >= n
+}
+
+/// A [`PLAN_CCONST`] argument: the value the `FetchClassConst` at op
+/// index `at` of `code` finds in its cache entry for the running frame
+/// `caller`; `None` for a miss (the call then runs the usual way, the
+/// fetch with it).
+fn plan_class_const(code: &OpArray, caller: &crate::vm::Frame, at: u32) -> Option<Value> {
+    let Some(Op::FetchClassConst {
+        class,
+        name: Operand::Lit(name),
+        ..
+    }) = code.ops.get(at as usize)
+    else {
+        return None;
+    };
+    crate::rtcache::class_const_hit_in(caller, class, *name)
 }
 
 /// A call site's plan: unset until the site is looked at, then its plan
@@ -648,7 +688,7 @@ fn plan_store(code: &OpArray, at: usize, site: usize, callee: Option<PlanCallee>
     // (Before any store below: `Tape::clear_plans` looks at the slots only
     // when this is set.)
     code.tape.plans_stored.set(true);
-    let Some((n, kinds, idx, dst)) = plan_sends(code, at) else {
+    let Some((n, kinds, idx, dst, end)) = plan_sends(code, at) else {
         return;
     };
     // A function the JIT may still compile whole (`compiled`, which only
@@ -691,12 +731,12 @@ fn plan_store(code: &OpArray, at: usize, site: usize, callee: Option<PlanCallee>
         is_static: false,
         fetches: kinds[..n]
             .iter()
-            .any(|k| matches!(*k, PLAN_PLACE | PLAN_THIS)),
+            .any(|k| matches!(*k, PLAN_PLACE | PLAN_THIS | PLAN_CCONST)),
         kinds,
         idx,
         dst,
         first_op: 0,
-        done: at + n + 2,
+        done: end + 1,
         class_addr: 0,
         scope_addr: 0,
         more: Default::default(),
@@ -1115,14 +1155,14 @@ fn call_planned(
                 Some(v) => v,
             },
             // Read now, moved in by the second pass.
-            PLAN_PLACE | PLAN_THIS => {
+            PLAN_PLACE | PLAN_THIS | PLAN_CCONST => {
                 let Some(fetched) = fetched.as_deref_mut() else {
                     return false;
                 };
-                let v = if plan.kinds[i] == PLAN_THIS {
-                    caller.this().map(|o| Value::Object(o.clone()))
-                } else {
-                    caller.send_place_hit(plan.idx[i])
+                let v = match plan.kinds[i] {
+                    PLAN_THIS => caller.this().map(|o| Value::Object(o.clone())),
+                    PLAN_PLACE => caller.send_place_hit(plan.idx[i]),
+                    _ => plan_class_const(code, caller, plan.idx[i]),
                 };
                 match v {
                     Some(v) if !matches!(v, Value::Reference(_)) => {
@@ -1174,7 +1214,7 @@ fn call_planned(
                 Some(t) => std::mem::take(t),
                 None => continue,
             },
-            PLAN_PLACE | PLAN_THIS => match fetched.as_deref_mut() {
+            PLAN_PLACE | PLAN_THIS | PLAN_CCONST => match fetched.as_deref_mut() {
                 Some(fetched) => std::mem::take(&mut fetched[i]),
                 None => continue,
             },

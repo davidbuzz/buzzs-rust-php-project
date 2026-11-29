@@ -28,8 +28,8 @@ use super::super::{num_bin, CvOpData, Flow, Num};
 use super::{is_plain_value, plain_truth, put_tmp, store_fetched_in};
 use crate::opcode::{BinKind, ClassSpec, FetchMode, IncDecKind, Operand, PlaceId};
 use crate::rtcache::{
-    class_const_hit_dyn_in, class_const_hit_in, const_hit_in, static_place_cell_in,
-    static_prop_entry_in,
+    class_const_hit_dyn_in, class_const_hit_in, class_const_value_ptr_in, const_hit_in,
+    static_place_cell_in, static_prop_entry_in,
 };
 use crate::vm::{Frame, Vm, VmResult};
 use php_runtime::{BinaryOp, Value, ZStr};
@@ -100,6 +100,26 @@ pub(in crate::exec) fn fetch_class_const_in(
             }
         }
         v
+    } else if let Some(p) = class_const_value_ptr_in(f, class, name) {
+        // SAFETY: `p` points into the running op array's cache, which the
+        // frame keeps alive and which nothing changes until the value is
+        // stored (the store calls no user code and looks nothing up).
+        let v = unsafe { &*p };
+        // The folded `AssignCv` into a variable holding nothing to release
+        // and mirrored in no symbol table: one bounds check, the old value
+        // forgotten (a scalar) or released (a string).
+        if let Some(to) = to {
+            if !f.symtab_attached {
+                if let Some(slot) = f.slots.cvs_mut().get_mut(to as usize) {
+                    if super::is_plain_slot(slot.get()) {
+                        let old = slot.set(Some(super::copy_value(v)));
+                        super::super::discard_unrooted(old);
+                        return Some(true);
+                    }
+                }
+            }
+        }
+        return Some(store_fetched_in(f, dst, to, super::copy_value(v)));
     } else {
         class_const_hit_in(f, class, name)?
     };

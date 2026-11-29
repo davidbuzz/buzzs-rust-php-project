@@ -1488,6 +1488,7 @@ impl Compiler<'_> {
             is_trait: kind == ClassKind::Trait,
             is_interface: kind == ClassKind::Interface,
             is_anon,
+            ct_consts: Vec::new(),
         });
         let saved_closure_depth = self.closure_depth;
         self.closure_depth = 0;
@@ -1522,6 +1523,7 @@ impl Compiler<'_> {
             is_trait: kind == ClassKind::Trait,
             is_interface: kind == ClassKind::Interface,
             is_anon,
+            ct_consts: Vec::new(),
         });
         let saved_closure_depth = self.closure_depth;
         self.closure_depth = 0;
@@ -1917,6 +1919,17 @@ impl Compiler<'_> {
                         if let (Some(ty), ConstExpr::Value(value)) = (&ty, &value) {
                             if !ty.accepts_default(value) {
                                 return self.err(format!("Cannot use {} as value for class constant {cname}::{} of type {}", value.value_name(), c.name.as_str_lossy(), ty.to_php_string()), c.span.line);
+                            }
+                        }
+                        if let ConstExpr::Value(v) = &value {
+                            let deprecated = attrs
+                                .iter()
+                                .any(|a| a.name.eq_ignore_ascii_case(b"Deprecated"));
+                            if !deprecated && !matches!(v, Value::Object(_) | Value::Reference(_)) {
+                                if let Some(cls) = self.classes.last_mut() {
+                                    cls.ct_consts
+                                        .push((ZStr::from(c.name.name.as_slice()), v.clone()));
+                                }
                             }
                         }
                         consts.push(ConstDecl {

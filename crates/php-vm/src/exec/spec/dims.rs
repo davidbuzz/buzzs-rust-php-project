@@ -1177,6 +1177,100 @@ mod tests {
         String::from_utf8_lossy(&out).into_owned()
     }
 
+    /// `foreach` by value over objects and arrays on the tape's plain
+    /// step, and the cases it leaves to the general step: the old value's
+    /// last handle (its destructor's order), a reference as the loop
+    /// variable (`=&`, `global`, `static`), the array separated in the loop,
+    /// a symbol table mirroring the variables (`compact`, `extract`, `$$`).
+    /// Expected output from C PHP 8.5.
+    /// `foreach ($h as $k => $v)` over objects and arrays on the tape's
+    /// second plain step, and what it leaves to the general step: a
+    /// reference as the key variable, the old value's last handle, a symbol
+    /// table mirroring the variables. Expected output from C PHP 8.5.
+    #[test]
+    fn foreach_key_value_over_objects_and_arrays_matches_php() {
+        let out = run(r#"<?php
+class D { public function __construct(public string $n) {} public function __destruct() { echo "~", $this->n, " "; } }
+function h($p) { return ["a$p" => new D("$p-a"), "b$p" => [1, 2], 7 => new D("$p-7"), "c$p" => 'str']; }
+function run($r) {
+    foreach (h($r) as $k => $v) { echo $k, ':', is_object($v) ? $v->n : gettype($v), ' '; } echo "\n";
+    $k = 'x'; $kr = &$k; foreach (h("r$r") as $k => $v) {} echo $kr, "\n"; unset($kr);
+    $v = new D("old$r"); foreach (h("o$r") as $k => $v) { echo $k, ' '; } echo "\n";
+    $arr = h("e$r"); foreach ($arr as $key => $val) { $c = compact('key', 'val'); echo $c['key'], ' '; } echo "\n";
+}
+for ($r = 0; $r < 2; $r++) run($r);
+"#);
+        assert_eq!(
+            out,
+            r"a0:0-a b0:array 7:0-7 c0:string ~0-a ~0-7 
+~r0-a ~r0-7 cr0
+~old0 ao0 bo0 7 co0 ~o0-a ~o0-7 
+ae0 be0 7 ce0 
+~e0-a ~e0-7 a1:1-a b1:array 7:1-7 c1:string ~1-a ~1-7 
+~r1-a ~r1-7 cr1
+~old1 ao1 bo1 7 co1 ~o1-a ~o1-7 
+ae1 be1 7 ce1 
+~e1-a ~e1-7 "
+        );
+    }
+
+    #[test]
+    fn foreach_over_objects_and_arrays_matches_php() {
+        let out = run(r#"<?php
+class D { public function __construct(public string $n) {} public function __destruct() { echo "~", $this->n, " "; } }
+function objs($p) { $a = []; for ($i = 0; $i < 3; $i++) $a[] = new D("$p$i"); return $a; }
+function run($round) {
+    // plain loop over objects, then over arrays, then mixed
+    $a = objs("a$round"); foreach ($a as $o) { echo $o->n, ' '; } echo "\n";
+    $arrs = [[1, 2], [3], ['x' => 4]]; foreach ($arrs as $v) { echo count($v), ' '; } echo "\n";
+    $mixed = [1, new D("m$round"), 'two', [3], null, new D("n$round")];
+    foreach ($mixed as $v) { echo gettype($v), ' '; } echo "\n";
+    // the last handle of the old value: elements made in the loop body
+    foreach ([1, 2, 3] as $k) { $tmp = new D("t$round$k"); foreach ([$tmp] as $v) {} unset($tmp); echo "| "; } echo "\n";
+    // the old value's release frees it (only the loop variable held it)
+    $v = new D("old$round"); foreach (objs("b$round") as $v) { echo $v->n, ' '; } echo "\n";
+    // a reference as the loop variable
+    $x = 5; $v = &$x; foreach (objs("r$round") as $v) {} echo get_class($x), ' ', $x->n, "\n"; unset($v);
+    // the array modified (separated) in the loop
+    $a = objs("s$round"); foreach ($a as $i => $o) { $a[] = new D("added$i"); if ($i > 1) break; } echo count($a), "\n";
+    // a symbol table mirroring the variables
+    $arr = objs("e$round"); foreach ($arr as $obj) { $names = compact('obj'); echo $names['obj']->n, ' '; } echo "\n";
+    extract(['w' => 1]); foreach (objs("x$round") as $w) { echo ${'w'}->n, ' '; } echo "\n";
+}
+function g() { global $gv; foreach (objs("g") as $gv) {} echo $gv->n, "\n"; }
+function st() { static $sv; foreach (objs("st") as $sv) {} echo $sv->n, "\n"; }
+for ($r = 0; $r < 2; $r++) { run($r); }
+g(); g(); st(); st(); echo $gv->n ?? '-', "\n";
+"#);
+        assert_eq!(
+            out,
+            r"a00 a01 a02 
+2 1 1 
+integer object string array NULL object 
+| ~t01 | ~t02 | 
+~t03 ~old0 b00 b01 b02 ~b00 ~b01 
+~b02 ~r00 ~r01 D r02
+~a00 ~a01 ~a02 6
+e00 e01 e02 
+x00 x01 x02 ~x00 ~x01 
+~s00 ~s01 ~added0 ~added1 ~added2 ~s02 ~m0 ~n0 ~r02 ~e00 ~e01 ~e02 ~x02 a10 a11 a12 
+2 1 1 
+integer object string array NULL object 
+| ~t11 | ~t12 | 
+~t13 ~old1 b10 b11 b12 ~b10 ~b11 
+~b12 ~r10 ~r11 D r12
+~a10 ~a11 ~a12 6
+e10 e11 e12 
+x10 x11 x12 ~x10 ~x11 
+~s10 ~s11 ~added0 ~added1 ~added2 ~s12 ~m1 ~n1 ~r12 ~e10 ~e11 ~e12 ~x12 ~g0 ~g1 g2
+~g2 ~g0 ~g1 g2
+~st0 ~st1 st2
+~st2 ~st0 ~st1 st2
+g2
+~g2 ~st2 "
+        );
+    }
+
     /// Normalised keys, packed holes, a variable holding an object (its
     /// destructor runs at the assignment, value before key), one bound by
     /// reference, an attached symbol table.

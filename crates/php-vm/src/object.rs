@@ -76,6 +76,11 @@ pub mod oflags {
     /// collector's state). [`GC_BUFFERED`] stays the sticky hint the free
     /// of the object reads.
     pub const GC_ROOTED: u32 = 1 << 9;
+    /// The object has lazy-object state (`ObjectData::lazy` is `Some`), or
+    /// it is being set or cleared: what [`super::ObjectData::not_lazy`]
+    /// tests, as a flag (set before the state is stored, cleared once it
+    /// has been taken away, by `reflection::lazy`'s `set_info`).
+    pub const LAZY: u32 = 1 << 10;
 }
 
 /// The state of a PHP object: the fixed part of its allocation (the
@@ -129,7 +134,11 @@ impl ObjectData {
     #[allow(clippy::inline_always)]
     #[must_use]
     pub fn not_lazy(&self) -> bool {
-        self.lazy.try_borrow().is_ok_and(|l| l.is_none())
+        // The flag says what the state's cell would: `Some` or being
+        // changed (borrowed) only while it is set.
+        let not_lazy = self.flags.get() & oflags::LAZY == 0;
+        debug_assert!(!not_lazy || self.lazy.try_borrow().is_ok_and(|l| l.is_none()));
+        not_lazy
     }
 
     /// Whether declared slot `idx` was explicitly unset (`unset()` on a
