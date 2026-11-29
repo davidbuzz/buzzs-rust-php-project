@@ -220,3 +220,178 @@ the weak handle for each mark change and cost +32.6M on a synthetic build
 of 100,000 objects with 40,000 roots (`gcwork/st.php`); with the pointer it
 is +5.4M there (the marks moved with the buffer at each due run), against
 -2.2G on MW Api.
+
+## Design note: php-src's scheme (marks in place, no edge list)
+
+Status: proposal, nothing built. Numbers are estimates unless marked
+measured.
+
+### What php-src does and what we do
+
+php-src (`zend_gc.c`) keeps no graph. `gc_mark_roots` walks from each
+root, colours what it reaches grey and decrements the reference count of
+everything it reaches (trial deletion, in the count itself);
+`gc_scan_roots` walks again: a grey node with a count above zero is live
+and `gc_scan_black` walks its subgraph a third time restoring the counts
+(colour black, the default); the rest turns white; `gc_collect_roots`
+walks the white nodes once more, adding them to the root buffer in its
+order, and they are freed in buffer order. The colours and the buffer
+slot live in the node's own `GC_INFO`, the counter is the refcount.
+
+We build a graph per pass: a node per object/array/reference reached
+(24-byte nodes in chunks, a mark word each), the edges in one flat list,
+objects found by handle (`obj_index`), shared arrays and references by
+address (`FxHashMap`). `internal` (edges in) replaces the decrement,
+because an `Rc` count cannot be lowered without freeing.
+
+What the graph and the edge list buy today:
+
+1. **Liveness without touching counts.** `analyze` compares `strong` with
+   `internal` per node, then spreads "live" along the recorded edges. No
+   second walk of any object's contents.
+2. **The destructor phase.** `white_order` (php-src's buffer order for
+   garbage added by `gc_collect_white`) and `remove_nested`
+   (`gc_remove_nested_data_from_buffer`) walk the garbage through
+   `children()`, in the order the contents were enumerated, and give
+   every garbage array or object a buffer slot or placeholder; leaf arrays
+   take ids after the nodes (step 4).
+3. **The free order.** The free phase empties the garbage nodes in node
+   order: breadth first from the roots in slot order, then the provider
+   roots, the zombies, the self-containing arrays, then (full runs) the
+   object store's order. That order decides which handles are freed first,
+   so the ids the next objects get.
+4. **`GC_G(visited)`** is the node count plus the leaves.
+
+### What would change
+
+Marks in place for objects, none for arrays and references with one
+handle, a side table for shared ones:
+
+* **Objects**: the 22 free bits of `oflags` (10-31) hold a 2-bit colour
+  and a 20-bit trial-deletion count (`internal`), which return to zero as
+  php-src's return to black (`scan_black` re-increments). `ObjectData`
+  stays at its 104-byte budget; a count that would pass 2^20 saturates and
+  makes the object live (the restore then zeroes instead of subtracting).
+* **Arrays and references with one handle** need no state at all: they
+  are reached exactly once (their holder is the only one), so their count
+  is trivially their one handle; they are live exactly when the holder is
+  (the reasoning of step 4, generalised to arrays that hold collectables:
+  their contents are walked, they themselves need no mark).
+* **Shared arrays and references** (`refcount > 1`) keep a side table by
+  address, as today (`FxHashMap<usize, (colour, count)>`), but no node.
+* **Walks**: mark (decrement = count up, colour grey), scan (per root:
+  `strong > count` -> scan black, else white), as php-src. No node list,
+  no edge list, no `obj_index`.
+* **Garbage**: after the scan, an explicit graph is built for the white
+  part only (7% of the nodes on the MW Api ruler, 3 nodes in gcb): a BFS
+  over white nodes seeded with the pass's roots in the order the graph is
+  seeded today. Every phase after the analysis (`white_order`,
+  `remove_nested`, the placeholder slots, the destructor calls, the free
+  phase, leaf ids) then runs unchanged on that small graph.
+* **WeakMap entries** (`CondEdge`): php-src's `GC_FROM_WEAKMAP` /
+  `GC_FROM_WEAKMAP_KEY` flags. The value of an entry is decremented in the
+  mark walk and only restored in the scan when both the map and the key
+  end black; with in-place colours that is a second look at each entry
+  after the scan of the map and of the key (php-src does the same).
+* **Native state** (`GcTraverse`) is called two or three times per object
+  instead of once; the contract (no mutation, deterministic) already
+  allows it.
+
+### Keeping the orders identical
+
+* **Free order and object ids.** The garbage graph is built breadth first
+  from the same seed sequence. Garbage is reachable only from garbage
+  (a live parent would make it live), and every seed that is garbage keeps
+  its position among the garbage seeds, so the discovery order of the
+  white nodes in a BFS of the white subgraph is their relative order in
+  today's BFS of the whole graph (by induction over the queue: a white
+  node is discovered when its first white parent in queue order is
+  expanded, and the white parents keep their relative order). The free
+  phase walks that graph in node order: the same free order.
+* **Destructor order, buffer slots.** `white_order` and `remove_nested`
+  depend only on the roots' slot order, on node order (for garbage only
+  found through the object store) and on the order of each node's
+  children: all three are the same in the white graph.
+* **`visited`** is counted by the mark walk (each object, array and
+  reference reached once, leaves included): the same number.
+* **Where it cannot be identical**: nowhere in observable behaviour if
+  the above holds. Internally the mark walk is depth first (php-src's
+  stack); nothing observable reads its order. A pass that unwinds in the
+  middle (a Rust panic, not a PHP exception: no PHP code runs in the
+  walks) leaves colours and counts in objects; a guard has to clear them
+  (a walk from the roots again), or a later pass would read stale counts.
+
+### Estimate (gcb, 100,000 objects)
+
+Measured today: 114.8M a collection (C 8.5: 35.3M); 337,505 visited, of
+which ~75,000 leaf arrays, ~262,500 nodes; 475,002 edges; ~950,000 values
+enumerated (6 property slots an object plus array elements).
+
+Today, by callgrind line attribution (before step A, scaled): building
+the graph ~70% (the per-value dispatch ~10 instructions a value, a node
+push ~65 a node, an edge push and count ~8 an edge), the analysis ~20%
+(the per-node `strong`/`internal` test and the spread along the edges),
+the rest ~10% (taking the garbage, dropping the graph).
+
+In place:
+
+| Part | Per | Count | Instructions |
+|---|---:|---:|---:|
+| values enumerated, mark walk + scan-black walk | ~10 | 2 x 950k | 19M |
+| count up/down in place (object edges), lookups for shared arrays | ~6 | 2 x 475k | 5.7M |
+| colour test/set and the walk's stack, per node | ~10 | 2 x 337k | 6.7M |
+| slot borrows and the native-state lookups | ~10 | 2 x 100k | 2M |
+| roots, garbage graph (3 nodes here), overhead | | | ~5M |
+| **total** | | | **~38M (range 35-55M)** |
+
+So a collection would go from 114.8M to ~40-55M: -50% to -65%, from 3.25x
+to ~1.2-1.5x C. The scan-black walk is the price of having no edge list:
+it costs about what the edge pushes, the node pushes and the spread cost
+today together, minus the node table.
+
+**MW Api**: `gc_run` was 7.05% of the ruler at step 4; after step A
+(-8.5% of a collection) it is ~6.5% of 255.4G, ~16.6G. MW's graphs have
+2.8 edges a node (gcb 1.4) and more native state, so take the low end of
+the saving: -45% to -60% of the collection, **-7.5G to -10G, -3% to -4%
+of the MW Api ruler**. Laravel collects rarely: little change expected.
+
+### Risk
+
+* **Behaviour (medium)**: the free order argument above, WeakMap
+  conditional liveness, the destructor phase's inputs (`removed`, the
+  slots) all rebuilt on the white graph. Checks: PHPT (17 dirs, the gc
+  ones first), the probes, and a cross-check mode that runs both analyses
+  on every pass and compares the white sets and their order (debug
+  builds), over PHPT and an MW slice.
+* **State in objects (medium)**: colours and counts left behind by an
+  interrupted pass corrupt later passes (not memory safety: the Rc counts
+  are never touched, so no premature free, but wrong liveness could free
+  a live cycle's contents, which the free phase empties: a use of an
+  emptied object, PHP-visible). Needs the unwind guard and the debug
+  cross-check.
+* **Count saturation (low)**: 2^20 internal references to one object.
+* **Cost (low-medium)**: the estimate rests on ~10 instructions a value
+  enumerated; the per-value dispatch measured neutral to rewrite (step
+  B-dispatch), so the walk cost is roughly what it is today, paid twice.
+
+### Staged plan (each stage measured alone, same checks as before)
+
+1. **Phase split, measurement only.** Split build / analyze / tail into
+   non-inlined functions in a local build, callgrind on gcb and the
+   `ApiParseTest` slice: the real shares behind the estimate. Gate: the
+   analysis plus edge pushes and node pushes must be at least ~40% of a
+   collection, or the saving cannot be had.
+2. **Garbage graph after the analysis**, with the current analysis kept:
+   build the white-only graph and run the destructor and free phases on
+   it, the full graph dropped right after `analyze`. Behaviour identical
+   by the argument above; checks it in isolation (probes, PHPT, the debug
+   cross-check of the order). Cost: slightly more (a second small build);
+   it is the enabler.
+3. **Marks in place for objects** (oflags colour + count), one-handle
+   arrays and references stateless, shared ones in the side table, mark
+   and scan walks; the full graph gone. The big step: -50% to -65% of a
+   collection expected. Debug cross-check against the old analysis.
+4. **WeakMap entries in place** (until then a pass that meets a WeakMap
+   falls back to the graph analysis: rare on both apps).
+5. **Cleanup**: drop the leaf ids and `Graph` parts only the old analysis
+   used, keep the white graph.
