@@ -719,10 +719,9 @@ impl Vm {
         let fresh = {
             let decls = unit.decls.classes.borrow();
             DeclSet::new(decls.len(), |i| {
-                decls.get(i).is_some_and(|d| {
-                    d.flags & crate::class::cflags::ANON == 0
-                        && !class_declared(&self.classes, d.name.as_bytes())
-                })
+                decls
+                    .get(i)
+                    .is_some_and(|d| !class_declared(&self.classes, d.name.as_bytes()))
             })
         };
         let mut progress = !unit.hoisted_classes.is_empty();
@@ -750,7 +749,51 @@ impl Vm {
                 }
             }
         }
+        self.link_unbound_anon_classes(unit)?;
         self.order_unit_classes(unit, start, &fresh);
+        Ok(())
+    }
+
+    /// The file's anonymous classes with no parent, interface or trait
+    /// (and no property hook whose variance waits on a class), which
+    /// `zend_compile_class_decl()` links as it compiles them ("link
+    /// unbound simple class"): they are declared before the file runs,
+    /// listed by `get_declared_classes()` whether or not their `new class`
+    /// ever runs, without the class-linked observer notification. The
+    /// others are linked by their first `new class`
+    /// ([`Vm::declare_anon_class`]).
+    fn link_unbound_anon_classes(&mut self, unit: &CompiledUnit) -> VmResult<()> {
+        let simple: Vec<Rc<crate::class::ClassDecl>> = unit
+            .decls
+            .classes
+            .borrow()
+            .iter()
+            .filter(|d| {
+                d.flags & crate::class::cflags::ANON != 0
+                    && d.parent.is_none()
+                    && d.interfaces.is_empty()
+                    && d.traits.is_empty()
+            })
+            .cloned()
+            .collect();
+        for d in simple {
+            if self.bound_decls.contains_key(&(Rc::as_ptr(&d) as usize))
+                || class_declared(&self.classes, d.name.as_bytes())
+                || !self.can_early_bind(&d)
+            {
+                continue;
+            }
+            let quiet = std::mem::replace(&mut self.observer.quiet_link, true);
+            let r = self.declare_class(&d, true);
+            self.observer.quiet_link = quiet;
+            if let Err(e) = r {
+                match e {
+                    Throw::Fatal | Throw::Exit | Throw::FiberSuspend => return Err(e),
+                    // Raised again when its `new class` runs.
+                    Throw::Exception(_) => {}
+                }
+            }
+        }
         Ok(())
     }
 

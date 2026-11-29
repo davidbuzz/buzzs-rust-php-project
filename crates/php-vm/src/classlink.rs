@@ -1071,6 +1071,25 @@ impl Vm {
         Ok(())
     }
 
+    /// `ZEND_DECLARE_ANON_CLASS`: the class of a `new class` expression,
+    /// linked by its first execution unless its file linked it already
+    /// ([`Vm::link_unbound_anon_classes`]). php-src put it in the class
+    /// table when its file was compiled, so a class linked here keeps the
+    /// place in the declaration order its file gave it, like a hoisted
+    /// class bound by its statement.
+    pub(crate) fn declare_anon_class(&mut self, decl: &Rc<ClassDecl>) -> VmResult<Rc<Class>> {
+        let key = Rc::as_ptr(decl) as usize;
+        if let Some(c) = self.bound_decls.get(&key) {
+            return Ok(c.clone());
+        }
+        let placed = take_order_placeholder(key);
+        let cls = self.declare_class(decl, true)?;
+        if placed {
+            self.drop_placeholder_duplicate(&decl.name);
+        }
+        Ok(cls)
+    }
+
     /// A hoisted class bound by its statement keeps the place in the
     /// declaration order its file gave it ([`Vm::order_hoisted_classes`]):
     /// the name [`Vm::register_class`] just appended goes again when the

@@ -141,6 +141,10 @@ pub(crate) struct ObserverState {
     pub(crate) in_hook: bool,
     pub(crate) keep_builtin_frame: bool,
     pub(crate) quiet_builtin: bool,
+    /// A class is being linked when its file is compiled, which php-src
+    /// does without `zend_observer_class_linked_notify` (an anonymous
+    /// class with no parent, interface or trait, `zend_compile_class_decl`).
+    pub(crate) quiet_link: bool,
     initialized: HashMap<(u8, usize), (Identity, bool)>,
     exception: Option<Obj>,
     /// `exit()` is unwinding: `EG(exception)` is the `UnwindExit` object.
@@ -458,6 +462,9 @@ impl Vm {
         let Some(hooks) = self.observer.hooks else {
             return;
         };
+        if class && self.observer.quiet_link {
+            return;
+        }
         let hook = if class {
             hooks.class_linked
         } else {

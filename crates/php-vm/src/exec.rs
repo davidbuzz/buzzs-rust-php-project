@@ -2602,7 +2602,7 @@ impl Vm {
                     }
                     Op::DeclareAnonClass { idx, dst } => {
                         let d = code.decls.classes.borrow()[*idx as usize].clone();
-                        let c = self.declare_class(&d, true)?;
+                        let c = self.declare_anon_class(&d)?;
                         self.set_tmp(*dst, Value::Str(c.name.clone()));
                         Flow::Next
                     }
