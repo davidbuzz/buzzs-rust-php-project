@@ -390,30 +390,31 @@ impl Vm {
             .filter(|&x| !g.live(x) && !removed.get(x).copied().unwrap_or(false))
             .filter_map(|x| match &g.nodes[x].handle {
                 Handle::Arr(a) => Some(a.addr()),
-                Handle::Owned(Value::Array(a)) => Some(a.addr()),
                 _ => None,
             })
             .collect();
-        // Own the handles of the nodes to free and forget everything else,
-        // before the handles the pass held are released and before a
-        // destructor runs (nothing here can reach a zero count: every
-        // garbage node is still held by its cycle). The edges and indexes
-        // are done with, and the node list itself keeps the handles (no
-        // second list: peak memory on large heaps).
+        // Own the handles of the nodes to free, in node order, before the
+        // handles the pass held are released and before a destructor runs
+        // (nothing here can reach a zero count: every garbage node is
+        // still held by its cycle). The edges and indexes are done with;
+        // the node list is released a chunk at a time as it is walked, so
+        // the peak stays that of the graph on large heaps.
         g.drop_edges();
         let marks = g.take_marks();
-        for (i, node) in g.nodes.iter_mut().enumerate() {
-            node.handle = if marks.get(i).is_none_or(|f| f & LIVE != 0)
-                || removed.get(i).copied().unwrap_or(false)
-            {
-                Handle::Taken
-            } else {
-                node.handle.own()
-            };
+        let mut to_free: Vec<Value> = Vec::with_capacity(garbage);
+        let mut at = 0;
+        for chunk in std::mem::take(&mut g.nodes).into_chunks() {
+            for node in &chunk {
+                if marks.get(at).is_some_and(|f| f & LIVE == 0)
+                    && !removed.get(at).copied().unwrap_or(false)
+                {
+                    to_free.push(node.handle.own());
+                }
+                at += 1;
+            }
         }
         drop(marks);
         drop(held);
-        let to_free = g.nodes;
         drop(quiet);
 
         // Destructor phase.
@@ -430,11 +431,7 @@ impl Vm {
         let quiet = Quiet::new(providers);
         let mut trash: Vec<Value> = Vec::new();
         let mut states: Vec<Box<dyn Any>> = Vec::new();
-        for node in to_free.iter() {
-            // Most of the list: the live nodes, emptied above.
-            let Handle::Owned(v) = &node.handle else {
-                continue;
-            };
+        for v in &to_free {
             match v {
                 Value::Object(o) => clear_object(object::data(o), &mut trash, &mut states),
                 Value::Reference(r) => {

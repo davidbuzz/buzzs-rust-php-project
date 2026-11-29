@@ -34,8 +34,8 @@ const LEAF: u32 = 1 << 31;
 /// A graph of them is valid while nothing can release a value: a pass
 /// builds and analyses it without running PHP code (traversals may not
 /// mutate, see [`super::GcTraverse`]), so every node stays held by what
-/// held it when it was found, and the pass turns the garbage nodes into
-/// owned handles ([`Handle::Owned`]) before it runs a destructor.
+/// held it when it was found, and the pass takes owned handles of the
+/// garbage nodes ([`Handle::own`]) before it runs a destructor.
 pub(super) struct Unowned<T>(ManuallyDrop<T>);
 
 impl<T> Unowned<T> {
@@ -69,22 +69,27 @@ pub(super) enum Handle {
     Arr(Unowned<ZArray>),
     /// A PHP reference.
     Ref(Unowned<PhpRef>),
-    /// A garbage node, owned for the free phase ([`Handle::own`]).
-    Owned(Value),
-    /// Placeholder while the node is being expanded / after it was moved
-    /// out.
-    Taken,
 }
 
 impl Handle {
-    /// An owned handle of the same node (a count taken).
-    pub fn own(&self) -> Handle {
+    /// An owned handle of the same node (a count taken), for the free
+    /// phase.
+    pub fn own(&self) -> Value {
         match self {
-            Handle::Obj(o) => Handle::Owned(Value::Object(Obj::clone(o))),
-            Handle::Arr(a) => Handle::Owned(Value::Array(ZArray::clone(a))),
-            Handle::Ref(r) => Handle::Owned(Value::Reference(PhpRef::clone(r))),
-            Handle::Owned(v) => Handle::Owned(v.clone()),
-            Handle::Taken => Handle::Taken,
+            Handle::Obj(o) => Value::Object(Obj::clone(o)),
+            Handle::Arr(a) => Value::Array(ZArray::clone(a)),
+            Handle::Ref(r) => Value::Reference(PhpRef::clone(r)),
+        }
+    }
+
+    /// Another copy of this unowned handle (no count: nothing to drop),
+    /// read while the node is expanded and the node list grows.
+    #[inline]
+    fn copy(&self) -> Handle {
+        match self {
+            Handle::Obj(o) => Handle::Obj(Unowned::of(&**o)),
+            Handle::Arr(a) => Handle::Arr(Unowned::of(&**a)),
+            Handle::Ref(r) => Handle::Ref(Unowned::of(&**r)),
         }
     }
 }
@@ -119,10 +124,7 @@ impl Node {
     /// Whether php-src counts this node in `gc_collect_cycles()`'s result
     /// (objects and arrays; "don't count references for compatibility").
     pub fn counted(&self) -> bool {
-        !matches!(
-            self.handle,
-            Handle::Ref(_) | Handle::Owned(Value::Reference(_))
-        )
+        !matches!(self.handle, Handle::Ref(_))
     }
 
     /// The object data, if this is an object.
@@ -185,8 +187,9 @@ impl Nodes {
         self.chunks.iter().flatten()
     }
 
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut Node> {
-        self.chunks.iter_mut().flatten()
+    /// The chunks, in order (to release the list while walking it).
+    pub fn into_chunks(self) -> Vec<Vec<Node>> {
+        self.chunks
     }
 }
 
@@ -490,7 +493,7 @@ impl Graph {
     }
 
     fn expand(&mut self, i: usize) {
-        let handle = std::mem::replace(&mut self.nodes[i].handle, Handle::Taken);
+        let handle = self.nodes[i].handle.copy();
         let start = self.edges.len();
         let me = u32::try_from(i).unwrap_or(NONE - 1);
         match &handle {
@@ -504,10 +507,8 @@ impl Graph {
                 Some(v) => self.edge(&v),
                 None => self.pin(me),
             },
-            Handle::Owned(_) | Handle::Taken => {}
         }
         let n = &mut self.nodes[i];
-        n.handle = handle;
         n.start = u32::try_from(start).unwrap_or(0);
         n.len = u32::try_from(self.edges.len() - start).unwrap_or(0);
     }
@@ -654,7 +655,6 @@ fn external_refs(n: &Node, mark: u32) -> Option<usize> {
         Handle::Obj(o) => o.refcount(),
         Handle::Arr(a) => a.refcount(),
         Handle::Ref(r) => r.refcount(),
-        Handle::Owned(_) | Handle::Taken => return None,
     };
     // The handles the pass holds are counted in `internal`; a negative
     // remainder would mean an edge was enumerated twice — treat as live.
