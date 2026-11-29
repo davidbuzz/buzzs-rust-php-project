@@ -404,6 +404,9 @@ fn request_startup(_vm: &mut Vm) {
 /// `zend_test_observer_init`: installs the hooks when enabled (the INI
 /// values are final at module startup: `PHP_INI_SYSTEM`).
 fn module_startup(vm: &mut Vm) {
+    if crate::fnprof::install(vm) {
+        return;
+    }
     let enabled = ini(vm, "enabled");
     let execute_internal = ini(vm, "execute_internal");
     if !enabled && !execute_internal {

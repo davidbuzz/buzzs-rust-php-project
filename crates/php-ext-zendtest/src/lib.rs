@@ -25,6 +25,7 @@
 
 mod classes;
 mod compile;
+mod fnprof;
 mod functions;
 mod ini;
 mod iterators;
@@ -105,6 +106,7 @@ impl Extension for ZendTest {
         uri::register(m);
         #[cfg(feature = "observer")]
         observer::register(m);
+        fnprof::register(m);
         m.info(info);
         m.on_module_startup(register_optimizer_passes);
         m.on_request_startup(state::request_startup);
