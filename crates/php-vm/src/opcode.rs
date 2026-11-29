@@ -395,7 +395,9 @@ impl MatchTable {
         };
         if added {
             if let MatchKey::Str(s) = &key {
-                let h = php_runtime::string::zend_hash_bytes(s);
+                // The hash a string of these bytes caches (`ZStr::hash_value`),
+                // which `str_case` looks the subject up by.
+                let h = php_runtime::string::hash_of(s);
                 let pos = self.by_hash.partition_point(|&(kh, _)| kh <= h);
                 self.by_hash
                     .insert(pos, (h, u32::try_from(at).unwrap_or(u32::MAX)));
