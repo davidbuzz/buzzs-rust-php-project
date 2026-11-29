@@ -25,7 +25,7 @@
 //! [`Op::IssetStaticProp`]: crate::opcode::Op::IssetStaticProp
 
 use super::super::{num_bin, CvOpData, Flow, Num};
-use super::{is_plain_value, plain_truth, plain_value_in, put_tmp, store_fetched_in};
+use super::{is_plain_value, plain_truth, put_tmp, store_fetched_in};
 use crate::opcode::{BinKind, ClassSpec, FetchMode, IncDecKind, Operand, PlaceId};
 use crate::rtcache::{
     class_const_hit_dyn_in, class_const_hit_in, const_hit_in, static_place_cell_in,

@@ -16,7 +16,7 @@
 
 use super::traverse::{lookup, GcVisitor};
 use crate::object::{self, ObjectData};
-use php_runtime::{HashTable, Obj, ObjWeak, PhpRef, Value, ZArray};
+use php_runtime::{Obj, ObjWeak, PhpRef, Value, ZArray};
 use rustc_hash::FxHashMap;
 use std::mem::ManuallyDrop;
 
