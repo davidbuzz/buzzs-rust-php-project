@@ -508,7 +508,10 @@ jobs:
           cd symfony_demo
           git rev-parse HEAD
           sed -i 's/PHP_SAPI/"cli-server"/g' var/cache/dev/App_KernelDevDebugContainer.preload.php
-          timeout -s KILL "$PROJECT_TIMEOUT" php -d opcache.preload=var/cache/dev/App_KernelDevDebugContainer.preload.php public/index.php
+          # APP_DEBUG=0 as upstream (php-src d33095380e): in debug mode Symfony turns the
+          # PHP 9.0 deprecation warning of a SessionHandlerInterface without create_sid()
+          # into an exception. (Upstream's USE_TRACKED_ALLOC=1 is for Zend MM leak checks.)
+          APP_DEBUG=0 timeout -s KILL "$PROJECT_TIMEOUT" php -d opcache.preload=var/cache/dev/App_KernelDevDebugContainer.preload.php public/index.php
       - name: Test Wordpress
         if: ${{ !cancelled() }}
         run: |
