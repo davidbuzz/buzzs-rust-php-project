@@ -767,6 +767,18 @@ pub(crate) fn possible_root_obj(o: &Obj) {
     root_obj(o);
 }
 
+/// [`possible_root_obj`] of an object whose count the caller knows to be 2
+/// or more (it stays referenced after this handle's release): the test of
+/// its mark inline, without the call and the count's second load.
+#[inline(always)]
+#[allow(clippy::inline_always)] // a flag test in a `foreach` step
+pub(crate) fn possible_root_held_obj(o: &Obj) {
+    debug_assert!(o.refcount() >= 2);
+    if !is_rooted(o) {
+        root_shared_obj(o);
+    }
+}
+
 /// [`possible_root`] of an array handle.
 pub(crate) fn possible_root_array(a: &php_runtime::ZArray) {
     if a.refcount() == 1 {

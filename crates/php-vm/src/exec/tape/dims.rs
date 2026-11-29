@@ -3041,10 +3041,13 @@ pub(super) unsafe fn fe_fetch(frame: *mut Frame, inst: &Inst) -> Br {
 #[inline(never)]
 pub(super) unsafe fn fe_fetch_v(frame: *mut Frame, inst: &Inst) -> Br {
     // SAFETY: as in `fetch_dim`.
-    if fe_step_plain(unsafe { &mut *frame }, inst, false) {
+    let f = unsafe { &mut *frame };
+    // The counted step in the same body: past the plain step's decline its
+    // tests are the same loads, and no second prologue or call is paid.
+    if fe_step_plain(f, inst, false) || fe_step_counted(f, inst, false) {
         return Br::Fall;
     }
-    // SAFETY: the caller's contract, passed on; the lean path's borrow of
+    // SAFETY: the caller's contract, passed on; the lean paths' borrow of
     // the frame has ended.
     unsafe { fe_fetch_v_any(frame, inst) }
 }
@@ -3057,9 +3060,6 @@ pub(super) unsafe fn fe_fetch_v(frame: *mut Frame, inst: &Inst) -> Br {
 unsafe fn fe_fetch_v_any(frame: *mut Frame, inst: &Inst) -> Br {
     // SAFETY: as in `fetch_dim`.
     let f = unsafe { &mut *frame };
-    if fe_step_counted(f, inst, false) {
-        return Br::Fall;
-    }
     if fe_at_end(f, inst.a) {
         return Br::Jump;
     }
@@ -3073,10 +3073,13 @@ unsafe fn fe_fetch_v_any(frame: *mut Frame, inst: &Inst) -> Br {
 #[inline(never)]
 pub(super) unsafe fn fe_fetch_kv(frame: *mut Frame, inst: &Inst) -> Br {
     // SAFETY: as in `fetch_dim`.
+    // (Not the counted step here as in `fe_fetch_v`: with the key's
+    // stores it needs six more saved registers, which the plain step,
+    // over strings, paid: 116 an element to 121.)
     if fe_step_plain(unsafe { &mut *frame }, inst, true) {
         return Br::Fall;
     }
-    // SAFETY: the caller's contract, passed on; the lean path's borrow of
+    // SAFETY: the caller's contract, passed on; the lean paths' borrow of
     // the frame has ended.
     unsafe { fe_fetch_kv_any(frame, inst) }
 }
@@ -3213,7 +3216,7 @@ fn fe_step_plain(f: &mut Frame, inst: &Inst, with_key: bool) -> bool {
 }
 
 /// [`fe_step_plain`] for an element that is an object or an array (a
-/// handle of it, as `ZVAL_COPY`), out of the plain step's way: tried first
+/// handle of it, as `ZVAL_COPY`), tried in the same handler
 /// where the plain step declined. The key variable holds nothing or a
 /// plain value; the value variable holds that, or an object or array
 /// still referenced elsewhere (the previous element, which the array still
@@ -3287,7 +3290,8 @@ fn fe_step_counted(f: &mut Frame, inst: &Inst, with_key: bool) -> bool {
     };
     match to.replace(new) {
         Some(Value::Object(o)) => {
-            crate::gc::possible_root_obj(&o);
+            // `held_cell`: the count is 2 or more, so it stays referenced.
+            crate::gc::possible_root_held_obj(&o);
             drop(o);
         }
         Some(Value::Array(a)) => {
@@ -3297,7 +3301,12 @@ fn fe_step_counted(f: &mut Frame, inst: &Inst, with_key: bool) -> bool {
         // A string by its own drop; a scalar owns nothing.
         other => drop(other),
     }
-    drop(old_key);
+    // The key variable held nothing or a plain value: a string is released
+    // inline, anything else owns nothing (no out-of-line drop glue).
+    match old_key {
+        Some(Value::Str(s)) => drop(s),
+        other => std::mem::forget(other),
+    }
     true
 }
 
