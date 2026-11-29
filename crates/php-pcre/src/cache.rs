@@ -74,36 +74,24 @@ impl Default for MatchConfig {
     }
 }
 
-/// `zend_inline_hash_func()`: PHP's string hash (DJBX33A over the bytes,
-/// the top bit set), the hash the cache is keyed by.
+/// The hash the cache is keyed by: the hash a PHP string of these bytes
+/// carries ([`php_runtime::string::hash_of`], what `ZStr::hash_value`
+/// caches, as `ZSTR_H` holds `zend_inline_hash_func()`).
 ///
-/// It is the hash a PHP string carries (`ZSTR_H`), so a binding holding
-/// the pattern as such a string passes its cached hash to
-/// [`Pcre::cached`] instead of hashing the pattern again on every call,
+/// A binding holding the pattern as such a string passes its cached hash
+/// to [`Pcre::cached`] instead of hashing the pattern again on every call,
 /// as `pcre_get_compiled_regex_cache_ex()` looks the pattern up with
-/// `zend_hash_find(&PCRE_G(pcre_cache), regex)`.
+/// `zend_hash_find(&PCRE_G(pcre_cache), regex)`. The cache is internal, so
+/// which hash it uses is not observable.
 #[must_use]
+#[inline]
 pub fn pattern_hash(bytes: &[u8]) -> u64 {
-    #[inline]
-    fn step(hash: u64, b: u8) -> u64 {
-        hash.wrapping_mul(33).wrapping_add(u64::from(b))
-    }
-    let mut hash: u64 = 5381;
-    let mut chunks = bytes.chunks_exact(8);
-    for c in &mut chunks {
-        for &b in c {
-            hash = step(hash, b);
-        }
-    }
-    for &b in chunks.remainder() {
-        hash = step(hash, b);
-    }
-    hash | 0x8000_0000_0000_0000
+    php_runtime::string::hash_of(bytes)
 }
 
 /// The hasher of the cache's `u64` keys (already [`pattern_hash`]es): a
 /// 128-bit multiply fold, so that the high bits the table's probe tags
-/// come from depend on every bit of the DJBX33A value (whose top bit is
+/// come from depend on every bit of the string hash (whose top bit is
 /// always set).
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct PatternHasher(u64);
@@ -479,17 +467,17 @@ mod tests {
         assert_eq!(pcre.cache().len(), 1);
     }
 
-    /// `pattern_hash` is `zend_inline_hash_func` (what `ZSTR_H` holds).
+    /// `pattern_hash` is the hash a string of the same bytes caches, so a
+    /// binding can pass `ZStr::hash_value` (short, in-handle and block
+    /// strings alike).
     #[test]
-    fn pattern_hash_is_zend_hash() {
-        const TOP: u64 = 0x8000_0000_0000_0000;
-        assert_eq!(pattern_hash(b""), 5381 | TOP);
-        assert_eq!(pattern_hash(b"a"), (5381 * 33 + 97) | TOP);
-        let mut h: u64 = 5381;
-        for &b in b"/abcdefghij/u" {
-            h = h.wrapping_mul(33).wrapping_add(u64::from(b));
+    fn pattern_hash_is_the_string_hash() {
+        use php_runtime::ZStr;
+        for p in [&b""[..], b"/a/", b"/abcdefghij/u", &[b'x'; 300][..]] {
+            assert_eq!(pattern_hash(p), ZStr::from(p).hash_value());
+            assert_eq!(pattern_hash(p), ZStr::from(p).into_interned().hash_value());
+            assert_eq!(pattern_hash(p) >> 63, 1);
         }
-        assert_eq!(pattern_hash(b"/abcdefghij/u"), h | TOP);
     }
 
     #[test]

@@ -1195,6 +1195,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "pcre2-sys",
+ "php-runtime",
 ]
 
 [[package]]
