@@ -548,10 +548,63 @@ reverted): `concat_with_number_allocates_once`,
 `literals_of_released_eval_units_leave_the_intern_table`. They count
 allocations and interned strings, which the inline-string runtime changed.
 
+### A3 on the new runtime: a sketch (read only, nothing built)
+
+`$x = $cfg['type']` with a literal key is `TOp::FetchDimSC`:
+`tape/dims.rs` `fetch_dim_str` -> `fetch_str_into_cv` ->
+`HashTable::get_str(&ZStr)` -> `find_key` -> `find_str(s, str_h(s))`. A
+variable or temporary key goes through `fetch_key` / `fetch_key_missing`
+-> `get_sym`, which first runs `numeric_key` (the first byte settles
+almost every key, as `ZEND_HANDLE_NUMERIC_STR` does).
+
+What A3 changed on the old runtime is already in the new one:
+
+* The cached hash: `ZStr::hash_value` reads the block's hash (top bit set
+  means present) and computes it only for a counted block that has none.
+  An in-word string (7 bytes or fewer, so `'type'`) has no hash field, and
+  its hash is the value bits folded by one 128-bit multiplication, on
+  every lookup. That is the old `get_zstr_first_hash` path's job done
+  inline with no call.
+* Identity before content: `find_str` compares the bucket's key word, then
+  the handles under `identity()`'s mask. A long block that differs by
+  handle goes to `string::eq_quick`, or out of line to
+  `find_str_by_content`, so the hit of an interned key saves no registers
+  for a byte compare.
+* Buckets are raw pointers (`head`, `bucket`, `b_kw`, `b_bits`), so the
+  double bounds check A3 removed does not exist.
+
+The port is therefore measure-first, with no runtime change planned. Take
+the breakdown of `props/pa.php read_istr`, `isset` miss and hit (old:
+163 / 122 / 142; C 8.5: 128 / 73 / 123), using callgrind with
+`--dump-instr=yes` and attribution by ELF symbol as before. Then look at,
+in this order:
+
+1. Whether `fetch_str_into_cv` inlines `get_str` -> `find_str` down to
+   one loop. `find_key` and `find_str` are `inline(always)`, and
+   `fetch_dim_str` is `inline(never)`, so the cost should sit in one
+   symbol.
+2. The in-word key's multiply: if it shows up, the literal's `str_h` could
+   be computed once at compile time and kept next to the literal (a VM
+   change; `find_str` would need a variant taking `h`, which is the
+   private `find_str(s, h)` made reachable, a php-runtime API change that
+   needs approval).
+3. The `isset` miss (122 against 73 before): find which handler runs it on
+   the new tape and whether it reaches `get_sym`'s `numeric_key` for a
+   literal key that the compiler already knows is not numeric
+   (`FetchDimSC` keys are "no integer key" by construction).
+   `get_str` would then do.
+4. Tests to add with whatever changes. The old test
+   `get_zstr_finds_keys_whatever_their_hash_state` covered fresh and hashed
+   keys, a deleted and reinserted key, and numeric strings ("123" and "-5"
+   as integer keys only through the symbol-table lookup, "0123" and "1e3"
+   staying strings); carry the numeric cases
+   over as VM-level oracle tests (php85 output) for literal, variable and
+   temporary keys, both read and `isset`, so that a literal-key shortcut
+   cannot change how a numeric string key resolves.
+
 ### Next session
 
-* A3 on the new runtime: the breakdown of `get_str` / `find_key` for an
-  interned-key hit and for `isset` (miss 122 against C's 73 before).
+* A3 on the new runtime: the breakdown and checks in the sketch above.
 * `foreach` over objects is still 160 an element against C's 32 after A1:
   the plain step's failed attempt (~25), the call into the second step,
   and the possible-root test (`is_rooted` keeps its `downcast_ref`: the
