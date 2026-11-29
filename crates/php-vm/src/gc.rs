@@ -196,7 +196,6 @@ fn set_rooted(d: &ObjectData, on: bool) {
     });
 }
 
-
 /// Whether `o` is in the current root buffer ([`oflags::GC_ROOTED`]):
 /// buffering it again would change nothing.
 #[inline]
