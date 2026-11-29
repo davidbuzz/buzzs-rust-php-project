@@ -458,3 +458,107 @@ the order of the other nodes, garbage's included, is the same).
 
 A cheaper map for the remaining shared arrays was not tried: what is left
 of `intern_arr` after this is small next to the property access work.
+
+## Beyond the collector: property and array access
+
+Measured the same way (two alternating rounds of each app against the
+previous step's binary, PHPT on the 17 directories with 0 results
+changed, an oracle-checked test for what each step leaves to the general
+path). Per-access counts are with the JIT off, loop subtracted
+(`props/pr.php`, `pw.php`, `pa.php` in the scratch directory; C 8.5 via
+`perf-docker.sh`).
+
+| Step | What | MW Api | Laravel unit |
+|---|---|---:|---:|
+| P3 | the plain property read peeks at the slots (no borrow count) | -0.19% | -0.06% |
+| P1 | the plain write's scalar leaf case first | +0.22% (dropped) | +0.13% (dropped) |
+| P2 | `object::data` compares a `TypeId` read from memory (`OnceLock::get`) | -0.57% | -0.54% |
+| P2' | the same with a volatile static (needs MSRV 1.91, not taken) | -1.1% | -0.9% |
+| P4 | "lazy object" as an `oflags` bit | -0.13% | -0.06% |
+| W1 | class-typed writes on the plain hit (the class last accepted) | -0.12% | -0.04% |
+| W2 | a consumed temporary moves into a slot holding nothing to release | -0.02% | -0.03% |
+| W3 | `copy_value` clones string/array/object handles inline | -0.04% | -0.03% |
+| A1 | `foreach` by value: a second plain step for objects and arrays | -0.10% | -0.26% |
+| A2 | the same for `foreach` key=>value | -0.07% | -0.10% |
+| A3 | `get_zstr` finds a key whose hash is known without a call | -0.10% | -0.04% |
+| (dropped) | `gc::is_rooted` through the `OnceLock` type test | +0.11% | +0.10% |
+
+Per access now (C 8.5): `$this->p` read 113 (44), `$this->p = $i` 191
+(64), a class-typed write 321 (from 426), `foreach` over objects 160 a
+element (32; from 234), key=>value over objects 228 (from 301).
+
+The write census (17.4M writes on MW Api, 5.9M on Laravel): 77% take the
+plain hit, mostly constructor-style (objects, strings and arrays into
+null or uninitialized slots), 20-27% from temporaries; class-typed
+properties were the largest slow-path share (11.6% + 2.0% on MW). The
+array census (39.5M events on MW, 20.1M on Laravel): `foreach` by value
+37.5% / 53.4% (packed arrays of strings and objects first), reads 17.6% /
+16.4%, `foreach` key=>value 16.1% / 13.9%, `isset` 11.7% / 6.6%, writes
+9.1% / 9.1%; keys are interned strings or ints, reads and `isset` on hash
+tables.
+
+What P1 showed: a micro shape is not the app shape. The leaf write path
+cut a scalar-over-scalar write by 22 instructions and cost both apps,
+whose writes are mostly not that shape and paid the extra test and call.
+A1's first form (widening the plain step) slowed the scalar and string
+step it shared by 13 a element; the second step behind it costs nothing
+there.
+
+A3's breakdown (`$x = $cfg['type']`, 163 before): `fetch_dim_str` 74,
+`get_zstr` 52 (12 of them register saves for the inline byte compare and
+the first-hash call an interned key never takes, the bucket bounds-checked
+twice), the old value's drop 19, dispatch 18; `isset` miss 122 (lean
+handler 88, dispatch 34), hit 142. C 8.5: 128, 73, 123 with its loop.
+
+All of the above was measured on the runtime before upstream's merge of
+#43 and #44 (53428ddc: inline short strings, CRC-32C hashes in `ZStr`, a
+rewritten `array.rs` with raw bucket chains). P2 through A1 were rebased
+onto it (perf/call-plans-3); A2 is rebased and measured again below.
+
+A3 does not carry over: the new `array.rs` has no `get_zstr` (the string
+lookup is `get_str` over `find_key` and the `StrKey` trait, the buckets a
+raw chain), and `ZStr`'s hash is a CRC-32C with a top-bit marker, cached
+in the block (short strings are inline and hashed from their bits). What
+A3 found should be checked there first: whether the hit of an interned key
+still saves registers for a byte compare or a first-hash call it never
+takes, and whether the bucket is checked twice. The breakdown method
+(`props/pa.php read_istr`, callgrind with `--dump-instr`, attribution by
+ELF symbol) applies unchanged.
+
+### A2 on the new runtime (831fcf38 + fbd22f30)
+
+The cherry-pick applied unchanged. Per element, loop subtracted, JIT off:
+`foreach ($a as $k => $o)` over objects 252 -> 184, over arrays 248 -> 182,
+over strings 115 -> 116 (unchanged; the plain step still comes first).
+Apps, two rounds alternating with 831fcf38:
+
+| | 831fcf38 | + A2 | |
+|---|---|---|---|
+| MW Api | 238.501G / 238.539G | 238.451G / 238.415G | -0.02% / -0.05% |
+| Laravel unit | 122.312G / 122.312G | 122.201G / 122.201G | -0.09% / -0.09% |
+
+PHPT (the 18 directories, 12,636 tests): 0 results changed. The GC probes
+gc2..gc7 (20 modes each) print the same. The A1 and A2 oracle scripts match
+php85 with the JIT off and on. Clippy reports nothing on the changed lines.
+`cargo test -p php-vm` fails `float_math` (known) and four tests that
+fail the same way on 831fcf38 without A2 (checked with A2's two files
+reverted): `concat_with_number_allocates_once`,
+`concat_with_empty_operand_shares_only_for_non_literals`,
+`a_finished_request_leaves_no_interned_literals_behind` and
+`literals_of_released_eval_units_leave_the_intern_table`. They count
+allocations and interned strings, which the inline-string runtime changed.
+
+### Next session
+
+* A3 on the new runtime: the breakdown of `get_str` / `find_key` for an
+  interned-key hit and for `isset` (miss 122 against C's 73 before).
+* `foreach` over objects is still 160 an element against C's 32 after A1:
+  the plain step's failed attempt (~25), the call into the second step,
+  and the possible-root test (`is_rooted` keeps its `downcast_ref`: the
+  `OnceLock` form cost both apps, +0.1%).
+* The property write is 191 against C's 64: its prologue and epilogue
+  (29), the cache lookup, the old value's release; P1 showed that a leaf
+  split does not pay on the apps.
+* P2's volatile-static form (-1.1% / -0.9% on aarch64) if the user takes
+  MSRV 1.91; upstream keeps `downcast_ref` on x86-64, where the 128-bit
+  constant is one SSE compare.
