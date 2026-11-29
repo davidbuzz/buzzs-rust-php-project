@@ -192,12 +192,14 @@ fn rope_allocates_once() {
 }
 
 /// `concat_function` with an integer or float operand: one allocation,
-/// for the result (the number is formatted on the stack).
+/// for the result (the number is formatted on the stack). The results are
+/// longer than 7 bytes: a shorter string is kept in its handle and
+/// allocates nothing.
 #[test]
 fn concat_with_number_allocates_once() {
-    assert_allocs("$t = '';", "$t = 'v' . $i;", 1.0);
-    assert_allocs("$t = ''; $x = 1.5;", "$t = 'v' . $x;", 1.0);
-    assert_allocs("$t = ''; $x = 0.1 + 0.2;", "$t = $x . 'v';", 1.0);
+    assert_allocs("$t = '';", "$t = 'value no. ' . $i;", 1.0);
+    assert_allocs("$t = ''; $x = 1.5;", "$t = 'value no. ' . $x;", 1.0);
+    assert_allocs("$t = ''; $x = 0.1 + 0.2;", "$t = $x . ' value no.';", 1.0);
 }
 
 /// `ZEND_ECHO` of an integer prints its digits (no string is built).
