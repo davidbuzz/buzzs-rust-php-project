@@ -797,9 +797,8 @@ impl Vm {
         if in_order {
             return;
         }
-        let bound = self
-            .class_order
-            .split_off(start.min(self.class_order.len()));
+        let from = start.min(self.class_order.len());
+        let bound = self.class_order.split_off(from);
         let mut used = vec![false; bound.len()];
         for k in 0..decls.len() {
             let i = at(k);

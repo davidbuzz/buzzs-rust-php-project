@@ -238,8 +238,9 @@ impl Vm {
         Vm {
             frames: vm::FrameStack::new(),
             functions: class::NameMap::default(),
-            classes: class::NameMap::default(),
-            class_order: Vec::new(),
+            classes: vm::Versioned::default(),
+            class_order: vm::Versioned::default(),
+            declared_lists: [None, None, None],
             constants: class::NameMap::default(),
             user_constants: Vec::new(),
             globals: Rc::new(RefCell::new(vm::VarStore::default())),

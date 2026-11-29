@@ -2162,7 +2162,26 @@ const HIDDEN_CLASSES: &[&[u8]] = &[b"fibergracefulexit"];
 
 /// `get_declared_class_impl()`: the class table in declaration order;
 /// aliases (`class_alias()`) are listed by their lowercase key.
-fn declared(vm: &Vm, pred: fn(&Class) -> bool) -> Value {
+/// [`declared_list`], reused while neither the class table nor the
+/// declaration order has changed since it was made (`PHPUnit` asks for the
+/// declared classes after every test file it loads: thousands of times
+/// for thousands of classes in `MediaWiki`'s suites). The array returned
+/// is a copy-on-write copy of the one kept.
+fn declared(vm: &mut Vm, which: usize, pred: fn(&Class) -> bool) -> Value {
+    let key = (vm.classes.version(), vm.class_order.version());
+    if let Some(Some((c, o, list))) = vm.declared_lists.get(which) {
+        if (*c, *o) == key {
+            return list.clone();
+        }
+    }
+    let list = declared_list(vm, pred);
+    if let Some(slot) = vm.declared_lists.get_mut(which) {
+        *slot = Some((key.0, key.1, list.clone()));
+    }
+    list
+}
+
+fn declared_list(vm: &Vm, pred: fn(&Class) -> bool) -> Value {
     // `PHPUnit` asks for the declared classes around every test file it
     // loads (thousands of names each time in `MediaWiki`'s suites). A
     // name listed twice is listed once: a class under its own name is
@@ -2173,7 +2192,7 @@ fn declared(vm: &Vm, pred: fn(&Class) -> bool) -> Value {
     seen.reserve(vm.class_order.len());
     let mut seen_aliases: rustc_hash::FxHashSet<&ZStr> = rustc_hash::FxHashSet::default();
     let mut out = Vec::new();
-    for lc in &vm.class_order {
+    for lc in vm.class_order.iter() {
         let Some(c) = vm.classes.get(lc) else {
             continue;
         };
@@ -2196,15 +2215,15 @@ fn declared(vm: &Vm, pred: fn(&Class) -> bool) -> Value {
 }
 
 fn get_declared_classes(vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
-    Ok(declared(vm, |c| !c.is_interface() && !c.is_trait()))
+    Ok(declared(vm, 0, |c| !c.is_interface() && !c.is_trait()))
 }
 
 fn get_declared_interfaces(vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
-    Ok(declared(vm, Class::is_interface))
+    Ok(declared(vm, 1, Class::is_interface))
 }
 
 fn get_declared_traits(vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
-    Ok(declared(vm, Class::is_trait))
+    Ok(declared(vm, 2, Class::is_trait))
 }
 
 fn get_defined_functions(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {

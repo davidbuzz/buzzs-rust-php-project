@@ -753,7 +753,8 @@ impl Vm {
                     declare(vm, class)?;
                 }
             }
-            let installed = vm.class_order.split_off(start.min(vm.class_order.len()));
+            let at = start.min(vm.class_order.len());
+            let installed = vm.class_order.split_off(at);
             let mut left: HashSet<ZStr> = installed.iter().cloned().collect();
             for class in &classes {
                 let lc = class.name.to_ascii_lowercase();

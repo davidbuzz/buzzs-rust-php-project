@@ -4296,6 +4296,47 @@ pub struct LastError {
     pub line: u32,
 }
 
+/// A table whose every change is counted: anything borrowing it mutably
+/// (an insert, a removal, a `retain()`) bumps [`Versioned::version`]
+/// first, so a result worked out from it is reused while the version it
+/// was made at is current. Reads go through `Deref` as they did on the
+/// table itself.
+#[derive(Debug, Default, Clone)]
+pub struct Versioned<T> {
+    inner: T,
+    version: u64,
+}
+
+impl<T> Versioned<T> {
+    /// A table at version 0.
+    pub fn new(inner: T) -> Self {
+        Self { inner, version: 0 }
+    }
+
+    /// The number of mutable borrows of the table so far.
+    #[inline]
+    #[must_use]
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+}
+
+impl<T> std::ops::Deref for Versioned<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.inner
+    }
+}
+
+impl<T> std::ops::DerefMut for Versioned<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        self.version = self.version.wrapping_add(1);
+        &mut self.inner
+    }
+}
+
 /// The PHP virtual machine (one request).
 pub struct Vm {
     /// Call frames.
@@ -4306,9 +4347,15 @@ pub struct Vm {
     /// (declaration order is kept where it is observable).
     pub functions: NameMap<Func>,
     /// Classes by lower-case name (`EG(class_table)`, a [`NameMap`]).
-    pub classes: NameMap<Rc<Class>>,
+    /// Every change to it is counted ([`Versioned`]).
+    pub classes: Versioned<NameMap<Rc<Class>>>,
     /// Class declaration order (lower-case names) for `get_declared_classes`.
-    pub class_order: Vec<ZStr>,
+    /// Every change to it is counted ([`Versioned`]).
+    pub class_order: Versioned<Vec<ZStr>>,
+    /// The last lists `get_declared_classes()`, `get_declared_interfaces()`
+    /// and `get_declared_traits()` returned, with the versions of
+    /// [`Vm::classes`] and [`Vm::class_order`] they were made from.
+    pub(crate) declared_lists: [Option<(u64, u64, Value)>; 3],
     /// Constants by name (`EG(zend_constants)`, a [`NameMap`]).
     pub constants: NameMap<Value>,
     /// User-defined constant names in definition order.
