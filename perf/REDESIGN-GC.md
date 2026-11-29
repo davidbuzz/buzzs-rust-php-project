@@ -441,3 +441,20 @@ points at instead:
   release in php-runtime and its callers (`release_rooted_cv`, vm.rs).
 * **`root_obj`'s inline test** (167M on the slice for ~12M calls, ~14
   each against php-src's ~5).
+
+### The immutable empty array (20cfd5a9)
+
+What the split's `intern_arr` was on MW: the shared empty array
+(`zend_empty_array`, `HashTable::GC_IMMUTABLE`), the default `[]` of every
+array property and parameter, hashed by address at each edge to it. It is
+always live and holds nothing: it now gets no node and no edge, and is
+counted once in `visited`, as the one node it was (threshold unchanged;
+the order of the other nodes, garbage's included, is the same).
+
+| | MW Api (2 rounds) | Laravel unit (2 rounds) |
+|---|---:|---:|
+| 3b331842 | 255.022G / 254.960G | 128.587G / 128.587G |
+| 20cfd5a9 | 252.200G / 252.206G (-1.1%) | 128.563G / 128.563G (-0.02%) |
+
+A cheaper map for the remaining shared arrays was not tried: what is left
+of `intern_arr` after this is small next to the property access work.
