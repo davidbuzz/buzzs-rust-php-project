@@ -1395,11 +1395,21 @@ impl fmt::Debug for HandleGuard {
 #[inline(always)]
 #[allow(clippy::inline_always)]
 pub fn data(o: &Obj) -> &ObjectData {
+    // aarch64 builds the 128-bit `TypeId` constant in registers (eight
+    // instructions): there it is read from memory. x86-64 compares the
+    // header with the constant in place (one SSE compare against the
+    // constant pool), which the `OnceLock` read only lengthens (four more
+    // instructions on every property access: `suite:props` +8%).
+    #[cfg(target_arch = "aarch64")]
     if let Some(t) = object_data_type_id() {
         if o.header_type_id() == t {
             // SAFETY: tested just above.
             return unsafe { o.downcast_ref_unchecked::<ObjectData>() };
         }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    if let Some(d) = o.downcast_ref::<ObjectData>() {
+        return d;
     }
     data_slow(o)
 }
@@ -1418,6 +1428,7 @@ pub fn data(o: &Obj) -> &ObjectData {
 /// so that the compiler does not fold the static back into the constant):
 /// measured -1.1% on the MW Api ruler and -0.9% on the Laravel unit
 /// tests, about twice what this form gives.
+#[cfg(target_arch = "aarch64")]
 #[inline(always)]
 #[allow(clippy::inline_always)]
 fn object_data_type_id() -> Option<TypeId> {
