@@ -192,22 +192,31 @@ def time_apps(cand, ref, cores, rounds, filt):
           f"fastest of {rounds} rounds\n")
     print(f"{'page':<36} {'C ms':>9} {'ours ms':>9} {'ratio':>6}")
     tc = to = 0.0
+    wrong = []
     for name, cs, os_, note in timing_apps.measure(cand, ref, cores, rounds, filt):
         if cs is None:
+            wrong.append(name)
             print(f'{name:<36} {"":>9} {"":>9} {"":>6}  # {note}', flush=True)
+            continue
+        if note:
+            # A page answered differently (an error, a redirect) is no
+            # result: its time is not counted, and the run fails.
+            wrong.append(name)
+            print(f'{name:<36} {cs * 1000:9.1f} {os_ * 1000:9.1f} {"--":>6}  # {note}, '
+                  'not counted', flush=True)
             continue
         tc += cs
         to += os_
-        print(f'{name:<36} {cs * 1000:9.1f} {os_ * 1000:9.1f} {os_ / cs:6.2f}'
-              + (f'  # {note}' if note else ''), flush=True)
+        print(f'{name:<36} {cs * 1000:9.1f} {os_ * 1000:9.1f} {os_ / cs:6.2f}', flush=True)
     if not tc:
         print('\n# apps: nothing timed')
         return False
     ratio = to / tc
     print(f"\n{'APPS TOTAL':<36} {tc * 1000:9.1f} {to * 1000:9.1f} {ratio:6.2f}")
-    ok = ratio <= FLOOR
-    print(f'\n# criterion: apps total <= {FLOOR:.2f} x C: {"MET" if ok else "NOT MET"} '
-          f'({ratio:.3f} wall)')
+    ok = ratio <= FLOOR and not wrong
+    print(f'\n# criterion: apps total <= {FLOOR:.2f} x C and every page answered as C does: '
+          f'{"MET" if ok else "NOT MET"} ({ratio:.3f} wall'
+          + (f'; {len(wrong)} page(s) answered differently' if wrong else '') + ')')
     return ok
 
 
