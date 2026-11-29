@@ -18,13 +18,24 @@ binary the fastest round counts (other load on the box only adds time); the
 totals are the sums. Both wall-clock and CPU time (user + system, from
 wait4) are reported; the verdict is on wall-clock.
 
+Apps (timing_apps.py): what a user waits for. WordPress and MediaWiki pages
+(home, a post, search, feed, REST, the admin screens; an article, its
+history and edit form, special pages, the API, load.php) served by `php -S`
+under each binary, opcache on and production settings for both, each page
+timed warm, fastest of the rounds. Their table has its own total and its own
+verdict (the same 1.10 x C); the exit status is 0 only when both are met.
+They run when app-tests/apps/ has the two applications and the database is
+reachable (see timing_apps.py), and are skipped with a note otherwise.
+
 usage: python3 perf/bench/timing.py [<candidate-php>] [--ref PHP (default /usr/bin/php8.5)] [--filter RX] [--rounds N]
-                                    [--no-build]
+                                    [--no-build] [--no-apps | --apps-only]
   Without <candidate-php>, it first builds the release `php` from this checkout
   (`cargo build --release -p php-cli`, so target/release/php, or CARGO_TARGET_DIR
   when set; a few seconds when nothing changed, up to ~15 minutes after source
   changes) and measures that. --no-build measures the binary already there.
-Exit status: 0 = total within 1.10 x C, 1 = over, 2 = usage / environment error.
+  --no-apps leaves the apps out; --apps-only times only them. --filter applies to
+  their names too (apps/wordpress/home, apps/mediawiki/article, ...).
+Exit status: 0 = every total within 1.10 x C, 1 = over, 2 = usage / environment error.
 """
 import os
 import re
@@ -33,6 +44,8 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import timing_apps  # noqa: E402 (beside this script, also under python3 -I)
 ROOT = os.path.abspath(os.path.join(HERE, '..', '..'))
 ZEND = os.path.join(ROOT, 'modules', 'php-src', 'Zend')
 FLOOR = 1.10
@@ -88,6 +101,7 @@ def main():
     ref = '/usr/bin/php8.5'
     filt = None
     build = True
+    apps = 'yes'
     rounds = int(os.environ.get('ROUNDS', '5'))
     while args:
         a = args.pop(0)
@@ -102,6 +116,10 @@ def main():
             rounds = int(args.pop(0))
         elif a == '--no-build':
             build = False
+        elif a == '--no-apps':
+            apps = 'no'
+        elif a == '--apps-only':
+            apps = 'only'
         elif not a.startswith('-') and cand is None:
             cand = os.path.abspath(a)
         else:
@@ -125,11 +143,12 @@ def main():
             return 2
     print(f'# candidate {cand}\n# reference {ref}\n# {rounds} rounds, cores {cores or "any"}, '
           'fastest round per input\n', flush=True)
-    print(f"{'input':<28} {'C wall s':>9} {'ours wall s':>11} {'ratio':>6}   "
-          f"{'C cpu s':>8} {'ours cpu s':>10} {'ratio':>6}")
+    if apps != 'only':
+        print(f"{'input':<28} {'C wall s':>9} {'ours wall s':>11} {'ratio':>6}   "
+              f"{'C cpu s':>8} {'ours cpu s':>10} {'ratio':>6}")
     tot = {'cw': 0.0, 'ow': 0.0, 'cc': 0.0, 'oc': 0.0}
     failed = []
-    for name, script in inputs():
+    for name, script in (inputs() if apps != 'only' else ()):
         if filt and not filt.search(name):
             continue
         best = {'c': [float('inf'), float('inf')], 'o': [float('inf'), float('inf')]}
@@ -147,16 +166,49 @@ def main():
         tot['oc'] += oc
         print(f'{name:<28} {cw:9.3f} {ow:11.3f} {ow / cw:6.2f}   {cc:8.3f} {oc:10.3f} '
               f'{(oc / cc if cc else 0):6.2f}', flush=True)
-    wall_ratio = tot['ow'] / tot['cw'] if tot['cw'] else float('inf')
-    cpu_ratio = tot['oc'] / tot['cc'] if tot['cc'] else float('inf')
-    print(f"\n{'TOTAL':<28} {tot['cw']:9.3f} {tot['ow']:11.3f} {wall_ratio:6.2f}   "
-          f"{tot['cc']:8.3f} {tot['oc']:10.3f} {cpu_ratio:6.2f}")
-    for f in sorted(set(failed)):
-        print(f'# nonzero exit: {f}')
-    ok = wall_ratio <= FLOOR
-    print(f'\n# criterion: total runtime <= {FLOOR:.2f} x C: '
-          f'{"MET" if ok else "NOT MET"} ({wall_ratio:.3f} wall, {cpu_ratio:.3f} cpu)')
+    ok = True
+    if apps != 'only':
+        wall_ratio = tot['ow'] / tot['cw'] if tot['cw'] else float('inf')
+        cpu_ratio = tot['oc'] / tot['cc'] if tot['cc'] else float('inf')
+        print(f"\n{'TOTAL':<28} {tot['cw']:9.3f} {tot['ow']:11.3f} {wall_ratio:6.2f}   "
+              f"{tot['cc']:8.3f} {tot['oc']:10.3f} {cpu_ratio:6.2f}")
+        for f in sorted(set(failed)):
+            print(f'# nonzero exit: {f}')
+        ok = wall_ratio <= FLOOR
+        print(f'\n# criterion: total runtime <= {FLOOR:.2f} x C: '
+              f'{"MET" if ok else "NOT MET"} ({wall_ratio:.3f} wall, {cpu_ratio:.3f} cpu)')
+    if apps != 'no':
+        ok = time_apps(cand, ref, cores, rounds, filt) and ok
     return 0 if ok else 1
+
+
+def time_apps(cand, ref, cores, rounds, filt):
+    """The apps table and its verdict; whether it is met (or skipped)."""
+    why = timing_apps.unavailable()
+    if why:
+        print(f'\n# apps skipped: {why}')
+        return True
+    print(f"\n# apps: one page request each, warm, opcache on, production settings; "
+          f"fastest of {rounds} rounds\n")
+    print(f"{'page':<36} {'C ms':>9} {'ours ms':>9} {'ratio':>6}")
+    tc = to = 0.0
+    for name, cs, os_, note in timing_apps.measure(cand, ref, cores, rounds, filt):
+        if cs is None:
+            print(f'{name:<36} {"":>9} {"":>9} {"":>6}  # {note}', flush=True)
+            continue
+        tc += cs
+        to += os_
+        print(f'{name:<36} {cs * 1000:9.1f} {os_ * 1000:9.1f} {os_ / cs:6.2f}'
+              + (f'  # {note}' if note else ''), flush=True)
+    if not tc:
+        print('\n# apps: nothing timed')
+        return False
+    ratio = to / tc
+    print(f"\n{'APPS TOTAL':<36} {tc * 1000:9.1f} {to * 1000:9.1f} {ratio:6.2f}")
+    ok = ratio <= FLOOR
+    print(f'\n# criterion: apps total <= {FLOOR:.2f} x C: {"MET" if ok else "NOT MET"} '
+          f'({ratio:.3f} wall)')
+    return ok
 
 
 if __name__ == '__main__':

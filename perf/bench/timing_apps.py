@@ -1,0 +1,284 @@
+"""The apps part of timing.py: what a user waits for when a page of a real
+application is requested.
+
+WordPress and MediaWiki, as app-tests/run-all-app-tests.sh fetches them
+(app-tests/apps/), are installed once per run with the reference binary into
+a fresh database. Each binary then serves the same install with the built-in
+web server (`php -S`, pinned to the same cores as the other inputs) and the
+pages below are requested one after another, as one user would. A page's time
+is the wall-clock time from sending the request to the last byte of the
+answer, the fastest of the rounds; the binaries take turns round by round.
+
+Both run with the same settings, given on the command line: production
+values (php.ini-production) for what changes the work a page does, and
+opcache on, as a web server has it (`php -S` is the CLI SAPI, so
+`opcache.enable_cli`). The JIT is each binary's default.
+
+Needs app-tests/apps/{wordpress,mediawiki} and wp-cli (fetch them with
+`app-tests/run-all-app-tests.sh --fetch-only wordpress mediawiki`) and a
+MySQL or MariaDB server: MYSQL_TEST_HOST, MYSQL_TEST_USER and
+MYSQL_TEST_PASSWD (default 127.0.0.1, phptest, phptest). It creates and drops
+the databases apptests_timing_wp and apptests_timing_mw only.
+"""
+import http.client
+import os
+import re
+import shutil
+import socket
+import subprocess
+import time
+import urllib.parse
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.abspath(os.path.join(HERE, '..', '..'))
+APPS = os.path.join(ROOT, 'app-tests', 'apps')
+WORK = os.path.join(ROOT, 'target', 'timing-apps')
+WP_CLI = os.path.join(APPS, '_downloads', 'wp-cli-2.12.0.phar')
+
+# What changes a page's work, as php.ini-production sets it, for both binaries.
+SETTINGS = ['-d', 'memory_limit=1G', '-d', 'opcache.enable_cli=1', '-d', 'zend.assertions=-1',
+            '-d', 'display_errors=0', '-d', 'log_errors=0', '-d', 'error_reporting=E_ALL',
+            '-d', 'output_buffering=4096', '-d', 'date.timezone=UTC']
+PASS = 'apptests-pass-123'
+
+
+def db_env():
+    return (os.environ.get('MYSQL_TEST_HOST', '127.0.0.1'),
+            os.environ.get('MYSQL_TEST_USER', 'phptest'),
+            os.environ.get('MYSQL_TEST_PASSWD', 'phptest'))
+
+
+def mysql(sql):
+    host, user, pw = db_env()
+    return subprocess.run(['mysql', '-h', host, '-u', user, '-e', sql],
+                          env={**os.environ, 'MYSQL_PWD': pw},
+                          stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+
+
+def unavailable():
+    """Why the apps cannot be timed here, or None."""
+    for need in (os.path.join(APPS, 'wordpress', 'wp-includes'),
+                 os.path.join(APPS, 'mediawiki', 'index.php'), WP_CLI):
+        if not os.path.exists(need):
+            return (f'{os.path.relpath(need, ROOT)} is missing (app-tests/run-all-app-tests.sh '
+                    '--fetch-only wordpress mediawiki)')
+    if shutil.which('mysql') is None:
+        return 'no mysql client'
+    r = mysql('SELECT 1')
+    if r.returncode != 0:
+        return f'the database is not reachable: {r.stderr.strip()}'
+    return None
+
+
+def run(cmd, cwd, log):
+    with open(log, 'a') as f:
+        f.write(f'$ {" ".join(cmd)}\n')
+        f.flush()
+        return subprocess.run(cmd, cwd=cwd, stdout=f, stderr=subprocess.STDOUT,
+                              stdin=subprocess.DEVNULL).returncode
+
+
+def fresh_copy(app, db):
+    work = os.path.join(WORK, app)
+    shutil.rmtree(work, ignore_errors=True)
+    os.makedirs(WORK, exist_ok=True)
+    shutil.copytree(os.path.join(APPS, app), work, symlinks=True)
+    r = mysql(f'DROP DATABASE IF EXISTS `{db}`; CREATE DATABASE `{db}`')
+    if r.returncode != 0:
+        raise RuntimeError(f'creating database {db}: {r.stderr.strip()}')
+    return work
+
+
+def install_wordpress(ref, port, log):
+    host, user, pw = db_env()
+    db = 'apptests_timing_wp'
+    work = fresh_copy('wordpress', db)
+    wp = [ref, '-d', 'memory_limit=1G', WP_CLI, f'--path={work}', '--no-color']
+    steps = [
+        ['config', 'create', f'--dbname={db}', f'--dbuser={user}', f'--dbpass={pw}',
+         f'--dbhost={host}', '--skip-check'],
+        # No request leaves the machine, nothing runs on a timer.
+        ['config', 'set', 'WP_HTTP_BLOCK_EXTERNAL', 'true', '--raw'],
+        ['config', 'set', 'DISABLE_WP_CRON', 'true', '--raw'],
+        ['config', 'set', 'AUTOMATIC_UPDATER_DISABLED', 'true', '--raw'],
+        ['core', 'install', f'--url=http://127.0.0.1:{port}', '--title=App Tests',
+         '--admin_user=admin', f'--admin_password={PASS}', '--admin_email=admin@example.com',
+         '--skip-email'],
+        # A home page with a page of posts on it, as a blog has.
+        ['post', 'generate', '--count=20'],
+    ]
+    for s in steps:
+        if run(wp + s, work, log) != 0:
+            raise RuntimeError(f'wp {" ".join(s[:2])} failed (see {log})')
+    return work
+
+
+def install_mediawiki(ref, port, log):
+    host, user, pw = db_env()
+    db = 'apptests_timing_mw'
+    work = fresh_copy('mediawiki', db)
+    cmd = [ref, '-d', 'memory_limit=1G', 'maintenance/run.php', 'install', '--dbtype=mysql',
+           f'--dbserver={host}', f'--dbname={db}', f'--dbuser={user}', f'--dbpass={pw}',
+           f'--installdbuser={user}', f'--installdbpass={pw}', f'--server=http://127.0.0.1:{port}',
+           '--scriptpath=', f'--pass={PASS}', '--lang=en', 'App Tests', 'Admin']
+    if run(cmd, work, log) != 0:
+        raise RuntimeError(f'the MediaWiki install failed (see {log})')
+    # An article with what articles have: sections, links, a table, a list.
+    text = '\n'.join(
+        [f'== Section {i} ==\nParagraph {i} links [[Main Page]] and [[Topic {i}]], with '
+         f"'''bold''' and ''italic'' text.\n* item a\n* item b\n"
+         '{| class="wikitable"\n! A !! B\n|-\n| 1 || 2\n|}\n' for i in range(30)])
+    edit = [ref, '-d', 'memory_limit=1G', 'maintenance/run.php', 'edit', '--summary=timing',
+            'Article']
+    with open(log, 'a') as f:
+        if subprocess.run(edit, cwd=work, input=text, text=True, stdout=f,
+                          stderr=subprocess.STDOUT).returncode != 0:
+            raise RuntimeError(f'creating the article failed (see {log})')
+    return work
+
+
+# (label, path, POST data or None, logged in)
+WORDPRESS = [
+    ('home', '/', None, False),
+    ('post', '/?p=1', None, False),
+    ('page', '/?page_id=2', None, False),
+    ('search', '/?s=hello', None, False),
+    ('feed', '/?feed=rss2', None, False),
+    ('rest-posts', '/wp-json/wp/v2/posts', None, False),
+    ('login-form', '/wp-login.php', None, False),
+    ('admin-dashboard', '/wp-admin/', None, True),
+    ('admin-posts', '/wp-admin/edit.php', None, True),
+    ('admin-new-post', '/wp-admin/post-new.php', None, True),
+    ('admin-options', '/wp-admin/options-general.php', None, True),
+    ('admin-plugins', '/wp-admin/plugins.php', None, True),
+    ('admin-users', '/wp-admin/users.php', None, True),
+]
+MEDIAWIKI = [
+    ('main-page', '/index.php?title=Main_Page', None, False),
+    ('article', '/index.php?title=Article', None, False),
+    ('article-history', '/index.php?title=Article&action=history', None, False),
+    ('article-edit-form', '/index.php?title=Article&action=edit', None, False),
+    ('version', '/index.php?title=Special:Version', None, False),
+    ('recent-changes', '/index.php?title=Special:RecentChanges', None, False),
+    ('all-pages', '/index.php?title=Special:AllPages', None, False),
+    ('not-found', '/index.php?title=No_Such_Page_Xyz', None, False),
+    ('api-siteinfo', '/api.php?action=query&meta=siteinfo&format=json&formatversion=2', None, False),
+    ('api-parse', '/api.php?action=parse&page=Article&format=json', None, False),
+    ('load-startup', '/load.php?modules=startup&only=scripts&lang=en&skin=vector-2022', None, False),
+    ('rest-search', '/rest.php/v1/search/page?q=main&limit=5', None, False),
+]
+
+
+class Client:
+    """Sequential requests to one server, with the cookies it sets."""
+
+    def __init__(self, port):
+        self.port = port
+        self.cookies = {}
+
+    def request(self, path, data=None, timeout=300):
+        """(seconds, status) of one request, the answer read to the end."""
+        headers = {'Host': f'127.0.0.1:{self.port}', 'User-Agent': 'timing'}
+        if self.cookies:
+            headers['Cookie'] = '; '.join(f'{k}={v}' for k, v in self.cookies.items())
+        body = None
+        if data is not None:
+            body = urllib.parse.urlencode(data)
+            headers['Content-Type'] = 'application/x-www-form-urlencoded'
+        t0 = time.perf_counter()
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=timeout)
+        conn.request('POST' if body is not None else 'GET', path, body, headers)
+        resp = conn.getresponse()
+        resp.read()
+        dt = time.perf_counter() - t0
+        for k, v in resp.getheaders():
+            if k.lower() == 'set-cookie':
+                m = re.match(r'\s*([^=;]+)=([^;]*)', v)
+                if m:
+                    if 'expires=thu, 01-jan-1970' in v.lower() or m.group(2) == 'deleted':
+                        self.cookies.pop(m.group(1), None)
+                    else:
+                        self.cookies[m.group(1)] = m.group(2)
+        conn.close()
+        return dt, resp.status
+
+
+def wordpress_login(client):
+    client.cookies['wordpress_test_cookie'] = 'WP%20Cookie%20check'
+    client.request('/wp-login.php', {'log': 'admin', 'pwd': PASS, 'wp-submit': 'Log In',
+                                     'redirect_to': '/wp-admin/', 'testcookie': '1'})
+
+
+def serve(binary, work, port, cores, log):
+    cmd = (['taskset', '-c', cores] if cores else []) + [binary] + SETTINGS + [
+        '-S', f'127.0.0.1:{port}']
+    f = open(log, 'a')
+    p = subprocess.Popen(cmd, cwd=work, stdout=f, stderr=subprocess.STDOUT,
+                         stdin=subprocess.DEVNULL)
+    for _ in range(200):
+        if p.poll() is not None:
+            raise RuntimeError(f'the server ended at once (see {log})')
+        try:
+            socket.create_connection(('127.0.0.1', port), timeout=0.2).close()
+            return p
+        except OSError:
+            time.sleep(0.05)
+    p.kill()
+    raise RuntimeError(f'the server did not open port {port}')
+
+
+def stop(p):
+    p.terminate()
+    try:
+        p.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.wait()
+
+
+def time_app(pages, work, port, binaries, cores, rounds, log, login=None):
+    """{label: {key: (best seconds, status)}} over `rounds` rounds."""
+    best = {label: {k: (float('inf'), None) for k in binaries} for label, *_ in pages}
+    for _ in range(rounds):
+        for key, binary in binaries.items():
+            p = serve(binary, work, port, cores, log)
+            try:
+                client = Client(port)
+                if login and any(logged_in for *_, logged_in in pages):
+                    login(client)
+                # Each page once untimed first: the compiled scripts and the
+                # application's caches are warm when it is timed, as they are
+                # for every visitor but the first.
+                for _, path, data, _ in pages:
+                    client.request(path, data)
+                for label, path, data, _ in pages:
+                    dt, status = client.request(path, data)
+                    if dt < best[label][key][0]:
+                        best[label][key] = (dt, status)
+            finally:
+                stop(p)
+    return best
+
+
+def measure(cand, ref, cores, rounds, filt):
+    """Yields (input name, C seconds, ours seconds, note) per page."""
+    os.makedirs(WORK, exist_ok=True)
+    binaries = {'c': ref, 'o': cand}
+    for app, port, install, pages, login in (
+            ('wordpress', 8795, install_wordpress, WORDPRESS, wordpress_login),
+            ('mediawiki', 8796, install_mediawiki, MEDIAWIKI, None)):
+        pages = [p for p in pages if not filt or filt.search(f'apps/{app}/{p[0]}')]
+        if not pages:
+            continue
+        log = os.path.join(WORK, f'{app}.log')
+        open(log, 'w').close()
+        try:
+            work = install(ref, port, log)
+            best = time_app(pages, work, port, binaries, cores, rounds, log, login)
+        except (RuntimeError, OSError) as e:
+            yield f'apps/{app}/*', None, None, str(e)
+            continue
+        for label, *_ in pages:
+            (cs, cst), (os_, ost) = best[label]['c'], best[label]['o']
+            note = '' if cst == ost else f'status C {cst}, ours {ost}'
+            yield f'apps/{app}/{label}', cs, os_, note
