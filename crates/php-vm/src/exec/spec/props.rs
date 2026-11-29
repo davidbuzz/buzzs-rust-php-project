@@ -1449,11 +1449,19 @@ fn assign_plain(f: &mut Frame, pid: PlaceId, val: Operand, dst: Option<u32>) -> 
     let Some((class, slot, base, accept, flags, ok_class)) = plain_write_key(f, pid) else {
         return false;
     };
+    // The temporaries, for the move out of a consumed one below.
+    let tmps_len = f.slots.tmps().len();
+    let tmps = f.slots.tmps_mut().as_mut_ptr();
     let src = match val {
-        Operand::Tmp(t) | Operand::TmpKeep(t) => f.slots.tmps().get(t as usize),
+        Operand::Tmp(t) | Operand::TmpKeep(t) if (t as usize) < tmps_len => {
+            // SAFETY: `t` is in bounds; the reference is read before the
+            // move below and not after it.
+            Some(unsafe { &*tmps.add(t as usize) })
+        }
         Operand::Cv(cv) => f.slots.cvs().get(cv as usize).and_then(CvSlot::get),
         Operand::Lit(lit) => f.code().literals.get(lit as usize),
-        Operand::Unused => None,
+        // (Out of range, or no operand.)
+        Operand::Tmp(_) | Operand::TmpKeep(_) | Operand::Unused => None,
     };
     let Some(src) = src else {
         return false;
@@ -1477,12 +1485,37 @@ fn assign_plain(f: &mut Frame, pid: PlaceId, val: Operand, dst: Option<u32>) -> 
     let Some(cell) = slots.get_mut(slot) else {
         return false;
     };
+    // A consumed temporary (`Operand::Tmp`, released right after the store)
+    // holding a counted value moves into a slot whose old value owns
+    // nothing: no handle taken and released, and nothing runs in between
+    // either way (no old value to release).
+    let take_tmp = |cur_owns_nothing: bool| -> Option<Value> {
+        match val {
+            Operand::Tmp(t)
+                if cur_owns_nothing
+                    && matches!(src, Value::Str(_) | Value::Array(_) | Value::Object(_)) =>
+            {
+                // SAFETY: `t` was bounds-checked above and `src`, the only
+                // reference into it, is not used after this; the slot
+                // gets `Null`, what the release below would leave in it.
+                Some(unsafe { std::ptr::replace(tmps.add(t as usize), Value::Null) })
+            }
+            _ => None,
+        }
+    };
     let old = match cell {
         // An initialized slot: a plain write.
         // (A reference nothing else holds is a plain value again: it is
         // replaced with the value itself, see `shared_ref`.)
         Some(cur) if flags & PC_WRITE != 0 && !shared_ref(cur) => {
-            let new_val = copy_value(src);
+            let owns_nothing = matches!(
+                cur,
+                Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            );
+            let new_val = match take_tmp(owns_nothing) {
+                Some(v) => v,
+                None => copy_value(src),
+            };
             let result = dst.map(|_| copy_value(&new_val));
             let old = std::mem::replace(cur, new_val);
             (Some(old), result)
@@ -1495,7 +1528,10 @@ fn assign_plain(f: &mut Frame, pid: PlaceId, val: Operand, dst: Option<u32>) -> 
         None if flags & PC_INIT != 0
             && (flags & PC_WRITE != 0 || od.flags.get() & crate::object::oflags::CLONING == 0) =>
         {
-            let new_val = copy_value(src);
+            let new_val = match take_tmp(true) {
+                Some(v) => v,
+                None => copy_value(src),
+            };
             let result = dst.map(|_| copy_value(&new_val));
             *cell = Some(new_val);
             // (As `store_in`: the slot is no longer one `unset()` left.)
@@ -3079,6 +3115,57 @@ E3:Cannot modify protected(set) readonly property R::$x from global scope
 Foo
 E4:Cannot modify readonly property R::$x
 Foo
+"
+        );
+    }
+
+    /// Writes from temporaries: moved into a slot whose old value owns
+    /// nothing, copied where the result is used (`$a->p = $a->q = $x`,
+    /// `return $this->p = $x`, an argument) or the old value is released
+    /// (its destructor's order). Expected output from C PHP 8.5.
+    #[test]
+    fn property_writes_from_temporaries_match_php() {
+        let out = run(r#"<?php
+class D { public function __construct(public string $n) {} public function __destruct() { echo "~", $this->n, " "; } }
+class P {
+    public $p = null; public $q = null; public string $s = '';
+    public function chain($x) { return $this->p = $this->q = $x . '!'; }
+    public function ret($x) { return $this->p = [$x, 1]; }
+    public function arg($x) { return strlen($this->s = $x . $x); }
+    public function obj($n) { $this->p = new D($n); }
+    public function strOverStr($x) { $this->s = $x . '-'; $this->s = $x . '+'; }
+}
+function f($v) { return is_array($v) ? count($v) : $v; }
+for ($i = 0; $i < 3; $i++) {
+    $o = new P;
+    echo $o->chain("c$i"), ' ', $o->p, ' ', $o->q, "\n";
+    $r = $o->ret("r$i"); $r[0] .= 'x'; echo $r[0], ' ', $o->p[0], ' ', f($o->p = ['a', 'b']), "\n";
+    echo $o->arg("a$i"), ' ', $o->s, "\n";
+    $o->obj("A$i"); $o->obj("B$i"); echo "| "; $o->p = null; echo "\n";
+    $o->strOverStr("s$i"); echo $o->s, "\n";
+    $t = new D("T$i"); $o->q = $t; unset($t); echo "kept "; $o->q = 1; echo "\n";
+}
+"#);
+        assert_eq!(
+            out,
+            r"c0! c0! c0!
+r0x r0 2
+4 a0a0
+~A0 | ~B0 
+s0+
+kept ~T0 
+c1! c1! c1!
+r1x r1 2
+4 a1a1
+~A1 | ~B1 
+s1+
+kept ~T1 
+c2! c2! c2!
+r2x r2 2
+4 a2a2
+~A2 | ~B2 
+s2+
+kept ~T2 
 "
         );
     }
