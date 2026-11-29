@@ -1310,12 +1310,15 @@ impl Vm {
 
     /// Calls a method by name on an object.
     ///
-    /// The method found for a class and name is remembered
-    /// ([`Vm::method_name_cache`]): an extension calling the same method
-    /// of objects of one class over and over (SPL's `FilterIterator` calling
-    /// `accept()` for every element) looks it up once, where the lookup by
-    /// name cost ~600 instructions a call. A name the class has no method
-    /// for goes the usual way (`__call`) every time.
+    /// The method found for a class and name is remembered: an extension
+    /// calling the same method of objects of one class over and over
+    /// (SPL's `FilterIterator` calling `accept()` for every element) looks
+    /// it up once, where the lookup by name cost ~600 instructions a call.
+    /// The iterator methods SPL calls are kept by the class
+    /// ([`Class::named_method`]: an outer and an inner iterator call more
+    /// of them than a few shared entries hold), other names in
+    /// [`Vm::method_name_cache`]. A name the class has no method for goes
+    /// the usual way (`__call`) every time.
     pub fn call_method_by_name(
         &mut self,
         o: &Obj,
@@ -1323,6 +1326,10 @@ impl Vm {
         args: Vec<Value>,
     ) -> VmResult<Value> {
         let cls = crate::object::class_of(o);
+        if let Some(m) = cls.named_method(name) {
+            let m = m.clone();
+            return Ok(self.call_method(o, &m, args)?.deref());
+        }
         let hit = self.method_name_cache.iter().find_map(|(c, n, m)| {
             (std::ptr::eq(c.as_ptr(), Rc::as_ptr(cls)) && &**n == name)
                 .then(|| m.upgrade())

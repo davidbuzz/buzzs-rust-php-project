@@ -298,6 +298,56 @@ $r = new RecursiveIteratorIterator(new R(new RecursiveArrayIterator([1, [2, [3]]
     );
 }
 
+/// The iterator methods SPL calls by name on a user iterator it wraps
+/// (`valid()`, `current()`, `key()`, `next()`, `rewind()`, `accept()`,
+/// `hasChildren()`, `getChildren()`) are kept per class
+/// (`Class::named_method`): inherited and overridden methods, a method
+/// declared in other case, several classes through one wrapper, a
+/// throwing method. Expected output: php-src's (PHP 8.5).
+#[test]
+fn iterator_methods_called_by_name_per_class() {
+    assert_eq!(
+        run_std(
+            r#"<?php
+// user iterators SPL calls by name: per-class methods, inherited and overridden, any case
+class It implements Iterator {
+  protected $i = 0;
+  function __construct(protected array $a) {}
+  function current(): mixed { return $this->a[$this->i]; }
+  function key(): mixed { return $this->i; }
+  function next(): void { $this->i++; }
+  function rewind(): void { $this->i = 0; }
+  function VALID(): bool { return $this->i < count($this->a); }
+}
+class Up extends It { function current(): mixed { return strtoupper(parent::current()); } }
+class Two extends Up { function valid(): bool { return $this->i < 2; } }
+foreach ([new It(['a', 'b', 'c']), new Up(['a', 'b', 'c']), new Two(['a', 'b', 'c']), new It(['z'])] as $o) {
+  foreach (new IteratorIterator($o) as $k => $v) echo "$k=$v "; echo "| ";
+}
+echo "\n";
+class Odd extends FilterIterator { function accept(): bool { return $this->key() % 2 == 1; } }
+echo implode(",", iterator_to_array(new Odd(new Up(['a', 'b', 'c', 'd'])), false)), "\n";
+class RI implements RecursiveIterator {
+  private $i = 0;
+  function __construct(private array $a) {}
+  function current(): mixed { return is_array($this->a[$this->i]) ? 'arr' : $this->a[$this->i]; }
+  function key(): mixed { return $this->i; }
+  function next(): void { $this->i++; }
+  function rewind(): void { $this->i = 0; }
+  function valid(): bool { return $this->i < count($this->a); }
+  function hasChildren(): bool { return is_array($this->a[$this->i]); }
+  function getChildren(): RI { return new RI($this->a[$this->i]); }
+}
+echo implode(",", iterator_to_array(new RecursiveIteratorIterator(new RI([1, [2, [3, 4]], 5]), RecursiveIteratorIterator::SELF_FIRST), false)), "\n";
+class Boom extends It { function current(): mixed { throw new LogicException("boom at {$this->i}"); } }
+try { foreach (new IteratorIterator(new Boom([1])) as $v) echo $v; } catch (LogicException $e) { echo get_class($e), ": ", $e->getMessage(), "\n"; }
+$l = new LimitIterator(new Up(['p', 'q', 'r', 's']), 1, 2); foreach ($l as $k => $v) echo "$k=$v "; echo "\n";
+"#
+        ),
+        "0=a 1=b 2=c | 0=A 1=B 2=C | 0=A 1=B | 0=z | \nB,D\n1,arr,2,arr,3,4,5\nLogicException: boom at 0\n1=Q 2=R \n"
+    );
+}
+
 /// Closures called directly (`$f()`): bound and by-reference `use` variables, `$this` of a closure made in a method, a closure freed after its call, one unsetting itself, static closures, closures with static variables, recursion, `Closure::bind`. Expected output: php-src's (PHP 8.5).
 #[test]
 fn closure_calls_return_plainly() {

@@ -465,6 +465,9 @@ pub struct Magic {
     /// The class's user `ArrayAccess` methods, worked out on first use
     /// ([`Class::user_array_access`]).
     pub array_access: ArrayAccessCache,
+    /// The methods extensions call by name over and over (SPL's
+    /// iterators), worked out on first use ([`Class::named_method`]).
+    pub named: NamedMethodCache,
 }
 
 /// [`Magic::array_access`]: filled on first use. A copy starts empty (a
@@ -476,6 +479,54 @@ impl Clone for ArrayAccessCache {
     fn clone(&self) -> Self {
         Self::default()
     }
+}
+
+/// The names [`Class::named_method`] remembers a method for: what SPL's
+/// iterators call on the iterators they wrap, for every element
+/// (`zend_class_iterator_funcs` keeps these per class in C).
+const NAMED_METHODS: [&str; 8] = [
+    "valid",
+    "current",
+    "key",
+    "next",
+    "rewind",
+    "accept",
+    "hasChildren",
+    "getChildren",
+];
+
+/// [`Magic::named`]: one entry per name of [`NAMED_METHODS`], filled on
+/// first use (the entries themselves made on the first, so a class no
+/// extension calls by name carries one word). A copy starts empty, like
+/// [`ArrayAccessCache`].
+#[derive(Debug, Default)]
+pub struct NamedMethodCache(std::cell::OnceCell<Box<NamedMethods>>);
+
+/// The entries of a [`NamedMethodCache`], one per name of
+/// [`NAMED_METHODS`].
+type NamedMethods = [std::cell::OnceCell<Option<Rc<Method>>>; NAMED_METHODS.len()];
+
+impl Clone for NamedMethodCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+/// The entry of [`NamedMethodCache`] for `name` as an extension spells it.
+#[inline]
+fn named_slot(name: &str) -> Option<usize> {
+    // (A match: the names told apart by length first, then compared.)
+    Some(match name {
+        "valid" => 0,
+        "current" => 1,
+        "key" => 2,
+        "next" => 3,
+        "rewind" => 4,
+        "accept" => 5,
+        "hasChildren" => 6,
+        "getChildren" => 7,
+        _ => return None,
+    })
 }
 
 /// The `ArrayAccess` methods of a class whose ancestors are all user
@@ -652,6 +703,20 @@ impl Class {
                 }))
             })
             .as_deref()
+    }
+
+    /// The method `name` of the class, for one of the names extensions
+    /// call by name on every element ([`NAMED_METHODS`]): looked up once
+    /// per class (the table does not change once the class is linked).
+    /// `None` for any other name, and for a name the class has no method
+    /// for: the caller looks it up as before (`__call` and its errors).
+    #[inline]
+    pub fn named_method(&self, name: &str) -> Option<&Rc<Method>> {
+        let slot = named_slot(name)?;
+        let cell = self.magic.named.0.get_or_init(Box::default).get(slot)?;
+        debug_assert_eq!(NAMED_METHODS.get(slot), Some(&name));
+        cell.get_or_init(|| crate::call::class_method_lc(self, name))
+            .as_ref()
     }
 
     pub fn instance_of_name(self: &Rc<Class>, lc: &[u8]) -> bool {
