@@ -126,6 +126,8 @@ order), `visited` (the threshold), the destructor order (`white_order`,
 | 3. object node index in the header | not done | | |
 | 4. leaf arrays without a node (37571551) | 125.5M (-10.8%) | 258.936G / 259.011G (-0.47%) | 129.173G / 129.170G (0) |
 | A. only unowned handles in the nodes (08b4f97b) | 114.8M (-8.5%) | 257.688G / 257.717G (-0.48%) | 129.121G / 129.121G (-0.04%) |
+| d2b0d332 (steps 1-4, A integrated) | 114.8M | 257.564G / 257.589G | 129.089G / 129.089G |
+| B1. exact "in the root buffer" mark | 114.8M (0) | 255.411G / 255.386G (-0.85%) | 128.794G / 128.794G (-0.23%) |
 
 C 8.5 on gcb: 35.3M a collection. After step A we are at 3.25x (from 4.4x).
 
@@ -193,3 +195,28 @@ freed during the run (destructors, the free phase) removes its entry
 only from `s.roots` and `s.frozen`; `append` then skips the dead entry
 by its weak count. A free while the state is borrowed is another "freed
 without notice" path (`drop_dead`).
+
+### B1: the root buffer's "already buffered" test
+
+callgrind on the `ApiParseTest` slice (73 tests, 44.7G): 11.95M releases
+of shared object handles reached `root_shared_obj`, and 94% of them found
+the object buffered already, at ~74 instructions each (the state's TLS
+and `RefCell`, the `by_handle` lookup and slot compare); php-src's
+`GC_INFO` test is ~5. `oflags::GC_ROOTED` marks exactly the objects of
+`GcState::roots`: set by `insert_new` and `append`, cleared by `release`,
+and moved with the buffer by `RootBuffer::set_current` (freeze, thaw, the
+due run's swap, request startup). A release of a marked object is a flag
+test inline. The mark mirrors what `contains` answered, so an object in
+the frozen or late buffer is buffered again exactly as before; MW's run,
+threshold and root counts are unchanged (129 runs, threshold 99,815,
+18,397 roots at the end, both binaries). A debug assertion compares the
+mark with the buffer at every buffering: no mismatch in the php-vm tests
+or under a debug build over Zend/tests, tests/classes and
+general_functions (6,374 tests, results identical to the release build).
+
+The entries keep a pointer to their object's data for the mark (read only
+while the weak handle says the object is alive): a first version upgraded
+the weak handle for each mark change and cost +32.6M on a synthetic build
+of 100,000 objects with 40,000 roots (`gcwork/st.php`); with the pointer it
+is +5.4M there (the marks moved with the buffer at each due run), against
+-2.2G on MW Api.
