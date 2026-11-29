@@ -125,8 +125,9 @@ order), `visited` (the threshold), the destructor order (`white_order`,
 | 2. one mark word (e1208216) | 140.75M (-2.5%) | 260.214G / 260.162G (-0.15%) | 129.172G / 129.143G (-0.03%) |
 | 3. object node index in the header | not done | | |
 | 4. leaf arrays without a node (37571551) | 125.5M (-10.8%) | 258.936G / 259.011G (-0.47%) | 129.173G / 129.170G (0) |
+| A. only unowned handles in the nodes (08b4f97b) | 114.8M (-8.5%) | 257.688G / 257.717G (-0.48%) | 129.121G / 129.121G (-0.04%) |
 
-C 8.5 on gcb: 35.3M a collection. After step 4 we are at 3.6x (from 4.4x).
+C 8.5 on gcb: 35.3M a collection. After step A we are at 3.25x (from 4.4x).
 
 Step 1 first measured *worse* (165.1M): with the graph's `intern` no
 longer inlined into the expansion, every scalar property paid a call.
@@ -177,3 +178,18 @@ shares, so skid within a function does not matter):
 gcb per collection (callgrind): `gc_run` body 85.4M, `push_node` 17.5M,
 `RawVec<u32>::grow_one` 9.2M (callgrind's label for pushes inlined into
 the analysis), `intern_arr` 6.5M, `live_objects` 2.7M (full runs only).
+
+Step A dropped the node handle's owned and placeholder variants (no drop
+glue in the node list; the expansion copies the unowned handle instead
+of moving it out and back). The free phase takes its owned handles into
+a list of its own, in node order, releasing the node chunks as it walks
+them. Reserving the vectors from the previous pass's size was left out:
+it would move `memory_get_peak_usage()` for little.
+
+The root buffer (option B) keeps its `Weak` handles. A raw entry would
+dangle: during an automatic run the roots buffered since it became due
+(`late` in `gc_safe_point`) are held outside `GcState`, and an object
+freed during the run (destructors, the free phase) removes its entry
+only from `s.roots` and `s.frozen`; `append` then skips the dead entry
+by its weak count. A free while the state is borrowed is another "freed
+without notice" path (`drop_dead`).
