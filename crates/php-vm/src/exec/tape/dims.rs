@@ -3089,6 +3089,9 @@ pub(super) unsafe fn fe_fetch_kv(frame: *mut Frame, inst: &Inst) -> Br {
 unsafe fn fe_fetch_kv_any(frame: *mut Frame, inst: &Inst) -> Br {
     // SAFETY: as in `fetch_dim`.
     let f = unsafe { &mut *frame };
+    if fe_step_counted(f, inst, true) {
+        return Br::Fall;
+    }
     if fe_at_end(f, inst.a) {
         return Br::Jump;
     }

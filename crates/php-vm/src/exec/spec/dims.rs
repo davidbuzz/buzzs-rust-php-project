@@ -1183,6 +1183,37 @@ mod tests {
     /// variable (`=&`, `global`, `static`), the array separated in the loop,
     /// a symbol table mirroring the variables (`compact`, `extract`, `$$`).
     /// Expected output from C PHP 8.5.
+    /// `foreach ($h as $k => $v)` over objects and arrays on the tape's
+    /// second plain step, and what it leaves to the general step: a
+    /// reference as the key variable, the old value's last handle, a symbol
+    /// table mirroring the variables. Expected output from C PHP 8.5.
+    #[test]
+    fn foreach_key_value_over_objects_and_arrays_matches_php() {
+        let out = run(r#"<?php
+class D { public function __construct(public string $n) {} public function __destruct() { echo "~", $this->n, " "; } }
+function h($p) { return ["a$p" => new D("$p-a"), "b$p" => [1, 2], 7 => new D("$p-7"), "c$p" => 'str']; }
+function run($r) {
+    foreach (h($r) as $k => $v) { echo $k, ':', is_object($v) ? $v->n : gettype($v), ' '; } echo "\n";
+    $k = 'x'; $kr = &$k; foreach (h("r$r") as $k => $v) {} echo $kr, "\n"; unset($kr);
+    $v = new D("old$r"); foreach (h("o$r") as $k => $v) { echo $k, ' '; } echo "\n";
+    $arr = h("e$r"); foreach ($arr as $key => $val) { $c = compact('key', 'val'); echo $c['key'], ' '; } echo "\n";
+}
+for ($r = 0; $r < 2; $r++) run($r);
+"#);
+        assert_eq!(
+            out,
+            r"a0:0-a b0:array 7:0-7 c0:string ~0-a ~0-7 
+~r0-a ~r0-7 cr0
+~old0 ao0 bo0 7 co0 ~o0-a ~o0-7 
+ae0 be0 7 ce0 
+~e0-a ~e0-7 a1:1-a b1:array 7:1-7 c1:string ~1-a ~1-7 
+~r1-a ~r1-7 cr1
+~old1 ao1 bo1 7 co1 ~o1-a ~o1-7 
+ae1 be1 7 ce1 
+~e1-a ~e1-7 "
+        );
+    }
+
     #[test]
     fn foreach_over_objects_and_arrays_matches_php() {
         let out = run(r#"<?php
