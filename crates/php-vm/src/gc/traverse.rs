@@ -92,8 +92,9 @@ impl<'a> GcVisitor<'a> {
     pub fn array(&mut self, a: &ZArray) {
         match &mut self.graph {
             Some(g) => {
-                let t = g.intern_arr(a);
-                g.link(t);
+                if let Some(t) = g.intern_arr(a) {
+                    g.link(t);
+                }
             }
             None => super::possible_root_array(a),
         }

@@ -16,7 +16,7 @@
 
 use super::traverse::{lookup, GcVisitor};
 use crate::object::{self, ObjectData};
-use php_runtime::{Obj, ObjWeak, PhpRef, Value, ZArray};
+use php_runtime::{HashTable, Obj, ObjWeak, PhpRef, Value, ZArray};
 use rustc_hash::FxHashMap;
 use std::mem::ManuallyDrop;
 
@@ -237,12 +237,19 @@ pub(super) struct Graph {
     /// `nodes.len() + k` ([`Graph::ids`], [`Graph::children`]), with no
     /// children, never live, counted, and no object.
     leaves: usize,
+    /// The shared empty array (`zend_empty_array`, the only immutable one:
+    /// [`HashTable::GC_IMMUTABLE`]) was reached. It is always live and
+    /// holds nothing, so it gets no node and no edge, and is counted in
+    /// [`Graph::visited`] once, as the one node it was: the default `[]` of
+    /// every array property and parameter, so most of the shared arrays a
+    /// pass meets, each a hash lookup before.
+    immutable_seen: bool,
 }
 
 impl Graph {
     /// `GC_G(visited)`: the nodes php-src reaches, leaf arrays included.
     pub fn visited(&self) -> usize {
-        self.nodes.len() + self.leaves
+        self.nodes.len() + self.leaves + usize::from(self.immutable_seen)
     }
 
     /// The number of node ids: the nodes, then the leaf arrays (see
@@ -286,7 +293,8 @@ impl Graph {
 
     /// [`Graph::add_root`] of an array handle the pass holds.
     pub fn add_root_arr(&mut self, a: &ZArray) -> u32 {
-        let i = self.intern_arr(a);
+        // (A registered self-containing array is never the empty one.)
+        let i = self.intern_arr_node(a);
         self.held(i);
         i
     }
@@ -346,7 +354,7 @@ impl Graph {
     fn intern(&mut self, v: &Value) -> Option<u32> {
         match v {
             Value::Object(o) => self.intern_obj(o),
-            Value::Array(a) => Some(self.intern_arr(a)),
+            Value::Array(a) => self.intern_arr(a),
             Value::Reference(r) => Some(self.intern_ref(r)),
             _ => None,
         }
@@ -370,8 +378,18 @@ impl Graph {
     /// is reached through that handle and no other, so it is neither
     /// looked up nor indexed: the node is made at once. (The graph holds
     /// no handle, and nothing makes one while it is built; a root the pass
-    /// holds has a second.)
-    pub(super) fn intern_arr(&mut self, a: &ZArray) -> u32 {
+    /// holds has a second.) `None` for the immutable empty array.
+    pub(super) fn intern_arr(&mut self, a: &ZArray) -> Option<u32> {
+        if a.gc_root_mark() == HashTable::GC_IMMUTABLE {
+            // No node (see `immutable_seen`).
+            self.immutable_seen = true;
+            return None;
+        }
+        Some(self.intern_arr_node(a))
+    }
+
+    /// [`Graph::intern_arr`] of an array that is not the immutable one.
+    fn intern_arr_node(&mut self, a: &ZArray) -> u32 {
         if a.refcount() == 1 {
             return self.push_node(Handle::Arr(Unowned::of(a)), true);
         }
@@ -413,7 +431,10 @@ impl Graph {
                         }
                     }
                 }
-                self.intern_arr(a)
+                match self.intern_arr(a) {
+                    Some(t) => t,
+                    None => return,
+                }
             }
             Value::Reference(r) => self.intern_ref(r),
             _ => return,
