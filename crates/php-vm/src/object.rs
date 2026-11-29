@@ -69,6 +69,13 @@ pub mod oflags {
     /// key (`IS_OBJ_WEAKLY_REFERENCED`): its free tells the weak
     /// references (`weakref::object_freed`). Never cleared.
     pub const WEAKLY_REF: u32 = 1 << 8;
+    /// The object is in the collector's current root buffer
+    /// (`GcState::roots`), exactly: set when it is buffered there, cleared
+    /// when it leaves it or the buffer is set aside (php-src's `GC_INFO`
+    /// test of `gc_check_possible_root`, without borrowing the
+    /// collector's state). [`GC_BUFFERED`] stays the sticky hint the free
+    /// of the object reads.
+    pub const GC_ROOTED: u32 = 1 << 9;
 }
 
 /// The state of a PHP object: the fixed part of its allocation (the
@@ -980,7 +987,7 @@ pub(crate) fn reuse_for_new(
     let flags = d.flags.get();
     let buffered = flags & oflags::GC_BUFFERED != 0;
     let n = d.slots.len();
-    if flags & !oflags::GC_BUFFERED != 0
+    if flags & !(oflags::GC_BUFFERED | oflags::GC_ROOTED) != 0
         || d.unset_bits.get() != 0
         || n != defaults.len()
         || o.refcount() != 1
