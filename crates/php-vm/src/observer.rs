@@ -141,6 +141,10 @@ pub(crate) struct ObserverState {
     pub(crate) in_hook: bool,
     pub(crate) keep_builtin_frame: bool,
     pub(crate) quiet_builtin: bool,
+    /// A class is being linked when its file is compiled, which php-src
+    /// does without `zend_observer_class_linked_notify` (an anonymous
+    /// class with no parent, interface or trait, `zend_compile_class_decl`).
+    pub(crate) quiet_link: bool,
     initialized: HashMap<(u8, usize), (Identity, bool)>,
     exception: Option<Obj>,
     /// `exit()` is unwinding: `EG(exception)` is the `UnwindExit` object.
@@ -161,20 +165,24 @@ impl ObserverState {
 impl ObservedFrame {
     /// `at_end`: the opline is the one just executed (the return).
     fn from_frame(f: &Frame, at_end: bool) -> Self {
-        let opcode = if f.kind == FrameKind::Builtin {
+        let opcode = if f.kind() == FrameKind::Builtin {
             None
         } else {
-            let ip = if at_end { f.ip.saturating_sub(1) } else { f.ip };
-            f.code.ops.get(ip).and_then(zend_opcode_name)
+            let ip = if at_end {
+                f.ip().saturating_sub(1)
+            } else {
+                f.ip()
+            };
+            f.code().ops.get(ip).and_then(zend_opcode_name)
         };
         Self {
             opcode,
-            function: f.func.as_ref().map(|func| func.name().clone()),
+            function: f.func_ref().as_ref().map(|func| func.name().clone()),
             scope: f
-                .func
+                .func_ref()
                 .as_ref()
-                .and_then(|_| f.scope.as_ref().map(|c| c.name.clone())),
-            filename: (f.kind != FrameKind::Builtin).then(|| f.code.filename.clone()),
+                .and_then(|_| f.scope().map(|c| c.name.clone())),
+            filename: (f.kind() != FrameKind::Builtin).then(|| f.code().filename.clone()),
         }
     }
 }
@@ -265,11 +273,11 @@ impl Vm {
         let Some(frame) = self.frames.last() else {
             return;
         };
-        if frame.observer_hidden || frame.observed || frame.kind == FrameKind::ConstExpr {
+        if frame.observer_hidden || frame.observed || frame.kind() == FrameKind::ConstExpr {
             return;
         }
-        let identity = frame.func.as_ref().map_or_else(
-            || Identity::File(frame.code.clone()),
+        let identity = frame.func_ref().as_ref().map_or_else(
+            || Identity::File(Rc::clone(frame.code())),
             |f| Identity::Function(f.clone()),
         );
         let key = identity.key();
@@ -454,6 +462,9 @@ impl Vm {
         let Some(hooks) = self.observer.hooks else {
             return;
         };
+        if class && self.observer.quiet_link {
+            return;
+        }
         let hook = if class {
             hooks.class_linked
         } else {

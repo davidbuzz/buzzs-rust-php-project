@@ -156,7 +156,7 @@ fn set_stream_property(vm: &mut Vm, obj: &Obj, v: Value, scope: &Rc<Class>) -> V
     if vm
         .frames
         .iter()
-        .all(|f| f.kind == php_vm::vm::FrameKind::Builtin)
+        .all(|f| f.kind() == php_vm::vm::FrameKind::Builtin)
     {
         vm.set_property_raw(obj, "stream", v);
         return Ok(());
@@ -225,7 +225,7 @@ impl UserFilterObject for FilterObject {
                 if vm
                     .frames
                     .iter()
-                    .all(|f| f.kind == php_vm::vm::FrameKind::Builtin)
+                    .all(|f| f.kind() == php_vm::vm::FrameKind::Builtin)
                 {
                     // At shutdown (no stack frame) zend_call_function()
                     // reports an E_ERROR instead of throwing.

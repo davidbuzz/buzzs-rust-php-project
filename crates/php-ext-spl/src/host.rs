@@ -820,8 +820,8 @@ impl SplHost for VmHost<'_> {
             .frames
             .iter()
             .rev()
-            .find(|f| f.kind != FrameKind::Builtin)
-            .and_then(|f| f.scope.clone());
+            .find(|f| f.kind() != FrameKind::Builtin)
+            .and_then(|f| f.scope().cloned());
         has_accessible_property(obj, name, scope.as_ref())
     }
 

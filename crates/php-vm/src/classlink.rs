@@ -69,6 +69,7 @@ pub(crate) fn build_magic(methods: &NameMap<Rc<Method>>) -> Magic {
         sleep: g("__sleep"),
         wakeup: g("__wakeup"),
         array_access: crate::class::ArrayAccessCache::default(),
+        named: crate::class::NamedMethodCache::default(),
     }
 }
 
@@ -175,7 +176,7 @@ impl Vm {
                 let slot = *l as usize;
                 let cached = self
                     .frame()
-                    .code
+                    .code()
                     .class_cache
                     .borrow()
                     .get(slot)
@@ -185,7 +186,7 @@ impl Vm {
                 }
                 let n = self.lit_str(*l);
                 let c = self.lookup_class_or_error(&n)?;
-                let mut cache = self.frame().code.class_cache.borrow_mut();
+                let mut cache = self.frame().code().class_cache.borrow_mut();
                 if cache.len() <= slot {
                     crate::rtcache::grow_slots(&mut cache, slot + 1, Weak::new);
                 }
@@ -217,8 +218,8 @@ impl Vm {
                     .frames
                     .iter()
                     .rev()
-                    .find(|f| f.kind != FrameKind::Builtin)
-                    .and_then(|f| f.called.clone());
+                    .find(|f| f.kind() != FrameKind::Builtin)
+                    .and_then(|f| f.called().cloned());
                 match c {
                     Some(c) => Ok(c),
                     None => Err(self.make_throw(
@@ -254,7 +255,7 @@ impl Vm {
     /// builtin frame and for any other spec.
     pub(crate) fn class_name_fast(&self, spec: &ClassSpec) -> Option<Value> {
         let f = self.frames.last()?;
-        if f.kind == FrameKind::Builtin {
+        if f.kind() == FrameKind::Builtin {
             return None;
         }
         // `$obj::class` of a variable holding an object (Doctrine's
@@ -265,15 +266,20 @@ impl Vm {
             if f.symtab_attached {
                 return None;
             }
-            return match f.cvs.get(*cv as usize).and_then(crate::vm::CvSlot::get)? {
+            return match f
+                .slots
+                .cvs()
+                .get(*cv as usize)
+                .and_then(crate::vm::CvSlot::get)?
+            {
                 Value::Object(o) => Some(Value::Str(object::class_of(o).name.clone())),
                 _ => None,
             };
         }
-        let scope = f.scope.as_ref()?;
+        let scope = f.scope()?;
         let name = match spec {
             ClassSpec::SelfClass => &scope.name,
-            ClassSpec::Static => &f.called.as_ref().unwrap_or(scope).name,
+            ClassSpec::Static => &f.called().unwrap_or(scope).name,
             ClassSpec::Parent => &scope.parent.as_ref()?.name,
             _ => return None,
         };
@@ -309,7 +315,7 @@ impl Vm {
         };
         if !kw.is_empty() {
             let Some(scope) = self.scope() else {
-                let msg = if const_expr || self.frame().kind == FrameKind::ConstExpr {
+                let msg = if const_expr || self.frame().kind() == FrameKind::ConstExpr {
                     "Cannot use \"self\" when no class scope is active".to_string()
                 } else {
                     format!("Cannot use \"{kw}\" in the global scope")
@@ -330,8 +336,8 @@ impl Vm {
                     .frames
                     .iter()
                     .rev()
-                    .find(|f| f.kind != FrameKind::Builtin)
-                    .and_then(|f| f.called.clone())
+                    .find(|f| f.kind() != FrameKind::Builtin)
+                    .and_then(|f| f.called().cloned())
                     .unwrap_or(scope),
                 _ => scope,
             };
@@ -354,8 +360,8 @@ impl Vm {
         if f.symtab_attached {
             return None;
         }
-        let v = f.cvs.get(a as usize)?.get()?;
-        let c = f.cvs.get(b as usize)?.get()?;
+        let v = f.slots.cvs().get(a as usize)?.get()?;
+        let c = f.slots.cvs().get(b as usize)?.get()?;
         if matches!(v, Value::Reference(_)) {
             return None;
         }
@@ -445,8 +451,8 @@ impl Vm {
             ConstExpr::Value(v) => Ok(v.clone()),
             ConstExpr::Code(code) => {
                 let mut f = Frame::new(code.clone(), FrameKind::ConstExpr);
-                f.scope = scope.cloned();
-                f.called = scope.cloned();
+                *f.scope_mut() = scope.cloned();
+                *f.called_mut() = scope.cloned();
                 self.frames.push(f);
                 let base = self.frames.len() - 1;
                 self.execute(base)
@@ -497,7 +503,7 @@ impl Vm {
         let in_const_expr = self
             .frames
             .last()
-            .is_some_and(|f| f.kind == FrameKind::ConstExpr);
+            .is_some_and(|f| f.kind() == FrameKind::ConstExpr);
         if in_const_expr {
             let shown = match spec {
                 ClassSpec::SelfClass => ZStr::from("self"),
@@ -770,7 +776,7 @@ impl Vm {
     fn special_constant(&mut self, name: &[u8]) -> Option<Value> {
         match name {
             b"__COMPILER_HALT_OFFSET__" => {
-                let file = self.frame().code.filename.clone();
+                let file = self.frame().code().filename.clone();
                 self.ext.halt_offsets.get(&file).map(|o| Value::Int(*o))
             }
             _ => None,
@@ -1063,6 +1069,25 @@ impl Vm {
             }
         }
         Ok(())
+    }
+
+    /// `ZEND_DECLARE_ANON_CLASS`: the class of a `new class` expression,
+    /// linked by its first execution unless its file linked it already
+    /// ([`Vm::link_unbound_anon_classes`]). php-src put it in the class
+    /// table when its file was compiled, so a class linked here keeps the
+    /// place in the declaration order its file gave it, like a hoisted
+    /// class bound by its statement.
+    pub(crate) fn declare_anon_class(&mut self, decl: &Rc<ClassDecl>) -> VmResult<Rc<Class>> {
+        let key = Rc::as_ptr(decl) as usize;
+        if let Some(c) = self.bound_decls.get(&key) {
+            return Ok(c.clone());
+        }
+        let placed = take_order_placeholder(key);
+        let cls = self.declare_class(decl, true)?;
+        if placed {
+            self.drop_placeholder_duplicate(&decl.name);
+        }
+        Ok(cls)
     }
 
     /// A hoisted class bound by its statement keeps the place in the
@@ -3788,7 +3813,7 @@ fn build_class(
 /// name ([`Vm::lookup_class`], [`Vm::find_class`]) on a hit allocated
 /// two buffers (the lower-case copy and the string made of it) for a
 /// key the table is searched by as bytes.
-fn with_lc<R>(name: &[u8], f: impl FnOnce(&[u8]) -> R) -> R {
+pub(crate) fn with_lc<R>(name: &[u8], f: impl FnOnce(&[u8]) -> R) -> R {
     let mut buf = [0u8; 128];
     if let Some(lc) = buf.get_mut(..name.len()) {
         lc.copy_from_slice(name);
@@ -3952,6 +3977,18 @@ thread_local! {
     static LINK_IMPURE: Cell<bool> = const { Cell::new(false) };
     /// The current request's number ([`end_request`]).
     static EPOCH: Cell<u64> = const { Cell::new(1) };
+}
+
+/// The current request's number: what a cache of class lookups
+/// ([`crate::class::AttrClassCache`]) is valid for.
+pub(crate) fn request_epoch() -> u64 {
+    EPOCH.with(Cell::get)
+}
+
+/// Whether class lookups are being recorded for a link (a cached lookup
+/// would escape the record).
+pub(crate) fn lookups_logged() -> bool {
+    LOGGING.with(Cell::get)
 }
 
 /// Records a class lookup of the link being recorded.

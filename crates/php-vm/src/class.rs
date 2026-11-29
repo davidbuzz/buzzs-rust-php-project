@@ -86,6 +86,38 @@ pub struct AttributeInfo {
     /// The arguments as they are written, when the attribute was compiled
     /// from source in this process ([`AttributeSource`]).
     pub source: Option<Rc<AttributeSource>>,
+    /// The class `name` was found to be in this request
+    /// ([`AttrClassCache`]).
+    pub class_cache: AttrClassCache,
+}
+
+/// The class an attribute's name was last found to name, and the request
+/// it was found in (`classlink::request_epoch`): within one request a
+/// name that names a class names it for good (no class leaves the class
+/// table, an alias takes no taken name), so `getAttributes($class,
+/// IS_INSTANCEOF)` looks each attribute's class up once a request, where a
+/// lookup by name of each, on every call, was 2.2 million class lookups
+/// in a framework application's unit tests. Held weakly; a miss is not
+/// kept (autoloading may declare the class later). Cloned along.
+#[derive(Clone, Debug, Default)]
+pub struct AttrClassCache(std::cell::RefCell<Option<(u64, std::rc::Weak<Class>)>>);
+
+impl AttrClassCache {
+    /// The class found in request `epoch`, if it still is.
+    pub(crate) fn get(&self, epoch: u64) -> Option<Rc<Class>> {
+        let slot = self.0.try_borrow().ok()?;
+        match slot.as_ref() {
+            Some((e, w)) if *e == epoch => w.upgrade(),
+            _ => None,
+        }
+    }
+
+    /// Records `c` as found in request `epoch`.
+    pub(crate) fn set(&self, epoch: u64, c: &Rc<Class>) {
+        if let Ok(mut slot) = self.0.try_borrow_mut() {
+            *slot = Some((epoch, Rc::downgrade(c)));
+        }
+    }
 }
 
 /// The arguments of an attribute as they are written, kept from compilation
@@ -433,6 +465,9 @@ pub struct Magic {
     /// The class's user `ArrayAccess` methods, worked out on first use
     /// ([`Class::user_array_access`]).
     pub array_access: ArrayAccessCache,
+    /// The methods extensions call by name over and over (SPL's
+    /// iterators), worked out on first use ([`Class::named_method`]).
+    pub named: NamedMethodCache,
 }
 
 /// [`Magic::array_access`]: filled on first use. A copy starts empty (a
@@ -444,6 +479,54 @@ impl Clone for ArrayAccessCache {
     fn clone(&self) -> Self {
         Self::default()
     }
+}
+
+/// The names [`Class::named_method`] remembers a method for: what SPL's
+/// iterators call on the iterators they wrap, for every element
+/// (`zend_class_iterator_funcs` keeps these per class in C).
+const NAMED_METHODS: [&str; 8] = [
+    "valid",
+    "current",
+    "key",
+    "next",
+    "rewind",
+    "accept",
+    "hasChildren",
+    "getChildren",
+];
+
+/// [`Magic::named`]: one entry per name of [`NAMED_METHODS`], filled on
+/// first use (the entries themselves made on the first, so a class no
+/// extension calls by name carries one word). A copy starts empty, like
+/// [`ArrayAccessCache`].
+#[derive(Debug, Default)]
+pub struct NamedMethodCache(std::cell::OnceCell<Box<NamedMethods>>);
+
+/// The entries of a [`NamedMethodCache`], one per name of
+/// [`NAMED_METHODS`].
+type NamedMethods = [std::cell::OnceCell<Option<Rc<Method>>>; NAMED_METHODS.len()];
+
+impl Clone for NamedMethodCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+/// The entry of [`NamedMethodCache`] for `name` as an extension spells it.
+#[inline]
+fn named_slot(name: &str) -> Option<usize> {
+    // (A match: the names told apart by length first, then compared.)
+    Some(match name {
+        "valid" => 0,
+        "current" => 1,
+        "key" => 2,
+        "next" => 3,
+        "rewind" => 4,
+        "accept" => 5,
+        "hasChildren" => 6,
+        "getChildren" => 7,
+        _ => return None,
+    })
 }
 
 /// The `ArrayAccess` methods of a class whose ancestors are all user
@@ -622,6 +705,20 @@ impl Class {
             .as_deref()
     }
 
+    /// The method `name` of the class, for one of the names extensions
+    /// call by name on every element ([`NAMED_METHODS`]): looked up once
+    /// per class (the table does not change once the class is linked).
+    /// `None` for any other name, and for a name the class has no method
+    /// for: the caller looks it up as before (`__call` and its errors).
+    #[inline]
+    pub fn named_method(&self, name: &str) -> Option<&Rc<Method>> {
+        let slot = named_slot(name)?;
+        let cell = self.magic.named.0.get_or_init(Box::default).get(slot)?;
+        debug_assert_eq!(NAMED_METHODS.get(slot), Some(&name));
+        cell.get_or_init(|| crate::call::class_method_lc(self, name))
+            .as_ref()
+    }
+
     pub fn instance_of_name(self: &Rc<Class>, lc: &[u8]) -> bool {
         if self.lc_name.as_bytes() == lc {
             return true;
@@ -663,11 +760,26 @@ impl Class {
 
     /// Finds a method by (any case) name.
     pub fn find_method(&self, name: &[u8]) -> Option<&Rc<Method>> {
-        if let Some(m) = self.methods.get(name) {
-            return Some(m);
+        // The table is keyed by lower-case names: a name without capitals
+        // is one lookup. One with capitals (`getName`, most method names
+        // as written) was looked up as it is, missed, and was lower-cased
+        // into a new allocation for a second lookup: it is lower-cased on
+        // the stack and looked up once (the name as written only after a
+        // miss).
+        if !name.iter().any(u8::is_ascii_uppercase) {
+            return self.methods.get(name);
         }
-        let lc = name.to_ascii_lowercase();
-        self.methods.get(lc.as_slice())
+        let mut buf = [0u8; 64];
+        let found = match buf.get_mut(..name.len()) {
+            Some(dst) => {
+                for (d, s) in dst.iter_mut().zip(name) {
+                    *d = s.to_ascii_lowercase();
+                }
+                self.methods.get(&*dst)
+            }
+            None => self.methods.get(name.to_ascii_lowercase().as_slice()),
+        };
+        found.or_else(|| self.methods.get(name))
     }
 
     /// Finds a constant.

@@ -84,8 +84,10 @@ pub struct FiberData {
     co: Option<Rc<Coroutine>>,
     /// Switches back to the resumer (valid while `co` lives).
     suspender: Option<Suspender>,
-    /// The fiber's frames while it is suspended.
-    pub frames: Vec<Frame>,
+    /// The fiber's frames while it is suspended, in their boxes
+    /// (`FrameStack`): a switch moves pointers.
+    #[allow(clippy::vec_box)] // as `FrameStack`'s own
+    pub frames: Vec<Box<Frame>>,
     /// Index of the fiber's first frame in `vm.frames`.
     pub base: usize,
     /// `vm.depth` of the fiber's native stack while suspended.
@@ -191,9 +193,9 @@ const DETACHED_FRAME: &str = "{detached fiber}";
 /// Whether backtraces stop at `f` (the bottom of a fiber whose
 /// `prev_execute_data` is `NULL`).
 pub(crate) fn ends_backtrace(f: &Frame) -> bool {
-    f.kind == FrameKind::Builtin
-        && f.func.is_none()
-        && f.builtin_name
+    f.kind() == FrameKind::Builtin
+        && f.func_ref().is_none()
+        && (*f.builtin_name_ref())
             .as_ref()
             .is_some_and(|n| n.as_bytes() == DETACHED_FRAME.as_bytes())
 }
@@ -211,7 +213,8 @@ enum Prefix {
     /// `n` filler frames were inserted at `pos`.
     Fillers { pos: usize, n: usize },
     /// These frames were removed from index 1.
-    Stash(Vec<Frame>),
+    #[allow(clippy::vec_box)] // as `FrameStack`'s own
+    Stash(Vec<Box<Frame>>),
 }
 
 /// The observer view of `fiber`'s context, with `caller` as `fiber->caller`.
@@ -271,14 +274,14 @@ impl Vm {
 
     /// A frame that backtraces skip but whose location is that of `model`.
     fn filler_frame(&self, model: &Frame) -> Frame {
-        let kind = if model.kind == FrameKind::Builtin {
+        let kind = if model.kind() == FrameKind::Builtin {
             FrameKind::Builtin
         } else {
             FrameKind::ConstExpr
         };
         let mut f = Frame::with_vars(self.empty_code.clone(), kind, self.empty_vars.clone(), None);
-        f.code = model.code.clone();
-        f.ip = model.ip;
+        f.set_code(Rc::clone(model.code()));
+        f.set_ip(model.ip());
         f
     }
 
@@ -316,8 +319,8 @@ impl Vm {
                 let n = base - d;
                 let pos = d - 1;
                 let model_idx = d.saturating_sub(2);
-                let fillers: Vec<Frame> = (0..n)
-                    .map(|_| self.filler_frame(&self.frames[model_idx]))
+                let fillers: Vec<Box<Frame>> = (0..n)
+                    .map(|_| Box::new(self.filler_frame(&self.frames[model_idx])))
                     .collect();
                 self.frames.splice(pos..pos, fillers);
                 Prefix::Fillers { pos, n }
@@ -438,7 +441,7 @@ impl Vm {
             self.empty_vars.clone(),
             None,
         );
-        f.builtin_name = Some(ZStr::from(name));
+        *f.builtin_name_mut() = Some(ZStr::from(name));
         f
     }
 

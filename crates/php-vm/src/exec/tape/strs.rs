@@ -294,7 +294,7 @@ pub(super) unsafe extern "C" fn frameless_quick(frame: *mut Frame, inst: *const 
     }
     let p = inst.p as u64;
     // SAFETY: the caller's contract: `frame` is the current frame.
-    let code = unsafe { &(*frame).code };
+    let code = unsafe { &(*frame).code() };
     {
         let Ok(cache) = code.fcall_cache.try_borrow() else {
             return Br::Decline;

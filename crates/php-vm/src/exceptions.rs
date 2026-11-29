@@ -148,8 +148,11 @@ impl Vm {
             }
             // A bare constant (`ZEND_AST_CONSTANT`) is resolved without
             // `zend_ast_evaluate_ex`, so it sets no override.
-            if f.kind == FrameKind::ConstExpr && f.scope.is_some() && !is_bare_constant(&f.code) {
-                return Some((f.code.filename.clone(), f.line()));
+            if f.kind() == FrameKind::ConstExpr
+                && f.scope().is_some()
+                && !is_bare_constant(f.code())
+            {
+                return Some((f.code().filename.clone(), f.line()));
             }
         }
         None
@@ -163,19 +166,18 @@ impl Vm {
         let Some(ce) = self
             .frames
             .iter()
-            .rposition(|f| f.kind == FrameKind::ConstExpr)
+            .rposition(|f| f.kind() == FrameKind::ConstExpr)
         else {
             return false;
         };
         ce > 0 && {
             let caller = &self.frames[ce - 1];
-            caller.kind == FrameKind::Builtin
+            caller.kind() == FrameKind::Builtin
                 && caller
-                    .func
+                    .func_ref()
                     .as_ref()
                     .is_some_and(|f| f.name().as_bytes().eq_ignore_ascii_case(b"newInstance"))
-                && caller
-                    .scope
+                && (*caller.scope_ref())
                     .as_ref()
                     .is_some_and(|s| s.lc_name.as_bytes() == b"reflectionattribute")
         }
@@ -183,15 +185,17 @@ impl Vm {
 
     /// Whether frame `f` runs one of the registered autoloaders.
     fn is_autoloader_frame(&self, f: &crate::vm::Frame) -> bool {
-        if f.kind != FrameKind::Function {
+        if f.kind() != FrameKind::Function {
             return false;
         }
-        let Some(func) = &f.func else { return false };
+        let Some(func) = &f.func_ref() else {
+            return false;
+        };
         let name = func.name().as_bytes();
         self.autoloaders.iter().any(|l| match l.callable.deref() {
             Value::Object(o) => {
                 f.closure.as_ref().is_some_and(|c| Obj::ptr_eq(c, &o))
-                    || f.this.as_ref().is_some_and(|t| Obj::ptr_eq(t, &o))
+                    || f.this().is_some_and(|t| Obj::ptr_eq(t, &o))
             }
             Value::Str(s) => {
                 let s = s.as_bytes();
@@ -212,8 +216,8 @@ impl Vm {
         self.frames
             .iter()
             .rev()
-            .find(|f| !matches!(f.kind, FrameKind::Builtin | FrameKind::ConstExpr))
-            .map(|f| (f.code.filename.clone(), f.line()))
+            .find(|f| !matches!(f.kind(), FrameKind::Builtin | FrameKind::ConstExpr))
+            .map(|f| (f.code().filename.clone(), f.line()))
     }
 
     /// Initializes file/line/trace of a new throwable.
@@ -223,7 +227,7 @@ impl Vm {
         // code is running (e.g. `__toString()` of an uncaught exception).
         let (file, line) = if let Some(o) = self.filename_override() {
             o
-        } else if self.frames.iter().any(|f| f.kind != FrameKind::Builtin) {
+        } else if self.frames.iter().any(|f| f.kind() != FrameKind::Builtin) {
             self.current_location()
         } else {
             (ZStr::from("[no active file]"), 0)
@@ -281,14 +285,14 @@ impl Vm {
                 break;
             }
             let f = &self.frames[idx];
-            if f.kind == FrameKind::Main
-                || (idx == 0 && !matches!(f.kind, FrameKind::Function | FrameKind::Builtin))
+            if f.kind() == FrameKind::Main
+                || (idx == 0 && !matches!(f.kind(), FrameKind::Function | FrameKind::Builtin))
                 || crate::fiber::ends_backtrace(f)
             {
                 break;
             }
-            if f.kind == FrameKind::ConstExpr
-                || (f.kind == FrameKind::Builtin && f.builtin_name.is_none())
+            if f.kind() == FrameKind::ConstExpr
+                || (f.kind() == FrameKind::Builtin && f.builtin_name().is_none())
             {
                 if idx == 0 {
                     break;
@@ -303,9 +307,9 @@ impl Vm {
             let prev = (idx > 0).then(|| {
                 let mut pidx = idx - 1;
                 while pidx > 0
-                    && (self.frames[pidx].kind == FrameKind::ConstExpr
-                        || (self.frames[pidx].kind == FrameKind::Builtin
-                            && self.frames[pidx].builtin_name.is_none()))
+                    && (self.frames[pidx].kind() == FrameKind::ConstExpr
+                        || (self.frames[pidx].kind() == FrameKind::Builtin
+                            && self.frames[pidx].builtin_name().is_none()))
                 {
                     pidx -= 1;
                 }
@@ -314,8 +318,8 @@ impl Vm {
             // `zend_fetch_debug_backtrace`: code an internal function runs
             // directly (`zend_execute`, e.g. zend_test_compile_string()) is a
             // dummy frame, skipped when its caller has no file to preserve.
-            if matches!(f.kind, FrameKind::Include | FrameKind::Eval)
-                && prev.is_some_and(|p| p.kind == FrameKind::Builtin)
+            if matches!(f.kind(), FrameKind::Include | FrameKind::Eval)
+                && prev.is_some_and(|p| p.kind() == FrameKind::Builtin)
             {
                 if idx == 0 {
                     break;
@@ -327,16 +331,16 @@ impl Vm {
             // (an error handler, a stream wrapper method: a
             // `ZEND_CALL_TOP_FUNCTION`) is followed by the include as a
             // pseudo frame.
-            let fake = if matches!(f.kind, FrameKind::Include | FrameKind::Eval) {
+            let fake = if matches!(f.kind(), FrameKind::Include | FrameKind::Eval) {
                 None
             } else {
                 prev.and_then(|p| {
-                    include_op_name(p).map(|n| (p.code.filename.clone(), p.line(), n))
+                    include_op_name(p).map(|n| (p.code().filename.clone(), p.line(), n))
                 })
             };
             let frame_filename = prev
-                .filter(|p| p.kind != FrameKind::Builtin)
-                .map(|p| p.code.filename.clone());
+                .filter(|p| p.kind() != FrameKind::Builtin)
+                .map(|p| p.code().filename.clone());
             let mut entry = HashTable::new();
             // File/line of the call site.
             let attr_site = idx
@@ -350,24 +354,24 @@ impl Vm {
                 );
             } else if let Some(prev) = prev.filter(|p| {
                 // Nor the code-less bottom frame of a `_ZendTestFiber`.
-                p.kind != FrameKind::Builtin
-                    && !(p.kind == FrameKind::Main && Rc::ptr_eq(&p.code, &self.empty_code))
+                p.kind() != FrameKind::Builtin
+                    && !(p.kind() == FrameKind::Main && Rc::ptr_eq(p.code(), &self.empty_code))
             }) {
                 entry.insert(
                     ArrayKey::Str(ZStr::from("file")),
-                    Value::Str(prev.code.filename.clone()),
+                    Value::Str(prev.code().filename.clone()),
                 );
                 entry.insert(
                     ArrayKey::Str(ZStr::from("line")),
                     Value::Int(i64::from(prev.line())),
                 );
             }
-            match f.kind {
+            match f.kind() {
                 FrameKind::Include | FrameKind::Eval => {
-                    let fname = if f.kind == FrameKind::Eval {
+                    let fname = if f.kind() == FrameKind::Eval {
                         "eval"
                     } else {
-                        f.builtin_name
+                        (*f.builtin_name_ref())
                             .as_ref()
                             .map_or("include", |n| match n.as_bytes() {
                                 b"require" => "require",
@@ -378,11 +382,11 @@ impl Vm {
                     };
                     // `include_filename`: only known once a frame inside the
                     // included file was recorded (zend_fetch_debug_backtrace).
-                    if f.kind == FrameKind::Include && !ignore_args && !out.is_empty() {
+                    if f.kind() == FrameKind::Include && !ignore_args && !out.is_empty() {
                         entry.insert(
                             ArrayKey::Str(ZStr::from("args")),
                             Value::Array(ZArray::from_values([Value::Str(
-                                f.code.filename.clone(),
+                                f.code().filename.clone(),
                             )])),
                         );
                     }
@@ -401,7 +405,7 @@ impl Vm {
                 }
                 FrameKind::Main => break,
                 _ => {
-                    let Some(func) = &f.func else {
+                    let Some(func) = &f.func_ref() else {
                         if idx == 0 {
                             break;
                         }
@@ -413,16 +417,16 @@ impl Vm {
                     // being entered (`vm.trampoline_entry`) is still the
                     // trampoline, the called name with the arguments as sent.
                     let entering = self.trampoline_entry == Some(idx);
-                    let fname = match (&f.magic_name, entering) {
+                    let fname = match (f.magic_name_ref(), entering) {
                         (Some(m), true) => m.clone(),
                         _ => func.name().clone(),
                     };
                     entry.insert(ArrayKey::Str(ZStr::from("function")), Value::Str(fname));
                     let scope_name = match func {
-                        Func::User(u) if u.is_closure() => f.scope.as_ref().map(|s| s.name.clone()),
-                        _ => f.scope.as_ref().map(|s| s.name.clone()),
+                        Func::User(u) if u.is_closure() => f.scope().map(|s| s.name.clone()),
+                        _ => f.scope().map(|s| s.name.clone()),
                     };
-                    if let Some(this) = &f.this {
+                    if let Some(this) = f.this_ref() {
                         let cn = scope_name.unwrap_or_else(|| object::class_of(this).name.clone());
                         entry.insert(ArrayKey::Str(ZStr::from("class")), Value::Str(cn));
                         if provide_object {
@@ -549,10 +553,10 @@ impl Vm {
     fn frame_arg_list(&self, idx: usize) -> Vec<(Option<ZStr>, Value, bool)> {
         let f = &self.frames[idx];
         let mut out = Vec::new();
-        if f.kind == FrameKind::Builtin {
+        if f.kind() == FrameKind::Builtin {
             // `#[\SensitiveParameter]` of native signatures.
             let params = f
-                .func
+                .func_ref()
                 .as_ref()
                 .map(|func| func.params().to_vec())
                 .unwrap_or_default();
@@ -570,12 +574,12 @@ impl Vm {
             }
             return out;
         }
-        let Some(uf) = &f.ufunc else {
+        let Some(uf) = f.ufunc() else {
             return out;
         };
         let nparams = uf.params.len();
         let passed = f.num_args();
-        let cv = |i: usize| f.cvs.get(i).and_then(crate::vm::CvSlot::get_clone);
+        let cv = |i: usize| f.slots.cvs().get(i).and_then(crate::vm::CvSlot::get_clone);
         let st_ref = f.vars().try_borrow().ok();
         let from_vars = |i: usize, name: &ZStr| -> Option<Value> {
             let st = st_ref.as_ref()?;
@@ -864,14 +868,14 @@ fn with_scope<T>(
     let Some(idx) = vm
         .frames
         .iter()
-        .rposition(|fr| fr.kind != FrameKind::Builtin)
+        .rposition(|fr| fr.kind() != FrameKind::Builtin)
     else {
         return f(vm);
     };
-    let saved = std::mem::replace(&mut vm.frames[idx].scope, scope);
+    let saved = std::mem::replace(vm.frames[idx].scope_mut(), scope);
     let r = f(vm);
     if let Some(fr) = vm.frames.get_mut(idx) {
-        fr.scope = saved;
+        *fr.scope_mut() = saved;
     }
     r
 }
@@ -1226,10 +1230,10 @@ pub(crate) fn register(vm: &mut Vm) {
 /// ZEND_INCLUDE_OR_EVAL`).
 fn include_op_name(p: &crate::vm::Frame) -> Option<&'static str> {
     use crate::opcode::{IncludeKind, Op};
-    if matches!(p.kind, FrameKind::Builtin) {
+    if matches!(p.kind(), FrameKind::Builtin) {
         return None;
     }
-    match p.code.ops.get(p.ip.checked_sub(1)?)? {
+    match p.code().ops.get(p.ip().checked_sub(1)?)? {
         Op::Include { kind, .. } => Some(match kind {
             IncludeKind::Include => "include",
             IncludeKind::IncludeOnce => "include_once",

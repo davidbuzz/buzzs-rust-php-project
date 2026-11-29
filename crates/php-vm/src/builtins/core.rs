@@ -31,7 +31,7 @@ fn func_get_args(vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
     let Some(idx) = caller_idx(vm) else {
         return Err(called_dynamically(vm, "func_get_args"));
     };
-    if vm.frames[idx].kind != FrameKind::Function {
+    if vm.frames[idx].kind() != FrameKind::Function {
         return Err(vm.make_throw(
             "Error",
             "func_get_args() cannot be called from the global scope",
@@ -56,10 +56,10 @@ fn func_get_args(vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
 /// parameter, then an insert of each): ~940 instructions for two
 /// arguments, C's whole call ~500.
 pub(crate) fn plain_frame_args(f: &crate::vm::Frame) -> Option<ZArray> {
-    if f.symtab_attached || f.kind != FrameKind::Function {
+    if f.symtab_attached || f.kind() != FrameKind::Function {
         return None;
     }
-    let uf = f.ufunc.as_ref()?;
+    let uf = f.ufunc()?;
     if uf.params.iter().any(|p| p.variadic) {
         return None;
     }
@@ -70,7 +70,7 @@ pub(crate) fn plain_frame_args(f: &crate::vm::Frame) -> Option<ZArray> {
     let passed = f.num_args();
     let declared = (0..passed.min(nparams)).map(|i| {
         // Not yet received (RECV pending): the passed value.
-        match f.cvs.get(i).and_then(crate::vm::CvSlot::get) {
+        match f.slots.cvs().get(i).and_then(crate::vm::CvSlot::get) {
             Some(v) => v.deref(),
             None => f
                 .args
@@ -88,7 +88,7 @@ fn func_num_args(vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
     let Some(idx) = caller_idx(vm) else {
         return Err(called_dynamically(vm, "func_num_args"));
     };
-    if vm.frames[idx].kind != FrameKind::Function {
+    if vm.frames[idx].kind() != FrameKind::Function {
         return Err(vm.make_throw(
             "Error",
             "func_num_args() must be called from a function context",
@@ -107,7 +107,7 @@ fn func_get_arg(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
         }
         return Err(called_dynamically(vm, "func_get_arg"));
     };
-    if vm.frames[idx].kind != FrameKind::Function {
+    if vm.frames[idx].kind() != FrameKind::Function {
         return Err(vm.make_throw(
             "Error",
             "func_get_arg() cannot be called from the global scope",
@@ -230,10 +230,10 @@ fn constant_class(vm: &mut Vm, name: &[u8], silent: bool) -> VmResult<Option<Rc<
             .frames
             .iter()
             .rev()
-            .find(|f| f.kind != FrameKind::Builtin)
-            .and_then(|f| match &f.this {
+            .find(|f| f.kind() != FrameKind::Builtin)
+            .and_then(|f| match f.this_ref() {
                 Some(t) => Some(object::class_of(t).clone()),
-                None => f.called.clone(),
+                None => f.called().cloned(),
             });
         return match called {
             Some(c) => Ok(Some(c)),
@@ -340,7 +340,7 @@ fn get_class(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
         None => match vm
             .frames
             .get(vm.frames.len().wrapping_sub(2))
-            .and_then(|f| f.scope.clone())
+            .and_then(|f| f.scope().cloned())
         {
             Some(c) => {
                 vm.deprecated("Calling get_class() without arguments is deprecated")?;
@@ -381,7 +381,7 @@ fn get_parent_class(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
             vm.deprecated("Calling get_parent_class() without arguments is deprecated")?;
             vm.frames
                 .get(vm.frames.len().wrapping_sub(2))
-                .and_then(|f| f.scope.clone())
+                .and_then(|f| f.scope().cloned())
         }
     };
     Ok(match cls.and_then(|c| c.parent.clone()) {
@@ -394,7 +394,7 @@ fn get_called_class(vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
     let c = vm
         .frames
         .get(vm.frames.len().wrapping_sub(2))
-        .and_then(|f| f.called.clone());
+        .and_then(|f| f.called().cloned());
     match c {
         Some(c) => Ok(Value::Str(c.name.clone())),
         None => Err(vm.make_throw(
@@ -744,7 +744,7 @@ fn get_class_vars(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     let scope = vm
         .frames
         .get(vm.frames.len().wrapping_sub(2))
-        .and_then(|f| f.scope.clone());
+        .and_then(|f| f.scope().cloned());
     // `zend_update_class_constants`.
     let defaults = vm.class_defaults(&cls)?;
     let mut info = Vec::new();
@@ -825,7 +825,7 @@ fn get_class_methods(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     let scope = vm
         .frames
         .get(vm.frames.len().wrapping_sub(2))
-        .and_then(|f| f.scope.clone());
+        .and_then(|f| f.scope().cloned());
     let mut out = HashTable::new();
     // `Closure::__invoke` is not in the method table (GH-17126).
     if cls.lc_name.as_bytes() == b"closure" && cls.find_method(b"__invoke").is_none() {
@@ -1806,7 +1806,7 @@ fn forward_static_call(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
         .len()
         .checked_sub(2)
         .and_then(|i| vm.frames.get(i))
-        .is_some_and(|f| f.scope.is_some());
+        .is_some_and(|f| f.scope().is_some());
     if !caller_has_scope {
         return Err(vm.make_throw(
             "Error",
@@ -1848,15 +1848,15 @@ fn fsc_forward_called_scope(vm: &Vm, mut call: PendingCall) -> PendingCall {
     };
     let mut called = None;
     for f in vm.frames.iter().rev() {
-        if let Some(o) = &f.this {
+        if let Some(o) = f.this_ref() {
             called = Some(object::class_of(o).clone());
             break;
         }
-        if let Some(c) = &f.called {
+        if let Some(c) = f.called_ref() {
             called = Some(c.clone());
             break;
         }
-        if f.kind != FrameKind::Builtin || f.scope.is_some() {
+        if f.kind() != FrameKind::Builtin || f.scope().is_some() {
             break;
         }
     }
@@ -1966,11 +1966,11 @@ fn get_defined_vars(vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
         let v = match v {
             Value::Reference(r) => {
                 let mirrored = frame
-                    .code
+                    .code()
                     .cv_names
                     .iter()
                     .position(|n| n.as_bytes() == name.as_bytes())
-                    .and_then(|i| frame.cvs.get(i).and_then(crate::vm::CvSlot::get))
+                    .and_then(|i| frame.slots.cvs().get(i).and_then(crate::vm::CvSlot::get))
                     .is_some_and(|cv| matches!(cv, Value::Reference(c) if PhpRef::ptr_eq(c, r)));
                 if r.refcount() as usize <= 1 + usize::from(mirrored) {
                     r.get()
@@ -2012,8 +2012,12 @@ fn compact(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
                     }
                     None => {
                         if n.as_bytes() == b"this" {
-                            if let Some(t) =
-                                vm.frames.iter().rev().nth(1).and_then(|f| f.this.clone())
+                            if let Some(t) = vm
+                                .frames
+                                .iter()
+                                .rev()
+                                .nth(1)
+                                .and_then(|f| f.this().cloned())
                             {
                                 out.insert(ArrayKey::Str(n.clone()), Value::Object(t));
                                 return Ok(());
@@ -2158,7 +2162,26 @@ const HIDDEN_CLASSES: &[&[u8]] = &[b"fibergracefulexit"];
 
 /// `get_declared_class_impl()`: the class table in declaration order;
 /// aliases (`class_alias()`) are listed by their lowercase key.
-fn declared(vm: &Vm, pred: fn(&Class) -> bool) -> Value {
+/// [`declared_list`], reused while neither the class table nor the
+/// declaration order has changed since it was made (`PHPUnit` asks for the
+/// declared classes after every test file it loads: thousands of times
+/// for thousands of classes in `MediaWiki`'s suites). The array returned
+/// is a copy-on-write copy of the one kept.
+fn declared(vm: &mut Vm, which: usize, pred: fn(&Class) -> bool) -> Value {
+    let key = (vm.classes.version(), vm.class_order.version());
+    if let Some(Some((c, o, list))) = vm.declared_lists.get(which) {
+        if (*c, *o) == key {
+            return list.clone();
+        }
+    }
+    let list = declared_list(vm, pred);
+    if let Some(slot) = vm.declared_lists.get_mut(which) {
+        *slot = Some((key.0, key.1, list.clone()));
+    }
+    list
+}
+
+fn declared_list(vm: &Vm, pred: fn(&Class) -> bool) -> Value {
     // `PHPUnit` asks for the declared classes around every test file it
     // loads (thousands of names each time in `MediaWiki`'s suites). A
     // name listed twice is listed once: a class under its own name is
@@ -2169,7 +2192,7 @@ fn declared(vm: &Vm, pred: fn(&Class) -> bool) -> Value {
     seen.reserve(vm.class_order.len());
     let mut seen_aliases: rustc_hash::FxHashSet<&ZStr> = rustc_hash::FxHashSet::default();
     let mut out = Vec::new();
-    for lc in &vm.class_order {
+    for lc in vm.class_order.iter() {
         let Some(c) = vm.classes.get(lc) else {
             continue;
         };
@@ -2192,15 +2215,15 @@ fn declared(vm: &Vm, pred: fn(&Class) -> bool) -> Value {
 }
 
 fn get_declared_classes(vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
-    Ok(declared(vm, |c| !c.is_interface() && !c.is_trait()))
+    Ok(declared(vm, 0, |c| !c.is_interface() && !c.is_trait()))
 }
 
 fn get_declared_interfaces(vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
-    Ok(declared(vm, Class::is_interface))
+    Ok(declared(vm, 1, Class::is_interface))
 }
 
 fn get_declared_traits(vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
-    Ok(declared(vm, Class::is_trait))
+    Ok(declared(vm, 2, Class::is_trait))
 }
 
 fn get_defined_functions(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {

@@ -51,13 +51,13 @@ impl Vm {
             .frames
             .iter()
             .rev()
-            .find(|f| f.kind != FrameKind::Builtin);
+            .find(|f| f.kind() != FrameKind::Builtin);
         FrameCtx {
-            scope: f.and_then(|f| f.scope.clone()),
-            this: f.and_then(|f| f.this.clone()),
-            called: f.and_then(|f| match &f.this {
+            scope: f.and_then(|f| f.scope().cloned()),
+            this: f.and_then(|f| f.this().cloned()),
+            called: f.and_then(|f| match f.this_ref() {
                 Some(t) => Some(object::class_of(t).clone()),
-                None => f.called.clone(),
+                None => f.called().cloned(),
             }),
         }
     }
@@ -401,7 +401,7 @@ impl Vm {
                 } else if lm.as_bytes() == b"__invoke"
                     && object::has_internal::<crate::closure::ClosureData>(&obj)
                 {
-                    if let Some(mut c) = self.closure_method_call(&obj, &lm) {
+                    if let Some(mut c) = self.closure_method_call(&obj, lm.as_bytes()) {
                         c.magic_name = Some(ZStr::from("__invoke"));
                         handler = Some(Handler::Invoke(c));
                         via_handler = true;

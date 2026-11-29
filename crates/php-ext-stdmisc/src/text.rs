@@ -436,9 +436,9 @@ fn setlocale(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     let mut callers = vm.frames.iter().rev().skip(1);
     let mut caller = callers.next();
     if caller.is_some_and(|f| {
-        f.kind == php_vm::vm::FrameKind::Builtin
-            && f.builtin_name.is_none()
-            && f.func.as_ref().is_some_and(|func| {
+        f.kind() == php_vm::vm::FrameKind::Builtin
+            && f.builtin_name().is_none()
+            && f.func_ref().as_ref().is_some_and(|func| {
                 matches!(
                     func.name().as_bytes(),
                     b"call_user_func" | b"call_user_func_array"
@@ -448,7 +448,7 @@ fn setlocale(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
         caller = callers.next();
     }
     let strict =
-        caller.is_some_and(|f| f.kind != php_vm::vm::FrameKind::Builtin && f.code.strict_types);
+        caller.is_some_and(|f| f.kind() != php_vm::vm::FrameKind::Builtin && f.code.strict_types);
     let mut args = Vec::with_capacity(a.values.len().saturating_sub(1));
     for (i, v) in a.values.iter().skip(1).map(Value::deref).enumerate() {
         if i == 0 && matches!(v, Value::Array(_)) {

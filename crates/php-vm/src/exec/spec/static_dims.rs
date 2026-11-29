@@ -26,7 +26,7 @@ use php_runtime::Value;
 /// property named by a literal, of a class that is not dynamic, and only
 /// dimensions after it.
 fn is_static_dims(f: &Frame, pid: PlaceId) -> bool {
-    f.code.places.get(pid as usize).is_some_and(|p| {
+    f.code().places.get(pid as usize).is_some_and(|p| {
         matches!(
             &p.base,
             PlaceBase::StaticProp {
@@ -63,7 +63,7 @@ pub(in crate::exec) fn fetch_static_dims_in(
         if typed && cur.is_null() {
             return None;
         }
-        let segs = f.code.places.get(pid as usize)?.segs.as_slice();
+        let segs = f.code().places.get(pid as usize)?.segs.as_slice();
         if is {
             if !plain_dims(f, segs) {
                 return None;
@@ -96,7 +96,7 @@ pub(in crate::exec) fn isset_static_dims_in(
         if typed && cur.is_null() {
             return None;
         }
-        let segs = f.code.places.get(pid as usize)?.segs.as_slice();
+        let segs = f.code().places.get(pid as usize)?.segs.as_slice();
         if !plain_dims(f, segs) {
             return None;
         }

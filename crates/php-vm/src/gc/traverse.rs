@@ -92,8 +92,9 @@ impl<'a> GcVisitor<'a> {
     pub fn array(&mut self, a: &ZArray) {
         match &mut self.graph {
             Some(g) => {
-                let t = g.intern_arr(a);
-                g.link(t);
+                if let Some(t) = g.intern_arr(a) {
+                    g.link(t);
+                }
             }
             None => super::possible_root_array(a),
         }
@@ -287,7 +288,7 @@ fn pending_call(v: &mut GcVisitor<'_>, c: &PendingCall) {
 
 /// A suspended frame (generator or fiber).
 fn frame(v: &mut GcVisitor<'_>, f: &Frame) {
-    for slot in &f.cvs {
+    for slot in f.slots.cvs() {
         if let Some(val) = slot.get() {
             v.value(val);
         }
@@ -295,7 +296,7 @@ fn frame(v: &mut GcVisitor<'_>, f: &Frame) {
     if f.symtab_attached {
         var_store(v, &f.vars_store);
     }
-    v.values(&f.tmps);
+    v.values(f.slots.tmps());
     for it in f.iters.iter().flatten() {
         match it {
             ForeachIter::Array { arr, .. } => v.array(arr),
@@ -314,14 +315,9 @@ fn frame(v: &mut GcVisitor<'_>, f: &Frame) {
     for c in &f.calls {
         pending_call(v, c);
     }
-    for o in [
-        f.this.as_ref(),
-        f.closure.as_ref(),
-        f.generator(),
-        f.pending_exc(),
-    ]
-    .into_iter()
-    .flatten()
+    for o in [f.this(), f.closure.as_ref(), f.generator(), f.pending_exc()]
+        .into_iter()
+        .flatten()
     {
         v.obj(o);
     }

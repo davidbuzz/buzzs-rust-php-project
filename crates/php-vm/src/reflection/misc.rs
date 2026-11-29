@@ -328,12 +328,12 @@ struct GenFrame {
 impl GenFrame {
     fn of(f: &crate::vm::Frame) -> Self {
         GenFrame {
-            file: f.code.filename.clone(),
+            file: f.code().filename.clone(),
             line: f.line(),
-            func: f.func.clone(),
-            this: f.this.clone(),
+            func: f.func_ref().clone(),
+            this: f.this().cloned(),
             closure: f.closure.clone(),
-            scope: f.scope.clone(),
+            scope: f.scope().cloned(),
             args: f
                 .args
                 .iter()
@@ -377,7 +377,9 @@ fn gen_frame(vm: &Vm, g: &Obj) -> Option<GenFrame> {
                             .rev()
                             .find(|f| {
                                 f.generator().is_none()
-                                    && f.func.as_ref().is_some_and(|x| Func::ptr_eq(x, &func))
+                                    && f.func_ref()
+                                        .as_ref()
+                                        .is_some_and(|x| Func::ptr_eq(x, &func))
                             })
                             .map(GenFrame::of)
                     })
@@ -623,8 +625,8 @@ fn fiber_location(vm: &Vm, f: &Obj) -> Option<(ZStr, u32)> {
                 d.frames
                     .iter()
                     .rev()
-                    .find(|fr| fr.kind != crate::vm::FrameKind::Builtin)
-                    .map(|fr| (fr.code.filename.clone(), fr.line()))
+                    .find(|fr| fr.kind() != crate::vm::FrameKind::Builtin)
+                    .map(|fr| (fr.code().filename.clone(), fr.line()))
             })
             .flatten()
         }
@@ -633,8 +635,8 @@ fn fiber_location(vm: &Vm, f: &Obj) -> Option<(ZStr, u32)> {
                 .frames
                 .iter()
                 .rev()
-                .find(|fr| fr.kind != crate::vm::FrameKind::Builtin)?;
-            Some((fr.code.filename.clone(), fr.line()))
+                .find(|fr| fr.kind() != crate::vm::FrameKind::Builtin)?;
+            Some((fr.code().filename.clone(), fr.line()))
         }
         _ => None,
     }
@@ -712,7 +714,7 @@ fn rfb_get_trace(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
                 .unwrap_or(vm.frames.len())
                 .min(vm.frames.len());
             let above = vm.frames.split_off(end);
-            let head: Vec<crate::vm::Frame> = vm.frames.drain(..base).collect();
+            let head: Vec<Box<crate::vm::Frame>> = vm.frames.drain(..base).collect();
             let t = vm.backtrace(false, ignore_args, provide_object, 0);
             let mid = std::mem::take(&mut vm.frames);
             vm.frames = head.into();

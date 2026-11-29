@@ -349,9 +349,9 @@ unsafe fn frame_st(f: *mut Frame) -> St {
     // SAFETY: the caller's contract.
     let fr = unsafe { &mut *f };
     St {
-        cvs: fr.cvs.as_mut_ptr().cast(),
-        tmps: fr.tmps.as_mut_ptr().cast(),
-        lits: fr.code.literals.as_ptr().cast(),
+        cvs: fr.slots.cvs_mut().as_mut_ptr().cast(),
+        tmps: fr.slots.tmps_mut().as_mut_ptr().cast(),
+        lits: fr.code().literals.as_ptr().cast(),
         f,
     }
 }
@@ -1464,6 +1464,39 @@ tape_ops! {
 /// to [`super::spec::step_ref`] before the generic loop.
 #[inline(never)]
 fn step_slow(f: &mut Frame, ops: &[Op], lits: &[Value], at: usize) -> usize {
+    // `$obj[$k] = $v` of an object: no step writes it (the `ArrayAccess`
+    // write is `declined_vm_step`'s, which the caller tries next).
+    if let Some(&Op::AssignDimCv { cv, .. }) = ops.get(at) {
+        if matches!(
+            f.slots
+                .cvs()
+                .get(cv as usize)
+                .and_then(crate::vm::CvSlot::get),
+            Some(Value::Object(_))
+        ) {
+            return DECLINED;
+        }
+    }
+    // `(string) $obj`: no step converts an object (`declined_vm_step`'s).
+    if let Some(&Op::Cast {
+        kind: crate::opcode::CastKind::String,
+        a,
+        ..
+    }) = ops.get(at)
+    {
+        let obj = match a {
+            Operand::Cv(cv) => f
+                .slots
+                .cvs()
+                .get(cv as usize)
+                .and_then(crate::vm::CvSlot::get),
+            Operand::Tmp(t) => f.slots.tmps().get(t as usize),
+            _ => None,
+        };
+        if matches!(obj, Some(Value::Object(_))) {
+            return DECLINED;
+        }
+    }
     let next = hot::step(f, ops, lits, at);
     if next != DECLINED {
         return next;
@@ -1621,7 +1654,7 @@ fn tmp_dims_place(p: &crate::opcode::Place) -> bool {
 fn static_base(vm: &Vm, place: crate::opcode::PlaceId) -> bool {
     vm.frames
         .last()
-        .and_then(|f| f.code.places.get(place as usize))
+        .and_then(|f| f.code().places.get(place as usize))
         .is_some_and(|p| matches!(p.base, crate::opcode::PlaceBase::StaticProp { .. }))
 }
 
@@ -1921,10 +1954,16 @@ pub(crate) fn lower(code: &OpArray) -> Box<[Inst]> {
         // return itself (`Vm::return_simple`), or, at the base of a nested
         // execution, `Vm::run_base_on_tape` makes it right after the tape
         // (`__toString()`'s `return $this->name;`, a property read and the
-        // return, called from native code).
+        // return, called from native code). So does a `DoCall` (its row an
+        // exit the tape takes itself, `run_call`): a call without
+        // arguments right after its start, as in a callback's
+        // `return $item->getName();`.
         tape[i].enter = !matches!(tape[i].op, TOp::Exit | TOp::Step | TOp::Ext)
             && (tape.get(follows).is_some_and(|next| next.op != TOp::Exit)
-                || matches!(code.ops.get(follows), Some(Op::Return { .. })));
+                || matches!(
+                    code.ops.get(follows),
+                    Some(Op::Return { .. } | Op::DoCall { .. })
+                ));
     }
     tape.into_boxed_slice()
 }
@@ -1977,8 +2016,8 @@ pub(super) fn worth_entering(code: &OpArray, at: usize) -> bool {
 #[allow(clippy::inline_always)] // three tests on the way into the loop
 fn usable(f: &Frame, code: &OpArray) -> bool {
     !f.symtab_attached
-        && f.cvs.len() >= code.cv_names.len()
-        && f.tmps.len() >= code.num_tmps as usize
+        && f.slots.cvs().len() >= code.cv_names.len()
+        && f.slots.tmps().len() >= code.num_tmps as usize
 }
 
 /// Runs the hot ops of the current frame (the one `code` belongs to) from
@@ -2041,6 +2080,8 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, code: &OpArray, ip: usize) -> (
     // switch (two lookups of the top frame per switch cost ~13
     // instructions each).
     let mut reload = false;
+    // The plain return just tried in the loop declined: not tried again.
+    let mut ret_declined = false;
     'frames: loop {
         let Some(f) = vm.frames.last_mut() else {
             if reload {
@@ -2051,8 +2092,8 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, code: &OpArray, ip: usize) -> (
         };
         if reload {
             reload = false;
-            ip = f.ip;
-            code = Rc::as_ptr(&f.code);
+            ip = f.ip();
+            code = Rc::as_ptr(f.code());
         }
         // SAFETY: as in `Vm::run`: the op array is owned by `Rc`s, one of
         // them held by the current frame, so its heap block stays where it
@@ -2061,14 +2102,14 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, code: &OpArray, ip: usize) -> (
         // only hot ops run, which neither push nor pop frames nor replace
         // a frame's `code`; and `Vm::run`, which gets this frame's `ip`
         // back with `SWITCHED`, reloads the op array from the frame itself.
-        let c: &OpArray = unsafe { &*code };
-        let ops: &[Op] = &c.ops;
-        let lits: &[Value] = &c.literals;
+        let mut c: &OpArray = unsafe { &*code };
+        let mut ops: &[Op] = &c.ops;
+        let mut lits: &[Value] = &c.literals;
         let at = if fresh || usable(f, c) {
             fresh = false;
             let tape: &[Inst] = c.tape.get(c);
             debug_assert_eq!(tape.len(), ops.len() + 1);
-            let tbase = tape.as_ptr();
+            let mut tbase = tape.as_ptr();
             // The trace JIT's tables for this tape (see [`jit`]): `take_jump!`
             // counts hot back edges through them and may run or compile a
             // trace. Built once per frame entry (two relaxed loads off the
@@ -2092,8 +2133,8 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, code: &OpArray, ip: usize) -> (
                 // out of the core (none of them resizes one, but none is
                 // bound not to replace its buffer).
                 let st = St {
-                    cvs: f.cvs.as_mut_ptr().cast(),
-                    tmps: f.tmps.as_mut_ptr().cast(),
+                    cvs: f.slots.cvs_mut().as_mut_ptr().cast(),
+                    tmps: f.slots.tmps_mut().as_mut_ptr().cast(),
                     lits: lits.as_ptr().cast(),
                     f: std::ptr::from_mut(f),
                 };
@@ -2129,6 +2170,25 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, code: &OpArray, ip: usize) -> (
                             && prep.is_none()
                             && calls::has_plan(c, site)
                             && calls::call_plain(vm, c, at, site);
+                        // The callee's tape taken up right here, without a
+                        // round through the frame loop (`ZEND_VM_ENTER`):
+                        // only from a tape without the JIT's back-edge
+                        // hook, into one without it.
+                        if planned && jctx.is_none() {
+                            switched = SWITCHED;
+                            // SAFETY: the callee's frame is current.
+                            if let Some((nc, nf, nb, np)) = unsafe { take_up(vm) } {
+                                code = nc;
+                                // SAFETY: held by the frame `nf`.
+                                c = unsafe { &*nc };
+                                ops = &c.ops;
+                                lits = &c.literals;
+                                tbase = nb;
+                                fp = nf;
+                                p = np;
+                                continue;
+                            }
+                        }
                         let next = if planned {
                             ENTERED
                         } else {
@@ -2207,6 +2267,41 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, code: &OpArray, ip: usize) -> (
                     // SAFETY: `out.ip` points into the tape (as above).
                     WHY_STEP if unsafe { (*out.ip).ext } => hot::step_ext(f, ops, lits, at),
                     WHY_STEP => step_slow(f, ops, lits, at),
+                    // `ZEND_RETURN` of a plain call's frame into a caller
+                    // on a tape without the JIT's back-edge hook: the
+                    // caller's tape taken up right here (`ZEND_VM_LEAVE`).
+                    WHY_EXIT
+                        if jctx.is_none()
+                            && f.plain
+                            && prep.is_none()
+                            && matches!(ops.get(at), Some(Op::Return { .. })) =>
+                    {
+                        let Some(&Op::Return { val }) = ops.get(at) else {
+                            break at;
+                        };
+                        if !vm.return_plain::<false>(val, base, at + 1) {
+                            ret_declined = true;
+                            break at;
+                        }
+                        switched = SWITCHED;
+                        // SAFETY: the caller's frame is current.
+                        if let Some((nc, nf, nb, np)) = unsafe { take_up(vm) } {
+                            code = nc;
+                            // SAFETY: held by the frame `nf`.
+                            c = unsafe { &*nc };
+                            ops = &c.ops;
+                            lits = &c.literals;
+                            tbase = nb;
+                            fp = nf;
+                            p = np;
+                            continue;
+                        }
+                        if crate::interrupt::safe_point_due() {
+                            return (0, LEFT);
+                        }
+                        reload = true;
+                        continue 'frames;
+                    }
                     WHY_POLL => {
                         flush(vm, &mut prep);
                         // SAFETY: as above.
@@ -2342,7 +2437,7 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, code: &OpArray, ip: usize) -> (
                                 // to `Vm::run` and back.
                                 fresh = false;
                                 if let Some(f) = vm.frames.last_mut() {
-                                    f.ip = at + 1;
+                                    f.set_ip(at + 1);
                                 }
                                 match vm.op_do_call(dst) {
                                     Ok(false) => {
@@ -2370,8 +2465,20 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, code: &OpArray, ip: usize) -> (
                 fresh = false;
                 // (The mark is tested here: a frame without it pays no
                 // call for the attempt.)
-                (vm.frames.last().is_some_and(|f| f.plain) && vm.return_plain(val, base, at + 1))
-                    || vm.return_simple(val, base, at + 1).is_some()
+                let plain = vm.frames.last().is_some_and(|f| f.plain);
+                // (Declined in the loop just now: not tried again.)
+                let tried = std::mem::take(&mut ret_declined);
+                (plain && !tried && vm.return_plain::<false>(val, base, at + 1)) || {
+                    // The base frame of the nested execution
+                    // `Vm::run_base_on_tape` runs: it ends here.
+                    if plain
+                        && vm.tape_base == base + 1
+                        && vm.return_plain::<true>(val, base, at + 1)
+                    {
+                        return (0, hot::BASE_RETURNED);
+                    }
+                    vm.return_simple(val, base, at + 1).is_some()
+                }
             }
             _ => false,
         };
@@ -2389,6 +2496,43 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, code: &OpArray, ip: usize) -> (
         // the top of the loop.
         reload = true;
     }
+}
+
+/// The current frame of `vm`, which a call or a return just made current,
+/// for [`run_tape`]'s loop to go on in without a round through its frame
+/// loop: its op array, the frame, its tape and the instruction at its
+/// resume point. `None` when a safe point is due, its tape has the JIT's
+/// tables (the loop then needs the back-edge hook) or the frame is not
+/// [`usable`].
+///
+/// # Safety
+/// The op array returned is held by the frame; it is valid while the frame
+/// stays current, as `run_tape`'s `code` is.
+#[inline(always)]
+#[allow(clippy::inline_always)] // twice in `run_tape`, a few loads
+unsafe fn take_up(vm: &mut Vm) -> Option<(*const OpArray, *mut Frame, *const Inst, *const Inst)> {
+    if crate::interrupt::safe_point_due() {
+        return None;
+    }
+    let f = vm.frames.last_mut()?;
+    let code = Rc::as_ptr(f.code());
+    // SAFETY: held by the frame.
+    let c: &OpArray = unsafe { &*code };
+    let tape = c.tape.insts.get()?;
+    if !c
+        .tape
+        .jit_cnt
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .is_null()
+        || !usable(f, c)
+    {
+        return None;
+    }
+    let base = tape.as_ptr();
+    // SAFETY: a resume point is an op index of the op array, at most the
+    // index of the tape's sentinel.
+    let p = unsafe { base.add(f.ip().min(c.ops.len())) };
+    Some((code, std::ptr::from_mut(f), base, p))
 }
 
 /// Whether the current frame's newest pending call is of a builtin.
@@ -2418,7 +2562,7 @@ fn frameless_pending(
     ) {
         return None;
     }
-    frame.ip = caller_ip;
+    frame.set_ip(caller_ip);
     let r = vm.frameless_icall_in_place(dst)?;
     Some(r.map(|v| {
         if let Some(d) = dst {
@@ -2520,7 +2664,7 @@ fn run_call(
             let (site_user, site_accessor) = vm
                 .frames
                 .last()
-                .map_or((false, 1), |f| crate::call::method_site_kind(&f.code, at));
+                .map_or((false, 1), |f| crate::call::method_site_kind(f.code(), at));
             let resolved = if site_accessor == 1 {
                 None
             } else {
@@ -2710,12 +2854,16 @@ fn plan_method_site(vm: &Vm, code: &OpArray, obj: Operand, lit: u32, at: usize, 
         return;
     };
     let o = match obj {
-        Operand::Cv(cv) => f.cvs.get(cv as usize).and_then(crate::vm::CvSlot::get),
-        Operand::Tmp(t) => f.tmps.get(t as usize),
+        Operand::Cv(cv) => f
+            .slots
+            .cvs()
+            .get(cv as usize)
+            .and_then(crate::vm::CvSlot::get),
+        Operand::Tmp(t) => f.slots.tmps().get(t as usize),
         _ => None,
     };
     let o = match (obj, o) {
-        (Operand::Unused, _) => f.this.as_ref(),
+        (Operand::Unused, _) => f.this(),
         (_, Some(Value::Object(o))) => Some(o),
         _ => None,
     };
@@ -2723,7 +2871,7 @@ fn plan_method_site(vm: &Vm, code: &OpArray, obj: Operand, lit: u32, at: usize, 
         return;
     };
     let cls_addr = Rc::as_ptr(crate::object::class_of(o)) as usize;
-    let scope_addr = f.scope.as_ref().map_or(0, |s| Rc::as_ptr(s) as usize);
+    let scope_addr = f.scope().map_or(0, |s| Rc::as_ptr(s) as usize);
     calls::plan_build_method(code, at, site, obj, cls_addr, scope_addr, lit);
 }
 
@@ -2747,22 +2895,26 @@ fn init_dyn_method_call_vm(vm: &mut Vm, obj: Operand, name: Operand, at: usize) 
         return DECLINED;
     }
     let peek = |o: Operand| match o {
-        Operand::Cv(cv) => f.cvs.get(cv as usize).and_then(crate::vm::CvSlot::get),
-        Operand::Tmp(t) => f.tmps.get(t as usize),
+        Operand::Cv(cv) => f
+            .slots
+            .cvs()
+            .get(cv as usize)
+            .and_then(crate::vm::CvSlot::get),
+        Operand::Tmp(t) => f.slots.tmps().get(t as usize),
         _ => None,
     };
     let obj_ok = match obj {
-        Operand::Unused => f.this.is_some(),
+        Operand::Unused => f.this().is_some(),
         o => matches!(peek(o), Some(Value::Object(_))),
     };
     let name_ok = match name {
-        Operand::Lit(l) => matches!(f.code.literals.get(l as usize), Some(Value::Str(_))),
+        Operand::Lit(l) => matches!(f.code().literals.get(l as usize), Some(Value::Str(_))),
         n => matches!(peek(n), Some(Value::Str(_))),
     };
     if !obj_ok || !name_ok {
         return DECLINED;
     }
-    vm.frame_mut().ip = at + 1;
+    vm.frame_mut().set_ip(at + 1);
     let r = vm
         .method_object(obj)
         .and_then(|o| vm.op_init_method_call_op(o, name));
@@ -2795,6 +2947,21 @@ fn declined_vm_step(
     ops: &[Op],
     at: usize,
 ) -> usize {
+    if matches!(
+        ops.get(at),
+        Some(Op::AssignDimCv { .. } | Op::FetchDimCv { .. })
+    ) {
+        return declined_dim_object(vm, prep, ops, at);
+    }
+    if matches!(
+        ops.get(at),
+        Some(Op::Cast {
+            kind: crate::opcode::CastKind::String,
+            ..
+        })
+    ) {
+        return declined_cast_object(vm, prep, ops, at);
+    }
     // `$cv += $array` (`Vm::array_union_cv`, `Vm::run`'s arm's fast path):
     // the frame's own data only, no user code.
     if let Some(&Op::AssignOpCv {
@@ -2874,7 +3041,7 @@ fn declined_vm_step(
     // declines (nothing changed).
     if let Some(&Op::AssignObjProp { place, val, dst }) = ops.get(at) {
         flush(vm, prep);
-        vm.frame_mut().ip = at + 1;
+        vm.frame_mut().set_ip(at + 1);
         return if vm.assign_obj_prop_fast(place, val, dst) {
             at + 1
         } else {
@@ -2893,7 +3060,7 @@ fn declined_vm_step(
     }) = ops.get(at)
     {
         flush(vm, prep);
-        vm.frame_mut().ip = at + 1;
+        vm.frame_mut().set_ip(at + 1);
         // The VM's hit and the cache's refill first (the write this op
         // took as a `VmOp` row before it had a row of its own).
         if vm.assign_obj_prop_dim_fast(place, dim, val, dst) {
@@ -2920,7 +3087,7 @@ fn declined_vm_step(
     }) = ops.get(at)
     {
         flush(vm, prep);
-        vm.frame_mut().ip = at + 1;
+        vm.frame_mut().set_ip(at + 1);
         return match vm.fetch_class_const_cached(&ClassSpec::Dyn(c), Operand::Lit(name)) {
             Ok(v) => {
                 vm.set_tmp(dst, v);
@@ -2945,7 +3112,7 @@ fn declined_vm_step(
     {
         let name = *name;
         flush(vm, prep);
-        vm.frame_mut().ip = at + 1;
+        vm.frame_mut().set_ip(at + 1);
         return match vm.op_init_static_call(class, name) {
             Ok(()) => at + 1,
             Err(t) => {
@@ -2965,7 +3132,7 @@ fn declined_vm_step(
         }
         let (dst, skip) = (*dst, *skip);
         flush(vm, prep);
-        vm.frame_mut().ip = at + 1;
+        vm.frame_mut().set_ip(at + 1);
         return match vm.op_new(class, dst) {
             Ok(has_ctor) if !has_ctor && skip != 0 => skip as usize,
             Ok(_) => at + 1,
@@ -2975,6 +3142,19 @@ fn declined_vm_step(
             }
         };
     }
+    DECLINED
+}
+
+/// [`declined_vm_step`] of `(string) $obj` (`ZEND_CAST` calling
+/// `__toString()`: Lodata's `$this->array[(string) $key] = $value`):
+/// `Vm::run`'s arm, here, tried before the other ops' arms. `DECLINED`,
+/// nothing changed, for anything else.
+fn declined_cast_object(
+    vm: &mut Vm,
+    prep: &mut Option<calls::Prepared>,
+    ops: &[Op],
+    at: usize,
+) -> usize {
     // `(string) $obj` (`ZEND_CAST` calling `__toString()`: Lodata's
     // `$this->array[(string) $key] = $value`): `Vm::run`'s arm, here.
     if let Some(&Op::Cast {
@@ -2990,10 +3170,15 @@ fn declined_vm_step(
             !f.symtab_attached
                 && match a {
                     Operand::Cv(cv) => matches!(
-                        f.cvs.get(cv as usize).and_then(crate::vm::CvSlot::get),
+                        f.slots
+                            .cvs()
+                            .get(cv as usize)
+                            .and_then(crate::vm::CvSlot::get),
                         Some(Value::Object(_))
                     ),
-                    Operand::Tmp(t) => matches!(f.tmps.get(t as usize), Some(Value::Object(_))),
+                    Operand::Tmp(t) => {
+                        matches!(f.slots.tmps().get(t as usize), Some(Value::Object(_)))
+                    }
                     _ => false,
                 }
         };
@@ -3001,10 +3186,21 @@ fn declined_vm_step(
             return DECLINED;
         }
         flush(vm, prep);
-        vm.frame_mut().ip = at + 1;
-        let r = vm
-            .read(a)
-            .and_then(|x| vm.cast(crate::opcode::CastKind::String, a, x));
+        vm.frame_mut().set_ip(at + 1);
+        let r = vm.read(a).and_then(|x| {
+            // A user `__toString()` called at once (`zend_std_cast_object_tostring`),
+            // without the runtime's conversion layers; a class with a
+            // cast handler of its own, or without the method, as `Vm::cast`
+            // converts it.
+            if let Value::Object(o) = &x {
+                if crate::ext::hooks_of(o).and_then(|h| h.cast).is_none() {
+                    if let Some(s) = vm.object_to_string_opt(o)? {
+                        return Ok(Value::Str(s));
+                    }
+                }
+            }
+            vm.cast(crate::opcode::CastKind::String, a, x)
+        });
         return match r {
             Ok(v) => {
                 vm.set_tmp(dst, v);
@@ -3016,6 +3212,20 @@ fn declined_vm_step(
             }
         };
     }
+    DECLINED
+}
+
+/// [`declined_vm_step`] of a dimension of an object (`$obj[$k] = $v`,
+/// `$obj[$k]`): the class's user `ArrayAccess` method
+/// (`Vm::assign_dim_array_access`, `Vm::fetch_dim_array_access`), tried
+/// before the other ops' arms. `DECLINED`, nothing changed, for anything
+/// else.
+fn declined_dim_object(
+    vm: &mut Vm,
+    prep: &mut Option<calls::Prepared>,
+    ops: &[Op],
+    at: usize,
+) -> usize {
     let cv = match ops.get(at) {
         Some(&Op::AssignDimCv { cv, .. } | &Op::FetchDimCv { cv, .. }) => cv,
         _ => return DECLINED,
@@ -3023,14 +3233,14 @@ fn declined_vm_step(
     let is_object = vm
         .frames
         .last()
-        .and_then(|f| f.cvs.get(cv as usize))
+        .and_then(|f| f.slots.cvs().get(cv as usize))
         .and_then(crate::vm::CvSlot::get)
         .is_some_and(|v| matches!(v, Value::Object(_)));
     if !is_object {
         return DECLINED;
     }
     flush(vm, prep);
-    vm.frame_mut().ip = at + 1;
+    vm.frame_mut().set_ip(at + 1);
     let r = match ops[at] {
         Op::AssignDimCv { cv, dim, val, .. } => vm
             .assign_dim_array_access(cv, dim, val)
@@ -3199,11 +3409,12 @@ fn run_vm_op(vm: &mut Vm, ops: &[Op], at: usize) -> usize {
             if f.symtab_attached {
                 return DECLINED;
             }
-            let Some(func) = f.code.decls.functions.borrow().get(idx as usize).cloned() else {
+            let Some(func) = f.code().decls.functions.borrow().get(idx as usize).cloned() else {
                 return DECLINED;
             };
             let undefined = |cv: u32| {
-                f.cvs
+                f.slots
+                    .cvs()
                     .get(cv as usize)
                     .and_then(crate::vm::CvSlot::get)
                     .is_none()
@@ -3376,7 +3587,7 @@ fn run_vm_op(vm: &mut Vm, ops: &[Op], at: usize) -> usize {
 fn bind_target_plain(vm: &Vm, cv: u32) -> bool {
     vm.frames
         .last()
-        .and_then(|f| f.cvs.get(cv as usize))
+        .and_then(|f| f.slots.cvs().get(cv as usize))
         .is_some_and(|slot| {
             matches!(
                 slot.get(),
@@ -3398,10 +3609,10 @@ fn bind_target_plain(vm: &Vm, cv: u32) -> bool {
 /// replaces the main frame's variables.
 pub(super) fn global_slot_addr(vm: &Vm, f: &Frame, at: usize) -> usize {
     use crate::rtcache::GlobalSlot;
-    let store_slot = match f.code.ops.get(at) {
+    let store_slot = match f.code().ops.get(at) {
         Some(&Op::FetchGlobal { place, .. }) => {
             let cached = f
-                .code
+                .code()
                 .rt_cache
                 .globals
                 .try_borrow()
@@ -3411,9 +3622,8 @@ pub(super) fn global_slot_addr(vm: &Vm, f: &Frame, at: usize) -> usize {
                 Some(GlobalSlot::GlobalCv(cv)) => {
                     return vm
                         .frames
-                        .vec
-                        .first()
-                        .and_then(|main| main.cvs.get(cv as usize))
+                        .pooled(0)
+                        .and_then(|main| main.slots.cvs().get(cv as usize))
                         .map_or(0, |slot| std::ptr::from_ref(slot) as usize);
                 }
                 Some(GlobalSlot::GlobalStore(idx)) => Some(idx),
@@ -3424,7 +3634,7 @@ pub(super) fn global_slot_addr(vm: &Vm, f: &Frame, at: usize) -> usize {
             place,
             mode: FetchMode::Read,
             ..
-        }) => auto_global_of(&f.code, place)
+        }) => auto_global_of(f.code(), place)
             .and_then(|i| vm.ext.auto_globals.cached_slots.get(i).copied().flatten()),
         _ => None,
     };

@@ -406,7 +406,7 @@ impl Vm {
         }
 
         // Type-check bound and literal arguments (`zp_bind`).
-        let strict = self.frame().code.strict_types;
+        let strict = self.frame().code().strict_types;
         for i in 0..new_argc {
             let v = match &mut slots[i] {
                 Slot::Bound(v) | Slot::Const(v) => v,
@@ -728,12 +728,12 @@ impl Vm {
         {
             let set = |f: &mut Frame, name: &str, v: Value| {
                 if let Some(idx) = f
-                    .code
+                    .code()
                     .cv_names
                     .iter()
                     .position(|n| n.as_bytes() == name.as_bytes())
                 {
-                    f.cvs[idx].set(Some(v.clone()));
+                    f.slots.cvs_mut()[idx].set(Some(v.clone()));
                 }
                 let mut vars = f.vars().borrow_mut();
                 if let Some(idx) = vars
@@ -768,9 +768,9 @@ impl Vm {
                 set(&mut f, n, Value::Array(php_runtime::ZArray::from_table(t)));
             }
         }
-        f.this.clone_from(&this_obj);
-        f.scope.clone_from(&fscope);
-        f.called = match &this_obj {
+        f.this_mut().clone_from(&this_obj);
+        f.scope_mut().clone_from(&fscope);
+        *f.called_mut() = match &this_obj {
             Some(o) => Some(object::class_of(o).clone()),
             None => call.called.clone(),
         };

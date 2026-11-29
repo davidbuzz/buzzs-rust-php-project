@@ -719,10 +719,9 @@ impl Vm {
         let fresh = {
             let decls = unit.decls.classes.borrow();
             DeclSet::new(decls.len(), |i| {
-                decls.get(i).is_some_and(|d| {
-                    d.flags & crate::class::cflags::ANON == 0
-                        && !class_declared(&self.classes, d.name.as_bytes())
-                })
+                decls
+                    .get(i)
+                    .is_some_and(|d| !class_declared(&self.classes, d.name.as_bytes()))
             })
         };
         let mut progress = !unit.hoisted_classes.is_empty();
@@ -750,7 +749,51 @@ impl Vm {
                 }
             }
         }
+        self.link_unbound_anon_classes(unit)?;
         self.order_unit_classes(unit, start, &fresh);
+        Ok(())
+    }
+
+    /// The file's anonymous classes with no parent, interface or trait
+    /// (and no property hook whose variance waits on a class), which
+    /// `zend_compile_class_decl()` links as it compiles them ("link
+    /// unbound simple class"): they are declared before the file runs,
+    /// listed by `get_declared_classes()` whether or not their `new class`
+    /// ever runs, without the class-linked observer notification. The
+    /// others are linked by their first `new class`
+    /// ([`Vm::declare_anon_class`]).
+    fn link_unbound_anon_classes(&mut self, unit: &CompiledUnit) -> VmResult<()> {
+        let simple: Vec<Rc<crate::class::ClassDecl>> = unit
+            .decls
+            .classes
+            .borrow()
+            .iter()
+            .filter(|d| {
+                d.flags & crate::class::cflags::ANON != 0
+                    && d.parent.is_none()
+                    && d.interfaces.is_empty()
+                    && d.traits.is_empty()
+            })
+            .cloned()
+            .collect();
+        for d in simple {
+            if self.bound_decls.contains_key(&(Rc::as_ptr(&d) as usize))
+                || class_declared(&self.classes, d.name.as_bytes())
+                || !self.can_early_bind(&d)
+            {
+                continue;
+            }
+            let quiet = std::mem::replace(&mut self.observer.quiet_link, true);
+            let r = self.declare_class(&d, true);
+            self.observer.quiet_link = quiet;
+            if let Err(e) = r {
+                match e {
+                    Throw::Fatal | Throw::Exit | Throw::FiberSuspend => return Err(e),
+                    // Raised again when its `new class` runs.
+                    Throw::Exception(_) => {}
+                }
+            }
+        }
         Ok(())
     }
 
@@ -797,9 +840,8 @@ impl Vm {
         if in_order {
             return;
         }
-        let bound = self
-            .class_order
-            .split_off(start.min(self.class_order.len()));
+        let from = start.min(self.class_order.len());
+        let bound = self.class_order.split_off(from);
         let mut used = vec![false; bound.len()];
         for k in 0..decls.len() {
             let i = at(k);
@@ -937,8 +979,7 @@ impl Vm {
             Err(t) => return self.handle_top_throw(t),
         };
         let globals = self.globals.clone();
-        let mut f = Frame::with_vars(unit.main.code.clone(), FrameKind::Main, globals, None);
-        f.ufunc = None;
+        let f = Frame::with_vars(unit.main.code.clone(), FrameKind::Main, globals, None);
         self.frames.push(f);
         let base = self.frames.len() - 1;
         if let Err(t) = self.declare_hoisted(&unit) {
@@ -1319,11 +1360,11 @@ impl Vm {
         let vars = self.frame().vars().clone();
         let mut f = Frame::with_vars(unit.main.code.clone(), kind, vars, None);
         let cur = self.frame();
-        f.this = cur.this.clone();
-        f.scope = cur.scope.clone();
-        f.called = cur.called.clone();
-        f.ret = RetTarget::Tmp(dst);
-        f.builtin_name = kind_name.map(ZStr::from);
+        *f.this_mut() = cur.this().cloned();
+        *f.scope_mut() = cur.scope().cloned();
+        *f.called_mut() = cur.called().cloned();
+        f.set_ret(RetTarget::Tmp(dst));
+        *f.builtin_name_mut() = kind_name.map(ZStr::from);
         self.frames.push(f);
         self.observer_begin_top();
     }

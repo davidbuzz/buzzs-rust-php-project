@@ -32,7 +32,7 @@
 
 use crate::class::Class;
 use php_runtime::{ArrayKey, HashTable, Obj, ObjWeak, PhpObject, Value, ZStr};
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::HashMap;
 use std::fmt;
@@ -65,6 +65,17 @@ pub mod oflags {
     /// The properties table holds frozen copies of the declared
     /// properties (`lazy::stale_slots`).
     pub const STALE_PROPS: u32 = 1 << 7;
+    /// A `WeakReference` was made of the object or it became a `WeakMap`
+    /// key (`IS_OBJ_WEAKLY_REFERENCED`): its free tells the weak
+    /// references (`weakref::object_freed`). Never cleared.
+    pub const WEAKLY_REF: u32 = 1 << 8;
+    /// The object is in the collector's current root buffer
+    /// (`GcState::roots`), exactly: set when it is buffered there, cleared
+    /// when it leaves it or the buffer is set aside (php-src's `GC_INFO`
+    /// test of `gc_check_possible_root`, without borrowing the
+    /// collector's state). [`GC_BUFFERED`] stays the sticky hint the free
+    /// of the object reads.
+    pub const GC_ROOTED: u32 = 1 << 9;
 }
 
 /// The state of a PHP object: the fixed part of its allocation (the
@@ -307,6 +318,40 @@ impl Slots {
             slots: self.slice(),
             borrow: &self.borrow,
         })
+    }
+
+    /// The slots unless they are mutably borrowed, without counting a
+    /// shared borrow (the test of [`Slots::try_borrow`] without its
+    /// increment and decrement): for the plain property read, which copies
+    /// one value out and is done with the slice.
+    ///
+    /// # Safety
+    /// Nothing that can borrow these slots mutably may run while the slice
+    /// is used: no PHP code, no destructor, no release of a value that may
+    /// free an object or array (copying values out, the release of a string
+    /// or a scalar, are fine). The mutable borrows of a property access
+    /// (`__get`, hooks, by-reference iteration, an `ArrayAccess` on a
+    /// property) that are live when this is called make it return `None`,
+    /// as `try_borrow` fails; none can start while the slice is used.
+    /// [`Slots::is_mut_borrowed`] lets the caller assert that in debug
+    /// builds once it is done.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // the property read's slot access
+    pub unsafe fn peek(&self) -> Option<&[Option<Value>]> {
+        if self.borrow.get() < 0 {
+            return None;
+        }
+        // SAFETY: no exclusive borrow is live (tested above) and none
+        // starts while the slice is used (the caller's contract), so the
+        // slots are not written meanwhile; they live as long as the object,
+        // which `&self` keeps alive.
+        Some(unsafe { self.slice().as_ref() })
+    }
+
+    /// Whether the slots are mutably borrowed now (for debug assertions).
+    #[must_use]
+    pub fn is_mut_borrowed(&self) -> bool {
+        self.borrow.get() < 0
     }
 
     /// Mutably borrows the slots (`RefCell::borrow_mut`).
@@ -783,7 +828,9 @@ fn free_object(d: &mut ObjectData, slots: &mut [Option<Value>], cell: usize) {
     let seq = PENDING_SEQ.try_with(Cell::get).unwrap_or(0);
     // `zend_weakrefs_notify`: purge WeakMap entries before the handle can
     // be reused (a value released there may queue a destructor).
-    crate::weakref::object_freed(handle);
+    if flags & oflags::WEAKLY_REF != 0 {
+        crate::weakref::object_freed(handle);
+    }
     if !plain {
         free_contents(d, slots, flags);
     }
@@ -973,13 +1020,12 @@ pub(crate) fn reuse_for_new(
     let flags = d.flags.get();
     let buffered = flags & oflags::GC_BUFFERED != 0;
     let n = d.slots.len();
-    if flags & !oflags::GC_BUFFERED != 0
+    if flags & !(oflags::GC_BUFFERED | oflags::GC_ROOTED) != 0
         || d.unset_bits.get() != 0
         || n != defaults.len()
         || o.refcount() != 1
         || (o.weak_count() as usize) != 1 + usize::from(buffered)
         || cls.has_destructor()
-        || crate::weakref::is_active()
         || d.dynamic.try_borrow().map_or(true, |t| t.is_some())
         || d.internal.try_borrow().map_or(true, |t| t.is_some())
         || d.lazy.try_borrow().map_or(true, |t| t.is_some())
@@ -1349,6 +1395,43 @@ impl fmt::Debug for HandleGuard {
 #[inline(always)]
 #[allow(clippy::inline_always)]
 pub fn data(o: &Obj) -> &ObjectData {
+    if let Some(t) = object_data_type_id() {
+        if o.header_type_id() == t {
+            // SAFETY: tested just above.
+            return unsafe { o.downcast_ref_unchecked::<ObjectData>() };
+        }
+    }
+    data_slow(o)
+}
+
+/// `TypeId::of::<ObjectData>()` read from memory, for [`data`]'s test: two
+/// loads (after the test that the cell is set) where the constant takes
+/// eight instructions to build (see [`Obj::header_type_id`]); `None`
+/// until the first [`data_slow`] sets it.
+///
+/// A `OnceLock`, read with `get` (no initialization path inline in each of
+/// `data`'s many callers), because a `static` initialized by
+/// `TypeId::of` needs Rust 1.91 (`const` `TypeId::of`; the workspace's
+/// MSRV is 1.88). With 1.91 this body becomes
+/// `Some(unsafe { std::ptr::read_volatile(&raw const OBJECT_DATA) })` over
+/// `static OBJECT_DATA: TypeId = TypeId::of::<ObjectData>();` (volatile,
+/// so that the compiler does not fold the static back into the constant):
+/// measured -1.1% on the MW Api ruler and -0.9% on the Laravel unit
+/// tests, about twice what this form gives.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn object_data_type_id() -> Option<TypeId> {
+    OBJECT_DATA_TYPE.get().copied()
+}
+
+/// The cell behind [`object_data_type_id`].
+static OBJECT_DATA_TYPE: std::sync::OnceLock<TypeId> = std::sync::OnceLock::new();
+
+/// [`data`] of an object whose header records another type.
+#[cold]
+#[inline(never)]
+fn data_slow(o: &Obj) -> &ObjectData {
+    OBJECT_DATA_TYPE.get_or_init(TypeId::of::<ObjectData>);
     match o.downcast_ref::<ObjectData>() {
         Some(d) => d,
         None => not_a_vm_object(),
@@ -1388,6 +1471,11 @@ fn last_pending_handle() -> Option<u32> {
 pub fn release_deferred_handles(handle: u32) {
     let _ = STORE.try_with(|s| {
         if let Ok(mut s) = s.try_borrow_mut() {
+            // Nearly always empty: no lookup (a hash of the handle a
+            // destructor) for nothing.
+            if s.followers.is_empty() {
+                return;
+            }
             if let Some(w) = s.followers.remove(&handle) {
                 s.free.extend(w);
             }
@@ -1399,6 +1487,29 @@ pub fn release_deferred_handles(handle: u32) {
 pub fn take_pending_destructors() -> Vec<Obj> {
     HAS_PENDING.with(|h| h.set(false));
     PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()))
+}
+
+/// Gives the emptied buffer of [`take_pending_destructors`] back to the
+/// queue when nothing was queued meanwhile, so that the next destructor
+/// queued does not allocate a new one (an allocation and its growth per
+/// destructor when objects are freed one at a time).
+pub fn return_pending_buffer(buf: Vec<Obj>) {
+    if !buf.is_empty() || buf.capacity() == 0 || buf.capacity() > 256 {
+        return;
+    }
+    let _ = PENDING.try_with(|p| {
+        if let Ok(mut p) = p.try_borrow_mut() {
+            if p.is_empty() && p.capacity() == 0 {
+                *p = buf;
+            }
+        }
+    });
+}
+
+/// Marks `o` weakly referenced ([`oflags::WEAKLY_REF`]).
+pub(crate) fn mark_weakly_referenced(o: &Obj) {
+    let d = data(o);
+    d.flags.set(d.flags.get() | oflags::WEAKLY_REF);
 }
 
 /// Enables or disables destructor scheduling (disabled after fatal errors).
@@ -1793,6 +1904,37 @@ mod tests {
 
     /// [`block_layout`] is what the allocator was asked for an object of
     /// that many slots: the layout of its `Rc`'s block, counts and cell.
+    #[test]
+    fn peek_sees_the_slots_unless_they_are_mutably_borrowed() {
+        let vm = crate::Vm::new(&crate::VmOptions::default(), Box::new(std::io::sink()));
+        let class = vm.find_class(b"stdClass").expect("stdClass");
+        let o = new_object(class, vec![Some(Value::Int(7)), None]);
+        let d = data(&o);
+        // SAFETY: the closure only reads.
+        let read = |d: &ObjectData| unsafe {
+            d.slots.peek().map(|s| match &s[0] {
+                Some(Value::Int(i)) => *i,
+                _ => -1,
+            })
+        };
+        assert_eq!(read(d), Some(7));
+        // A shared borrow does not stop a peek, and the peek counts none.
+        {
+            let shared = d.slots.borrow();
+            assert_eq!(read(d), Some(7));
+            drop(shared);
+        }
+        assert!(d.slots.try_borrow_mut().is_ok());
+        // A live exclusive borrow (`__get`, a hook, by-reference iteration)
+        // makes it decline.
+        let excl = d.slots.borrow_mut();
+        assert_eq!(read(d), None);
+        drop(excl);
+        assert_eq!(read(d), Some(7));
+        drop(o);
+        drop(vm);
+    }
+
     #[test]
     fn block_layout_is_the_allocation() {
         let vm = crate::Vm::new(&crate::VmOptions::default(), Box::new(std::io::sink()));

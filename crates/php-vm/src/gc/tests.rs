@@ -709,11 +709,10 @@ fn a_freed_last_root_does_not_hide_an_object_at_its_address() {
     );
 }
 
-/// Freeing a buffered object forgets `LAST_ROOT` only when it records that
-/// object: `$o = new C; $o->m();` in a loop frees the previous object
-/// between buffering the new one (its constructor's return) and the
-/// method's return, which then finds the new one recorded. The counts are
-/// php-src 8.5's.
+/// Freeing a buffered object removes its entry only: `$o = new C;
+/// $o->m();` in a loop frees the previous object between buffering the
+/// new one (its constructor's return) and the method's return, which then
+/// finds the new one buffered. The counts are php-src 8.5's.
 #[test]
 fn freeing_another_root_keeps_the_last_root() {
     let out = run(
@@ -726,25 +725,63 @@ fn freeing_another_root_keeps_the_last_root() {
          $q = new C; $p->m(); $q->m(); unset($p); $q->m(); var_dump(gc_status()['roots']);",
     );
     assert_eq!(out, "int(1)\nint(1)\nint(0)\nint(1)\nint(1)\n");
+}
 
+/// `GC_ROOTED` marks exactly the objects of the current root buffer: set
+/// by buffering, cleared by a release, moved with the buffer when it is
+/// set aside (`freeze`), put back (`thaw`) and swapped for a due run
+/// (`gc_safe_point`), and kept by the late roots appended after it.
+#[test]
+fn rooted_marks_follow_the_current_buffer() {
     let sink = Sink::default();
     let vm = Vm::new(&VmOptions::default(), Box::new(sink));
     let std_class = vm.find_class(b"stdClass").expect("stdClass");
     let a = crate::object::new_object(std_class.clone(), Vec::new());
     let b = crate::object::new_object(std_class, Vec::new());
-    let handle = |o: &php_runtime::Obj| crate::object::data(o).handle.get();
-    let mut buf = super::RootBuffer::default();
-    assert_eq!(buf.push(&a), Some(0));
-    assert_eq!(buf.push(&b), Some(1));
-    super::remember_root(&b);
-    assert!(buf.remove(a.addr(), handle(&a)));
-    assert!(super::is_last_root(&b));
-    // The freed slot is the next one taken.
-    assert_eq!(buf.push(&a), Some(0));
-    assert!(buf.remove(b.addr(), handle(&b)));
-    assert!(!super::is_last_root(&b));
-    assert_eq!((buf.num_roots, buf.unused.as_slice()), (1, &[1][..]));
-    drop(buf);
+    let rooted = |o: &php_runtime::Obj| super::is_rooted(o);
+    // A buffer that is not the current one marks nothing.
+    let mut aside = super::RootBuffer::default();
+    assert_eq!(aside.push(&a), Some(0));
+    assert!(!rooted(&a));
+    drop(aside);
+    let mut cur = super::RootBuffer::new_current();
+    assert_eq!(cur.push(&a), Some(0));
+    assert_eq!(cur.push(&b), Some(1));
+    assert!(rooted(&a) && rooted(&b));
+    cur.release(0);
+    assert!(!rooted(&a) && rooted(&b));
+    assert_eq!(cur.push(&a), Some(0));
+    // Set aside (`freeze`): the new current buffer starts empty.
+    let mut frozen = std::mem::replace(&mut cur, super::RootBuffer::new_current());
+    frozen.set_current(false);
+    assert!(!rooted(&a) && !rooted(&b));
+    // `b` is released again while frozen: buffered in the new buffer.
+    assert_eq!(cur.push(&b), Some(0));
+    assert!(rooted(&b) && !rooted(&a));
+    // The due run's swap (`gc_safe_point`): the frozen roots are current,
+    // the late ones aside; `b`, in both, stays marked.
+    let mut late = std::mem::replace(&mut cur, frozen);
+    late.set_current(false);
+    cur.set_current(true);
+    assert!(rooted(&a) && rooted(&b));
+    cur.release(0);
+    assert!(!rooted(&a) && rooted(&b));
+    // The late roots are appended after the run: `b` is buffered once.
+    cur.append(late);
+    assert!(rooted(&b) && !rooted(&a));
+    assert_eq!(cur.num_roots, 1);
+    // `thaw` of a buffer set aside: its objects are marked again.
+    let mut aside = super::RootBuffer::default();
+    assert_eq!(aside.push(&a), Some(0));
+    let mut later = std::mem::replace(&mut cur, aside);
+    later.set_current(false);
+    cur.set_current(true);
+    cur.append(later);
+    assert!(rooted(&a) && rooted(&b));
+    assert_eq!(cur.num_roots, 2);
+    cur.set_current(false);
+    assert!(!rooted(&a) && !rooted(&b));
+    drop(cur);
     drop((a, b));
     drop(vm);
 }

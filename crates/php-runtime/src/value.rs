@@ -728,6 +728,33 @@ impl Obj {
         }
     }
 
+    /// The `TypeId` of the payload, or of its family
+    /// ([`Obj::new_in_family`]): what [`Obj::downcast_ref`] compares. A
+    /// caller that keeps the `TypeId` it tests for in memory (in a
+    /// `OnceLock`) compares with two loads instead of building the 128-bit
+    /// constant in registers, then casts with
+    /// [`Obj::downcast_ref_unchecked`]: the VM's property and method paths.
+    #[inline(always)]
+    #[must_use]
+    pub fn header_type_id(&self) -> TypeId {
+        self.head().type_id
+    }
+
+    /// The payload as a `T` (the family type of [`Obj::new_in_family`]),
+    /// without the type test of [`Obj::downcast_ref`].
+    ///
+    /// # Safety
+    ///
+    /// [`Obj::header_type_id`] is `TypeId::of::<T>()`.
+    #[inline(always)]
+    #[must_use]
+    pub unsafe fn downcast_ref_unchecked<T: 'static>(&self) -> &T {
+        debug_assert_eq!(self.head().type_id, TypeId::of::<T>());
+        // SAFETY: the caller has checked the type; the block holds a `T` at
+        // its payload.
+        unsafe { &*self.payload().cast::<T>() }
+    }
+
     /// Whether the object is a `T` (or of the family of header `T`).
     #[inline(always)]
     #[must_use]
@@ -1161,5 +1188,21 @@ fn free_resource(p: NonNull<ResBox>) {
 impl fmt::Debug for Resource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Resource(#{} {})", self.handle(), self.kind())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_type_id_is_the_payload_type() {
+        let o = Obj::dummy("X");
+        assert_eq!(o.header_type_id(), TypeId::of::<Dummy>());
+        assert_ne!(o.header_type_id(), TypeId::of::<u32>());
+        // SAFETY: tested just above.
+        let p = unsafe { o.downcast_ref_unchecked::<Dummy>() };
+        assert!(std::ptr::eq(p, o.downcast_ref::<Dummy>().expect("payload")));
+        assert_eq!(p.class, "X");
     }
 }

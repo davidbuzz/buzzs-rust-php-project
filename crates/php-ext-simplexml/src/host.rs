@@ -87,10 +87,10 @@ pub fn wrap_object(vm: &mut Vm, class: &ZStr, sxe: SxeRef) -> Result<Value, Thro
 pub fn docref(vm: &mut Vm, level: i64, msg: &[u8]) -> VmResult<()> {
     let mut frames = vm.frames.iter().rev();
     let prefix = match frames.next() {
-        Some(f) if f.kind == FrameKind::Builtin => {
-            let name = f.builtin_name.clone().unwrap_or_default();
-            match &f.scope {
-                Some(c) if f.this.is_some() || f.called.is_some() => format!(
+        Some(f) if f.kind() == FrameKind::Builtin => {
+            let name = f.builtin_name().cloned().unwrap_or_default();
+            match f.scope_ref() {
+                Some(c) if f.this().is_some() || f.called().is_some() => format!(
                     "{}::{}",
                     php_vm::object::display_name(&c.name).to_string_lossy(),
                     name.to_string_lossy()
@@ -98,7 +98,7 @@ pub fn docref(vm: &mut Vm, level: i64, msg: &[u8]) -> VmResult<()> {
                 _ => name.to_string_lossy(),
             }
         }
-        Some(f) => match (&f.ufunc, &f.scope) {
+        Some(f) => match (f.ufunc(), f.scope_ref()) {
             (Some(u), Some(c)) => format!(
                 "{}::{}",
                 php_vm::object::display_name(&c.name).to_string_lossy(),

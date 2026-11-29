@@ -160,16 +160,15 @@ pub(crate) fn reset_both(o: &Obj) {
 /// running user function, else `main`.
 pub(crate) fn active_function(vm: &Vm) -> Option<String> {
     let top = vm.frames.last()?;
-    if top.kind != FrameKind::Builtin {
-        if top.kind != FrameKind::Function {
+    if top.kind() != FrameKind::Builtin {
+        if top.kind() != FrameKind::Function {
             return Some("main".to_owned());
         }
         let name = top
-            .ufunc
-            .as_ref()
+            .ufunc()
             .map(|u| u.name.to_string_lossy())
             .unwrap_or_default();
-        return Some(match &top.scope {
+        return Some(match top.scope_ref() {
             Some(c) if !name.contains("{closure") => {
                 format!("{}::{name}", object::display_name(&c.name))
             }
@@ -179,11 +178,11 @@ pub(crate) fn active_function(vm: &Vm) -> Option<String> {
     vm.frames
         .iter()
         .rev()
-        .find(|f| f.kind == FrameKind::Builtin)
+        .find(|f| f.kind() == FrameKind::Builtin)
         .and_then(|f| {
-            let n = f.builtin_name.clone()?;
-            Some(match &f.scope {
-                Some(c) if f.this.is_some() || f.called.is_some() => {
+            let n = f.builtin_name().cloned()?;
+            Some(match f.scope_ref() {
+                Some(c) if f.this().is_some() || f.called().is_some() => {
                     format!("{}::{}", object::display_name(&c.name), n.to_string_lossy())
                 }
                 _ => n.to_string_lossy(),
@@ -415,7 +414,7 @@ pub(crate) fn caller_strict(vm: &Vm) -> bool {
     vm.frames
         .iter()
         .rev()
-        .find(|f| f.kind != FrameKind::Builtin)
+        .find(|f| f.kind() != FrameKind::Builtin)
         .is_some_and(|f| f.code.strict_types)
 }
 

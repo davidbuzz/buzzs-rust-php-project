@@ -63,12 +63,12 @@ impl Vm {
     /// Reads a literal of the current frame.
     #[inline]
     pub(crate) fn lit(&self, i: u32) -> Value {
-        self.frame().code.literals[i as usize].clone()
+        self.frame().code().literals[i as usize].clone()
     }
 
     /// Reads a literal as a string.
     pub(crate) fn lit_str(&self, i: u32) -> ZStr {
-        match &self.frame().code.literals[i as usize] {
+        match &self.frame().code().literals[i as usize] {
             Value::Str(s) => s.clone(),
             other => ZStr::from(format!("{other:?}")),
         }
@@ -88,7 +88,7 @@ impl Vm {
                 Some(Value::Float(x)) => Some(Num::Float(*x)),
                 _ => None,
             }),
-            Operand::Lit(i) => match f.code.literals.get(i as usize) {
+            Operand::Lit(i) => match f.code().literals.get(i as usize) {
                 Some(Value::Int(v)) => Some(Num::Int(*v)),
                 Some(Value::Float(v)) => Some(Num::Float(*v)),
                 _ => None,
@@ -96,7 +96,7 @@ impl Vm {
             // Numbers have no Drop: the slot's value can be left in place
             // (consuming reads leave Null behind, but every later use of a
             // tmp slot is preceded by a write).
-            Operand::Tmp(t) | Operand::TmpKeep(t) => match f.tmps.get(t as usize) {
+            Operand::Tmp(t) | Operand::TmpKeep(t) => match f.slots.tmps().get(t as usize) {
                 Some(Value::Int(i)) => Some(Num::Int(*i)),
                 Some(Value::Float(x)) => Some(Num::Float(*x)),
                 _ => None,
@@ -290,7 +290,7 @@ impl Vm {
         if let Some(Func::Builtin(b)) = self.functions.get(b"abs".as_slice()).cloned() {
             let mut call = PendingCall::new(Func::Builtin(b.clone()));
             call.args.push(Some(arg));
-            let strict = self.frame().code.strict_types;
+            let strict = self.frame().code().strict_types;
             self.call_builtin(&b, call, strict)
         } else {
             match arg {
@@ -366,13 +366,13 @@ impl Vm {
     pub(crate) fn read(&mut self, op: Operand) -> VmResult<Value> {
         match op {
             Operand::Tmp(t) => {
-                let v = std::mem::take(&mut self.frame_mut().tmps[t as usize]);
+                let v = std::mem::take(&mut self.frame_mut().slots.tmps_mut()[t as usize]);
                 Ok(match v {
                     Value::Reference(r) => r.get(),
                     v => v,
                 })
             }
-            Operand::TmpKeep(t) => Ok(self.frame().tmps[t as usize].deref()),
+            Operand::TmpKeep(t) => Ok(self.frame().slots.tmps()[t as usize].deref()),
             Operand::Lit(i) => Ok(self.lit(i)),
             Operand::Cv(cv) => self.read_cv(cv),
             Operand::Unused => Ok(Value::Null),
@@ -383,8 +383,10 @@ impl Vm {
     /// references.
     pub(crate) fn read_raw(&mut self, op: Operand) -> VmResult<Value> {
         match op {
-            Operand::Tmp(t) => Ok(std::mem::take(&mut self.frame_mut().tmps[t as usize])),
-            Operand::TmpKeep(t) => Ok(self.frame().tmps[t as usize].clone()),
+            Operand::Tmp(t) => Ok(std::mem::take(
+                &mut self.frame_mut().slots.tmps_mut()[t as usize],
+            )),
+            Operand::TmpKeep(t) => Ok(self.frame().slots.tmps()[t as usize].clone()),
             other => self.read(other),
         }
     }
@@ -404,7 +406,7 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn read_undefined_cv(&mut self, cv: u32) -> VmResult<Value> {
-        let name = self.frame().code.cv_names[cv as usize].clone();
+        let name = self.frame().code().cv_names[cv as usize].clone();
         self.warning(&crate::exec::undefined_var_msg(&name))?;
         Ok(Value::Null)
     }
@@ -466,7 +468,12 @@ impl Vm {
         which: AaFn,
     ) -> Option<(Obj, Rc<crate::func::Method>)> {
         let f = self.frame();
-        let obj = match f.cvs.get(cv as usize).and_then(crate::vm::CvSlot::get) {
+        let obj = match f
+            .slots
+            .cvs()
+            .get(cv as usize)
+            .and_then(crate::vm::CvSlot::get)
+        {
             Some(Value::Object(o)) => o.clone(),
             _ => return None,
         };
@@ -481,7 +488,8 @@ impl Vm {
         };
         let dim_ok = match dim {
             Operand::Cv(d) => f
-                .cvs
+                .slots
+                .cvs()
                 .get(d as usize)
                 .and_then(crate::vm::CvSlot::get)
                 .is_some(),
@@ -556,7 +564,8 @@ impl Vm {
         };
         let dim_ok = match dim {
             Operand::Cv(d) => f
-                .cvs
+                .slots
+                .cvs()
                 .get(d as usize)
                 .and_then(crate::vm::CvSlot::get)
                 .is_some(),
@@ -655,7 +664,7 @@ impl Vm {
     pub(crate) fn cv_assign(&mut self, cv: u32, v: Value) -> Option<(PhpRef, Value)> {
         let f = self.frame_mut();
         let idx = cv as usize;
-        let slot = f.cvs.get_mut(idx)?;
+        let slot = f.slots.cvs_mut().get_mut(idx)?;
         if matches!(
             slot.get(),
             Some(Value::Reference(_) | Value::Array(_) | Value::Object(_))
@@ -675,16 +684,16 @@ impl Vm {
     fn cv_assign_slow(&mut self, cv: u32, v: Value) -> Option<(PhpRef, Value)> {
         let f = self.frame_mut();
         let idx = cv as usize;
-        let is_ref = matches!(f.cvs.get(idx)?.get(), Some(Value::Reference(_)));
+        let is_ref = matches!(f.slots.cvs().get(idx)?.get(), Some(Value::Reference(_)));
         if !is_ref && f.symtab_attached {
             f.unsync_cv_from_symtab(cv);
         }
-        let old = match f.cvs.get(idx)?.get() {
+        let old = match f.slots.cvs().get(idx)?.get() {
             Some(Value::Reference(r)) if crate::typed_refs::has_type_sources(r) => {
                 return Some((r.clone(), v));
             }
             Some(Value::Reference(r)) => Some(r.replace(v.clone())),
-            _ => f.cvs[idx].set(Some(v.clone())),
+            _ => f.slots.cvs_mut()[idx].set(Some(v.clone())),
         };
         if !is_ref {
             f.sync_cv_to_symtab(cv, &v);
@@ -713,16 +722,20 @@ impl Vm {
             return false;
         }
         let other = match val {
-            Operand::Lit(l) => f.code.literals.get(l as usize),
-            Operand::Cv(c) if c != cv => f.cvs.get(c as usize).and_then(crate::vm::CvSlot::get),
-            Operand::Tmp(t) => f.tmps.get(t as usize),
+            Operand::Lit(l) => f.code().literals.get(l as usize),
+            Operand::Cv(c) if c != cv => f
+                .slots
+                .cvs()
+                .get(c as usize)
+                .and_then(crate::vm::CvSlot::get),
+            Operand::Tmp(t) => f.slots.tmps().get(t as usize),
             _ => None,
         };
         let Some(Value::Array(other)) = other else {
             return false;
         };
         let other = other.clone();
-        let Some(slot) = f.cvs.get_mut(cv as usize) else {
+        let Some(slot) = f.slots.cvs_mut().get_mut(cv as usize) else {
             return false;
         };
         let Some(Value::Array(mine)) = slot.as_mut().as_mut() else {
@@ -734,7 +747,7 @@ impl Vm {
         let result = dst.map(|_| Value::Array(mine.clone()));
         drop(other);
         if let Operand::Tmp(t) = val {
-            if let Some(slot) = f.tmps.get_mut(t as usize) {
+            if let Some(slot) = f.slots.tmps_mut().get_mut(t as usize) {
                 drop(std::mem::take(slot));
             }
         }
@@ -757,7 +770,7 @@ impl Vm {
     pub(crate) fn static_dim_fast(&mut self, place: PlaceId, isset: bool) -> Option<Value> {
         use crate::opcode::{PlaceBase, Seg};
         let f = self.frames.last()?;
-        let p = f.code.places.get(place as usize)?;
+        let p = f.code().places.get(place as usize)?;
         let (
             PlaceBase::StaticProp {
                 class,
@@ -773,9 +786,9 @@ impl Vm {
         }
         let dim = *dim;
         let key = match dim {
-            Operand::Lit(i) => f.code.literals.get(i as usize)?,
-            Operand::Cv(cv) => f.cvs.get(cv as usize)?.get()?,
-            Operand::Tmp(t) => f.tmps.get(t as usize)?,
+            Operand::Lit(i) => f.code().literals.get(i as usize)?,
+            Operand::Cv(cv) => f.slots.cvs().get(cv as usize)?.get()?,
+            Operand::Tmp(t) => f.slots.tmps().get(t as usize)?,
             _ => return None,
         };
         let (cell, _) = self.static_prop_cached(class, *l)?;
@@ -808,7 +821,7 @@ impl Vm {
             if let Some(slot) = self
                 .frames
                 .last_mut()
-                .and_then(|f| f.tmps.get_mut(t as usize))
+                .and_then(|f| f.slots.tmps_mut().get_mut(t as usize))
             {
                 drop(std::mem::take(slot));
             }
@@ -827,7 +840,7 @@ impl Vm {
         }
         let kind = {
             let f = self.frames.last()?;
-            let p = f.code.places.get(place as usize)?;
+            let p = f.code().places.get(place as usize)?;
             // `A::$p[k]` (`ZEND_FETCH_STATIC_PROP_R` + `ZEND_FETCH_DIM_R`).
             if !p.segs.is_empty() && matches!(p.base, crate::opcode::PlaceBase::StaticProp { .. }) {
                 return self.static_dim_fast(place, false);
@@ -835,7 +848,7 @@ impl Vm {
             if p.segs.is_empty() {
                 match &p.base {
                     crate::opcode::PlaceBase::Global(crate::opcode::Operand::Lit(lit)) => {
-                        let val = f.code.literals.get(*lit as usize)?;
+                        let val = f.code().literals.get(*lit as usize)?;
                         if let Value::Str(s) = val {
                             let b = s.as_bytes();
                             if b == b"_GET" {
@@ -934,9 +947,9 @@ impl Vm {
     pub(crate) fn cv_bind(&mut self, cv: u32, v: Value) {
         let f = self.frame_mut();
         let idx = cv as usize;
-        if idx < f.cvs.len() {
+        if idx < f.slots.cvs().len() {
             f.sync_cv_to_symtab(cv, &v);
-            if let Some(slot) = f.cvs.get_mut(idx) {
+            if let Some(slot) = f.slots.cvs_mut().get_mut(idx) {
                 let old = slot.set(Some(v));
                 release_slot_value(old);
             }
@@ -951,7 +964,7 @@ impl Vm {
     #[inline(always)]
     #[allow(clippy::inline_always)] // see above: the result store of most instructions
     pub(crate) fn set_tmp(&mut self, t: u32, v: Value) {
-        let slot = &mut self.frame_mut().tmps[t as usize];
+        let slot = &mut self.frame_mut().slots.tmps_mut()[t as usize];
         if let (Value::Float(ref mut dst_f), Value::Float(rf)) = (&mut *slot, &v) {
             *dst_f = *rf;
             return;
@@ -988,7 +1001,7 @@ impl Vm {
             Operand::Cv(cv) => return self.peek_cv_bool(cv),
             _ => return None,
         };
-        let slot = self.frame_mut().tmps.get_mut(t as usize)?;
+        let slot = self.frame_mut().slots.tmps_mut().get_mut(t as usize)?;
         if let Value::Bool(b) = *slot {
             // A bool has nothing to drop: overwrite it without the
             // out-of-line `drop_in_place` a plain assignment calls.
@@ -1148,17 +1161,30 @@ impl Vm {
             return None;
         }
         let top = self.frames.last()?;
-        let ip = top.ip;
+        let ip = top.ip();
         // SAFETY: as in `Vm::run`'s `LOAD_OPLINE`: the op array is owned by
         // `Rc`s, one held by the base frame, which stays on the stack until
         // the base frame returns (below, after the last use of `code`) or
         // the execution throws (`Vm::run_tape` does not pop it: it never
         // returns from the frame `base`).
-        let code: &crate::opcode::OpArray = unsafe { &*Rc::as_ptr(&top.code) };
+        let code: &crate::opcode::OpArray = unsafe { &*Rc::as_ptr(top.code()) };
         if !tape::worth_entering(code, ip) {
             return None;
         }
+        // The base frame's plain return may end the execution on the
+        // tape (`Vm::return_plain`), without `Vm::return_at_base`.
+        let outer = std::mem::replace(&mut self.tape_base, base + 1);
         let (next, last) = tape::run_tape(self, base, code, ip);
+        self.tape_base = outer;
+        if last == hot::BASE_RETURNED {
+            let v = std::mem::take(&mut self.tape_base_value);
+            if Self::safe_point_due() {
+                if let Err(t) = self.safe_point_after_leave() {
+                    return Some(Err(t));
+                }
+            }
+            return Some(Ok(v));
+        }
         if last == hot::LEFT {
             // As `Vm::run` after a call or return on the tape whose safe
             // point is due: the frame's `ip` is stored in it.
@@ -1176,7 +1202,7 @@ impl Vm {
         // stays current until `Vm::run` takes over (the safe point below
         // runs nested executions above it only).
         let code: &crate::opcode::OpArray = if switched {
-            unsafe { &*Rc::as_ptr(&self.frame().code) }
+            unsafe { &*Rc::as_ptr(self.frame().code()) }
         } else {
             code
         };
@@ -1185,7 +1211,7 @@ impl Vm {
             let op = code.ops.get(last)?;
             return match self.safe_point(next, op) {
                 Ok(ip) => {
-                    self.frame_mut().ip = ip;
+                    self.frame_mut().set_ip(ip);
                     None
                 }
                 Err(t) => Some(Err(t)),
@@ -1212,7 +1238,7 @@ impl Vm {
                 }
             }
         }
-        self.frame_mut().ip = next;
+        self.frame_mut().set_ip(next);
         None
     }
 
@@ -1240,15 +1266,15 @@ impl Vm {
                     self.error_reporting = silence_restore(self.error_reporting, old);
                 }
             }
-            if !self.frame().code.live_tmps.is_empty() {
+            if !self.frame().code().live_tmps.is_empty() {
                 exc = match self.release_live_tmps(exc) {
                     Ok(e) => e,
                     Err(t) => return Err(self.abandon_unwinding(t, base)),
                 };
             }
             let f = self.frames.last_mut().expect("frame");
-            let throw_ip = f.ip.saturating_sub(1) as u32;
-            let code = f.code.clone();
+            let throw_ip = u32::try_from(f.ip().saturating_sub(1)).unwrap_or(u32::MAX);
+            let code = f.code().clone();
             for entry in &code.try_table {
                 let in_try = throw_ip >= entry.try_start && throw_ip < entry.try_end;
                 if in_try {
@@ -1258,7 +1284,7 @@ impl Vm {
                             Err(t) => return Err(self.abandon_unwinding(t, base)),
                         };
                         let f = self.frame_mut();
-                        f.ip = cs as usize;
+                        f.set_ip(cs as usize);
                         ctor_failed_unfinished(&f.calls);
                         f.calls.clear();
                         // `cleanup_live_vars`: the try body's temporaries
@@ -1266,7 +1292,8 @@ impl Vm {
                         // released, and destructed, before the catch runs.
                         let (ts, te) = entry.try_tmps;
                         let dead: Vec<Value> = f
-                            .tmps
+                            .slots
+                            .tmps_mut()
                             .get_mut(ts as usize..te as usize)
                             .map(|t| t.iter_mut().map(std::mem::take).collect())
                             .unwrap_or_default();
@@ -1287,7 +1314,7 @@ impl Vm {
                         };
                         let f = self.frame_mut();
                         f.fins[fin as usize] = FinState::Exception(exc);
-                        f.ip = fs as usize;
+                        f.set_ip(fs as usize);
                         ctor_failed_unfinished(&f.calls);
                         f.calls.clear();
                         return Ok(());
@@ -1321,21 +1348,21 @@ impl Vm {
                 Ok(e) => e,
                 Err(t) => return Err(self.abandon_unwinding(t, base)),
             };
-            if fidx <= base && self.frames[fidx].kind == crate::vm::FrameKind::Main {
+            if fidx <= base && self.frames[fidx].kind() == crate::vm::FrameKind::Main {
                 return Err(Throw::Exception(exc));
             }
             let popped = self.frames.pop();
             if let Some(p) = &popped {
                 // `i_free_compiled_variables`: released values may be
                 // cycle roots (and may fill the root buffer).
-                crate::gc::frame_released(p, self.frames.last().and_then(|c| c.this.as_ref()));
+                crate::gc::frame_released(p, self.frames.last().and_then(|c| c.this()));
                 if let Some(g) = p.generator() {
                     crate::generator::mark_finished(g);
                 }
                 // `zend_object_store_ctor_failed`: an object whose
                 // constructor threw is never destructed.
                 if p.is_ctor {
-                    if let Some(t) = &p.this {
+                    if let Some(t) = p.this_ref() {
                         let d = object::data(t);
                         d.flags.set(d.flags.get() | object::oflags::DESTRUCTED);
                     }
@@ -1361,12 +1388,12 @@ impl Vm {
     fn release_live_tmps(&mut self, exc: php_runtime::Obj) -> Result<php_runtime::Obj, Throw> {
         let f = self.frame_mut();
         #[allow(clippy::cast_possible_truncation)]
-        let throw_ip = f.ip.saturating_sub(1) as u32;
-        let code = f.code.clone();
+        let throw_ip = f.ip().saturating_sub(1) as u32;
+        let code = f.code().clone();
         let mut dead = Vec::new();
         for l in &code.live_tmps {
             if (l.start..l.end).contains(&throw_ip) {
-                if let Some(v) = f.tmps.get_mut(l.tmp as usize) {
+                if let Some(v) = f.slots.tmps_mut().get_mut(l.tmp as usize) {
                     dead.push(std::mem::take(v));
                 }
             }
@@ -1430,7 +1457,7 @@ impl Vm {
             self.op_fe_free(i);
         }
         let f = self.frame_mut();
-        let tmps: Vec<Value> = f.tmps.iter_mut().map(std::mem::take).collect();
+        let tmps: Vec<Value> = f.slots.tmps_mut().iter_mut().map(std::mem::take).collect();
         drop(tmps);
     }
 
@@ -1546,7 +1573,7 @@ impl Vm {
             // and return), and an `Rc` clone and drop on each was a
             // measurable part of a call.
             let top = self.frame();
-            let mut ip = top.ip;
+            let mut ip = top.ip();
             // SAFETY: the op array is owned by `Rc`s, one of them held by
             // the current frame, so its heap block does not move when the
             // frame does (the frame stack's vector growing, a fiber or a
@@ -1571,7 +1598,7 @@ impl Vm {
             // `ops` are reloaded from that frame below, before any use, as
             // here (the frame it left may have been freed with its op
             // array; `op` is not read again either).
-            let mut code: &crate::opcode::OpArray = unsafe { &*Rc::as_ptr(&top.code) };
+            let mut code: &crate::opcode::OpArray = unsafe { &*Rc::as_ptr(top.code()) };
             let mut ops: &[Op] = &code.ops;
             'ops: loop {
                 let at = ip;
@@ -1626,6 +1653,15 @@ impl Vm {
                             ip
                         };
                         let (mut next, last) = tape::run_tape(self, base, code, start);
+                        if last == hot::BASE_RETURNED {
+                            // The base frame returned on the tape (as the
+                            // `Return` arm's `Flow::Done` below).
+                            let v = std::mem::take(&mut self.tape_base_value);
+                            if Self::safe_point_due() {
+                                self.safe_point_after_leave()?;
+                            }
+                            return Ok(v);
+                        }
                         if last == hot::LEFT {
                             // A call or return there, with the safe point
                             // after it due (as after the fast `DoCall` and
@@ -1638,7 +1674,7 @@ impl Vm {
                             next &= !hot::SWITCHED;
                             // SAFETY: as for `code` above; the current
                             // frame holds this op array.
-                            code = unsafe { &*Rc::as_ptr(&self.frame().code) };
+                            code = unsafe { &*Rc::as_ptr(self.frame().code()) };
                             ops = &code.ops;
                         }
                         if last != hot::NO_SAFE_POINT {
@@ -1892,7 +1928,8 @@ impl Vm {
                         // (the generic arm's fast case; no `$this` throws
                         // there).
                         Op::FetchThis { dst } => {
-                            let Some(this) = self.frames.last().and_then(|f| f.this.clone()) else {
+                            let Some(this) = self.frames.last().and_then(|f| f.this().cloned())
+                            else {
                                 break 'slow;
                             };
                             self.set_tmp(*dst, Value::Object(this));
@@ -1954,7 +1991,7 @@ impl Vm {
                 }
                 // `SAVE_OPLINE()`: the handler may report the current line,
                 // throw, call out, or push a frame.
-                self.frame_mut().ip = ip;
+                self.frame_mut().set_ip(ip);
                 let flow = match op {
                     Op::Nop => Flow::Next,
                     Op::Move { src, dst } => {
@@ -2311,7 +2348,7 @@ impl Vm {
                         Flow::Next
                     }
                     Op::FetchThis { dst } => {
-                        let t = self.frame().this.clone();
+                        let t = self.frame().this().cloned();
                         match t {
                             Some(o) => self.set_tmp(*dst, Value::Object(o)),
                             None => {
@@ -2469,7 +2506,9 @@ impl Vm {
                     // the frame the execution started with may still return
                     // directly.
                     Op::Return { val } => {
-                        if let Some(done) = self.return_at_base(*val, base, ip) {
+                        if let Some(v) = self.return_plain_base(*val, base, ip) {
+                            Flow::Done(v)
+                        } else if let Some(done) = self.return_at_base(*val, base, ip) {
                             done
                         } else {
                             let v = match val {
@@ -2505,8 +2544,7 @@ impl Vm {
                     Op::ReturnRef { place } => {
                         let by_ref = self
                             .frame()
-                            .ufunc
-                            .as_ref()
+                            .ufunc()
                             .is_some_and(|u| u.flags & crate::func::flags::RETURN_REF != 0);
                         let v = if by_ref {
                             Value::Reference(self.place_make_ref(*place)?)
@@ -2564,7 +2602,7 @@ impl Vm {
                     }
                     Op::DeclareAnonClass { idx, dst } => {
                         let d = code.decls.classes.borrow()[*idx as usize].clone();
-                        let c = self.declare_class(&d, true)?;
+                        let c = self.declare_anon_class(&d)?;
                         self.set_tmp(*dst, Value::Str(c.name.clone()));
                         Flow::Next
                     }
@@ -2682,10 +2720,12 @@ impl Vm {
                                 Some(Value::Str(z)) => Some(z.len()),
                                 _ => None,
                             }),
-                            Operand::Lit(i) => match self.frame().code.literals.get(*i as usize) {
-                                Some(Value::Str(s)) => Some(s.len()),
-                                _ => None,
-                            },
+                            Operand::Lit(i) => {
+                                match self.frame().code().literals.get(*i as usize) {
+                                    Some(Value::Str(s)) => Some(s.len()),
+                                    _ => None,
+                                }
+                            }
                             _ => None,
                         };
                         let r = match len {
@@ -2704,10 +2744,12 @@ impl Vm {
                                 Some(Value::Array(arr)) => Some(arr.len()),
                                 _ => None,
                             }),
-                            Operand::Lit(i) => match self.frame().code.literals.get(*i as usize) {
-                                Some(Value::Array(arr)) => Some(arr.len()),
-                                _ => None,
-                            },
+                            Operand::Lit(i) => {
+                                match self.frame().code().literals.get(*i as usize) {
+                                    Some(Value::Array(arr)) => Some(arr.len()),
+                                    _ => None,
+                                }
+                            }
                             _ => None,
                         };
                         let r = match len {
@@ -2725,7 +2767,8 @@ impl Vm {
                             Operand::Cv(cv) => {
                                 let f = self.frame();
                                 if !f.symtab_attached {
-                                    f.cvs
+                                    f.slots
+                                        .cvs()
                                         .get(*cv as usize)
                                         .and_then(CvSlot::get)
                                         .map(|v| crate::opcode::type_mask::matches(*mask, v))
@@ -2735,7 +2778,7 @@ impl Vm {
                             }
                             Operand::Lit(i) => self
                                 .frame()
-                                .code
+                                .code()
                                 .literals
                                 .get(*i as usize)
                                 .map(|v| crate::opcode::type_mask::matches(*mask, v)),
@@ -2795,11 +2838,13 @@ impl Vm {
                                 Some(Value::Str(s)) => Some(Err(s.clone())),
                                 _ => None,
                             }),
-                            Operand::Lit(i) => match self.frame().code.literals.get(*i as usize) {
-                                Some(Value::Int(i)) => Some(Ok(*i)),
-                                Some(Value::Str(s)) => Some(Err(s.clone())),
-                                _ => None,
-                            },
+                            Operand::Lit(i) => {
+                                match self.frame().code().literals.get(*i as usize) {
+                                    Some(Value::Int(i)) => Some(Ok(*i)),
+                                    Some(Value::Str(s)) => Some(Err(s.clone())),
+                                    _ => None,
+                                }
+                            }
                             _ => None,
                         };
                         match fast {
@@ -2963,17 +3008,31 @@ impl Vm {
                     Op::FeFreeOnReturn { iter, loop_at } => {
                         if let Err(e) = self.op_fe_free_and_destruct(*iter) {
                             if *loop_at != u32::MAX {
-                                self.frame_mut().ip = *loop_at as usize + 1;
+                                self.frame_mut().set_ip(*loop_at as usize + 1);
                             }
                             return Err(e);
                         }
                         if object::has_pending_destructors() {
                             if let Err(e) = self.run_pending_destructors() {
                                 if *loop_at != u32::MAX {
-                                    self.frame_mut().ip = *loop_at as usize + 1;
+                                    self.frame_mut().set_ip(*loop_at as usize + 1);
                                 }
                                 return Err(e);
                             }
+                        }
+                        Flow::Next
+                    }
+                    Op::Match { subject, table } if table.switch => {
+                        // `ZEND_SWITCH_LONG` / `ZEND_SWITCH_STRING`: the
+                        // subject dereferenced; an undefined CV (no
+                        // warning here: the `case` comparisons warn) and
+                        // a value of another type go on to the next op.
+                        let v = match *subject {
+                            Operand::Cv(cv) => self.read_cv_defined(cv),
+                            o => Some(self.read(o)?.deref()),
+                        };
+                        if let Some(to) = v.as_ref().and_then(|v| table.switch_target(v)) {
+                            ip = to as usize;
                         }
                         Flow::Next
                     }
@@ -3225,9 +3284,9 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn safe_point(&mut self, ip: usize, op: &Op) -> VmResult<usize> {
-        self.frame_mut().ip = ip;
+        self.frame_mut().set_ip(ip);
         self.safe_point_work(op)?;
-        Ok(self.frame().ip)
+        Ok(self.frame().ip())
     }
 
     /// The work waiting for the end of instruction `op`, in php-src's
@@ -3434,7 +3493,7 @@ impl Vm {
     }
 
     fn array_literal_add(&mut self, arr: u32, key: Option<Value>, v: Value) -> VmResult<()> {
-        let mut a = std::mem::take(&mut self.frame_mut().tmps[arr as usize]);
+        let mut a = std::mem::take(&mut self.frame_mut().slots.tmps_mut()[arr as usize]);
         let res = (|| -> VmResult<()> {
             let Value::Array(za) = &mut a else {
                 return Ok(());
@@ -3457,7 +3516,7 @@ impl Vm {
             }
             Ok(())
         })();
-        self.frame_mut().tmps[arr as usize] = a;
+        self.frame_mut().slots.tmps_mut()[arr as usize] = a;
         res
     }
 
@@ -3466,10 +3525,10 @@ impl Vm {
     /// to `ZEND_FETCH_LIST_R`; the element then becomes a fresh reference.
     #[cold]
     fn list_fetch_ref(&mut self, pid: crate::opcode::PlaceId, dst: Option<u32>) -> VmResult<()> {
-        let referenceable = match self.frame().code.places[pid as usize].base {
+        let referenceable = match self.frame().code().places[pid as usize].base {
             crate::opcode::PlaceBase::Value(
                 crate::opcode::Operand::Tmp(t) | crate::opcode::Operand::TmpKeep(t),
-            ) => matches!(self.frame().tmps[t as usize], Value::Reference(_)),
+            ) => matches!(self.frame().slots.tmps()[t as usize], Value::Reference(_)),
             _ => true,
         };
         if referenceable {
@@ -3505,7 +3564,7 @@ impl Vm {
     fn array_unpack(&mut self, arr: u32, src: Value) -> VmResult<()> {
         match src {
             Value::Array(s) => {
-                let mut a = std::mem::take(&mut self.frame_mut().tmps[arr as usize]);
+                let mut a = std::mem::take(&mut self.frame_mut().slots.tmps_mut()[arr as usize]);
                 if let Value::Array(za) = &mut a {
                     let t = za.make_mut();
                     for (k, v) in s.iter() {
@@ -3513,7 +3572,7 @@ impl Vm {
                         match k {
                             php_runtime::ArrayKey::Int(_) => {
                                 if t.push(v).is_err() {
-                                    self.frame_mut().tmps[arr as usize] = a;
+                                    self.frame_mut().slots.tmps_mut()[arr as usize] = a;
                                     return Err(self.make_throw(
                                         "Error",
                                         "Cannot add element to the array as the next element is already occupied",
@@ -3526,7 +3585,7 @@ impl Vm {
                         }
                     }
                 }
-                self.frame_mut().tmps[arr as usize] = a;
+                self.frame_mut().slots.tmps_mut()[arr as usize] = a;
                 Ok(())
             }
             Value::Object(o) if self.instance_of(&o, b"traversable") => {
@@ -3569,7 +3628,7 @@ impl Vm {
                 ));
             }
         };
-        let Some(Value::Array(za)) = self.frame_mut().tmps.get_mut(arr as usize) else {
+        let Some(Value::Array(za)) = self.frame_mut().slots.tmps_mut().get_mut(arr as usize) else {
             return Ok(());
         };
         let t = za.make_mut();
@@ -3640,15 +3699,16 @@ impl Vm {
     /// Runs the destructors of objects released since the last check.
     pub(crate) fn run_pending_destructors(&mut self) -> VmResult<()> {
         loop {
-            let pending = object::take_pending_destructors();
+            let mut pending = object::take_pending_destructors();
             if pending.is_empty() {
+                object::return_pending_buffer(pending);
                 return Ok(());
             }
             // `zend_objects_destroy_object`: a destructor runs with the
             // pending exception set aside; a new exception gets the pending
             // one as its innermost `previous`.
             let mut pending_err: Option<Throw> = None;
-            for o in pending {
+            for o in pending.drain(..) {
                 if let Err(e) = self.call_destructor(&o) {
                     pending_err = Some(match (pending_err.take(), e) {
                         (Some(Throw::Exception(old)), Throw::Exception(new)) => {
@@ -3666,6 +3726,7 @@ impl Vm {
                 drop(o);
                 object::release_deferred_handles(h);
             }
+            object::return_pending_buffer(pending);
             if let Some(e) = pending_err {
                 return Err(e);
             }
@@ -3741,7 +3802,15 @@ impl Vm {
         let fidx = self.frames.len() - 1;
         self.observer_end_frame(fidx, Some(&v), None);
         if self.frames[fidx].generator().is_some() {
-            let frame = self.frames.pop().expect("frame");
+            // The frame leaves in its box, the released frame it took the
+            // place of back in its place.
+            let spare = self.frames[fidx]
+                .generator()
+                .and_then(crate::generator::take_spare);
+            let frame = self
+                .frames
+                .pop_boxed(spare, &self.empty_code, &self.empty_vars)
+                .expect("frame");
             if let Some(g) = frame.generator() {
                 crate::generator::finish_with(g, v);
             }
@@ -3754,13 +3823,13 @@ impl Vm {
         // `ZEND_RETURN` with no `EX(return_value)` (the caller does not use
         // the result): the value is released here, the callee still the
         // current frame, before `zend_leave_helper` frees its variables.
-        let thrown = if fidx > base && self.frames[fidx].ret == RetTarget::Discard {
+        let thrown = if fidx > base && self.frames[fidx].ret() == RetTarget::Discard {
             self.release_unused_result(std::mem::take(&mut v))
         } else {
             None
         };
         let is_main = Rc::ptr_eq(&self.frames[fidx].vars_store, &self.globals)
-            || self.frames[fidx].kind == crate::vm::FrameKind::Main;
+            || self.frames[fidx].kind() == crate::vm::FrameKind::Main;
         if is_main && fidx <= base {
             self.frames[fidx].attach_symbol_table();
             self.frames[fidx].sync_cvs_to_symtab();
@@ -3776,10 +3845,9 @@ impl Vm {
         let (ret, by_ref) = {
             let frame = &self.frames[fidx];
             let by_ref = frame
-                .ufunc
-                .as_ref()
+                .ufunc()
                 .is_some_and(|u| u.flags & crate::func::flags::RETURN_REF != 0);
-            (frame.ret, by_ref)
+            (frame.ret(), by_ref)
         };
         // `zend_leave_helper`: the possible roots of the frame (the
         // caller's `$this` from the frame below), then its release.
@@ -3870,8 +3938,8 @@ impl Vm {
         self.frames
             .iter()
             .rev()
-            .find(|f| f.kind != crate::vm::FrameKind::Builtin)
-            .and_then(|f| f.scope.clone())
+            .find(|f| f.kind() != crate::vm::FrameKind::Builtin)
+            .and_then(|f| f.scope().cloned())
     }
 
     /// `ZEND_TYPE_ASSERT` (`Zend/zend_vm_def.h`) for an array parameter: the
@@ -4225,8 +4293,13 @@ impl Vm {
     #[inline(never)]
     fn return_undefined_typed_cv(&mut self, cv: u32) -> VmResult<Option<Value>> {
         let f = self.frame();
-        let defined = f.cvs.get(cv as usize).and_then(CvSlot::get).is_some();
-        let Some(uf) = f.ufunc.as_ref() else {
+        let defined = f
+            .slots
+            .cvs()
+            .get(cv as usize)
+            .and_then(CvSlot::get)
+            .is_some();
+        let Some(uf) = f.ufunc() else {
             return Ok(None);
         };
         if defined || uf.flags & crate::func::flags::GENERATOR != 0 {

@@ -196,15 +196,18 @@ const ARRAY_GC_ROOT: u32 = php_runtime::ZArray::GC_ROOT_OFFSET as u32;
 /// Byte offset of `Frame::this`, the `Option<Obj>`: `None` is a null
 /// pointer (`Option<NonNull>`'s niche, pinned by the layout tests'
 /// `option_pointers_are_null`).
-const THIS_FIELD: u32 = std::mem::offset_of!(crate::vm::Frame, this) as u32;
+#[allow(clippy::cast_possible_truncation)] // a field offset in a frame, far below 4 GiB
+const THIS_FIELD: u32 = crate::vm::FRAME_THIS_OFFSET as u32;
 /// Byte offset of `Frame::scope`, the `Option<Rc<Class>>` calling scope:
 /// `None` is a null pointer, else the `Rc`'s allocation handle.
-const SCOPE_FIELD: u32 = std::mem::offset_of!(crate::vm::Frame, scope) as u32;
+#[allow(clippy::cast_possible_truncation)] // a field offset in a frame, far below 4 GiB
+const SCOPE_FIELD: u32 = crate::vm::FRAME_SCOPE_OFFSET as u32;
 /// Byte offset of `Frame::called`, the running function's address: a
 /// `static::`-resolved static property or class constant is the *running
 /// function's* class, so the entry is only usable when this still names
 /// the same function the plan resolved it in.
-const CALLED_FIELD: u32 = std::mem::offset_of!(crate::vm::Frame, called) as u32;
+#[allow(clippy::cast_possible_truncation)] // a field offset in a frame, far below 4 GiB
+const CALLED_FIELD: u32 = crate::vm::FRAME_CALLED_OFFSET as u32;
 /// Byte offset of `ObjectData::slots` (the inline `Slots`, whose field
 /// layout mirrors `RefCell<...>`'s).
 const OBJ_SLOTS: u32 = OBJ_PAYLOAD + std::mem::offset_of!(crate::object::ObjectData, slots) as u32;
@@ -1448,7 +1451,7 @@ unsafe extern "C" fn jit_row_dim_keyed(
                 // the frame has ended.
                 let f = unsafe { &mut *frame };
                 let quiet = matches!(
-                    f.code.ops.get(at as usize),
+                    f.code().ops.get(at as usize),
                     Some(Op::FetchDimCv {
                         mode: crate::opcode::FetchMode::Is,
                         ..
@@ -2051,8 +2054,7 @@ fn add_class_guards(
 /// (0: none).
 fn frame_scope(st: &St) -> usize {
     // SAFETY: the frame outlives the plan (the trace runs in it).
-    unsafe { &*st.f }
-        .scope
+    (*unsafe { &*st.f }.scope_ref())
         .as_ref()
         .map_or(0, |s| Rc::as_ptr(s) as usize)
 }
@@ -2743,27 +2745,23 @@ fn plan_const(st: &St, code: &crate::opcode::OpArray, i: usize) -> Option<JitMet
         // where it is accessible), so pin it.
         Some(ClassSpec::Named(_)) => {
             m.sg = true;
-            m.lit_b = f
-                .scope
+            m.lit_b = (*f.scope_ref())
                 .as_ref()
                 .map_or(0, |s| Rc::as_ptr(s) as i64 - i64::from(RC_VALUE_OFFSET));
         }
         Some(ClassSpec::SelfClass) | Some(ClassSpec::Parent) => {
             m.sg = true;
-            m.lit_b = f
-                .scope
+            m.lit_b = (*f.scope_ref())
                 .as_ref()
                 .map_or(0, |s| Rc::as_ptr(s) as i64 - i64::from(RC_VALUE_OFFSET));
         }
         Some(ClassSpec::Static) => {
             m.sg = true;
             m.cg = true;
-            m.lit_b = f
-                .scope
+            m.lit_b = (*f.scope_ref())
                 .as_ref()
                 .map_or(0, |s| Rc::as_ptr(s) as i64 - i64::from(RC_VALUE_OFFSET));
-            m.wc = f
-                .called
+            m.wc = (*f.called_ref())
                 .as_ref()
                 .map_or(0, |c| Rc::as_ptr(c) as i64 - i64::from(RC_VALUE_OFFSET));
         }
@@ -2800,7 +2798,7 @@ fn plan_this_const(st: &St, code: &crate::opcode::OpArray, i: usize) -> Option<J
         }) => (*name, *dst, Some(*to)),
         _ => return None,
     };
-    let this = f.this.as_ref()?;
+    let this = f.this()?;
     let v = crate::rtcache::class_const_hit_obj_in(f, this, name).or_else(soft)?;
     let (kind, v) = match v {
         php_runtime::Value::Int(v) => (CONST_INT, v),
@@ -2818,7 +2816,7 @@ fn plan_this_const(st: &St, code: &crate::opcode::OpArray, i: usize) -> Option<J
         arith: kind,
         db: prop_dst(code, Some(dst))?,
         sg: true,
-        lit_b: f.scope.as_ref().map_or(0, |s| word(Rc::as_ptr(s) as usize)),
+        lit_b: f.scope().map_or(0, |s| word(Rc::as_ptr(s) as usize)),
         ka: KTHIS,
         lit_c: word(Rc::as_ptr(crate::object::class_of(this)) as usize),
         ..JitMeta::default()
@@ -3214,7 +3212,8 @@ unsafe extern "C" fn jit_dim_get_wide(
         let v = {
             let f = &*frame;
             let Some(held) = f
-                .cvs
+                .slots
+                .cvs()
                 .get((word & DIM_WIDE_CV) as usize)
                 .and_then(crate::vm::CvSlot::get)
             else {
@@ -3588,7 +3587,7 @@ unsafe extern "C" fn jit_row_vm_read(
     let (place, dst, to, mode) = {
         // SAFETY: the caller's contract: the frame the trace runs in.
         let f = unsafe { &*frame };
-        match f.code.ops.get(at) {
+        match f.code().ops.get(at) {
             Some(&Op::FetchGlobal {
                 place,
                 dst,
@@ -3599,7 +3598,10 @@ unsafe extern "C" fn jit_row_vm_read(
                 // its assignment, which the row covers: the interpreter's.
                 let by_ref = to.is_some_and(|cv| {
                     matches!(
-                        f.cvs.get(cv as usize).and_then(crate::vm::CvSlot::get),
+                        f.slots
+                            .cvs()
+                            .get(cv as usize)
+                            .and_then(crate::vm::CvSlot::get),
                         Some(php_runtime::Value::Reference(_))
                     )
                 });
@@ -4708,8 +4710,7 @@ fn plan_call(st: &St, code: &crate::opcode::OpArray, init: usize) -> Option<Call
         // its scope is the one the entry must be for, and the emitted
         // guard pins it for every later frame.
         // SAFETY: the frame outlives the plan (the trace runs in it).
-        let scope = unsafe { &*st.f }
-            .scope
+        let scope = (*unsafe { &*st.f }.scope_ref())
             .as_ref()
             .map_or(0, |s| Rc::as_ptr(s) as usize);
         if cached.scope_addr != scope {
@@ -4756,8 +4757,11 @@ fn plan_call(st: &St, code: &crate::opcode::OpArray, init: usize) -> Option<Call
         let off = cv << SLOT_SHIFT;
         // SAFETY: the frame outlives the plan (the trace runs in it).
         let f = unsafe { &*st.f };
-        let Some(php_runtime::Value::Object(o)) =
-            f.cvs.get(cv as usize).and_then(crate::vm::CvSlot::get)
+        let Some(php_runtime::Value::Object(o)) = f
+            .slots
+            .cvs()
+            .get(cv as usize)
+            .and_then(crate::vm::CvSlot::get)
         else {
             rjs!("the called variable holds no object");
         };
@@ -4808,7 +4812,7 @@ fn plan_call(st: &St, code: &crate::opcode::OpArray, init: usize) -> Option<Call
         let Some(cls) = crate::call::relative_spec_class(f, spec) else {
             rj!("the frame has no class for the relative spec");
         };
-        let scope = f.scope.as_ref().map_or(0, |s| Rc::as_ptr(s) as usize);
+        let scope = f.scope().map_or(0, |s| Rc::as_ptr(s) as usize);
         let cache = code.method_cache.borrow();
         let Some(cached) = cache.get(init).and_then(|c| c.as_ref()) else {
             rjs!("method cache slot unfilled");
@@ -4846,7 +4850,7 @@ fn plan_call(st: &St, code: &crate::opcode::OpArray, init: usize) -> Option<Call
             if is_static_spec {
                 rj!("static:: call of an instance method");
             }
-            let Some(this) = f.this.as_ref() else {
+            let Some(this) = f.this() else {
                 rj!("instance method called statically without $this");
             };
             if !crate::object::class_of(this).is_subclass_of(cls) {
@@ -9042,7 +9046,7 @@ fn attempt(st: &St, ctx: &JitCtx, head: usize, close: usize) -> usize {
     let tape = unsafe { std::slice::from_raw_parts(ctx.tbase, ctx.tlen) };
     // The op array (for the inlined calls' raw shapes and callee codes).
     // SAFETY: `st.f` is the running frame, alive through the compile.
-    let code = unsafe { &*std::rc::Rc::as_ptr(&(*st.f).code) };
+    let code = unsafe { &*std::rc::Rc::as_ptr((*st.f).code()) };
     if debug_on() {
         eprintln!("jit: region {head}..={close} of tape len {}", ctx.tlen);
         // Small tapes dump whole (the region alone hides where a
@@ -9388,7 +9392,7 @@ unsafe fn back_edge_slow(
             if k < 12 {
                 // SAFETY: `st.f` is the frame that runs the tape (the caller's contract).
                 let f = unsafe { &*st.f };
-                let d: Vec<(u8, i64)> = (0..f.cvs.len().min(8))
+                let d: Vec<(u8, i64)> = (0..f.slots.cvs().len().min(8))
                     // SAFETY: `i` is below the frame's variable count: `p` is that variable's
                     // 16-byte slot behind `st.cvs`, its tag byte and payload word initialized.
                     .map(|i| unsafe {
@@ -9415,7 +9419,7 @@ unsafe fn back_edge_slow(
             if k < 12 {
                 // SAFETY: `st.f` is the frame that runs the tape (the caller's contract).
                 let f = unsafe { &*st.f };
-                let d: Vec<(u8, i64)> = (0..f.cvs.len().min(8))
+                let d: Vec<(u8, i64)> = (0..f.slots.cvs().len().min(8))
                     // SAFETY: `i` is below the frame's variable count: `p` is that variable's
                     // 16-byte slot behind `st.cvs`, its tag byte and payload word initialized.
                     .map(|i| unsafe {
@@ -9449,13 +9453,13 @@ unsafe fn back_edge_slow(
                 // The tag byte is the first byte of each slot's `Value`.
                 // SAFETY: `st.f` is the frame that runs the tape (the caller's contract).
                 let f = unsafe { &*st.f };
-                let t: Vec<u8> = (0..f.cvs.len())
+                let t: Vec<u8> = (0..f.slots.cvs().len())
                     // SAFETY: `i` is below the frame's variable count: the tag byte of that
                     // slot behind `st.cvs`.
                     .map(|i| unsafe { *(st.cvs.add(i * 16)) })
                     .collect();
                 eprintln!("jit:   cv tags = {t:?}");
-                let t: Vec<u8> = (0..f.tmps.len())
+                let t: Vec<u8> = (0..f.slots.tmps().len())
                     // SAFETY: `i` is below the frame's temporary count: the tag byte of that
                     // slot behind `st.tmps`.
                     .map(|i| unsafe { *(st.tmps.add(i * 16)) })

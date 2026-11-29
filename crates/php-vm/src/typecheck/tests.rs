@@ -44,7 +44,7 @@ fn run_array_lookup(src: &str) -> String {
         let n = vm.frames.len();
         if matches!(key, Value::Array(_) | Value::Object(_))
             && n >= 2
-            && vm.frames[n - 2].kind != FrameKind::Builtin
+            && vm.frames[n - 2].kind() != FrameKind::Builtin
         {
             return Err(vm.throw(
                 "TypeError",

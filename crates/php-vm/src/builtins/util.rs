@@ -114,12 +114,12 @@ fn builtin_display(vm: &Vm, a: &Args) -> String {
         return String::new();
     };
     if let Some(f) = vm.frames.last() {
-        if f.kind == crate::vm::FrameKind::Builtin
-            && f.builtin_name.as_ref().is_some_and(|n| n == &b.name)
-            && f.scope.is_some()
+        if f.kind() == crate::vm::FrameKind::Builtin
+            && f.builtin_name().is_some_and(|n| n == &b.name)
+            && f.scope().is_some()
         {
-            if let Some(func) = &f.func {
-                return vm.func_display(func, f.scope.as_ref());
+            if let Some(func) = &f.func_ref() {
+                return vm.func_display(func, f.scope());
             }
         }
     }

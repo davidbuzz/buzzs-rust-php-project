@@ -96,12 +96,17 @@ impl Vm {
             if u.by_ref {
                 let fr = self.frame_mut();
                 let idx = u.parent_cv as usize;
-                let r = match fr.cvs.get_mut(idx).and_then(|c| c.as_mut().as_mut()) {
+                let r = match fr
+                    .slots
+                    .cvs_mut()
+                    .get_mut(idx)
+                    .and_then(|c| c.as_mut().as_mut())
+                {
                     Some(Value::Reference(r)) => r.clone(),
                     Some(v) => v.make_ref(),
                     None => {
                         let r = PhpRef::new(Value::Null);
-                        fr.cvs[idx].set(Some(Value::Reference(r.clone())));
+                        fr.slots.cvs_mut()[idx].set(Some(Value::Reference(r.clone())));
                         r
                     }
                 };
@@ -125,10 +130,10 @@ impl Vm {
         }
         let fr = self.frame();
         let is_static = f.flags & flags::STATIC != 0;
-        let this = if is_static { None } else { fr.this.clone() };
-        let called = match &fr.this {
+        let this = if is_static { None } else { fr.this().cloned() };
+        let called = match fr.this_ref() {
             Some(t) => Some(object::class_of(t).clone()),
-            None => fr.called.clone(),
+            None => fr.called().cloned(),
         };
         // Static closures without bound variables declared inside a function
         // are cached per declaration for the first called scope
@@ -138,7 +143,7 @@ impl Vm {
         let cacheable = is_static
             && f.uses.is_empty()
             && f.code.num_statics == 0
-            && fr.kind == FrameKind::Function;
+            && fr.kind() == FrameKind::Function;
         let cached = if cacheable {
             f.statics.borrow().first().cloned().flatten()
         } else {
@@ -159,7 +164,7 @@ impl Vm {
             statics: closure_statics(&func, false, Vec::new()),
             func,
             this,
-            scope: fr.scope.clone(),
+            scope: fr.scope().cloned(),
             called,
             vars,
             fake: false,
@@ -328,8 +333,8 @@ impl Vm {
 
     /// `$closure->__invoke(...)` (`zend_get_closure_invoke_method`): a
     /// `Closure::__invoke` trampoline with the closure's parameters.
-    pub(crate) fn closure_method_call(&self, o: &Obj, lc: &ZStr) -> Option<PendingCall> {
-        if lc.as_bytes() != b"__invoke" {
+    pub(crate) fn closure_method_call(&self, o: &Obj, lc: &[u8]) -> Option<PendingCall> {
+        if lc != b"__invoke" {
             return None;
         }
         if let Some(mut c) = self.closure_user_call(o) {
@@ -409,20 +414,20 @@ impl Vm {
         else {
             return;
         };
-        if f.this.is_none() && d.this.is_some() {
-            f.this = d.this.clone();
+        if f.this().is_none() && d.this.is_some() {
+            f.this_mut().clone_from(&d.this);
         }
-        if f.scope.is_none() && d.scope.is_some() {
-            f.scope = d.scope.clone();
+        if f.scope().is_none() && d.scope.is_some() {
+            f.scope_mut().clone_from(&d.scope);
         }
-        if f.called.is_none() && d.called.is_some() {
-            f.called = d.called.clone();
+        if f.called().is_none() && d.called.is_some() {
+            f.called_mut().clone_from(&d.called);
         }
-        if f.magic_name.is_none() && d.magic_name.is_some() {
-            f.magic_name = d.magic_name.clone();
+        if f.magic_name().is_none() && d.magic_name.is_some() {
+            f.magic_name_mut().clone_from(&d.magic_name);
         }
         for (cv, v) in &d.vars {
-            if let Some(slot) = f.cvs.get_mut(*cv as usize) {
+            if let Some(slot) = f.slots.cvs_mut().get_mut(*cv as usize) {
                 slot.set(Some(v.clone()));
             }
         }
@@ -443,7 +448,7 @@ impl Vm {
     /// Static variable slot `idx`, if initialized.
     pub(crate) fn static_slot(&mut self, idx: u32) -> Option<PhpRef> {
         if self.frame().statics.is_none() {
-            if let Some(uf) = self.frame().ufunc.clone() {
+            if let Some(uf) = self.frame().ufunc().cloned() {
                 return uf.statics.borrow().get(idx as usize).cloned().flatten();
             }
         }
@@ -464,7 +469,7 @@ impl Vm {
             b[idx].get_or_insert_with(|| PhpRef::new(v)).clone()
         }
         if self.frame().statics.is_none() {
-            if let Some(uf) = self.frame().ufunc.clone() {
+            if let Some(uf) = self.frame().ufunc().cloned() {
                 return put(&mut uf.statics.borrow_mut(), idx as usize, v);
             }
         }
@@ -771,7 +776,7 @@ fn closure_get_current(vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
     let cur = n
         .checked_sub(2)
         .and_then(|i| vm.frames.get(i))
-        .filter(|f| f.kind == FrameKind::Function)
+        .filter(|f| f.kind() == FrameKind::Function)
         .and_then(|f| f.closure.clone());
     match cur {
         Some(c) => Ok(Value::Object(c)),

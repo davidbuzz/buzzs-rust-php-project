@@ -147,11 +147,11 @@ pub fn active_function_name(vm: &Vm) -> String {
     vm.frames
         .iter()
         .rev()
-        .find(|f| f.kind == FrameKind::Builtin)
+        .find(|f| f.kind() == FrameKind::Builtin)
         .and_then(|f| {
-            let n = f.builtin_name.clone()?;
-            Some(match &f.scope {
-                Some(c) if f.this.is_some() || f.called.is_some() => {
+            let n = f.builtin_name().cloned()?;
+            Some(match f.scope_ref() {
+                Some(c) if f.this().is_some() || f.called().is_some() => {
                     format!("{}::{}", c.name.to_string_lossy(), n.to_string_lossy())
                 }
                 _ => n.to_string_lossy(),
@@ -178,17 +178,21 @@ pub fn arg_value_error(vm: &mut Vm, a: &php_vm::ext::Args, n: usize, msg: &str) 
 /// `USED_RET()`: whether the caller uses the return value of the running
 /// native function (`false` for a call statement such as `$db->query(...);`).
 pub fn used_ret(vm: &Vm) -> bool {
-    let Some(b) = vm.frames.iter().rposition(|f| f.kind == FrameKind::Builtin) else {
+    let Some(b) = vm
+        .frames
+        .iter()
+        .rposition(|f| f.kind() == FrameKind::Builtin)
+    else {
         return true;
     };
     let Some(caller) = b.checked_sub(1).and_then(|i| vm.frames.get(i)) else {
         return true;
     };
-    if caller.kind == FrameKind::Builtin {
+    if caller.kind() == FrameKind::Builtin {
         return true;
     }
     match caller
-        .ip
+        .ip()
         .checked_sub(1)
         .and_then(|i| caller.code.ops.get(i))
     {

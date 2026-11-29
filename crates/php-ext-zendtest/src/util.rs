@@ -21,7 +21,7 @@ pub(crate) fn caller_strict(vm: &Vm) -> bool {
         return false;
     }
     let caller = &vm.frames[n - 2];
-    caller.kind != FrameKind::Builtin && caller.code.strict_types
+    caller.kind() != FrameKind::Builtin && caller.code.strict_types
 }
 
 /// `zend_zval_type_name`.
@@ -61,6 +61,7 @@ pub(crate) fn attribute(name: &str, args: Vec<(Option<&str>, Value)>) -> Attribu
         line: 0,
         strict: false,
         source: None,
+        class_cache: php_vm::class::AttrClassCache::default(),
     }
 }
 

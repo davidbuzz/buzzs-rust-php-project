@@ -60,7 +60,7 @@ mod tests;
 
 pub use traverse::{register_traverse, register_traverse_with, GcTraverse, GcVisitor};
 
-use crate::object::ObjectData;
+use crate::object::{oflags, ObjectData};
 use crate::vm::{Vm, VmResult};
 use php_runtime::{Obj, Value};
 use std::cell::{Cell, RefCell};
@@ -145,6 +145,9 @@ const NO_SLOT: usize = usize::MAX;
 /// `NativeSessionStorageTest::testCreatingManyInstancesDoesNotLeakMemory`).
 #[derive(Default)]
 struct RootBuffer {
+    /// Whether this is [`GcState::roots`], the buffer new roots go to: its
+    /// objects carry [`oflags::GC_ROOTED`] (see [`RootBuffer::set_current`]).
+    current: bool,
     slots: Vec<Option<Root>>,
     /// The unused list (`GC_G(unused)`): freed slots, the last freed on top.
     unused: Vec<usize>,
@@ -159,23 +162,46 @@ struct Root {
     weak: php_runtime::ObjWeak,
     /// Its handle (0 for a garbage placeholder: handles start at 1).
     handle: u32,
+    /// Its data, for the [`oflags::GC_ROOTED`] mark (null for a
+    /// placeholder): read only while `weak` says the object is alive.
+    data: *const ObjectData,
 }
 
-/// Clears [`LAST_ROOT`]: a root may have left [`GcState::roots`].
-#[inline]
-fn forget_last_root() {
-    let _ = LAST_ROOT.try_with(|c| c.set(0));
-}
-
-/// The object at `addr` left the buffer: clears [`LAST_ROOT`] if it is
-/// that object. Another object it records is still buffered.
-#[inline]
-fn forget_last_root_at(addr: usize) {
-    let _ = LAST_ROOT.try_with(|c| {
-        if c.get() == addr {
-            c.set(0);
+impl Root {
+    /// Sets or clears the [`oflags::GC_ROOTED`] mark of the entry's object,
+    /// if it is alive (without taking a handle of it).
+    fn set_rooted(&self, on: bool) {
+        if self.data.is_null() || self.weak.strong_count() == 0 {
+            return;
         }
+        // SAFETY: `data` points into the allocation `weak` keeps (it was
+        // taken from the object's handle when the entry was made, and a
+        // block reused for a new object keeps its data in place); a
+        // strong count above zero means the object, so its data, is alive;
+        // the collector runs on the object's thread only, and `flags` is
+        // a `Cell`.
+        let d = unsafe { &*self.data };
+        set_rooted(d, on);
+    }
+}
+
+/// Sets or clears [`oflags::GC_ROOTED`] on `d`.
+#[inline]
+fn set_rooted(d: &ObjectData, on: bool) {
+    let f = d.flags.get();
+    d.flags.set(if on {
+        f | oflags::GC_ROOTED
+    } else {
+        f & !oflags::GC_ROOTED
     });
+}
+
+/// Whether `o` is in the current root buffer ([`oflags::GC_ROOTED`]):
+/// buffering it again would change nothing.
+#[inline]
+fn is_rooted(o: &Obj) -> bool {
+    o.downcast_ref::<ObjectData>()
+        .is_some_and(|d| d.flags.get() & oflags::GC_ROOTED != 0)
 }
 
 /// `v.push(x)`, growing `v` outside the counted heap (see [`RootBuffer`]).
@@ -198,7 +224,6 @@ fn reserve_persistent<T>(v: &mut Vec<T>) {
 
 impl Drop for RootBuffer {
     fn drop(&mut self) {
-        forget_last_root();
         // The weak handles go first, as ordinary memory: the last one of a
         // freed object releases its block.
         self.slots.clear();
@@ -217,6 +242,40 @@ fn weak_addr(w: &php_runtime::ObjWeak) -> usize {
 }
 
 impl RootBuffer {
+    /// An empty buffer that is [`GcState::roots`].
+    fn new_current() -> Self {
+        let mut b = RootBuffer::default();
+        b.current = true;
+        b
+    }
+
+    /// Makes this buffer the current one (`on`) or sets it aside: the
+    /// [`oflags::GC_ROOTED`] marks of its live objects follow. A buffer
+    /// set aside is unmarked before the one replacing it is marked, so an
+    /// object in both stays marked.
+    fn set_current(&mut self, on: bool) {
+        if self.current == on {
+            return;
+        }
+        self.current = on;
+        for r in self.slots.iter().flatten() {
+            r.set_rooted(on);
+        }
+    }
+
+    /// Debug check: [`oflags::GC_ROOTED`] says what [`RootBuffer::contains`]
+    /// answers for the current buffer.
+    #[cfg(debug_assertions)]
+    fn check_rooted(&self, o: &Obj, d: &ObjectData) {
+        if self.current {
+            debug_assert_eq!(
+                d.flags.get() & oflags::GC_ROOTED != 0,
+                self.contains(d.handle.get(), o.addr()),
+                "GC_ROOTED out of step with the root buffer"
+            );
+        }
+    }
+
     /// `GC_HAS_UNUSED()`.
     fn has_unused(&self) -> bool {
         !self.unused.is_empty()
@@ -303,14 +362,21 @@ impl RootBuffer {
     #[inline]
     fn insert_new(&mut self, o: &Obj, handle: u32) -> usize {
         let i = self.fetch();
+        let d = o.downcast_ref::<ObjectData>();
         if let Some(slot) = self.slots.get_mut(i) {
             *slot = Some(Root {
                 weak: o.downgrade(),
                 handle,
+                data: d.map_or(std::ptr::null(), std::ptr::from_ref),
             });
         }
         self.set_index(handle, i);
         self.num_roots += 1;
+        if self.current {
+            if let Some(d) = d {
+                set_rooted(d, true);
+            }
+        }
         i
     }
 
@@ -323,6 +389,7 @@ impl RootBuffer {
         self.slots[i] = Some(Root {
             weak: empty,
             handle: 0,
+            data: std::ptr::null(),
         });
         self.num_roots += 1;
         i
@@ -334,7 +401,9 @@ impl RootBuffer {
             return;
         };
         let handle = r.handle;
-        forget_last_root();
+        if self.current {
+            r.set_rooted(false);
+        }
         self.clear_index(handle, i);
         self.slots[i] = None;
         push_persistent(&mut self.unused, i);
@@ -366,9 +435,9 @@ impl RootBuffer {
         if !matches!(slot, Some(r) if r.handle == handle && weak_addr(&r.weak) == addr) {
             return false;
         }
+        // The object is being freed, or `reused` sets its marks itself.
         *e = 0;
         *slot = None;
-        forget_last_root_at(addr);
         push_persistent(&mut self.unused, i);
         self.num_roots = self.num_roots.saturating_sub(1);
         true
@@ -392,7 +461,6 @@ impl RootBuffer {
     /// the first hole gets the last entry) until the used slots are
     /// `0..num_roots`; empties the unused list.
     fn compact(&mut self) {
-        forget_last_root();
         let len = self.slots.len();
         if self.num_roots == len {
             return;
@@ -451,6 +519,9 @@ impl RootBuffer {
             let handle = r.handle;
             if self.contains(handle, weak_addr(&r.weak)) {
                 continue;
+            }
+            if self.current {
+                r.set_rooted(true);
             }
             let i = self.fetch();
             self.slots[i] = Some(r);
@@ -543,7 +614,7 @@ impl Default for GcState {
             base_threshold: THRESHOLD_DEFAULT,
             visited: 0,
             buf_size: DEFAULT_BUF_SIZE,
-            roots: RootBuffer::default(),
+            roots: RootBuffer::new_current(),
             ref_pending: 0,
             self_arrays: Vec::new(),
             self_arrays_prune_at: 16,
@@ -560,20 +631,6 @@ impl Default for GcState {
 
 thread_local! {
     static STATE: RefCell<GcState> = RefCell::new(GcState::default());
-    /// The address ([`Obj::addr`]) of the last object [`buffer_obj_data`]
-    /// found or put in [`GcState::roots`] (0: none). It stays in the
-    /// buffer until something takes a root out of it (a slot released or
-    /// removed, the buffer compacted, set aside, swapped or reset), and
-    /// each of those clears this ([`forget_last_root`]; the removal of a
-    /// freed object, [`RootBuffer::remove`], only when it is that object:
-    /// `$o = new C; $o->m();` in a loop frees the previous object between
-    /// buffering the new one and its method's return). While it is set,
-    /// buffering that object again would change nothing, so
-    /// [`root_obj`] answers from it without borrowing the state:
-    /// php-src's `gc_check_possible_root` only tests `GC_INFO` on the
-    /// object (the `$this` or closure of every method or closure call
-    /// returning in a loop).
-    static LAST_ROOT: Cell<usize> = const { Cell::new(0) };
     /// Set when an automatic run is due; setting it also raises the
     /// executor's safe-point flag (`crate::interrupt::raise_safe_point`).
     static WANT_RUN: Cell<bool> = const { Cell::new(false) };
@@ -840,30 +897,18 @@ pub(crate) fn root_live_obj(o: &Obj) {
 /// Buffers `o`, one handle of which is about to be released.
 #[inline]
 fn root_obj(o: &Obj) {
-    // A count of 1 drops to zero: the object is freed, not a root. The
-    // object found in or put in the buffer last (the `$this` or closure of
-    // a method or closure called again and again) is still there: nothing
-    // to do, as `buffer_obj_data` would find (php-src's
-    // `gc_check_possible_root` tests `GC_INFO` on the object alone).
-    if o.refcount() >= 2 && !is_last_root(o) {
+    // A count of 1 drops to zero: the object is freed, not a root. An
+    // object in the buffer already (most releases: the `$this` or closure
+    // of calls returning in a loop, the elements of released arrays)
+    // changes nothing: its mark tells, without borrowing the state
+    // (php-src's `gc_check_possible_root` tests `GC_INFO` on the object).
+    if o.refcount() >= 2 && !is_rooted(o) {
         root_shared_obj(o);
     }
 }
 
-/// Whether `o` is the object [`LAST_ROOT`] records as buffered. The
-/// address alone tells: the root buffer holds a weak handle of each
-/// buffered object, which keeps its allocation (so its address) from being
-/// reused while it is buffered, and [`LAST_ROOT`] is cleared whenever a
-/// root may leave the buffer.
-#[inline]
-fn is_last_root(o: &Obj) -> bool {
-    LAST_ROOT
-        .try_with(Cell::get)
-        .is_ok_and(|last| last == o.addr())
-}
-
-/// [`root_obj`] for an object that stays referenced and is not the last
-/// root recorded: the object's data is looked up once for the check and
+/// [`root_obj`] for an object that stays referenced and is not in the
+/// current buffer: the object's data is looked up once for the check and
 /// the buffering.
 #[inline(never)]
 fn root_shared_obj(o: &Obj) {
@@ -890,13 +935,10 @@ fn buffer_obj_data(s: &mut GcState, o: &Obj, d: &ObjectData) -> Option<usize> {
     if s.protected {
         return None;
     }
-    // php-src reads `GC_INFO` from the object itself. Here an object that
-    // was never buffered (`oflags::GC_BUFFERED` clear, the case of every
-    // fresh object) cannot be in the buffer, so the lookup is skipped.
-    if d.flags.get() & crate::object::oflags::GC_BUFFERED != 0
-        && s.roots.contains(d.handle.get(), o.addr())
-    {
-        remember_root(o);
+    // php-src reads `GC_INFO` from the object itself; `GC_ROOTED` is it.
+    #[cfg(debug_assertions)]
+    s.roots.check_rooted(o, d);
+    if d.flags.get() & oflags::GC_ROOTED != 0 {
         return None;
     }
     if !s.roots.has_unused() {
@@ -914,16 +956,8 @@ fn buffer_obj_data(s: &mut GcState, o: &Obj, d: &ObjectData) -> Option<usize> {
         }
     }
     let i = s.roots.insert_new(o, d.handle.get());
-    d.flags
-        .set(d.flags.get() | crate::object::oflags::GC_BUFFERED);
-    remember_root(o);
+    d.flags.set(d.flags.get() | oflags::GC_BUFFERED);
     Some(i)
-}
-
-/// Records `o` as in [`GcState::roots`] now ([`LAST_ROOT`]).
-#[inline]
-fn remember_root(o: &Obj) {
-    let _ = LAST_ROOT.try_with(|c| c.set(o.addr()));
 }
 
 /// `a` was made to contain itself by value (`$t = &$a; $a[] = $t;`,
@@ -969,7 +1003,7 @@ pub(crate) fn released_ctor_this(o: &Obj) {
 /// return makes it one. The call would hold a second handle while it is
 /// recorded; here there is none, so the count is not asked.
 pub(crate) fn root_ctor_result(o: &Obj) {
-    if !is_last_root(o) {
+    if !is_rooted(o) {
         root_shared_obj(o);
     }
 }
@@ -1020,13 +1054,12 @@ impl RootBuffer {
 /// the next one reused. The two entries are of one block: the handle
 /// tells them apart.
 pub(crate) fn reused(o: &Obj, d: &ObjectData, old: u32, was_buffered: bool, ctor: bool) {
-    let mark = crate::object::oflags::GC_BUFFERED;
-    with_state(|s| {
+    let mark = oflags::GC_BUFFERED;
+    let done = with_state(|s| {
         let addr = o.addr();
         let rooted = ctor && !s.protected;
         if rooted && was_buffered && s.roots.rehome(addr, old, d.handle.get()) {
-            // Both steps in one: the entry moved (the mark stays).
-            remember_root(o);
+            // Both steps in one: the entry moved (the marks stay).
             return;
         }
         if rooted {
@@ -1044,12 +1077,17 @@ pub(crate) fn reused(o: &Obj, d: &ObjectData, old: u32, was_buffered: bool, ctor
             }
         }
         if rooted {
+            // (`insert_new` marked it in the current buffer.)
             d.flags.set(d.flags.get() | mark);
-            remember_root(o);
         } else {
             d.flags.set(d.flags.get() & !mark);
+            set_rooted(d, false);
         }
     });
+    if done.is_none() {
+        // Nothing was buffered for the new object.
+        set_rooted(d, false);
+    }
 }
 
 /// The buffered object (`oflags::GC_BUFFERED`) with `handle` at `addr` is
@@ -1074,7 +1112,7 @@ pub(crate) fn forget_root(addr: usize, handle: u32) {
 /// `$this` without a reference of their own, so releasing it is no
 /// possible root. Call it just before dropping a returning frame.
 pub fn frame_released(f: &crate::vm::Frame, caller_this: Option<&Obj>) {
-    cvs_released(&f.cvs);
+    cvs_released(f.slots.cvs());
     if f.symtab_attached && Rc::strong_count(&f.vars_store) == 1 {
         if let Ok(vars) = f.vars_store.try_borrow() {
             for v in vars.slots.iter().flatten() {
@@ -1110,7 +1148,7 @@ pub(crate) fn cvs_released(cvs: &[crate::vm::CvSlot]) {
 pub(crate) fn call_handle_released(f: &crate::vm::Frame, caller_this: Option<&Obj>) {
     if let Some(c) = &f.closure {
         root_obj(c);
-    } else if let Some(this) = &f.this {
+    } else if let Some(this) = f.this_ref() {
         if !f.called_from_internal && !caller_this.is_some_and(|t| Obj::ptr_eq(t, this)) {
             root_obj(this);
         }
@@ -1166,8 +1204,8 @@ fn run_due(s: &mut GcState) {
 fn freeze(s: &mut GcState) {
     // Roots still frozen for a run that did not happen stay the oldest.
     thaw(s);
-    forget_last_root();
-    let objs = std::mem::take(&mut s.roots);
+    let mut objs = std::mem::replace(&mut s.roots, RootBuffer::new_current());
+    objs.set_current(false);
     let refs = php_runtime::ref_roots::stash();
     s.frozen = Some(Frozen { objs, refs });
     s.ref_pending = 0;
@@ -1176,8 +1214,9 @@ fn freeze(s: &mut GcState) {
 /// Puts frozen roots back into the buffers (ahead of the newer ones).
 fn thaw(s: &mut GcState) {
     if let Some(f) = s.frozen.take() {
-        forget_last_root();
-        let later = std::mem::replace(&mut s.roots, f.objs);
+        let mut later = std::mem::replace(&mut s.roots, f.objs);
+        later.set_current(false);
+        s.roots.set_current(true);
         s.roots.append(later);
         php_runtime::ref_roots::unstash(f.refs);
         s.ref_pending = php_runtime::ref_roots::len();
@@ -1271,7 +1310,8 @@ pub(crate) fn request_startup(enable: bool) {
     php_runtime::ref_roots::clear_arrays();
     with_state(|s| {
         let providers = std::mem::take(&mut s.providers);
-        forget_last_root();
+        // The objects that outlive the request are in no buffer.
+        s.roots.set_current(false);
         // The buffer and the base threshold outlive the request; the run
         // cost depends on the live graph of the request.
         let (base, buf_size) = (s.base_threshold, s.buf_size);
@@ -1387,9 +1427,11 @@ impl Vm {
             let Some(f) = s.frozen.take() else {
                 return Some(Frozen::default());
             };
-            forget_last_root();
+            let mut objs = std::mem::replace(&mut s.roots, f.objs);
+            objs.set_current(false);
+            s.roots.set_current(true);
             let late = Frozen {
-                objs: std::mem::replace(&mut s.roots, f.objs),
+                objs,
                 refs: php_runtime::ref_roots::stash(),
             };
             php_runtime::ref_roots::unstash(f.refs);

@@ -570,9 +570,10 @@ fn class_handles(vm: &Vm) -> ClassHandles {
         let Ok(mut st) = f.vars().try_borrow_mut() else {
             continue;
         };
-        for (i, name) in f.code.cv_names.iter().enumerate() {
+        for (i, name) in f.code().cv_names.iter().enumerate() {
             let Some(cv_id) = f
-                .cvs
+                .slots
+                .cvs()
                 .get(i)
                 .and_then(crate::vm::CvSlot::get)
                 .and_then(identity)

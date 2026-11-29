@@ -997,14 +997,14 @@ fn is_dynamic_call(vm: &Vm) -> bool {
     let Some(caller) = n.checked_sub(2).and_then(|i| vm.frames.get(i)) else {
         return false;
     };
-    if caller.kind == FrameKind::Builtin {
+    if caller.kind() == FrameKind::Builtin {
         return true;
     }
     // The caller is executing the `DoCall` at `ip - 1`: find its `Init*`,
     // skipping the nested calls of its arguments.
     let ops = &caller.code.ops;
     let mut nested = 0_usize;
-    let mut i = caller.ip.saturating_sub(1).min(ops.len());
+    let mut i = caller.ip().saturating_sub(1).min(ops.len());
     while i > 0 {
         i -= 1;
         match &ops[i] {

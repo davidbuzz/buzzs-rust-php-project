@@ -70,8 +70,8 @@ pub(crate) fn calling_scope(vm: &Vm) -> Option<Rc<Class>> {
     vm.frames
         .iter()
         .rev()
-        .find(|f| f.kind != FrameKind::Builtin)
-        .and_then(|f| f.scope.clone())
+        .find(|f| f.kind() != FrameKind::Builtin)
+        .and_then(|f| f.scope().cloned())
 }
 
 /// A global variable (`$GLOBALS[name]`), dereferenced.

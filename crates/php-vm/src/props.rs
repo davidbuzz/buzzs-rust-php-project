@@ -159,7 +159,9 @@ impl Vm {
     }
 
     fn class_by_name(&self, name: &ZStr) -> Option<Rc<Class>> {
-        self.classes.get(&name.to_ascii_lowercase()).cloned()
+        // (Lower-cased on the stack: a protected property's access check
+        // looks its declaring class up on every miss of the cache.)
+        crate::classlink::with_lc(name.as_bytes(), |lc| self.classes.get(lc).cloned())
     }
 
     /// Property visibility lookup.
@@ -247,7 +249,7 @@ impl Vm {
             || self
                 .frames
                 .iter()
-                .filter_map(|f| f.this.as_ref())
+                .filter_map(|f| f.this())
                 .any(|this| {
                     object::data(this)
                         .lazy
@@ -335,17 +337,17 @@ impl Vm {
             .frames
             .iter()
             .rev()
-            .find(|f| f.kind != crate::vm::FrameKind::Builtin)
+            .find(|f| f.kind() != crate::vm::FrameKind::Builtin)
         else {
             return false;
         };
-        let Some(uf) = &f.ufunc else { return false };
+        let Some(uf) = f.ufunc() else { return false };
         match &uf.hook_prop {
             // `zend_should_call_hook`: the hook's `$this`, or the real
             // instance of an initialized lazy proxy.
             Some(n) => {
                 *n == pi.name
-                    && f.this.as_ref().is_some_and(|t| {
+                    && f.this().is_some_and(|t| {
                         Obj::ptr_eq(t, o)
                             || object::data(t).lazy.borrow().as_ref().is_some_and(|i| {
                                 i.proxy
@@ -540,16 +542,26 @@ impl Vm {
     fn dyn_prop_target(&self, pid: crate::opcode::PlaceId) -> Option<(Obj, ZStr)> {
         use crate::opcode::{Operand, PlaceBase, Seg};
         let f = self.frame();
-        let p = f.code.places.get(pid as usize)?;
+        let p = f.code().places.get(pid as usize)?;
         let [Seg::Prop(Operand::Cv(n))] = p.segs.as_slice() else {
             return None;
         };
-        let Some(Value::Str(name)) = f.cvs.get(*n as usize).and_then(crate::vm::CvSlot::get) else {
+        let Some(Value::Str(name)) = f
+            .slots
+            .cvs()
+            .get(*n as usize)
+            .and_then(crate::vm::CvSlot::get)
+        else {
             return None;
         };
         let obj = match p.base {
-            PlaceBase::This => f.this.clone()?,
-            PlaceBase::Cv(c) => match f.cvs.get(c as usize).and_then(crate::vm::CvSlot::get) {
+            PlaceBase::This => f.this().cloned()?,
+            PlaceBase::Cv(c) => match f
+                .slots
+                .cvs()
+                .get(c as usize)
+                .and_then(crate::vm::CvSlot::get)
+            {
                 Some(Value::Object(o)) => o.clone(),
                 _ => return None,
             },
@@ -570,7 +582,7 @@ impl Vm {
             return None;
         }
         let (o, name) = self.dyn_prop_target(pid)?;
-        let slot = Self::dyn_prop_slot(&o, &name, false, self.frame().scope.as_ref())?;
+        let slot = Self::dyn_prop_slot(&o, &name, false, self.frame().scope())?;
         let slots = object::data(&o).slots.borrow();
         slots.get(slot).cloned().flatten()
     }
@@ -590,7 +602,7 @@ impl Vm {
         let Some((o, name)) = self.dyn_prop_target(pid) else {
             return Err(v);
         };
-        let Some(slot) = Self::dyn_prop_slot(&o, &name, true, self.frame().scope.as_ref()) else {
+        let Some(slot) = Self::dyn_prop_slot(&o, &name, true, self.frame().scope()) else {
             return Err(v);
         };
         let data = object::data(&o);
@@ -959,8 +971,8 @@ impl Vm {
             .frames
             .iter()
             .rev()
-            .find(|f| f.kind != crate::vm::FrameKind::Builtin)
-            .and_then(|f| f.called.clone().or_else(|| f.scope.clone()));
+            .find(|f| f.kind() != crate::vm::FrameKind::Builtin)
+            .and_then(|f| f.called().cloned().or_else(|| f.scope().cloned()));
         scope_display(called.as_ref())
     }
 
@@ -1107,8 +1119,8 @@ impl Vm {
             .frames
             .iter()
             .rev()
-            .find(|f| f.kind != crate::vm::FrameKind::Builtin)
-            .is_some_and(|f| f.code.strict_types);
+            .find(|f| f.kind() != crate::vm::FrameKind::Builtin)
+            .is_some_and(|f| f.code().strict_types);
         self.coerce_prop_with(o, pi, v, strict)
     }
 
@@ -2723,27 +2735,37 @@ impl Vm {
         // is nothing to register (`add_object_type_sources` walks every
         // slot).
         let mut kept_ref = false;
-        let slots: Vec<Option<Value>> = d
-            .slots
-            .borrow()
-            .iter()
-            .map(|s| {
-                s.as_ref().map(|v| match v {
-                    Value::Reference(r) if r.refcount() == 1 => r.get(),
-                    v => {
-                        kept_ref |= matches!(v, Value::Reference(_));
-                        v.clone()
-                    }
-                })
-            })
-            .collect();
-        let n = object::new_object(cls.clone(), slots);
+        let n = {
+            let src = d.slots.borrow();
+            if src.iter().any(|s| matches!(s, Some(Value::Reference(_)))) {
+                let slots: Vec<Option<Value>> = src
+                    .iter()
+                    .map(|s| {
+                        s.as_ref().map(|v| match v {
+                            Value::Reference(r) if r.refcount() == 1 => r.get(),
+                            v => {
+                                kept_ref |= matches!(v, Value::Reference(_));
+                                v.clone()
+                            }
+                        })
+                    })
+                    .collect();
+                drop(src);
+                object::new_object(cls.clone(), slots)
+            } else {
+                // No reference among the slots (the common case): copied
+                // into the new object as `new` copies a class's defaults,
+                // without a vector in between (`zend_objects_clone_members`'
+                // copy of the properties table).
+                object::new_object_from_defaults(cls.clone(), &src)
+            }
+        };
         if kept_ref {
             self.add_object_type_sources(&n);
         }
         let nd = object::data(&n);
         nd.copy_unset_flags(d);
-        *nd.dynamic.borrow_mut() = d.dynamic.borrow().clone();
+        nd.dynamic.borrow_mut().clone_from(&d.dynamic.borrow());
         object::copy_prop_order(d, nd);
         crate::lazy::copy_stale_slots(d, nd);
         self.clone_internal(&o, &n)?;
@@ -2872,7 +2894,7 @@ impl Vm {
     #[allow(clippy::needless_pass_by_value)]
     pub(crate) fn op_init_parent_hook(&mut self, prop: ZStr, set: bool) -> VmResult<()> {
         let scope = self.scope();
-        let this = self.frame().this.clone();
+        let this = self.frame().this().cloned();
         let Some(parent) = scope.as_ref().and_then(|s| s.parent.clone()) else {
             return Err(self.make_throw(
                 "Error",
@@ -2909,7 +2931,7 @@ impl Vm {
                 crate::vm::PendingCall {
                     this,
                     scope: decl,
-                    called: self.frame().called.clone(),
+                    called: self.frame().called().cloned(),
                     ..crate::vm::PendingCall::new(crate::func::Func::User(f))
                 }
             }
