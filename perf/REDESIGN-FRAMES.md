@@ -700,3 +700,90 @@ stacks, the pool removed, the reflection paths over suspended fibers,
 the GC's frame scan) takes one to two weeks more. There is no small cut
 that measures it: a mixed stack needs every frame consumer to accept both
 kinds of frame, which is the header view itself.
+
+## Calls by name, class constants and call plans (29 Nov 2026)
+
+Measured with the usual ruler: user-space instructions, two alternating
+rounds of Laravel unit and MediaWiki Api, the per-call micro (JIT off),
+PHPT on the 17 directories plus ext/intl.
+
+### Landed
+
+| Commit | What | Laravel unit | MW Api |
+|---|---|---|---|
+| iterator methods per class | SPL's `valid`/`current`/... looked up once per class (`Class::named_method`); the four shared entries of `call_method_by_name` thrashed (1,145,291 of 1,146,350 calls missed in ApiParseTest) | −0.03% | −0.13% |
+| `get_declared_*` cache | `Versioned` class table and order; the lists reused while both are unchanged (PHPUnit asks after every file it loads) | −0.03% | −0.88% (both) |
+| anonymous classes at compile time | `get_declared_classes()` order and `class_exists()` as php-src (a correctness fix) | −0.02% | −0.01% |
+| `self::` constants substituted | `zend_try_ct_eval_class_const` for the class being compiled; ApiParseTest's class-constant ops −48% | −0.18% | −0.57% |
+| class-constant hit copied in place | the cache hit without a guard, a `Weak::as_ptr` or an `Option<Value>` through the stack | −0.02% | −0.05% |
+
+### The call/return pair against C (JIT off, per call)
+
+| | ours | C 8.5 |
+|---|---|---|
+| `f($i)` | 513 | 132 |
+| alt | 1,227 | 294 |
+| `$this->m()` | 691 | 176 |
+| `$o->m()` | 729 | 194 |
+| `self::s()` | 633 | 210 |
+
+`f()`: `call_plain` 221, `return_plain` 198, `run_tape` 95 (the call's
+dispatch, the callee's ops, the caller's next op). The call and return
+family is ~14% of Laravel unit and ~15% of MW Api; `run_call` (calls
+without a plan) alone is 5.4% and 3.0%.
+
+### Census: why a user call has no plan (MW Api / Laravel unit, calls)
+
+`call_plain` succeeds 46.1M / 18.6M times and declines 3.5M / 1.4M; the
+calls through `run_call` instead: 10.3M / 2.4M (plus `new`).
+
+| Reason | MW Api | Laravel |
+|---|---|---|
+| the object's class calls another method than the plan's (decline) | 3.12M | 0.91M |
+| a `FetchClassConst` between the call's start and its `Send` | 2.55M | 0.51M |
+| no plan yet: the JIT has not settled the callee, or the method site never builds one | 1.38M | 0.68M |
+| other ops between start and `Send` (`Rope`, `Coalesce`, `FetchObjProp`, `Bin`, `Cast`) | ~1.0M | ~0.2M |
+| a `Send` of a place the plan cannot read | 0.51M | 0.01M |
+| an argument undefined or a reference / a parameter type refusing it | 0.30M | 0.13M |
+
+### Measured, waiting to land (perf/call-plans-3)
+
+- Class-constant argument kind (`PLAN_CCONST`): a `FetchClassConst` into
+  the temporary the next `Send` passes is read from its cache entry by
+  the plan; a miss hands the call back. Laravel −0.13%, MW Api +0.005%
+  (noise), PHPT 0 changed (measured on the previous base).
+- Polymorphic method plans (`Plan::alts`): up to three further plans per
+  method site, one per method, made from the site's method cache as
+  objects of such classes come; tried out of line from the tape's call
+  exit after `call_plain` declines, so that the planned call itself is
+  unchanged (the first version, which branched inside `call_planned`,
+  cost the plain call 8–10 instructions in register spills). The
+  alternatives live in the plan, so `Tape::clear_plans` empties them.
+  Ruler unchanged; the apps are not measured yet on the final version.
+
+### Tried and dropped
+
+- A plan site waiting for its callee's JIT fate looked at again only
+  every 32 calls (it worked its plan out on every call): Laravel
+  +0.035%, MW Api −0.03%. The extra cost is spread over unchanged code
+  (an inlining shift in the one-unit LTO build), but it costs an app, so
+  it stays out; it may ride along with a change that more than pays.
+- Arguments of a planned call read without a bounds test each (one
+  length test up front, `get_unchecked` after): Laravel +0.05%, MW Api
+  +0.13%, `f()` +6. The compiler already folds the per-element tests;
+  the up-front test and the re-derived slices cost more.
+- Not built, from the line-level profile: a lazy release state (~8
+  stores a call, but every consumer of a released frame would have to
+  restore the header, and `caller_strict`, `direct`, `plain` are public
+  fields with 170+ uses), a header template copied from the plan (the
+  same fields regrouped), a result move specialised on the plan's
+  `dst` (~2 compares). The census pools remove whole unplanned calls
+  (hundreds of instructions each) and came first.
+
+### Next
+
+- Measure `PLAN_CCONST` and the polymorphic plans on perf/call-plans-3.
+- Other ops between a call's start and its sends (`Rope`, `Coalesce`,
+  `FetchObjProp`): ~1.0M MW calls.
+- Method sites that never build a plan (`site_accessor != 1`), and the
+  JIT wait, without a cost to Laravel.
