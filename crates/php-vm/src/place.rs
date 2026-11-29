@@ -246,6 +246,8 @@ pub(crate) enum Check {
 /// undefined variable) and the value (`undef_value` likewise).
 pub(crate) struct StrAssign {
     held: ZStr,
+    /// The segment whose container is the string.
+    seg: usize,
     dim: Value,
     undef_dim: Option<ZStr>,
     value: Value,
@@ -662,6 +664,7 @@ fn string_container_step(
                     }
                     return Step::Pause(Box::new(Pause::Str(StrAssign {
                         held: s.clone(),
+                        seg: i,
                         dim: dim.clone(),
                         undef_dim,
                         value: val,
@@ -816,6 +819,9 @@ pub(crate) fn descend(
             *b = Value::Array(ZArray::new());
         }
         return descend(&mut b, segs, i, wop, diags, false);
+    }
+    if let Some(step) = held_string_step(v, i) {
+        return step;
     }
     let last = i + 1 == segs.len();
     let is_unset = matches!(wop, WOp::Unset);
@@ -3434,6 +3440,7 @@ impl Vm {
     ) -> VmResult<Value> {
         let StrAssign {
             held,
+            seg,
             dim,
             undef_dim,
             value,
@@ -3449,7 +3456,7 @@ impl Vm {
             }
             let off = string_offset(&dim, &mut d, false);
             self.flush_diags(d)?;
-            if freed_while_held(&held) {
+            if self.held_string_gone(seg, &held, segs, walk) {
                 return Ok(Value::Null);
             }
             match off {
@@ -3478,7 +3485,7 @@ impl Vm {
                     Value::Object(_) => self.to_zstr(&other)?.as_bytes().to_vec(),
                     v => string_offset_value_bytes(v),
                 };
-                if freed_while_held(&held) {
+                if self.held_string_gone(seg, &held, segs, walk) {
                     return Ok(Value::Null);
                 }
                 bytes
@@ -3491,14 +3498,51 @@ impl Vm {
         };
         if bytes.len() > 1 {
             self.warning("Only the first byte will be assigned to the string offset")?;
-            if freed_while_held(&held) {
+            if self.held_string_gone(seg, &held, segs, walk) {
                 return Ok(Value::Null);
             }
         }
-        drop(held);
+        // The repeated walk writes only if the place still holds this very
+        // string (`held_string_step`): a short string has no count that
+        // showed whether the handler freed it.
+        HELD_STRING.with(|h| *h.borrow_mut() = Some((seg, held)));
         let mut w = WOp::Assign(Value::Str(ZStr::from_byte(c)));
         let s = walk(segs, &mut w, &mut Vec::new());
+        HELD_STRING.with(|h| h.borrow_mut().take());
         self.finish_step(s, segs, w)
+    }
+
+    /// Whether the error handler freed the string a string-offset
+    /// assignment holds across its diagnostics (`GC_DELREF(s) == 0` in
+    /// `zend_assign_to_string_offset`). A counted string: the hold is its
+    /// last handle. A string kept in its handle has no count: the place is
+    /// probed by an unset walk, which creates nothing and stops at the
+    /// string ("Cannot unset string offsets") when the place still holds
+    /// this very string, and gives null when it does not
+    /// (`held_string_step`). Through a property (whose unset could run
+    /// magic methods) it is taken as not freed.
+    fn held_string_gone(
+        &mut self,
+        seg: usize,
+        held: &ZStr,
+        segs: &[RSeg],
+        walk: &mut dyn FnMut(&[RSeg], &mut WOp, &mut Diags) -> Step,
+    ) -> bool {
+        if held.is_counted() {
+            return held.refcount() == 1;
+        }
+        if segs.iter().any(|s| matches!(s, RSeg::Prop(_))) {
+            return false;
+        }
+        HELD_STRING.with(|h| *h.borrow_mut() = Some((seg, held.clone())));
+        HELD_FOUND.with(|f| f.set(false));
+        let mut probe = WOp::Unset;
+        let _ = walk(segs, &mut probe, &mut Vec::new());
+        HELD_STRING.with(|h| h.borrow_mut().take());
+        // Gone unless the walk reached this very string: whatever stopped
+        // it earlier (a missing key, another container in the way) means
+        // the place no longer holds it.
+        !HELD_FOUND.with(std::cell::Cell::get)
     }
 
     /// Continues a write walk at segment `i` inside a reference.
@@ -6165,12 +6209,35 @@ fn element_make_ref(a: &mut ZArray, key: ArrayKey) -> PhpRef {
 #[cfg(test)]
 mod tests;
 
-/// Whether the error handler freed the string a string-offset assignment
-/// holds across its diagnostics: php-src's `GC_DELREF(s) == 0` after the
-/// `GC_ADDREF(s)` that guards them (`zend_assign_to_string_offset`), here
-/// the hold is the last handle. A string kept in its handle or interned
-/// has no count to watch: it is taken as not freed, and the repeated walk
-/// writes to what the place holds then.
-fn freed_while_held(held: &ZStr) -> bool {
-    held.is_counted() && held.refcount() == 1
+thread_local! {
+    /// The string the repeated walk of a string-offset assignment
+    /// (`Vm::live_string_assign`) must find as the container of segment
+    /// `.0`, set for that walk only.
+    static HELD_STRING: std::cell::RefCell<Option<(usize, ZStr)>> =
+        const { std::cell::RefCell::new(None) };
+    /// Whether the walk found that string where it was expected.
+    static HELD_FOUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The repeated walk of a string-offset assignment at the string's
+/// segment: when the place no longer holds that very string (the error
+/// handler replaced or freed it; for a string kept in its handle, a
+/// different value), the result is null and nothing is written, as
+/// `zend_assign_to_string_offset` finds the string freed
+/// (`GC_DELREF(s) == 0`). `None` for every other walk.
+#[inline]
+fn held_string_step(v: &Value, i: usize) -> Option<Step> {
+    HELD_STRING.with(|h| {
+        let mut h = h.try_borrow_mut().ok()?;
+        if !matches!(&*h, Some((at, _)) if *at == i) {
+            return None;
+        }
+        let (_, held) = h.take()?;
+        if matches!(v, Value::Str(s) if ZStr::ptr_eq(s, &held)) {
+            HELD_FOUND.with(|f| f.set(true));
+            None
+        } else {
+            Some(Step::Done(Value::Null))
+        }
+    })
 }
