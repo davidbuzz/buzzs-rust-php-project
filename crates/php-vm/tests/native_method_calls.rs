@@ -348,6 +348,44 @@ $l = new LimitIterator(new Up(['p', 'q', 'r', 's']), 1, 2); foreach ($l as $k =>
     );
 }
 
+/// Calls whose arguments are class constants (`f(A::X)`,
+/// `$o->m(static::X, self::X)`), planned with the constant read from the
+/// fetch's cache entry: the first call's miss, a private constant from
+/// outside its class (the error, every time), a parameter type refusing
+/// the value, an undefined function before its argument's fetch, an
+/// unknown class. Expected output: PHP 8.5's.
+#[test]
+fn calls_with_class_constant_arguments() {
+    assert_eq!(
+        run_std(
+            r#"<?php
+// calls whose arguments are class constants: planned, and handed back on a miss
+class K { const A = 1; const S = 'str'; const ARR = [1, 2]; private const P = 'p';
+  function m($x, $y = 0) { return $x + $y; }
+  function viaStatic() { $r = 0; for ($i = 0; $i < 5; $i++) { $r += $this->m(static::A, self::A); } return $r; }
+  static function priv() { return f(self::P); } }
+class K2 extends K { const A = 10; }
+function f($x) { return is_array($x) ? count($x) : $x; }
+function g(int $x, string $s) { return "$x:$s"; }
+$o = new K; $t = 0;
+for ($i = 0; $i < 5; $i++) { $t += f(K::A); $t += $o->m(K::A, K2::A); echo g(K::A, K::S), " "; }
+echo "\n", $t, " ", f(K::ARR), " ", (new K)->viaStatic(), " ", (new K2)->viaStatic(), " ", K::priv(), "\n";
+try { for ($i = 0; $i < 2; $i++) echo f(K::P); } catch (Error $e) { echo get_class($e), ": ", $e->getMessage(), "\n"; }
+try { for ($i = 0; $i < 2; $i++) echo g(K::S, K::S); } catch (TypeError $e) { echo get_class($e), ": ", $e->getMessage(), "\n"; }
+try { echo nope(K::A); } catch (Error $e) { echo $e->getMessage(), "\n"; }
+try { echo f(Missing::A); } catch (Error $e) { echo $e->getMessage(), "\n"; }
+"#
+        ),
+        r#"1:str 1:str 1:str 1:str 1:str 
+60 2 10 55 p
+Error: Cannot access private constant K::P
+TypeError: g(): Argument #1 ($x) must be of type int, string given, called in t.php on line 14
+Call to undefined function nope()
+Class "Missing" not found
+"#
+    );
+}
+
 /// Closures called directly (`$f()`): bound and by-reference `use` variables, `$this` of a closure made in a method, a closure freed after its call, one unsetting itself, static closures, closures with static variables, recursion, `Closure::bind`. Expected output: php-src's (PHP 8.5).
 #[test]
 fn closure_calls_return_plainly() {
