@@ -3449,7 +3449,7 @@ impl Vm {
             }
             let off = string_offset(&dim, &mut d, false);
             self.flush_diags(d)?;
-            if held.refcount() == 1 {
+            if freed_while_held(&held) {
                 return Ok(Value::Null);
             }
             match off {
@@ -3478,7 +3478,7 @@ impl Vm {
                     Value::Object(_) => self.to_zstr(&other)?.as_bytes().to_vec(),
                     v => string_offset_value_bytes(v),
                 };
-                if held.refcount() == 1 {
+                if freed_while_held(&held) {
                     return Ok(Value::Null);
                 }
                 bytes
@@ -3491,7 +3491,7 @@ impl Vm {
         };
         if bytes.len() > 1 {
             self.warning("Only the first byte will be assigned to the string offset")?;
-            if held.refcount() == 1 {
+            if freed_while_held(&held) {
                 return Ok(Value::Null);
             }
         }
@@ -6164,3 +6164,13 @@ fn element_make_ref(a: &mut ZArray, key: ArrayKey) -> PhpRef {
 
 #[cfg(test)]
 mod tests;
+
+/// Whether the error handler freed the string a string-offset assignment
+/// holds across its diagnostics: php-src's `GC_DELREF(s) == 0` after the
+/// `GC_ADDREF(s)` that guards them (`zend_assign_to_string_offset`), here
+/// the hold is the last handle. A string kept in its handle or interned
+/// has no count to watch: it is taken as not freed, and the repeated walk
+/// writes to what the place holds then.
+fn freed_while_held(held: &ZStr) -> bool {
+    held.is_counted() && held.refcount() == 1
+}
