@@ -689,6 +689,34 @@ impl Obj {
         }
     }
 
+    /// The `TypeId` of the payload, or of its family
+    /// ([`Obj::new_in_family`]): what [`Obj::downcast_ref`] compares. A
+    /// caller that keeps the `TypeId` it tests for in memory (in a
+    /// `OnceLock`) compares with two loads instead of building
+    /// the 128-bit constant in registers (eight instructions on aarch64),
+    /// then casts with [`Obj::downcast_ref_unchecked`]: the VM's property
+    /// and method paths, on every access.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // the test of every property access
+    #[must_use]
+    pub fn header_type_id(&self) -> TypeId {
+        self.header().type_id
+    }
+
+    /// The payload as a `T` (the family type of [`Obj::new_in_family`]),
+    /// without the type test of [`Obj::downcast_ref`].
+    ///
+    /// # Safety
+    /// [`Obj::header_type_id`] must be `TypeId::of::<T>()`.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // the cast after `header_type_id`
+    #[must_use]
+    pub unsafe fn downcast_ref_unchecked<T: 'static>(&self) -> &T {
+        debug_assert_eq!(self.header().type_id, TypeId::of::<T>());
+        // SAFETY: as in `downcast_ref`, the caller having checked the type.
+        unsafe { &(*self.ptr.as_ptr().cast::<ObjCell<T>>()).value }
+    }
+
     /// [`Obj::downcast_ref`] of a payload whose header records another
     /// type: through [`PhpObject::as_any`] (two virtual calls). Out of
     /// line, so that the header check inlines into every caller (the VM's
@@ -956,6 +984,20 @@ impl fmt::Debug for Resource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_type_id_is_the_payload_type() {
+        let o = Obj::new(TestObj(7));
+        assert_eq!(o.header_type_id(), TypeId::of::<TestObj>());
+        assert_ne!(o.header_type_id(), TypeId::of::<u32>());
+        // SAFETY: tested just above.
+        let p = unsafe { o.downcast_ref_unchecked::<TestObj>() };
+        assert_eq!(p.0, 7);
+        assert!(std::ptr::eq(
+            p,
+            o.downcast_ref::<TestObj>().expect("payload")
+        ));
+    }
 
     #[derive(Debug)]
     struct TestObj(u32);

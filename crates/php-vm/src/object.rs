@@ -32,7 +32,7 @@
 
 use crate::class::Class;
 use php_runtime::{ArrayKey, HashTable, Obj, ObjWeak, PhpObject, Value, ZStr};
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::HashMap;
 use std::fmt;
@@ -1396,6 +1396,43 @@ impl fmt::Debug for HandleGuard {
 #[inline(always)]
 #[allow(clippy::inline_always)]
 pub fn data(o: &Obj) -> &ObjectData {
+    if let Some(t) = object_data_type_id() {
+        if o.header_type_id() == t {
+            // SAFETY: tested just above.
+            return unsafe { o.downcast_ref_unchecked::<ObjectData>() };
+        }
+    }
+    data_slow(o)
+}
+
+/// `TypeId::of::<ObjectData>()` read from memory, for [`data`]'s test: two
+/// loads (after the test that the cell is set) where the constant takes
+/// eight instructions to build (see [`Obj::header_type_id`]); `None`
+/// until the first [`data_slow`] sets it.
+///
+/// A `OnceLock`, read with `get` (no initialization path inline in each of
+/// `data`'s many callers), because a `static` initialized by
+/// `TypeId::of` needs Rust 1.91 (`const` `TypeId::of`; the workspace's
+/// MSRV is 1.88). With 1.91 this body becomes
+/// `Some(unsafe { std::ptr::read_volatile(&raw const OBJECT_DATA) })` over
+/// `static OBJECT_DATA: TypeId = TypeId::of::<ObjectData>();` (volatile,
+/// so that the compiler does not fold the static back into the constant):
+/// measured -1.1% on the MW Api ruler and -0.9% on the Laravel unit
+/// tests, about twice what this form gives.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn object_data_type_id() -> Option<TypeId> {
+    OBJECT_DATA_TYPE.get().copied()
+}
+
+/// The cell behind [`object_data_type_id`].
+static OBJECT_DATA_TYPE: std::sync::OnceLock<TypeId> = std::sync::OnceLock::new();
+
+/// [`data`] of an object whose header records another type.
+#[cold]
+#[inline(never)]
+fn data_slow(o: &Obj) -> &ObjectData {
+    OBJECT_DATA_TYPE.get_or_init(TypeId::of::<ObjectData>);
     match o.downcast_ref::<ObjectData>() {
         Some(d) => d,
         None => not_a_vm_object(),
