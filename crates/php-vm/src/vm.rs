@@ -4888,13 +4888,12 @@ impl Vm {
             {
                 return false;
             }
-            let Some(Value::Str(name)) = cur.code.literals.get(lit as usize) else {
+            let Some(lit_value @ Value::Str(name)) = cur.code.literals.get(lit as usize) else {
                 return false;
             };
             let bytes = name.as_bytes();
-            let addr = bytes.as_ptr() as usize;
-            let (ca, ci) =
-                self.global_slot_cache[(addr >> 3) & (crate::place::GLOBAL_SLOT_CACHE - 1)];
+            let addr = crate::place::global_slot_key(lit_value);
+            let (ca, ci) = self.global_slot_cache[crate::place::global_slot_entry(addr)];
             if ca != addr {
                 return false;
             }
@@ -4911,12 +4910,28 @@ impl Vm {
             // The main frame's variable of this name, if it has one: the
             // one whose recorded slot is `idx` (none recorded: each
             // variable has the slot of its own number).
+            //
+            // A variable at another slot is found by its name: the slot
+            // the table has under that name is `idx`, so the variable
+            // recorded at `idx` is the one of that name, if any
+            // (`OpArray::cv_named`, not a scan of the recorded slots).
             let names = &main.code.cv_names;
             let main_slots = symtab_map(&main.cold).0;
             let main_cv = if main_slots.is_empty() {
                 (idx < names.len()).then_some(idx)
             } else {
-                main_slots.iter().position(|&s| s as usize == idx)
+                match main.code.cv_named(bytes) {
+                    Some(i)
+                        if main_slots
+                            .get(i as usize)
+                            .is_some_and(|&s| s as usize == idx) =>
+                    {
+                        Some(i as usize)
+                    }
+                    // Recorded elsewhere: the generic bind.
+                    Some(_) => return false,
+                    None => None,
+                }
             };
             if let Some(i) = main_cv {
                 if names.get(i).is_none_or(|n| n.as_bytes() != bytes) {

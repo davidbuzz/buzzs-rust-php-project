@@ -1209,6 +1209,7 @@ impl Compiler<'_> {
             prop_cache: std::cell::RefCell::default(),
             method_cache: std::cell::RefCell::default(),
             tape: crate::exec::tape::Tape::default(),
+            cv_index: std::cell::OnceCell::new(),
         };
         // Optimizer passes run when opcache.optimization_level is nonzero
         // and no user opcode handlers are hooked.

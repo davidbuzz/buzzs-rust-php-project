@@ -1642,6 +1642,41 @@ pub struct OpArray {
     /// folds into a jump): without pass 9 the dump counts them where they
     /// stood.
     pub dropped_tmps: Vec<u32>,
+    /// [`OpArray::cv_named`]'s index of `cv_names`, built on the first
+    /// lookup of an op array with many variables.
+    pub(crate) cv_index: std::cell::OnceCell<rustc_hash::FxHashMap<ZStr, u32>>,
+}
+
+impl OpArray {
+    /// The compiled variable named `name` (its first, should a name repeat):
+    /// a scan of a few names, else a lookup in an index built on the first
+    /// call (outside the request's memory accounting, as the run-time
+    /// caches are). `cv_names` must not change once it is asked.
+    #[must_use]
+    pub(crate) fn cv_named(&self, name: &[u8]) -> Option<u32> {
+        if self.cv_names.len() <= 8 {
+            return self
+                .cv_names
+                .iter()
+                .position(|n| n.as_bytes() == name)
+                .and_then(|i| u32::try_from(i).ok());
+        }
+        self.cv_index
+            .get_or_init(|| {
+                php_memlimit::persistent(|| {
+                    let mut m = rustc_hash::FxHashMap::default();
+                    m.reserve(self.cv_names.len());
+                    for (i, n) in self.cv_names.iter().enumerate() {
+                        if let Ok(i) = u32::try_from(i) {
+                            m.entry(n.clone()).or_insert(i);
+                        }
+                    }
+                    m
+                })
+            })
+            .get(name)
+            .copied()
+    }
 }
 
 /// [`PropCacheEntry::base`] of a `$this->name` place.

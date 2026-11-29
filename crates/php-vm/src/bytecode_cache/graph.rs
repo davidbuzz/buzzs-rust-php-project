@@ -176,6 +176,7 @@ impl Encoder<'_> {
             prop_cache: _,
             method_cache: _,
             tape: _,
+            cv_index: _,
         } = &**code;
         ops.encode(self.w)?;
         lines.encode(self.w)?;
@@ -530,6 +531,7 @@ impl Decoder<'_, '_> {
             prop_cache: RefCell::new(Vec::new()),
             method_cache: RefCell::new(Vec::new()),
             tape: crate::exec::tape::Tape::default(),
+            cv_index: std::cell::OnceCell::new(),
         };
         if code.lines.len() != code.ops.len() {
             return Err(DecodeError("line table does not match ops"));

@@ -181,6 +181,7 @@ impl ImageBuilder {
             prop_cache: RefCell::new(Vec::new()),
             method_cache: RefCell::new(Vec::new()),
             tape: crate::exec::tape::Tape::default(),
+            cv_index: std::cell::OnceCell::new(),
         });
         self.code.insert(key, code.clone());
         code

@@ -2329,7 +2329,13 @@ impl Vm {
                     Op::Global { cv, name } => {
                         if !self.bind_global_cached(*cv, *name) {
                             let n = self.lit_str(*name);
-                            let r = self.global_ref_lit(&n);
+                            let key = self
+                                .frame()
+                                .code()
+                                .literals
+                                .get(*name as usize)
+                                .map_or(0, crate::place::global_slot_key);
+                            let r = self.global_ref_lit(&n, key);
                             self.cv_bind(*cv, Value::Reference(r));
                         }
                         Flow::Next

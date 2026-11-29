@@ -97,3 +97,54 @@ fn an_included_file_sees_its_own_globals_writes() {
     );
     assert_eq!(out, "1023\n10 2 3\n");
 }
+
+/// `global` statements of names of up to 7 bytes (`$db`, `$zz`), which a
+/// string keeps in its handle, and a longer one, called while an included
+/// file is the global scope's newest frame (its variables are at other
+/// slots of the global table than their own numbers): the bind's
+/// run-time cache is keyed by the name's literal, and each bind sees what
+/// the file last stored, rebinding by reference and `unset()` included.
+/// Output from PHP 8.5.12 (`php8.5 -n`).
+#[test]
+fn short_global_names_bind_what_an_included_file_stored() {
+    let out = run(
+        "short-global-names",
+        r#"<?php
+$a1 = 1; $a2 = 2; $db = 'inc';
+show();
+$r = 'ref'; $db = &$r; show();
+$r = 'ref2'; show(); bump(); var_dump($r);
+unset($db); show();
+$db = [3]; show();
+for ($i = 0; $i < 3; $i++) { $db = $i; bump(); show(); }
+$only_main_long_name = 'set in inc'; show();
+"#,
+        r#"<?php
+function show() { global $db, $zz, $only_main_long_name; echo gettype($db), ':', is_array($db) ? 'array' : $db, ',', $zz, ',', $only_main_long_name, "\n"; }
+function bump() { global $db, $zz; if (is_int($db)) { $db += 10; } $zz = ($zz ?? 0) + 1; }
+$zz = 0; $only_main_long_name = 'main';
+show();
+include '{inc}';
+show();
+var_dump($db, $zz);
+"#,
+    );
+    assert_eq!(
+        out,
+        r#"NULL:,0,main
+string:inc,0,main
+string:ref,0,main
+string:ref2,0,main
+string(4) "ref2"
+NULL:,1,main
+array:array,1,main
+integer:10,2,main
+integer:11,3,main
+integer:12,4,main
+integer:12,4,set in inc
+integer:12,4,set in inc
+int(12)
+int(4)
+"#
+    );
+}
