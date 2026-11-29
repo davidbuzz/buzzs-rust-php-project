@@ -44,11 +44,47 @@ const HT_MAX_SIZE: i64 = 0x4000_0000;
 // Shared state (`BG(serialize)`, `BG(unserialize)`, `BG(serialize_lock)`)
 // ---------------------------------------------------------------------------
 
+/// The hasher of the sets and maps keyed by an address (a value's, a
+/// cell's), which `php_var_serialize`'s and `php_var_unserialize`'s
+/// `var_hash` find by pointer: a 128-bit multiply fold of the address,
+/// whose low and high bits both depend on every bit (the low bits of an
+/// address are zero; the table takes its buckets from the low bits and its
+/// tags from the high ones). The default SipHash cost ~460 instructions an
+/// insert, one per value unserialized. Nothing iterates these in an order
+/// that shows.
+#[derive(Default, Clone, Copy)]
+struct AddrHasher(u64);
+
+impl std::hash::Hasher for AddrHasher {
+    #[allow(clippy::cast_possible_truncation)] // folds the 128-bit product
+    #[inline]
+    fn finish(&self) -> u64 {
+        let p = u128::from(self.0) * 0xf135_7aea_2e62_a9c5;
+        (p as u64) ^ ((p >> 64) as u64)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        // Only `usize` keys are hashed (`write_usize`); this keeps the
+        // trait total.
+        for &b in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(b);
+        }
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = i as u64;
+    }
+}
+
+type AddrSet = HashSet<usize, std::hash::BuildHasherDefault<AddrHasher>>;
+type AddrMap<V> = HashMap<usize, V, std::hash::BuildHasherDefault<AddrHasher>>;
+
 #[derive(Default)]
 struct SerData {
     n: i64,
     /// Identity → `n` of the first occurrence (-1: failed `Serializable`).
-    seen: HashMap<usize, i64>,
+    seen: AddrMap<i64>,
     /// Keeps registered values alive so their addresses stay unique.
     keep: Vec<Value>,
 }
@@ -74,9 +110,9 @@ struct UnserData {
     objects: Vec<Obj>,
     /// Cells targeted by `R:` (true references): an overwritten location
     /// holding one is detached instead of reused.
-    shared: HashSet<usize>,
+    shared: AddrSet,
     /// Every cell created by this context.
-    cells: HashSet<usize>,
+    cells: AddrSet,
 }
 
 type SerRc = Rc<RefCell<SerData>>;
@@ -1835,11 +1871,11 @@ fn unescape(data: &[u8], body: usize, len: usize) -> Option<(Vec<u8>, usize)> {
 /// Replaces cells only their container holds (plus the `var_hash` entry)
 /// by their values, recursively.
 struct Unwrapper {
-    seen_refs: HashSet<usize>,
-    seen_objs: HashSet<usize>,
+    seen_refs: AddrSet,
+    seen_objs: AddrSet,
     /// Handles each cell has in the `var_hash` (a reused location is
     /// registered once per value parsed into it).
-    slot_counts: HashMap<usize, usize>,
+    slot_counts: AddrMap<usize>,
 }
 
 /// Drops parse-cell handles without offering them to the cycle collector's
@@ -1859,15 +1895,15 @@ impl Unwrapper {
     /// An unwrapper for the cells of context `d` (none: only lone cells are
     /// unwrapped), counting each cell's `var_hash` entries.
     fn new(d: Option<&UnserRc>) -> Self {
-        let mut slot_counts = HashMap::new();
+        let mut slot_counts = AddrMap::default();
         if let Some(d) = d {
             for c in d.borrow().slots.iter().flatten() {
                 *slot_counts.entry(c.addr()).or_insert(0) += 1;
             }
         }
         Self {
-            seen_refs: HashSet::new(),
-            seen_objs: HashSet::new(),
+            seen_refs: AddrSet::default(),
+            seen_objs: AddrSet::default(),
             slot_counts,
         }
     }
@@ -1951,8 +1987,8 @@ fn unser_init(vm: &Vm) -> (UnserRc, bool) {
             cur_depth: 0,
             max_depth: vm.ini_long("unserialize_max_depth"),
             objects: Vec::new(),
-            shared: HashSet::new(),
-            cells: HashSet::new(),
+            shared: AddrSet::default(),
+            cells: AddrSet::default(),
         }))
     };
     if is_locked() {
