@@ -1354,7 +1354,7 @@ fn entry_for_base<'c>(
 /// come with it.
 #[inline(always)]
 #[allow(clippy::inline_always)] // the key of every plain property write
-fn plain_write_key(f: &Frame, pid: PlaceId) -> Option<(usize, usize, u32, u32, u8)> {
+fn plain_write_key(f: &Frame, pid: PlaceId) -> Option<(usize, usize, u32, u32, u8, usize)> {
     if f.kind() == FrameKind::Builtin {
         return None;
     }
@@ -1364,7 +1364,14 @@ fn plain_write_key(f: &Frame, pid: PlaceId) -> Option<(usize, usize, u32, u32, u
     {
         return None;
     }
-    let key = (e.class_addr, e.slot as usize, e.base, e.accept, e.flags);
+    let key = (
+        e.class_addr,
+        e.slot as usize,
+        e.base,
+        e.accept,
+        e.flags,
+        e.ok_class_addr,
+    );
     drop(cache);
     Some(key)
 }
@@ -1439,7 +1446,7 @@ fn plain_obj(f: &Frame, base: u32, class: usize) -> Option<&ObjectData> {
 /// which [`assign_hit`] then tries.
 #[inline(always)]
 fn assign_plain(f: &mut Frame, pid: PlaceId, val: Operand, dst: Option<u32>) -> bool {
-    let Some((class, slot, base, accept, flags)) = plain_write_key(f, pid) else {
+    let Some((class, slot, base, accept, flags, ok_class)) = plain_write_key(f, pid) else {
         return false;
     };
     let src = match val {
@@ -1451,7 +1458,14 @@ fn assign_plain(f: &mut Frame, pid: PlaceId, val: Operand, dst: Option<u32>) -> 
     let Some(src) = src else {
         return false;
     };
-    if matches!(src, Value::Reference(_)) || !accepts(accept, src) {
+    // `hit_accepts`: the builtin types the property takes as-is, or an
+    // object of exactly the class last accepted for a class-typed property
+    // (constructor promotion of `Foo $foo`); anything else (a subclass not
+    // yet seen, a union, a coercion) is the general hit's.
+    let accepted = accepts(accept, src)
+        || matches!(src, Value::Object(o)
+            if ok_class != 0 && Rc::as_ptr(object::class_of(o)) as usize == ok_class);
+    if matches!(src, Value::Reference(_)) || !accepted {
         return false;
     }
     let Some(od) = plain_obj(f, base, class) else {
@@ -3009,6 +3023,64 @@ mod tests {
         vm.run_script(src.as_bytes(), "test.php");
         let bytes = sink.0.borrow().clone();
         String::from_utf8(bytes).unwrap()
+    }
+
+    /// Class-typed property writes on the plain hit (the class last
+    /// accepted, exactly) and the cases it leaves to the general hit: a
+    /// subclass, an interface type, a union, a nullable type given null, a
+    /// mismatch, readonly modification and initialization out of scope.
+    /// Expected output from C PHP 8.5.
+    #[test]
+    fn class_typed_property_writes_match_php() {
+        let out = run(r#"<?php
+interface I {}
+class Foo implements I {}
+class Bar extends Foo {}
+class Baz implements I {}
+class Holder {
+    public Foo $f;
+    public ?Foo $n = null;
+    public I $i;
+    public Foo|Baz $u;
+    public function __construct(public readonly Foo $ro) {}
+    public function set($v) { $this->f = $v; }
+    public function setN($v) { $this->n = $v; }
+    public function setI($v) { $this->i = $v; }
+    public function setU($v) { $this->u = $v; }
+    public function setRo($v) { $this->ro = $v; }
+}
+$foo = new Foo; $bar = new Bar; $baz = new Baz;
+for ($k = 0; $k < 3; $k++) {
+    $h = new Holder($k % 2 ? $bar : $foo);
+    // exact class, then a subclass, then the exact class again
+    foreach ([$foo, $bar, $foo, $bar] as $v) { $h->set($v); echo get_class($h->f), ' '; }
+    try { $h->set($baz); } catch (TypeError $e) { echo "TE:", $e->getMessage(), ' '; }
+    foreach ([$foo, null, $bar, null] as $v) { $h->setN($v); echo $h->n ? get_class($h->n) : 'null', ' '; }
+    foreach ([$foo, $baz, $bar, $foo] as $v) { $h->setI($v); echo get_class($h->i), ' '; }
+    foreach ([$baz, $foo, $baz, $bar] as $v) { $h->setU($v); echo get_class($h->u), ' '; }
+    try { $h->setRo($foo); } catch (Error $e) { echo "E:", $e->getMessage(), ' '; }
+    try { $h->ro = $foo; } catch (Error $e) { echo "E2:", $e->getMessage(), ' '; }
+    echo get_class($h->ro), "\n";
+}
+// readonly initialized from outside its class scope
+class R { public readonly Foo $x; public function init(Foo $f) { $this->x = $f; } }
+$r = new R; 
+try { $r->x = $foo; } catch (Error $e) { echo "E3:", $e->getMessage(), "\n"; }
+$r->init($foo); echo get_class($r->x), "\n";
+try { $r->init($foo); } catch (Error $e) { echo "E4:", $e->getMessage(), "\n"; }
+$c = clone $r; echo get_class($c->x), "\n";
+"#);
+        assert_eq!(
+            out,
+            r"Foo Bar Foo Bar TE:Cannot assign Baz to property Holder::$f of type Foo Foo null Bar null Foo Baz Bar Foo Baz Foo Baz Bar E:Cannot modify readonly property Holder::$ro E2:Cannot modify readonly property Holder::$ro Foo
+Foo Bar Foo Bar TE:Cannot assign Baz to property Holder::$f of type Foo Foo null Bar null Foo Baz Bar Foo Baz Foo Baz Bar E:Cannot modify readonly property Holder::$ro E2:Cannot modify readonly property Holder::$ro Bar
+Foo Bar Foo Bar TE:Cannot assign Baz to property Holder::$f of type Foo Foo null Bar null Foo Baz Bar Foo Baz Foo Baz Bar E:Cannot modify readonly property Holder::$ro E2:Cannot modify readonly property Holder::$ro Foo
+E3:Cannot modify protected(set) readonly property R::$x from global scope
+Foo
+E4:Cannot modify readonly property R::$x
+Foo
+"
+        );
     }
 
     #[test]
