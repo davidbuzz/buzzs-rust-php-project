@@ -320,6 +320,40 @@ impl Slots {
         })
     }
 
+    /// The slots unless they are mutably borrowed, without counting a
+    /// shared borrow (the test of [`Slots::try_borrow`] without its
+    /// increment and decrement): for the plain property read, which copies
+    /// one value out and is done with the slice.
+    ///
+    /// # Safety
+    /// Nothing that can borrow these slots mutably may run while the slice
+    /// is used: no PHP code, no destructor, no release of a value that may
+    /// free an object or array (copying values out, the release of a string
+    /// or a scalar, are fine). The mutable borrows of a property access
+    /// (`__get`, hooks, by-reference iteration, an `ArrayAccess` on a
+    /// property) that are live when this is called make it return `None`,
+    /// as `try_borrow` fails; none can start while the slice is used.
+    /// [`Slots::is_mut_borrowed`] lets the caller assert that in debug
+    /// builds once it is done.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // the property read's slot access
+    pub unsafe fn peek(&self) -> Option<&[Option<Value>]> {
+        if self.borrow.get() < 0 {
+            return None;
+        }
+        // SAFETY: no exclusive borrow is live (tested above) and none
+        // starts while the slice is used (the caller's contract), so the
+        // slots are not written meanwhile; they live as long as the object,
+        // which `&self` keeps alive.
+        Some(unsafe { self.slice().as_ref() })
+    }
+
+    /// Whether the slots are mutably borrowed now (for debug assertions).
+    #[must_use]
+    pub fn is_mut_borrowed(&self) -> bool {
+        self.borrow.get() < 0
+    }
+
     /// Mutably borrows the slots (`RefCell::borrow_mut`).
     ///
     /// # Panics
@@ -1834,6 +1868,37 @@ mod tests {
 
     /// [`block_layout`] is what the allocator was asked for an object of
     /// that many slots: the layout of its `Rc`'s block, counts and cell.
+    #[test]
+    fn peek_sees_the_slots_unless_they_are_mutably_borrowed() {
+        let vm = crate::Vm::new(&crate::VmOptions::default(), Box::new(std::io::sink()));
+        let class = vm.find_class(b"stdClass").expect("stdClass");
+        let o = new_object(class, vec![Some(Value::Int(7)), None]);
+        let d = data(&o);
+        // SAFETY: the closure only reads.
+        let read = |d: &ObjectData| unsafe {
+            d.slots.peek().map(|s| match &s[0] {
+                Some(Value::Int(i)) => *i,
+                _ => -1,
+            })
+        };
+        assert_eq!(read(d), Some(7));
+        // A shared borrow does not stop a peek, and the peek counts none.
+        {
+            let shared = d.slots.borrow();
+            assert_eq!(read(d), Some(7));
+            drop(shared);
+        }
+        assert!(d.slots.try_borrow_mut().is_ok());
+        // A live exclusive borrow (`__get`, a hook, by-reference iteration)
+        // makes it decline.
+        let excl = d.slots.borrow_mut();
+        assert_eq!(read(d), None);
+        drop(excl);
+        assert_eq!(read(d), Some(7));
+        drop(o);
+        drop(vm);
+    }
+
     #[test]
     fn block_layout_is_the_allocation() {
         let vm = crate::Vm::new(&crate::VmOptions::default(), Box::new(std::io::sink()));

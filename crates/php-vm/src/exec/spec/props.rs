@@ -567,12 +567,17 @@ pub(in crate::exec) fn fetch_prop_lean(
     let f: &Frame = f;
     let (class, slot, base) = plain_key_lean(f, pid, PC_READ)?;
     let od = plain_obj(f, base, class)?;
-    let slots = od.slots.try_borrow().ok()?;
-    match slots.get(slot)? {
+    // SAFETY: the value is copied out (`store_copy_lean` clones it and
+    // releases at most a string or a scalar the variable held): nothing
+    // runs that could borrow the slots mutably while `slots` is used.
+    let slots = unsafe { od.slots.peek() }?;
+    let r = match slots.get(slot)? {
         Some(Value::Reference(_)) | None => None,
         // SAFETY: `tmps` is `f.tmps`' buffer and `dst` was checked above.
         Some(v) => unsafe { store_copy_lean(f, tmps, dst, to, v) },
-    }
+    };
+    debug_assert!(!od.slots.is_mut_borrowed());
+    r
 }
 
 /// `$this->name[dim]` / `$cv->name[dim]` read on a property cache hit in
