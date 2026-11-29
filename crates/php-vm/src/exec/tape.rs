@@ -127,6 +127,11 @@ pub(crate) struct Tape {
     /// The call plans of this tape's [`calls::CALL_PLAN`] instructions, by
     /// op index (see [`calls::Plan`]).
     plans: OnceCell<Box<[calls::PlanSlot]>>,
+    /// Whether a plan (or a site's "no plan" mark) may have been stored
+    /// since [`Tape::clear_plans`] last ran: set by `calls::plan_store`,
+    /// the only writer of the slots. A cached script's op arrays are
+    /// cleared at every request that includes it, and most never ran since.
+    plans_stored: std::cell::Cell<bool>,
 }
 
 impl Tape {
@@ -160,8 +165,11 @@ impl Tape {
     /// Empties the call plans (see [`calls::PlanSlot`]): with the op
     /// array's other run-time caches, between requests.
     pub(crate) fn clear_plans(&self) {
+        if !self.plans_stored.replace(false) {
+            return;
+        }
         if let Some(plans) = self.plans.get() {
-            for slot in plans.iter() {
+            for slot in plans {
                 if let Ok(mut p) = slot.try_borrow_mut() {
                     *p = None;
                 }

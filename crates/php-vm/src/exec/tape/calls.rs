@@ -645,6 +645,9 @@ fn plan_store(code: &OpArray, at: usize, site: usize, callee: Option<PlanCallee>
     let Some(slot) = plan_slot(code, site) else {
         return;
     };
+    // (Before any store below: `Tape::clear_plans` looks at the slots only
+    // when this is set.)
+    code.tape.plans_stored.set(true);
     let Some((n, kinds, idx, dst)) = plan_sends(code, at) else {
         return;
     };
