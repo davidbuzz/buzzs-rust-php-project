@@ -109,3 +109,36 @@ pq
 "#
     );
 }
+
+/// Hits of the run-time cache: `static::` through two classes, inherited
+/// `self::`, `parent::`, named, protected and private constants through
+/// their scopes, an array element, a string stored into a variable
+/// holding a string, and a private constant outside its class (the
+/// error, every time). Expected output: PHP 8.5's.
+#[test]
+fn class_constants_from_the_run_time_cache() {
+    assert_eq!(
+        run_std(
+            r#"<?php
+// class constant fetches served from the run-time cache: static::, inherited self::, named, private/protected through scopes
+class P { const C = 7; const S = 'str'; protected const PR = 'prot'; const ARR = [1, 2]; }
+class O extends P { const D = 5; private const PV = 'priv';
+  function run() { $r = []; for ($i = 0; $i < 3; $i++) { $r[] = [static::D, self::C, P::C, self::S, parent::C, static::PR, self::PV, O::ARR[1]]; $x = static::S; $x .= '!'; $r[] = $x; } return $r; }
+  static function viaStatic() { return static::D; } }
+class Q extends O { const D = 50; }
+echo json_encode((new O)->run()[0]), json_encode((new O)->run()[1]), "\n";
+echo json_encode((new Q)->run()[0]), "\n";
+foreach ([O::class, Q::class, O::class, Q::class] as $c) echo $c::viaStatic(), " "; echo "\n";
+function outside() { $r = []; foreach ([1, 2] as $_) { $r[] = O::D; $r[] = P::S; try { $r[] = O::PV; } catch (Error $e) { $r[] = $e->getMessage(); } } return $r; }
+echo json_encode(outside()), "\n";
+$s = 'tmp'; for ($i = 0; $i < 3; $i++) { $s = O::S; } echo $s, "\n";
+"#
+        ),
+        r#"[5,7,7,"str",7,"prot","priv",2]"str!"
+[50,7,7,"str",7,"prot","priv",2]
+5 50 5 50 
+[5,"str","Cannot access private constant O::PV",5,"str","Cannot access private constant O::PV"]
+str
+"#
+    );
+}

@@ -208,6 +208,10 @@ struct MemberSlot {
     class_lit: u32,
     /// The class the member was looked up in.
     class: Weak<Class>,
+    /// Its address (`Rc::as_ptr`), what a hit compares: `class` keeps the
+    /// allocation, so no other class takes the address while the entry
+    /// lives (`Weak::as_ptr` tests for a dangling handle on every call).
+    addr: usize,
     /// Who may use the entry.
     access: Access,
     /// The member.
@@ -239,7 +243,19 @@ enum Access {
     /// A public member: valid from any scope.
     Public,
     /// A non-public member, found accessible from this calling scope.
-    From(Weak<Class>),
+    From {
+        /// The scope, held so that its address is not reused.
+        _pin: Weak<Class>,
+        /// Its address, what a hit compares (as [`MemberSlot::addr`]).
+        addr: usize,
+    },
+}
+
+/// The address [`MemberSlot::addr`] and [`Access::From`] compare.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn class_addr(c: &Rc<Class>) -> usize {
+    Rc::as_ptr(c) as usize
 }
 
 /// Grows the run-time cache `v` to `len` slots filled by `fill` (which
@@ -270,7 +286,7 @@ fn put_member(slots: &RefCell<Vec<Vec<MemberSlot>>>, i: usize, x: MemberSlot) {
         grow_slots(&mut v, i + 1, Vec::new);
     }
     let entries = &mut v[i];
-    entries.retain(|e| e.class.as_ptr() != x.class.as_ptr());
+    entries.retain(|e| e.addr != x.addr);
     if entries.len() >= POLY_ENTRIES {
         entries.remove(0);
     }
@@ -321,7 +337,7 @@ fn cached_copy(v: &Value) -> Value {
 fn access_ok_in(scope: Option<&Rc<Class>>, access: &Access) -> bool {
     match access {
         Access::Public => true,
-        Access::From(w) => scope.is_some_and(|s| Rc::as_ptr(s) == w.as_ptr()),
+        Access::From { addr, .. } => scope.is_some_and(|s| class_addr(s) == *addr),
     }
 }
 
@@ -365,7 +381,10 @@ pub(crate) fn const_hit_in(f: &Frame, name: u32) -> Option<Value> {
 #[inline(always)]
 #[allow(clippy::inline_always)]
 pub(crate) fn class_const_hit_in(f: &Frame, spec: &ClassSpec, name: u32) -> Option<Value> {
-    let cache = f.code().rt_cache.class_consts.try_borrow().ok()?;
+    // SAFETY: no mutable borrow of the cache is live (one would make the
+    // call fail), and none starts while `cache` is used: below, only
+    // values are copied (a string's count bumped), nothing calls out.
+    let cache = unsafe { f.code().rt_cache.class_consts.try_borrow_unguarded() }.ok()?;
     let entries = cache.get(name as usize)?;
     // `A::X` of a public scalar constant: the class itself is not needed,
     // only alive.
@@ -400,10 +419,51 @@ pub(crate) fn class_const_hit_in(f: &Frame, spec: &ClassSpec, name: u32) -> Opti
     let scope = f.scope();
     let e = entries
         .iter()
-        .find(|e| Rc::as_ptr(cls) == e.class.as_ptr() && access_ok_in(scope, &e.access))?;
+        .find(|e| class_addr(cls) == e.addr && access_ok_in(scope, &e.access))?;
     match &e.target {
         Target::Value(v) => Some(cached_copy(v)),
         _ => class_const_value(cls, e),
+    }
+}
+
+/// [`class_const_hit_in`] when the entry holds the value itself
+/// ([`Target::Value`]): the address of that value in the op array's cache,
+/// for the caller to copy straight into its destination (the value is not
+/// moved through a return). The cache is not changed while the frame's op
+/// array lives and nothing fills it, so the address stays valid until the
+/// caller runs anything that could look a member up. `None` for any
+/// other entry and for a miss.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+pub(crate) fn class_const_value_ptr_in(
+    f: &Frame,
+    spec: &ClassSpec,
+    name: u32,
+) -> Option<*const Value> {
+    // SAFETY: as in `class_const_hit_in` (nothing below calls out).
+    let cache = unsafe { f.code().rt_cache.class_consts.try_borrow_unguarded() }.ok()?;
+    let entries = cache.get(name as usize)?;
+    let e = if let ClassSpec::Named(l) = spec {
+        let e = entries.iter().find(|e| e.class_lit == *l)?;
+        if e.class.strong_count() == 0 || !access_ok_in(f.scope(), &e.access) {
+            return None;
+        }
+        e
+    } else {
+        let cls = match spec {
+            ClassSpec::SelfClass => f.scope()?,
+            ClassSpec::Parent => f.scope()?.parent.as_ref()?,
+            ClassSpec::Static => f.called()?,
+            ClassSpec::Named(_) | ClassSpec::Dyn(_) => return None,
+        };
+        let scope = f.scope();
+        entries
+            .iter()
+            .find(|e| class_addr(cls) == e.addr && access_ok_in(scope, &e.access))?
+    };
+    match &e.target {
+        Target::Value(v) => Some(std::ptr::from_ref(v)),
+        _ => None,
     }
 }
 
@@ -450,12 +510,13 @@ pub(crate) fn class_const_hit_obj_in(
     name: u32,
 ) -> Option<Value> {
     let cls = object::class_of(obj);
-    let cache = f.code().rt_cache.class_consts.try_borrow().ok()?;
+    // SAFETY: as in `class_const_hit_in`.
+    let cache = unsafe { f.code().rt_cache.class_consts.try_borrow_unguarded() }.ok()?;
     let entries = cache.get(name as usize)?;
     let scope = f.scope();
     let e = entries
         .iter()
-        .find(|e| Rc::as_ptr(cls) == e.class.as_ptr() && access_ok_in(scope, &e.access))?;
+        .find(|e| class_addr(cls) == e.addr && access_ok_in(scope, &e.access))?;
     match &e.target {
         Target::Value(v) => Some(cached_copy(v)),
         _ => class_const_value(cls, e),
@@ -482,7 +543,7 @@ fn rt_find_in<'a>(
     let c = spec_class_in(f, spec)?;
     let e = entries
         .iter()
-        .find(|e| Rc::as_ptr(&c) == e.class.as_ptr() && access_ok_in(scope, &e.access))?;
+        .find(|e| class_addr(&c) == e.addr && access_ok_in(scope, &e.access))?;
     Some((c, e))
 }
 
@@ -768,7 +829,7 @@ impl Vm {
         };
         let e = entries
             .iter()
-            .find(|e| Rc::as_ptr(&c) == e.class.as_ptr() && self.rt_access_ok(&e.access))?;
+            .find(|e| class_addr(&c) == e.addr && self.rt_access_ok(&e.access))?;
         Some((c, e))
     }
 
@@ -777,9 +838,9 @@ impl Vm {
     fn rt_access_ok(&self, access: &Access) -> bool {
         match access {
             Access::Public => true,
-            Access::From(w) => (*self.frame().scope_ref())
+            Access::From { addr, .. } => (*self.frame().scope_ref())
                 .as_ref()
-                .is_some_and(|s| Rc::as_ptr(s) == w.as_ptr()),
+                .is_some_and(|s| class_addr(s) == *addr),
         }
     }
 
@@ -789,7 +850,10 @@ impl Vm {
         if public {
             Some(Access::Public)
         } else {
-            self.scope().map(|s| Access::From(Rc::downgrade(&s)))
+            self.scope().map(|s| Access::From {
+                _pin: Rc::downgrade(&s),
+                addr: class_addr(&s),
+            })
         }
     }
 
@@ -1028,7 +1092,7 @@ impl Vm {
             let cls = cls.as_ref()?;
             let e = entries
                 .iter()
-                .find(|e| Rc::as_ptr(cls) == e.class.as_ptr() && self.rt_access_ok(&e.access))?;
+                .find(|e| class_addr(cls) == e.addr && self.rt_access_ok(&e.access))?;
             return class_const_value(cls, e);
         }
         // `A::X` of a public scalar constant: php-src's `CACHED_PTR` fast
@@ -1049,7 +1113,7 @@ impl Vm {
             if let Some(scope) = self.frame().scope_ref() {
                 if let Some(e) = entries
                     .iter()
-                    .find(|e| Rc::as_ptr(scope) == e.class.as_ptr() && self.rt_access_ok(&e.access))
+                    .find(|e| class_addr(scope) == e.addr && self.rt_access_ok(&e.access))
                 {
                     if let Target::Value(v) = &e.target {
                         return Some(v.clone());
@@ -1103,6 +1167,7 @@ impl Vm {
         let slot = MemberSlot {
             class_lit,
             class: Rc::downgrade(&cls),
+            addr: class_addr(&cls),
             access,
             target,
         };
@@ -1220,6 +1285,7 @@ impl Vm {
         let slot = MemberSlot {
             class_lit,
             class: Rc::downgrade(&cls),
+            addr: class_addr(&cls),
             access,
             target: Target::StaticProp {
                 cell: sp.cell.clone(),
@@ -1280,9 +1346,9 @@ impl Vm {
                     _ => f.called()?,
                 };
                 let scope = f.scope();
-                let e = entries.iter().find(|e| {
-                    Rc::as_ptr(c) == e.class.as_ptr() && access_ok_in(scope, &e.access)
-                })?;
+                let e = entries
+                    .iter()
+                    .find(|e| class_addr(c) == e.addr && access_ok_in(scope, &e.access))?;
                 (c, e)
             }
         };
@@ -1356,6 +1422,7 @@ impl Vm {
         let slot = MemberSlot {
             class_lit,
             class: Rc::downgrade(cls),
+            addr: class_addr(cls),
             access,
             target: Target::Method(Rc::downgrade(m)),
         };
