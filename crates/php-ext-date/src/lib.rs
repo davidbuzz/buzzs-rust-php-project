@@ -171,6 +171,7 @@ impl Extension for Date {
         m.on_request_shutdown(|_| {
             common::reset_request_state();
             duration::reset_cache();
+            php_date::tz::clear_cache();
         });
     }
 }

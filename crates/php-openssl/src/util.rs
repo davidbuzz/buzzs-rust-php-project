@@ -95,7 +95,7 @@ pub fn expand_filepath(path: &[u8]) -> Option<Vec<u8>> {
     let mut full: Vec<u8> = if path.first() == Some(&b'/') {
         path.to_vec()
     } else {
-        let cwd = std::env::current_dir().ok()?;
+        let cwd = php_support::vcwd::current_dir().ok()?;
         let mut v = cwd.to_string_lossy().into_owned().into_bytes();
         v.push(b'/');
         v.extend_from_slice(path);

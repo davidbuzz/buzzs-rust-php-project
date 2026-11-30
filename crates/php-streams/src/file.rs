@@ -920,7 +920,11 @@ pub fn symlink(target: &[u8], link: &[u8]) -> bool {
     if !paths::check_open_basedir(&dest_p) || !paths::check_open_basedir(&source_p) {
         return false;
     }
-    match std::os::unix::fs::symlink(os_path(target), os_path(&source_p)) {
+    use std::os::unix::ffi::OsStrExt;
+    match std::os::unix::fs::symlink(
+        std::path::Path::new(std::ffi::OsStr::from_bytes(target)),
+        os_path(&source_p),
+    ) {
         Ok(()) => true,
         Err(e) => {
             diag::warning(sys::error_text(&e));

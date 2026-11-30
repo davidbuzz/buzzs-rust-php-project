@@ -4,7 +4,7 @@
 //! the `intl.default_locale` INI value, version constants and locale
 //! validation helpers.
 
-use std::sync::Mutex;
+use std::cell::RefCell;
 
 /// `INTL_ICU_VERSION`.
 pub const ICU_VERSION: &str = env!("PHP_INTL_ICU_VERSION");
@@ -15,23 +15,25 @@ pub const ULOC_FULLNAME_CAPACITY: usize = 157;
 /// `INTL_MAX_LOCALE_LEN`.
 pub const INTL_MAX_LOCALE_LEN: usize = ULOC_FULLNAME_CAPACITY - 1;
 
-static DEFAULT_LOCALE: Mutex<Option<String>> = Mutex::new(None);
+thread_local! {
+    /// `INTL_G(default_locale)`: per-thread in php-src ZTS, reset per request
+    /// through the INI entry.
+    static DEFAULT_LOCALE: RefCell<Option<String>> = const { RefCell::new(None) };
+}
 
 /// Sets the `intl.default_locale` INI value (`None` = unset).  The VM calls
 /// this whenever the INI entry changes (including via
 /// `Locale::setDefault()`).
 pub fn set_ini_default_locale(value: Option<&str>) {
-    if let Ok(mut g) = DEFAULT_LOCALE.lock() {
-        *g = value.filter(|v| !v.is_empty()).map(str::to_owned);
-    }
+    DEFAULT_LOCALE.with(|d| {
+        *d.borrow_mut() = value.filter(|v| !v.is_empty()).map(str::to_owned);
+    });
 }
 
 /// `intl_locale_get_default()`: the INI value, or ICU's default locale.
 pub fn default_locale() -> String {
-    if let Ok(g) = DEFAULT_LOCALE.lock() {
-        if let Some(v) = g.as_ref() {
-            return v.clone();
-        }
+    if let Some(v) = DEFAULT_LOCALE.with(|d| d.borrow().clone()) {
+        return v;
     }
     icu_default_locale()
 }

@@ -17,6 +17,18 @@ path = "src/cgi/main.rs"
 name = "php-fpm"
 path = "src/fpm/main.rs"
 
+[features]
+zts = [
+    "php-support/zts",
+    "php-vm/zts",
+    "php-memlimit/zts",
+    "php-streams/zts",
+    "php-ext-streams/zts",
+    "php-ext-stdmisc/zts",
+    "php-ext-opcache/zts",
+    "php-cli-server/zts",
+]
+
 [dependencies]
 php-vm = { path = "../php-vm" }
 php-parser = { path = "../php-parser" }

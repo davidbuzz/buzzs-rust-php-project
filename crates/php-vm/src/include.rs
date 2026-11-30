@@ -1073,7 +1073,8 @@ impl Vm {
         }
         let is_relative_explicit = name.starts_with(b"./") || name.starts_with(b"../");
         if p.is_absolute() || is_relative_explicit {
-            return p.is_file().then(|| p.to_path_buf());
+            let cand = php_support::vcwd::resolve(p);
+            return cand.is_file().then_some(cand);
         }
         let ip = self
             .ini
@@ -1085,7 +1086,7 @@ impl Vm {
                 continue;
             }
             let d = std::path::Path::new(std::ffi::OsStr::from_bytes(dir));
-            let cand = d.join(p);
+            let cand = php_support::vcwd::resolve(&d.join(p));
             if cand.is_file() {
                 return Some(cand);
             }
@@ -1095,7 +1096,7 @@ impl Vm {
         let fb = file.as_bytes();
         if let Some(pos) = fb.iter().rposition(|&c| c == b'/') {
             let d = std::path::Path::new(std::ffi::OsStr::from_bytes(&fb[..pos]));
-            let cand = d.join(p);
+            let cand = php_support::vcwd::resolve(&d.join(p));
             if cand.is_file() {
                 return Some(cand);
             }

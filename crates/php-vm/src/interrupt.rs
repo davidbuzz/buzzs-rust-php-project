@@ -73,10 +73,87 @@ static SAFE_POINT: SafePoint = SafePoint::new();
 
 /// The address of the safe point's `due` flag, for the trace JIT's
 /// machine code to poll per loop iteration (the poll is `cmp byte
-/// [addr], 0`: `AtomicBool` is one byte, and the flag is process-wide,
-/// so an absolute address is stable for the process's lifetime).
+/// [addr], 0`: `AtomicBool` is one byte, and the flag is process-wide in
+/// NTS or heap-pinned per thread in ZTS, so the address is stable for the
+/// thread's lifetime).
 pub(crate) fn jit_poll_addr() -> *const u8 {
-    &SAFE_POINT.due as *const AtomicBool as *const u8
+    #[cfg(not(feature = "zts"))]
+    {
+        &SAFE_POINT.due as *const AtomicBool as *const u8
+    }
+    #[cfg(feature = "zts")]
+    {
+        THREAD_SIGNALS.with(|s| std::ptr::addr_of!(s.safe_point).cast::<u8>())
+    }
+}
+
+#[cfg(feature = "zts")]
+#[derive(Debug)]
+struct ThreadSignals {
+    interrupt: AtomicBool,
+    timed_out: AtomicBool,
+    safe_point: AtomicBool,
+    timer: TimerCells,
+}
+
+#[cfg(feature = "zts")]
+impl ThreadSignals {
+    const fn new() -> Self {
+        Self {
+            interrupt: AtomicBool::new(false),
+            timed_out: AtomicBool::new(false),
+            safe_point: AtomicBool::new(false),
+            timer: TimerCells::new(),
+        }
+    }
+}
+
+#[cfg(feature = "zts")]
+thread_local! {
+    /// Per-thread `EG(vm_interrupt)`, `EG(timed_out)`, safe-point flag and
+    /// execution timer under ZTS.
+    static THREAD_SIGNALS: std::sync::Arc<ThreadSignals> =
+        std::sync::Arc::new(ThreadSignals::new());
+}
+
+#[cfg(feature = "zts")]
+static ZTS_TIMERS: Mutex<Vec<std::sync::Weak<ThreadSignals>>> = Mutex::new(Vec::new());
+
+/// Cross-thread handle to a specific PHP thread's interrupt/timeout flags
+/// under ZTS.
+#[cfg(feature = "zts")]
+#[derive(Clone, Debug)]
+pub struct ThreadSignalHandle(std::sync::Weak<ThreadSignals>);
+
+#[cfg(feature = "zts")]
+impl ThreadSignalHandle {
+    /// Requests an interrupt on the thread this handle belongs to.
+    pub fn request_interrupt(&self) {
+        if let Some(s) = self.0.upgrade() {
+            s.interrupt.store(true, Ordering::Release);
+            s.safe_point.store(true, Ordering::Release);
+        }
+    }
+
+    /// Flags a timeout on the thread this handle belongs to.
+    pub fn sapi_timer_expired(&self) -> bool {
+        let Some(s) = self.0.upgrade() else {
+            return false;
+        };
+        if s.timed_out.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        s.interrupt.store(true, Ordering::Release);
+        s.safe_point.store(true, Ordering::Release);
+        true
+    }
+}
+
+/// Captures a cross-thread signal handle for the current PHP thread.
+#[cfg(feature = "zts")]
+#[must_use]
+pub fn current_signal_handle() -> ThreadSignalHandle {
+    THREAD_SIGNALS.with(|s| ThreadSignalHandle(std::sync::Arc::downgrade(s)))
 }
 
 thread_local! {
@@ -102,11 +179,13 @@ impl SafePoint {
         }
     }
 
+    #[cfg_attr(feature = "zts", allow(dead_code))]
     #[inline]
     fn is_due(&self) -> bool {
         self.due.load(Ordering::Relaxed)
     }
 
+    #[cfg_attr(feature = "zts", allow(dead_code))]
     #[inline]
     fn raise(&self) {
         self.due.store(true, Ordering::Release);
@@ -120,6 +199,7 @@ impl SafePoint {
     /// the flag, so either the swap reads (and synchronizes with) that store
     /// and `sources_set` sees the source, or the raiser's store comes later
     /// and the flag ends up set.
+    #[cfg_attr(feature = "zts", allow(dead_code))]
     fn resync(&self, sources_set: impl FnOnce() -> bool) {
         if self.executing.load(Ordering::Acquire) > 1 {
             // Keep it (and skip the swap): another thread may need it.
@@ -144,7 +224,14 @@ impl SafePoint {
 /// instruction (one relaxed load: the per-instruction poll).
 #[inline]
 pub(crate) fn safe_point_due() -> bool {
-    SAFE_POINT.is_due()
+    #[cfg(not(feature = "zts"))]
+    {
+        SAFE_POINT.is_due()
+    }
+    #[cfg(feature = "zts")]
+    {
+        THREAD_SIGNALS.with(|s| s.safe_point.load(Ordering::Relaxed))
+    }
 }
 
 /// Asks for a safe point after the current instruction: called by whoever
@@ -161,7 +248,14 @@ pub(crate) fn safe_point_due() -> bool {
 /// signal), so the call costs nothing measurable.
 #[inline(never)]
 pub(crate) fn raise_safe_point() {
-    SAFE_POINT.raise();
+    #[cfg(not(feature = "zts"))]
+    {
+        SAFE_POINT.raise();
+    }
+    #[cfg(feature = "zts")]
+    {
+        THREAD_SIGNALS.with(|s| s.safe_point.store(true, Ordering::Release));
+    }
 }
 
 /// `php-memlimit`'s pending hook: a `memory_limit` violation was just
@@ -188,12 +282,28 @@ pub(crate) fn install_memory_limit_hook() {
 #[cold]
 #[inline(never)]
 pub(crate) fn resync_safe_point() {
-    SAFE_POINT.resync(|| {
-        crate::object::has_pending_destructors()
-            || crate::gc::wants_run()
-            || INTERRUPT.load(Ordering::Acquire)
-            || php_memlimit::is_pending()
-    });
+    #[cfg(not(feature = "zts"))]
+    {
+        SAFE_POINT.resync(|| {
+            crate::object::has_pending_destructors()
+                || crate::gc::wants_run()
+                || INTERRUPT.load(Ordering::Acquire)
+                || php_memlimit::is_pending()
+        });
+    }
+    #[cfg(feature = "zts")]
+    {
+        THREAD_SIGNALS.with(|s| {
+            let _ = s.safe_point.swap(false, Ordering::AcqRel);
+            if crate::object::has_pending_destructors()
+                || crate::gc::wants_run()
+                || s.interrupt.load(Ordering::Acquire)
+                || php_memlimit::is_pending()
+            {
+                s.safe_point.store(true, Ordering::Release);
+            }
+        });
+    }
 }
 
 /// Counts this thread as executing PHP code while alive (created by
@@ -261,6 +371,7 @@ fn last_execution_on_thread() {
 
 /// Set by the timer thread when `max_execution_time` elapsed
 /// (`EG(timed_out)`).
+#[cfg(not(feature = "zts"))]
 static TIMED_OUT: AtomicBool = AtomicBool::new(false);
 
 /// Asks the executor to run the interrupt handlers at its next safe point
@@ -272,8 +383,18 @@ static TIMED_OUT: AtomicBool = AtomicBool::new(false);
 /// per-instruction poll into a GOT load.
 #[inline(never)]
 pub fn request_interrupt() {
-    INTERRUPT.store(true, Ordering::Release);
-    raise_safe_point();
+    #[cfg(not(feature = "zts"))]
+    {
+        INTERRUPT.store(true, Ordering::Release);
+        raise_safe_point();
+    }
+    #[cfg(feature = "zts")]
+    {
+        THREAD_SIGNALS.with(|s| {
+            s.interrupt.store(true, Ordering::Release);
+            s.safe_point.store(true, Ordering::Release);
+        });
+    }
 }
 
 /// The interrupt-request flag itself. Storing `true` into it directly is
@@ -308,6 +429,7 @@ const NS: i64 = 1_000_000_000;
 ///
 /// Like php-src's `ITIMER_PROF` timer on Linux it counts the process's CPU
 /// time, so a script blocked in `sleep()` or on I/O does not time out.
+#[derive(Debug)]
 struct TimerCells {
     /// The process CPU time, in nanoseconds, at which the timer expires;
     /// 0 when disarmed.
@@ -330,6 +452,7 @@ impl TimerCells {
     }
 }
 
+#[cfg(not(feature = "zts"))]
 static TIMER: TimerCells = TimerCells::new();
 
 /// This process's watchdog thread: the process id it runs in (threads do
@@ -346,21 +469,49 @@ static WATCHDOG: Mutex<Option<(u32, std::thread::Thread)>> = Mutex::new(None);
 /// and an expiry that finds the previous one still unhandled (the executor
 /// is stuck in native code) ends the process ([`hard_timeout_exit`]).
 pub(crate) fn arm_timer(seconds: i64, hard: i64) {
-    TIMED_OUT.store(false, Ordering::Release);
-    // `zend_set_timeout_ex()`: an out-of-range limit sets no timer.
-    if seconds <= 0 || seconds > 999_999_999 {
-        TIMER.deadline.store(0, Ordering::Release);
-        return;
+    #[cfg(not(feature = "zts"))]
+    {
+        TIMED_OUT.store(false, Ordering::Release);
+        // `zend_set_timeout_ex()`: an out-of-range limit sets no timer.
+        if seconds <= 0 || seconds > 999_999_999 {
+            TIMER.deadline.store(0, Ordering::Release);
+            return;
+        }
+        let Some(now) = process_cpu_ns() else {
+            return;
+        };
+        TIMER.secs.store(seconds, Ordering::Relaxed);
+        TIMER.hard.store(hard.max(0), Ordering::Relaxed);
+        // Release: the watchdog that sees the deadline sees the two above.
+        let deadline = now.saturating_add(seconds.saturating_mul(NS)).max(1);
+        TIMER.deadline.store(deadline, Ordering::Release);
+        wake_watchdog();
     }
-    let Some(now) = process_cpu_ns() else {
-        return;
-    };
-    TIMER.secs.store(seconds, Ordering::Relaxed);
-    TIMER.hard.store(hard.max(0), Ordering::Relaxed);
-    // Release: the watchdog that sees the deadline sees the two above.
-    let deadline = now.saturating_add(seconds.saturating_mul(NS)).max(1);
-    TIMER.deadline.store(deadline, Ordering::Release);
-    wake_watchdog();
+    #[cfg(feature = "zts")]
+    {
+        let signals = THREAD_SIGNALS.with(std::sync::Arc::clone);
+        signals.timed_out.store(false, Ordering::Release);
+        if seconds <= 0 || seconds > 999_999_999 {
+            signals.timer.deadline.store(0, Ordering::Release);
+            return;
+        }
+        let Some(now) = boottime_ns() else {
+            return;
+        };
+        signals.timer.secs.store(seconds, Ordering::Relaxed);
+        signals.timer.hard.store(hard.max(0), Ordering::Relaxed);
+        let deadline = now.saturating_add(seconds.saturating_mul(NS)).max(1);
+        signals.timer.deadline.store(deadline, Ordering::Release);
+        {
+            let mut list = ZTS_TIMERS.lock().unwrap_or_else(PoisonError::into_inner);
+            list.retain(|w| w.strong_count() > 0);
+            let weak = std::sync::Arc::downgrade(&signals);
+            if !list.iter().any(|w| std::sync::Weak::ptr_eq(w, &weak)) {
+                list.push(weak);
+            }
+        }
+        wake_watchdog();
+    }
 }
 
 /// Starts this process's watchdog thread, or wakes it to read a new
@@ -384,6 +535,7 @@ fn wake_watchdog() {
 
 /// The watchdog thread: sleeps until the armed deadline and performs each
 /// expiry ([`timer_tick`]).
+#[cfg(not(feature = "zts"))]
 fn watchdog() {
     loop {
         let Some(now) = process_cpu_ns() else {
@@ -402,6 +554,66 @@ fn watchdog() {
             Tick::Kill { secs, hard } => hard_timeout_exit(secs, hard),
         }
     }
+}
+
+/// ZTS watchdog thread: tracks per-thread `CLOCK_BOOTTIME` deadlines
+/// (`Zend/zend_max_execution_timer.c`) and interrupts only the thread whose
+/// timer expired.
+#[cfg(feature = "zts")]
+fn watchdog() {
+    loop {
+        let active: Vec<std::sync::Arc<ThreadSignals>> = {
+            let mut list = ZTS_TIMERS.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut out = Vec::with_capacity(list.len());
+            list.retain(|w| {
+                if let Some(s) = w.upgrade() {
+                    out.push(s);
+                    true
+                } else {
+                    false
+                }
+            });
+            out
+        };
+        let Some(now) = boottime_ns() else {
+            std::thread::park();
+            continue;
+        };
+        let mut min_wait: Option<i64> = None;
+        for s in &active {
+            match timer_tick(&s.timer, &s.timed_out, now) {
+                Tick::Idle => {}
+                Tick::Wait(ns) => {
+                    min_wait = Some(min_wait.map_or(ns, |m| m.min(ns)));
+                }
+                Tick::Fired => {
+                    s.interrupt.store(true, Ordering::Release);
+                    s.safe_point.store(true, Ordering::Release);
+                }
+                Tick::Kill { secs, hard } => hard_timeout_exit(secs, hard),
+            }
+        }
+        match min_wait {
+            None => std::thread::park(),
+            Some(ns) => {
+                std::thread::park_timeout(Duration::from_nanos(u64::try_from(ns).unwrap_or(0)));
+            }
+        }
+    }
+}
+
+#[cfg(feature = "zts")]
+fn boottime_ns() -> Option<i64> {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes only into the timespec we own.
+    let mut r = unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &raw mut ts) };
+    if r != 0 {
+        r = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut ts) };
+    }
+    (r == 0).then(|| ts.tv_sec.saturating_mul(NS).saturating_add(ts.tv_nsec))
 }
 
 /// What the watchdog found at one check of the timer.
@@ -475,6 +687,7 @@ fn hard_timeout_exit(secs: i64, hard: i64) -> ! {
 
 /// The CPU time of the whole process in nanoseconds (what `ITIMER_PROF`
 /// counts).
+#[cfg_attr(feature = "zts", allow(dead_code))]
 fn process_cpu_ns() -> Option<i64> {
     let mut ts = libc::timespec {
         tv_sec: 0,
@@ -491,7 +704,11 @@ impl Vm {
     /// the combined flag is set) and at call boundaries.
     #[inline]
     pub(crate) fn check_interrupt(&mut self) -> VmResult<()> {
-        if INTERRUPT.load(Ordering::Relaxed) {
+        #[cfg(not(feature = "zts"))]
+        let pending = INTERRUPT.load(Ordering::Relaxed);
+        #[cfg(feature = "zts")]
+        let pending = THREAD_SIGNALS.with(|s| s.interrupt.load(Ordering::Relaxed));
+        if pending {
             self.handle_interrupt()?;
         }
         Ok(())
@@ -499,8 +716,17 @@ impl Vm {
 
     #[cold]
     fn handle_interrupt(&mut self) -> VmResult<()> {
-        INTERRUPT.store(false, Ordering::Release);
-        if TIMED_OUT.swap(false, Ordering::AcqRel) {
+        #[cfg(not(feature = "zts"))]
+        let timed_out = {
+            INTERRUPT.store(false, Ordering::Release);
+            TIMED_OUT.swap(false, Ordering::AcqRel)
+        };
+        #[cfg(feature = "zts")]
+        let timed_out = THREAD_SIGNALS.with(|s| {
+            s.interrupt.store(false, Ordering::Release);
+            s.timed_out.swap(false, Ordering::AcqRel)
+        });
+        if timed_out {
             // `php_on_timeout()`, then `zend_timeout`.
             php_sapi::connection::timed_out();
             let n = self.timeout_seconds;
@@ -608,23 +834,54 @@ impl Vm {
 /// php-src's hard-timeout condition, on which it kills the process.
 #[inline(never)]
 pub fn sapi_timer_expired() -> bool {
-    if TIMED_OUT.swap(true, Ordering::AcqRel) {
-        return false;
+    #[cfg(not(feature = "zts"))]
+    {
+        if TIMED_OUT.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        request_interrupt();
+        true
     }
-    request_interrupt();
-    true
+    #[cfg(feature = "zts")]
+    {
+        THREAD_SIGNALS.with(|s| {
+            if s.timed_out.swap(true, Ordering::AcqRel) {
+                return false;
+            }
+            s.interrupt.store(true, Ordering::Release);
+            s.safe_point.store(true, Ordering::Release);
+            true
+        })
+    }
 }
 
 /// Whether a flagged timeout still waits for the executor (`EG(timed_out)`).
 #[inline(never)]
 pub fn timeout_pending() -> bool {
-    TIMED_OUT.load(Ordering::Acquire)
+    #[cfg(not(feature = "zts"))]
+    {
+        TIMED_OUT.load(Ordering::Acquire)
+    }
+    #[cfg(feature = "zts")]
+    {
+        THREAD_SIGNALS.with(|s| s.timed_out.load(Ordering::Acquire))
+    }
 }
 
 /// Clears pending timeout and interrupt flags for a new request.
 pub fn clear_interrupt() {
-    TIMED_OUT.store(false, Ordering::Release);
-    INTERRUPT.store(false, Ordering::Release);
+    #[cfg(not(feature = "zts"))]
+    {
+        TIMED_OUT.store(false, Ordering::Release);
+        INTERRUPT.store(false, Ordering::Release);
+    }
+    #[cfg(feature = "zts")]
+    {
+        THREAD_SIGNALS.with(|s| {
+            s.timed_out.store(false, Ordering::Release);
+            s.interrupt.store(false, Ordering::Release);
+        });
+    }
 }
 
 /// `register_tick_function(callable $callback, mixed ...$args): bool`.
@@ -746,9 +1003,11 @@ pub(crate) fn set_time_limit(vm: &mut Vm, a: &mut crate::func::Args) -> VmResult
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(feature = "zts"))]
+    use super::INTERRUPT;
     use super::{
         process_cpu_ns, request_interrupt, timer_tick, ExecutionGuard, SafePoint, Tick, TimerCells,
-        EXECUTION_DEPTH, INTERRUPT, NS,
+        EXECUTION_DEPTH, NS,
     };
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -819,7 +1078,41 @@ mod tests {
     #[test]
     fn flag_round_trip() {
         request_interrupt();
+        #[cfg(not(feature = "zts"))]
         assert!(INTERRUPT.swap(false, Ordering::AcqRel));
+        #[cfg(feature = "zts")]
+        assert!(super::THREAD_SIGNALS.with(|s| s.interrupt.swap(false, Ordering::AcqRel)));
+    }
+
+    #[cfg(feature = "zts")]
+    #[test]
+    fn zts_interrupt_and_timeout_are_isolated_per_thread() {
+        let t1 = std::thread::spawn(|| {
+            super::clear_interrupt();
+            super::arm_timer(1, 0);
+            // Wait up to 2.5s for this thread's 1s timer to fire.
+            let start = std::time::Instant::now();
+            while !super::timeout_pending()
+                && start.elapsed() < std::time::Duration::from_millis(2500)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let fired = super::timeout_pending();
+            super::arm_timer(0, 0);
+            super::clear_interrupt();
+            fired
+        });
+        let t2 = std::thread::spawn(|| {
+            super::clear_interrupt();
+            super::arm_timer(30, 0);
+            std::thread::sleep(std::time::Duration::from_millis(1300));
+            let fired = super::timeout_pending();
+            super::arm_timer(0, 0);
+            super::clear_interrupt();
+            fired
+        });
+        assert!(t1.join().unwrap(), "1s timer thread should time out");
+        assert!(!t2.join().unwrap(), "30s timer thread must not time out");
     }
 
     #[test]

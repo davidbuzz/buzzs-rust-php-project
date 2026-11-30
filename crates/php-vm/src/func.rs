@@ -18,12 +18,57 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// resolves the callee at plan time without a per-entry name lookup, so
 /// its entry code compares this counter with the planned value and
 /// disarms itself when they differ (see `jit.rs`).
+#[cfg(not(feature = "zts"))]
 pub(crate) static FUNC_TABLE_VERSION: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(feature = "zts")]
+thread_local! {
+    /// Per-thread function-table version under ZTS: one thread clearing its
+    /// runtime caches does not disarm another thread's JIT traces. Heap-boxed
+    /// so its address stays stable for the lifetime of the thread.
+    static THREAD_FUNC_TABLE_VERSION: Box<AtomicU64> = Box::new(AtomicU64::new(1));
+}
+
+/// Current function table version for the executing thread.
+#[inline]
+pub(crate) fn func_table_version() -> u64 {
+    #[cfg(not(feature = "zts"))]
+    {
+        FUNC_TABLE_VERSION.load(Ordering::Relaxed)
+    }
+    #[cfg(feature = "zts")]
+    {
+        THREAD_FUNC_TABLE_VERSION.with(|v| v.load(Ordering::Relaxed))
+    }
+}
+
+/// Pointer to the current thread's function table version counter, for JIT
+/// trace entry guards.
+#[inline]
+pub(crate) fn func_table_version_ptr() -> *const u64 {
+    #[cfg(not(feature = "zts"))]
+    {
+        FUNC_TABLE_VERSION.as_ptr()
+    }
+    #[cfg(feature = "zts")]
+    {
+        THREAD_FUNC_TABLE_VERSION.with(|v| v.as_ptr())
+    }
+}
 
 /// Records a change to the function table.
 #[inline]
 pub(crate) fn bump_func_table_version() {
-    FUNC_TABLE_VERSION.fetch_add(1, Ordering::Relaxed);
+    #[cfg(not(feature = "zts"))]
+    {
+        FUNC_TABLE_VERSION.fetch_add(1, Ordering::Relaxed);
+    }
+    #[cfg(feature = "zts")]
+    {
+        THREAD_FUNC_TABLE_VERSION.with(|v| {
+            v.fetch_add(1, Ordering::Relaxed);
+        });
+    }
 }
 
 /// Function flags (`ZEND_ACC_*` subset).

@@ -6,9 +6,23 @@ use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-/// Views a byte path as a `Path`.
+/// Views a byte path as a `Path` (resolved against the thread's virtual
+/// working directory under `zts`).
+#[cfg(not(feature = "zts"))]
 pub fn os_path(p: &[u8]) -> &Path {
     Path::new(OsStr::from_bytes(p))
+}
+
+/// Views a byte path as a `Path`, resolved against the thread's virtual
+/// working directory (`TSRM/tsrm_virtual_cwd.c`) when relative under `zts`.
+#[cfg(feature = "zts")]
+pub fn os_path(p: &[u8]) -> std::borrow::Cow<'_, Path> {
+    let raw = Path::new(OsStr::from_bytes(p));
+    if raw.is_absolute() || p.is_empty() {
+        std::borrow::Cow::Borrowed(raw)
+    } else {
+        std::borrow::Cow::Owned(php_support::vcwd::resolve(raw))
+    }
 }
 
 /// Converts a `Path` to bytes.

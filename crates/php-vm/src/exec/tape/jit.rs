@@ -71,7 +71,7 @@ use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use super::{src, tmp_off, Inst, St, TOp, Tape, KC, KI, KL, KR, KT, SLOT_SHIFT};
-use crate::func::{Func, FUNC_TABLE_VERSION};
+use crate::func::Func;
 use crate::opcode::PROP_CACHE_THIS;
 use crate::opcode::{ArgSrc, ClassSpec, FetchMode, Op, Operand, PlaceBase};
 use crate::place::propcache::{PC_DYN, PC_ISSET, PC_READ, PC_WRITE};
@@ -4471,7 +4471,7 @@ fn plan(
         has_calls,
         frame,
         version_guard,
-        version: FUNC_TABLE_VERSION.load(Ordering::Relaxed),
+        version: crate::func::func_table_version(),
     })
 }
 
@@ -8009,7 +8009,7 @@ impl Emitter {
         // caches`) bumps the version with it, so a stale inlined body,
         // constant value or pinned cell cannot be reached.
         if self.plan.has_calls || self.plan.version_guard {
-            self.movabs_rax(crate::func::FUNC_TABLE_VERSION.as_ptr() as i64);
+            self.movabs_rax(crate::func::func_table_version_ptr() as i64);
             // `cmp qword [rax], imm32` (`81 /7`, mod=00 rm=000: 0x38).
             self.put(&[REX_W, 0x81, 0x38]);
             self.put(

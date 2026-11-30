@@ -196,11 +196,15 @@ pub struct ExecResult {
 
 fn spawn_shell(cmd: &[u8]) -> std::io::Result<std::process::Child> {
     use std::os::unix::ffi::OsStrExt;
-    Command::new("/bin/sh")
-        .arg("-c")
+    let mut c = Command::new("/bin/sh");
+    c.arg("-c")
         .arg(std::ffi::OsStr::from_bytes(cmd))
-        .stdout(Stdio::piped())
-        .spawn()
+        .stdout(Stdio::piped());
+    #[cfg(feature = "zts")]
+    if let Ok(cwd) = php_support::vcwd::current_dir() {
+        c.current_dir(cwd);
+    }
+    c.spawn()
 }
 
 /// `pclose()` result processing of `php_stdiop_close()`: the exit code if

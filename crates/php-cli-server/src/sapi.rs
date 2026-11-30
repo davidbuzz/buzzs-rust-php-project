@@ -1420,10 +1420,10 @@ fn run_request_inner(
         let src = crate::router::rewrite(&src).unwrap_or(src);
         // `php_cli_server_dispatch_router()`: the working directory the
         // router leaves is undone (requests share the process).
-        let old_cwd = std::env::current_dir().ok();
+        let old_cwd = php_support::vcwd::current_dir().ok();
         r = execute_named_script(vm, &src, router);
         if let Some(dir) = old_cwd {
-            let _ = std::env::set_current_dir(dir);
+            let _ = php_support::vcwd::set_current_dir(&dir);
         }
         let declined = r.is_ok() && ctx.router_declined.get();
         if !declined {
@@ -1441,7 +1441,7 @@ fn run_request_inner(
         let path = ctx.request.path_translated.clone().unwrap_or_default();
         let p = std::path::Path::new(std::ffi::OsStr::from_bytes(&path));
         if let Some(dir) = p.parent() {
-            let _ = std::env::set_current_dir(dir);
+            let _ = php_support::vcwd::set_current_dir(dir);
         }
         r = if let Ok(src) = std::fs::read(p) {
             // php_execute_script(): max_execution_time after max_input_time.
@@ -1544,7 +1544,7 @@ fn run_cgi_script(vm: &mut Vm, ctx: &RequestCtx, cgi: &CgiInfo) {
         let opened = php_streams::paths::expand_filepath(&path).unwrap_or_else(|| path.clone());
         if !cgi.no_chdir {
             if let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
-                let _ = std::env::set_current_dir(dir);
+                let _ = php_support::vcwd::set_current_dir(dir);
             }
         }
         (src, opened)

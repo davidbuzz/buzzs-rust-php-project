@@ -453,8 +453,15 @@ pub fn startup_constant(name: &[u8]) -> Option<Vec<u8>> {
         b"E_USER_DEPRECATED" => 16384,
         b"E_ALL" => 30719,
         b"PHP_INT_MAX" => i64::MAX,
-        // Booleans (`REGISTER_BOOL_CONSTANT`): false reads as "".
-        b"PHP_DEBUG" | b"PHP_ZTS" => return Some(Vec::new()),
+        // Booleans (`REGISTER_BOOL_CONSTANT`): true reads as "1", false as "".
+        b"PHP_DEBUG" => return Some(Vec::new()),
+        b"PHP_ZTS" => {
+            return Some(if cfg!(feature = "zts") {
+                b"1".to_vec()
+            } else {
+                Vec::new()
+            });
+        }
         b"PHP_VERSION" => return Some(php_vm::PHP_VERSION.as_bytes().to_vec()),
         b"PHP_OS" | b"PHP_OS_FAMILY" => return Some(b"Linux".to_vec()),
         b"PHP_EOL" => return Some(b"\n".to_vec()),
@@ -469,10 +476,16 @@ mod tests {
     use super::*;
 
     /// Boolean constants read as their string form in an ini file: false
-    /// is "" (`/usr/bin/php8.5` gives `x = PHP_ZTS` the value "").
+    /// is "", true is "1" (`/usr/bin/php8.5` gives `x = PHP_ZTS` the value
+    /// "" in NTS and "1" in ZTS).
     #[test]
     fn boolean_startup_constants_read_as_empty() {
-        assert_eq!(startup_constant(b"PHP_ZTS"), Some(Vec::new()));
+        let want_zts = if cfg!(feature = "zts") {
+            b"1".to_vec()
+        } else {
+            Vec::new()
+        };
+        assert_eq!(startup_constant(b"PHP_ZTS"), Some(want_zts));
         assert_eq!(startup_constant(b"PHP_DEBUG"), Some(Vec::new()));
         assert_eq!(startup_constant(b"PHP_INT_SIZE"), Some(b"8".to_vec()));
     }

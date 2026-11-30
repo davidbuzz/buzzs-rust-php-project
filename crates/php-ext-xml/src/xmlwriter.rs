@@ -190,7 +190,10 @@ fn check_path(vm: &mut Vm, a: &Args, uri: &[u8]) -> VmResult<()> {
 }
 
 fn cwd() -> std::path::PathBuf {
-    std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"))
+    use std::os::unix::ffi::OsStrExt;
+    php_streams::sys::getcwd()
+        .map(|b| std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&b)))
+        .unwrap_or_else(|| std::path::PathBuf::from("/"))
 }
 
 fn open_uri(vm: &mut Vm, a: &Args) -> VmResult<Option<XmlWriter>> {

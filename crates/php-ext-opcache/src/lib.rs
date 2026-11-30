@@ -613,7 +613,15 @@ fn opcache_request_startup(vm: &mut Vm) {
         log_shm_event(vm, ev);
     });
 
-    let accel_enabled = shm.accelerator_enabled();
+    let mut accel_enabled = shm.accelerator_enabled();
+    #[cfg(feature = "zts")]
+    if accel_enabled {
+        if ensure_counted(shm) {
+            ZCG.with(|g| g.borrow_mut().pcre_reseted = false);
+        } else {
+            accel_enabled = false;
+        }
+    }
     let shm_last_restart = shm.last_restart_time();
     let mut clean_realpath = false;
     ZCG.with(|g| {
@@ -1464,7 +1472,7 @@ fn accel_make_persistent_key(vm: &mut Vm, filename: &[u8]) -> Option<Vec<u8>> {
     if !vm.ini_bool("opcache.use_cwd") {
         return Some(filename.to_vec());
     }
-    let cwd = match std::env::current_dir() {
+    let cwd = match php_support::vcwd::current_dir() {
         Ok(c) => c.into_os_string().into_encoded_bytes(),
         Err(e) => {
             vm_accel_log(
@@ -1519,7 +1527,8 @@ fn script_key_path(filename: &ZStr) -> std::path::PathBuf {
     if is_normalized_absolute(bytes) {
         return path.to_path_buf();
     }
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    let resolved = php_support::vcwd::resolve(path);
+    std::fs::canonicalize(&resolved).unwrap_or(resolved)
 }
 
 /// Whether `path` is absolute and normalized: no empty, `.` or `..`
@@ -2163,7 +2172,7 @@ fn opcache_cached_include(vm: &mut Vm, name: &[u8]) -> VmResult<Option<(ZStr, Rc
         let full = if path.is_absolute() {
             path.to_path_buf()
         } else {
-            match std::env::current_dir() {
+            match php_support::vcwd::current_dir() {
                 Ok(cwd) => cwd.join(path),
                 Err(_) => return Ok(None),
             }
@@ -2619,8 +2628,10 @@ fn opcache_compile_file(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
         return Ok(Value::Bool(false));
     }
 
-    let path = std::path::Path::new(std::ffi::OsStr::from_bytes(filename_z.as_bytes()));
-    let realpath = match std::fs::canonicalize(path) {
+    let path = php_support::vcwd::resolve(std::path::Path::new(std::ffi::OsStr::from_bytes(
+        filename_z.as_bytes(),
+    )));
+    let realpath = match std::fs::canonicalize(&path) {
         Ok(p) => p,
         Err(_) => return Ok(Value::Bool(false)),
     };
@@ -2684,10 +2695,12 @@ fn opcache_invalidate(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
         return Ok(Value::Bool(false));
     };
 
-    let path = std::path::Path::new(std::ffi::OsStr::from_bytes(filename_z.as_bytes()));
-    let (realpath, mut file_found) = match std::fs::canonicalize(path) {
+    let path = php_support::vcwd::resolve(std::path::Path::new(std::ffi::OsStr::from_bytes(
+        filename_z.as_bytes(),
+    )));
+    let (realpath, mut file_found) = match std::fs::canonicalize(&path) {
         Ok(p) => (p, true),
-        Err(_) => (path.to_path_buf(), false),
+        Err(_) => (path, false),
     };
 
     let file_cache_dir = get_ini_string(vm, "opcache.file_cache");
@@ -3017,8 +3030,10 @@ fn opcache_is_script_cached(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
         script = shm.find(&key, root_hash);
     }
     if script.is_none() {
-        let path = std::path::Path::new(std::ffi::OsStr::from_bytes(filename_z.as_bytes()));
-        if let Ok(realpath) = std::fs::canonicalize(path) {
+        let path = php_support::vcwd::resolve(std::path::Path::new(std::ffi::OsStr::from_bytes(
+            filename_z.as_bytes(),
+        )));
+        if let Ok(realpath) = std::fs::canonicalize(&path) {
             script = shm.find(realpath.as_os_str().as_bytes(), root_hash);
         }
     }
@@ -3049,8 +3064,10 @@ fn opcache_is_script_cached_in_file_cache(vm: &mut Vm, a: &mut Args) -> VmResult
         return Ok(Value::Bool(false));
     }
 
-    let path = std::path::Path::new(std::ffi::OsStr::from_bytes(filename_z.as_bytes()));
-    let realpath = match std::fs::canonicalize(path) {
+    let path = php_support::vcwd::resolve(std::path::Path::new(std::ffi::OsStr::from_bytes(
+        filename_z.as_bytes(),
+    )));
+    let realpath = match std::fs::canonicalize(&path) {
         Ok(p) => p,
         Err(_) => return Ok(Value::Bool(false)),
     };

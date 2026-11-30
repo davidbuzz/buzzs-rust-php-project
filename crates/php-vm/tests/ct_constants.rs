@@ -171,5 +171,10 @@ fn magic_constants_fold_into_compile_time_arrays() {
 #[test]
 fn build_constants_are_booleans() {
     let out = run("<?php var_dump(PHP_ZTS, PHP_DEBUG, ZEND_THREAD_SAFE, ZEND_DEBUG_BUILD);");
-    assert_eq!(out, "bool(false)\nbool(false)\nbool(false)\nbool(false)\n");
+    let zts = if cfg!(feature = "zts") {
+        "bool(true)"
+    } else {
+        "bool(false)"
+    };
+    assert_eq!(out, format!("{zts}\nbool(false)\n{zts}\nbool(false)\n"));
 }

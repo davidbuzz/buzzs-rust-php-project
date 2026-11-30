@@ -168,9 +168,7 @@ fn open(vm: &mut Vm, a: &Args, style: CallStyle, rep: &mut Reporter) -> VmResult
         if !allowed {
             return Ok(None);
         }
-        let cwd = std::env::current_dir()
-            .map(|p| std::os::unix::ffi::OsStringExt::into_vec(p.into_os_string()))
-            .unwrap_or_default();
+        let cwd = php_streams::sys::getcwd().unwrap_or_default();
         match php_fileinfo::expand_filepath(&db, &cwd) {
             Some(p) => resolved = Some(p),
             None => return Ok(None),

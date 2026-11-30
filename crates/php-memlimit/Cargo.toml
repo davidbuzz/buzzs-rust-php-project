@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+zts = []
+
 [dependencies]
 # `local_dynamic_tls`: mimalloc's C code uses the local-dynamic TLS model
 # instead of initial-exec. With initial-exec, a shared object that links it

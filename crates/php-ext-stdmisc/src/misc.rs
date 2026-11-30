@@ -424,6 +424,7 @@ const DEFAULT_FILTERS: &[&str] = &[
 ];
 
 /// The general rows of `phpinfo()` from "PHP API" to "`DTrace` Support".
+#[cfg(not(feature = "zts"))]
 const ENGINE_ROWS: &[(&str, &str)] = &[
     ("PHP API", "20240925"),
     ("PHP Extension", "20240925"),
@@ -437,6 +438,26 @@ const ENGINE_ROWS: &[(&str, &str)] = &[
     ("Zend Memory Manager", "enabled"),
     ("Zend Multibyte Support", "disabled"),
     ("Zend Max Execution Timers", "disabled"),
+    ("IPv6 Support", "enabled"),
+    ("DTrace Support", "disabled"),
+];
+
+/// The general rows of `phpinfo()` under ZTS (`--enable-zts`).
+#[cfg(feature = "zts")]
+const ENGINE_ROWS: &[(&str, &str)] = &[
+    ("PHP API", "20240925"),
+    ("PHP Extension", "20240925"),
+    ("Zend Extension", "420240925"),
+    ("Zend Extension Build", "API420240925,TS"),
+    ("PHP Extension Build", "API20240925,TS"),
+    ("PHP Integer Size", "64 bits"),
+    ("Debug Build", "no"),
+    ("Thread Safety", "enabled"),
+    ("Thread API", "POSIX Threads"),
+    ("Zend Signal Handling", "enabled"),
+    ("Zend Memory Manager", "enabled"),
+    ("Zend Multibyte Support", "disabled"),
+    ("Zend Max Execution Timers", "enabled"),
     ("IPv6 Support", "enabled"),
     ("DTrace Support", "disabled"),
 ];

@@ -86,6 +86,10 @@ pub fn last_errno() -> i32 {
 }
 
 fn cpath(path: &[u8]) -> io::Result<CString> {
+    #[cfg(feature = "zts")]
+    let resolved = php_support::vcwd::resolve_bytes(path);
+    #[cfg(feature = "zts")]
+    let path = resolved.as_slice();
     CString::new(path).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
 }
 
@@ -139,17 +143,29 @@ pub const LOCK_UN: i32 = libc::LOCK_UN;
 /// `EWOULDBLOCK`.
 pub const EWOULDBLOCK: i32 = libc::EWOULDBLOCK;
 
+static UMASK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// `umask(mask)`, returning the previous mask.
 pub fn umask(mask: u32) -> u32 {
+    let _g = UMASK_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // SAFETY: umask has no preconditions.
     unsafe { libc::umask(mask as libc::mode_t) }
 }
 
 /// Reads the current umask without changing it.
 pub fn current_umask() -> u32 {
-    let old = umask(0o022);
-    umask(old);
-    old
+    let _g = UMASK_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // SAFETY: umask has no preconditions; held under UMASK_LOCK so no
+    // concurrent thread observes the temporary mask.
+    unsafe {
+        let old = libc::umask(0o022);
+        libc::umask(old);
+        old
+    }
 }
 
 /// `isatty(fd)`.
@@ -369,7 +385,7 @@ impl Drop for DirHandle {
 
 /// `getcwd()` as bytes.
 pub fn getcwd() -> Option<Vec<u8>> {
-    std::env::current_dir()
+    php_support::vcwd::current_dir()
         .ok()
         .map(|p| p.as_os_str().as_bytes().to_vec())
 }

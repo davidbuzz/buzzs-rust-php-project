@@ -279,6 +279,11 @@ pub struct Shm {
     /// The threads of one process take the file lock one at a time
     /// (`zts_lock`): `fcntl` locks belong to the process.
     thread_lock: Mutex<()>,
+    /// In-process active reader count (`accel_zts_readers`): `fcntl` byte-1
+    /// read locks are per-process, so we take `F_RDLCK` on 0 → 1 and drop it
+    /// on 1 → 0, and restarts require both `local_readers == 0` and
+    /// `F_GETLK == F_UNLCK`.
+    local_readers: Mutex<usize>,
 }
 
 // SAFETY: the segment is shared memory meant to be used by every thread
@@ -384,6 +389,7 @@ impl Shm {
             lock_fd,
             memory_consumption: size,
             thread_lock: Mutex::new(()),
+            local_readers: Mutex::new(0),
         };
         shm.init(config, now)?;
         Ok(shm)
@@ -522,29 +528,61 @@ impl Shm {
         }
     }
 
-    /// `accel_activate_add`: this process uses the segment until
-    /// [`Shm::deactivate`].
+    /// `accel_activate_add` / `accel_zts_readers_add`: this thread/process
+    /// uses the segment until [`Shm::deactivate`].
     #[must_use]
     pub fn activate(&self) -> bool {
-        self.fcntl(libc::F_SETLK, libc::F_RDLCK, 1)
+        let mut readers = self
+            .local_readers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *readers == 0 && !self.fcntl(libc::F_SETLK, libc::F_RDLCK, 1) {
+            return false;
+        }
+        *readers += 1;
+        true
     }
 
-    /// `accel_deactivate_sub`.
+    /// `accel_deactivate_sub` / `accel_zts_readers_sub`.
     pub fn deactivate(&self) {
-        self.fcntl(libc::F_SETLK, libc::F_UNLCK, 1);
+        let mut readers = self
+            .local_readers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *readers == 0 {
+            return;
+        }
+        *readers -= 1;
+        if *readers == 0 {
+            self.fcntl(libc::F_SETLK, libc::F_UNLCK, 1);
+        }
     }
 
-    /// `accel_is_inactive`: whether no other process uses the segment
-    /// (`F_GETLK` does not report this process's own read lock). With
-    /// `force_restart_timeout` passed since the restart was scheduled, the
-    /// processes holding it are killed (`kill_all_lockers`), and the
-    /// restart waits for the next request.
+    /// `accel_is_inactive`: whether no other thread or process uses the
+    /// segment (`F_GETLK` does not report this process's own read lock).
     pub fn is_inactive(
         &self,
         force_restart_timeout: i64,
         now: i64,
         log: &mut dyn FnMut(&str),
     ) -> bool {
+        let readers = self
+            .local_readers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.is_inactive_with_readers(&readers, force_restart_timeout, now, log)
+    }
+
+    fn is_inactive_with_readers(
+        &self,
+        readers: &usize,
+        force_restart_timeout: i64,
+        now: i64,
+        log: &mut dyn FnMut(&str),
+    ) -> bool {
+        if *readers > 0 {
+            return false;
+        }
         // SAFETY: a plain `struct flock` query on the lock file.
         let mut fl: libc::flock = unsafe { std::mem::zeroed() };
         fl.l_type = libc::F_WRLCK as libc::c_short;
@@ -1197,8 +1235,15 @@ impl Shm {
         if !g.restart_pending.load(Ordering::Acquire) {
             return None;
         }
+        // Hold `local_readers` across the inactivity check and restart so no
+        // sibling thread in this process can enter `activate()` mid-restart
+        // (`accel_zts_restart_begin` / `accel_zts_restart_end`).
+        let readers = self
+            .local_readers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut msg = |m: &str| log(LogEvent::Warning(m));
-        if !self.is_inactive(force_restart_timeout, request_time, &mut msg) {
+        if !self.is_inactive_with_readers(&readers, force_restart_timeout, request_time, &mut msg) {
             return None;
         }
         log(LogEvent::Restarting);
@@ -1556,5 +1601,28 @@ mod tests {
         shm.add_script(b"/parent.php", None, 1, true, 64, 1, 0, 0.05, 180, &mut log)
             .unwrap();
         assert_eq!(shm.num_direct_entries(), 2);
+    }
+
+    #[test]
+    fn active_reader_thread_blocks_restart_until_deactivate() {
+        let shm = Shm::startup(&config(8, 0, 200), 1).unwrap();
+        let mut log = quiet();
+        shm.add_script(b"/a.php", None, 1, true, 64, 1, 0, 0.05, 180, &mut log)
+            .unwrap();
+        assert!(shm.activate());
+        assert!(shm.activate());
+        shm.schedule_restart(RestartReason::User, 10, 180, &mut log);
+        // Two active readers block restart.
+        assert_eq!(shm.restart_if_pending(11, 180, &mut log), None);
+        // First reader leaves: one reader still blocks restart.
+        shm.deactivate();
+        assert_eq!(shm.restart_if_pending(11, 180, &mut log), None);
+        // Last reader leaves: restart now completes.
+        shm.deactivate();
+        assert_eq!(
+            shm.restart_if_pending(11, 180, &mut log),
+            Some(RestartReason::User)
+        );
+        assert_eq!(shm.manual_restarts(), 1);
     }
 }

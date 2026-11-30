@@ -10,6 +10,7 @@
 //! [`drain`] collects ready slots in arrival order.
 
 use crate::sys::RawSigInfo;
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, Ordering};
 
 /// Number of records (PHP preallocates `num_signals` spares; signals
@@ -42,7 +43,12 @@ impl Slot {
 static SLOTS: [Slot; CAPACITY] = [const { Slot::new() }; CAPACITY];
 static SEQ: AtomicU64 = AtomicU64::new(0);
 static PENDING: AtomicBool = AtomicBool::new(false);
-static ASYNC: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// `PCNTL_G(async_signals)`: per-thread in php-src ZTS (while signals
+    /// themselves remain process-wide).
+    static ASYNC: Cell<bool> = const { Cell::new(false) };
+}
 
 /// Records a delivered signal.  Called from the signal handler, so it uses
 /// nothing but lock-free atomics.
@@ -115,9 +121,9 @@ pub(crate) fn set_pending() {
 /// pending and `pcntl_async_signals(true)` is in effect (PHP sets
 /// `EG(vm_interrupt)` in that case).
 pub fn async_interrupt_pending() -> bool {
-    ASYNC.load(Ordering::Relaxed) && signals_pending()
+    ASYNC.with(Cell::get) && signals_pending()
 }
 
 pub(crate) fn set_async(on: bool) {
-    ASYNC.store(on, Ordering::Relaxed);
+    ASYNC.with(|a| a.set(on));
 }

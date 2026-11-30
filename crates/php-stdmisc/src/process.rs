@@ -420,10 +420,24 @@ pub fn proc_open(
             actions.push(FileAction::Close(child));
         }
     }
+    #[cfg(not(feature = "zts"))]
     let chdir_index = cwd.map(|c| {
         actions.push(FileAction::Chdir(c.to_vec()));
         actions.len() - 1
     });
+    #[cfg(feature = "zts")]
+    let chdir_index = match cwd {
+        Some(c) => {
+            actions.push(FileAction::Chdir(php_support::vcwd::resolve_bytes(c)));
+            Some(actions.len() - 1)
+        }
+        None => {
+            if let Ok(cur) = php_support::vcwd::current_dir() {
+                actions.push(FileAction::Chdir(cur.into_os_string().into_encoded_bytes()));
+            }
+            None
+        }
+    };
     let mut chdir_failed = None;
     let mut on_err = |i: usize, e: i32| {
         if Some(i) == chdir_index {

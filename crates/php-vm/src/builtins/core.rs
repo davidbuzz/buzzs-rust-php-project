@@ -1582,7 +1582,7 @@ fn class_alias(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
 }
 
 fn getcwd(_vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
-    Ok(match std::env::current_dir() {
+    Ok(match php_support::vcwd::current_dir() {
         Ok(p) => {
             use std::os::unix::ffi::OsStrExt;
             sv(p.as_os_str().as_bytes())
@@ -1594,7 +1594,9 @@ fn getcwd(_vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
 fn chdir(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     let d = s(a, 0);
     use std::os::unix::ffi::OsStrExt;
-    match std::env::set_current_dir(std::ffi::OsStr::from_bytes(d.as_bytes())) {
+    match php_support::vcwd::set_current_dir(std::path::Path::new(std::ffi::OsStr::from_bytes(
+        d.as_bytes(),
+    ))) {
         Ok(()) => Ok(Value::Bool(true)),
         Err(e) => {
             vm.docref(
@@ -3059,8 +3061,6 @@ pub(crate) fn register(vm: &mut Vm) {
         ("PHP_MAXPATHLEN", 4096),
         ("PHP_INT_SIZE", 8),
         ("PHP_FLOAT_DIG", 15),
-        ("ZEND_THREAD_SAFE", 0),
-        ("ZEND_DEBUG_BUILD", 0),
     ] {
         constant(vm, n, Value::Int(v));
     }
@@ -3073,10 +3073,10 @@ pub(crate) fn register(vm: &mut Vm) {
             Some(&ZStr::from("the error level was removed")),
         ),
     );
-    constant(vm, "ZEND_THREAD_SAFE", Value::Bool(false));
+    constant(vm, "ZEND_THREAD_SAFE", Value::Bool(cfg!(feature = "zts")));
     constant(vm, "ZEND_DEBUG_BUILD", Value::Bool(false));
     // `REGISTER_BOOL_CONSTANT` in main/main_arginfo.h.
-    constant(vm, "PHP_ZTS", Value::Bool(false));
+    constant(vm, "PHP_ZTS", Value::Bool(cfg!(feature = "zts")));
     constant(vm, "PHP_DEBUG", Value::Bool(false));
     // `zend_register_standard_constants()`: real constants, which
     // `get_defined_constants()` lists and `defined()` finds.

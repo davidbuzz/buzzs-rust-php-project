@@ -284,7 +284,7 @@ fn chdir(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     if !allowed {
         return Ok(Value::Bool(false));
     }
-    if let Err(e) = std::env::set_current_dir(php_streams::util::os_path(&path)) {
+    if let Err(e) = php_support::vcwd::set_current_dir(&*php_streams::util::os_path(&path)) {
         let errno = e.raw_os_error().unwrap_or(0);
         vm.php_warning(&format!(
             "{} (errno {errno})",

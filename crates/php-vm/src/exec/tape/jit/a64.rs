@@ -2006,7 +2006,7 @@ impl A64 {
             self.mov_imm(SCR, self.scratch);
         }
         if self.plan.has_calls || self.plan.version_guard {
-            self.mov_imm(T0, crate::func::FUNC_TABLE_VERSION.as_ptr() as i64);
+            self.mov_imm(T0, crate::func::func_table_version_ptr() as i64);
             self.mem(true, Width::X, T0, T0, 0);
             #[allow(clippy::cast_possible_wrap)]
             self.mov_imm(T1, self.plan.version as i64);

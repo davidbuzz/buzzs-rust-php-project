@@ -85,9 +85,10 @@ fn observe(event: HeapEvent) {
     }
 }
 
-/// The original heap's address (`ZT_G(original_heap)`).
+/// The original heap's address (`ZT_G(original_heap)`): the calling
+/// thread's allocator.
 fn original_heap() -> usize {
-    std::ptr::addr_of!(php_memlimit::GLOBAL).addr()
+    std::ptr::from_ref(php_memlimit::current()).addr()
 }
 
 /// `zend_test_mm_custom_handlers_init`.

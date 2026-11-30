@@ -290,6 +290,26 @@ pub fn is_heap_block(p: *const u8) -> bool {
         .is_some_and(|w| w.load(Relaxed) & (1u64 << (chunk & 63)) != 0)
 }
 
+/// The heap that holds the heap block `p`: the owner recorded in its
+/// chunk's header (`zend_mm_chunk.heap`).
+///
+/// # Safety
+///
+/// `p` lies in a live heap chunk ([`is_heap_block`]): the caller holds a
+/// live block of it, so the chunk is not given back meanwhile.
+#[inline]
+// Chunks are aligned to their size, far more than the header needs.
+#[allow(clippy::cast_ptr_alignment)]
+pub(crate) unsafe fn chunk_heap(p: *const u8) -> *const Heap {
+    let chunk = p.map_addr(|a| a & !(CHUNK_SIZE - 1)).cast::<Chunk>();
+    // SAFETY: the header starts the live chunk (contract). Only this field
+    // is read, through a raw pointer, so the owner's concurrent writes to
+    // the other fields are not touched. It was written before any block
+    // of the chunk was handed out, and the caller got its block through
+    // synchronisation that follows that.
+    unsafe { ptr::addr_of!((*chunk).heap).read() }
+}
+
 /// Records the chunk starting at `chunk`; `false` if its address is beyond
 /// the map.
 fn mark_chunk(chunk: *const u8) -> bool {
@@ -359,6 +379,10 @@ unsafe fn write_next(p: *mut u8, next: *mut u8) {
 /// memory (never two references at a time).
 #[repr(C)]
 struct Chunk {
+    /// The heap the chunk belongs to (`zend_mm_chunk.heap`), written once
+    /// when the chunk is made: with one heap per PHP thread, a block freed
+    /// on any thread goes back to the heap that holds it ([`chunk_heap`]).
+    heap: *const Heap,
     /// The next chunk of the heap's list, null for the last.
     next: *mut Chunk,
     /// Pages not in use (`free_pages`).
@@ -834,6 +858,7 @@ impl Heap {
         // the list's chunks are live.
         unsafe {
             chunk.write(Chunk {
+                heap: ptr::from_ref(self),
                 next: ptr::null_mut(),
                 free_pages: USABLE_PAGES as u32,
                 free_tail: FIRST_PAGE as u32,
@@ -1341,6 +1366,7 @@ mod tests {
         let mut map = [0u32; PAGES];
         map[0] = lrun(FIRST_PAGE);
         let c = Box::into_raw(Box::new(Chunk {
+            heap: ptr::null(),
             next: ptr::null_mut(),
             free_pages: u32::try_from(USABLE_PAGES).expect("pages"),
             free_tail: u32::try_from(FIRST_PAGE).expect("page"),

@@ -14,7 +14,7 @@ pub mod posix;
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 use crate::time::unixtime2date;
 use posix::{parse_posix_str, transitions_for_year, PosixStr};
@@ -728,23 +728,27 @@ impl TzInfo {
     }
 }
 
-fn cache() -> &'static Mutex<HashMap<String, Arc<TzInfo>>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Arc<TzInfo>>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+thread_local! {
+    /// `DATEG(tzcache)`: per-thread timezone cache, cleared at RSHUTDOWN.
+    static CACHE: std::cell::RefCell<HashMap<String, Arc<TzInfo>>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// Clears the thread's timezone cache (`DATEG(tzcache)` at RSHUTDOWN).
+pub fn clear_cache() {
+    CACHE.with(|c| c.borrow_mut().clear());
 }
 
 /// Looks up (and caches) a zone by identifier, case-insensitively, like
 /// PHP's `php_date_parse_tzfile`. The zone keeps the caller's spelling.
 pub fn get(name: &str) -> Option<Arc<TzInfo>> {
-    if let Ok(c) = cache().lock() {
-        if let Some(tz) = c.get(name) {
-            return Some(Arc::clone(tz));
-        }
+    if let Some(tz) = CACHE.with(|c| c.borrow().get(name).cloned()) {
+        return Some(tz);
     }
     let tz = Arc::new(parse_tzfile(name).ok()?);
-    if let Ok(mut c) = cache().lock() {
-        c.insert(name.to_string(), Arc::clone(&tz));
-    }
+    CACHE.with(|c| {
+        c.borrow_mut().insert(name.to_string(), Arc::clone(&tz));
+    });
     Some(tz)
 }
 

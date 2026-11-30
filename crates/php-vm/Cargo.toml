@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+zts = ["php-memlimit/zts", "php-support/zts"]
+
 [dependencies]
 rustc-hash = "2"
 php-lexer = { path = "../php-lexer" }

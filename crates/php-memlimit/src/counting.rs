@@ -462,6 +462,12 @@ impl<A> CountingAlloc<A> {
         self.heap.chunks()
     }
 
+    /// The small-block heap, as chunk headers record it
+    /// ([`heap::chunk_heap`]).
+    pub(crate) fn heap_addr(&self) -> *const Heap {
+        ptr::from_ref(&self.heap)
+    }
+
     /// Bytes held by live [uncounted](uncounted) blocks (not part of any
     /// usage figure).
     pub fn uncounted_bytes(&self) -> usize {
@@ -1793,6 +1799,20 @@ impl<A: GlobalAlloc> CountingAlloc<A> {
                 unsafe { self.heap.gc_at_request_end(&self.inner) };
             }
             self.unbind_current_thread();
+        }
+    }
+
+    /// The collection [`request_end`](Self::request_end) makes for a thread
+    /// that [`request_start`](Self::request_start) bound, for a thread that
+    /// keeps its heap across requests (an
+    /// [attached](crate::attach_thread) PHP thread): after the request's
+    /// teardown, the heap's empty runs and chunks go back once the free
+    /// lists hold more than a little beyond the last collection.
+    pub fn collect_at_request_end(&self) {
+        if self.is_owner() {
+            // SAFETY: the calling thread owns the heap, whose chunks all
+            // come from `inner`.
+            unsafe { self.heap.gc_at_request_end(&self.inner) };
         }
     }
 

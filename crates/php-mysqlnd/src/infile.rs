@@ -49,7 +49,7 @@ fn absolutize(p: &Path) -> PathBuf {
     let base = if p.is_absolute() {
         PathBuf::new()
     } else {
-        std::env::current_dir().unwrap_or_default()
+        php_support::vcwd::current_dir().unwrap_or_default()
     };
     let joined = base.join(p);
     if let Ok(c) = std::fs::canonicalize(&joined) {

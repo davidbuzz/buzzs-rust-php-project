@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+zts = ["php-support/zts"]
+
 [dependencies]
 php-support = { path = "../php-support" }
 libc = "0.2"

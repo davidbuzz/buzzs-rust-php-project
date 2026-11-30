@@ -352,12 +352,20 @@ pub fn nice(inc: i32) -> Result<(), i32> {
 // ------------------------------------------------------------- locale
 
 /// `setlocale(category, locale)` (`None` queries). Returns the resulting
+/// `locale_mutex` (`ext/standard/string.c`): serializes `setlocale()`,
+/// `localeconv()` and `nl_langinfo()` across threads while keeping the
+/// process-wide locale semantics of php-src ZTS.
+static LOCALE_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// locale name, or `None` on failure.
 #[must_use]
 pub fn setlocale(category: i32, locale: Option<&[u8]>) -> Option<Vec<u8>> {
     let loc = locale.map(cstring);
+    let _g = LOCALE_MUTEX
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // SAFETY: the locale argument is NULL or a valid C string; the result
-    // is copied before any other locale call can invalidate it.
+    // is copied under LOCALE_MUTEX before any other locale call can invalidate it.
     let r = unsafe { libc::setlocale(category, loc.as_ref().map_or(ptr::null(), |c| c.as_ptr())) };
     from_cstr(r)
 }
@@ -378,8 +386,11 @@ pub struct Lconv {
 /// `localeconv()` of the current locale.
 #[must_use]
 pub fn localeconv() -> Lconv {
+    let _g = LOCALE_MUTEX
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // SAFETY: localeconv returns a pointer to a static structure valid
-    // until the next localeconv/setlocale call; it is copied immediately.
+    // until the next localeconv/setlocale call; it is copied under LOCALE_MUTEX.
     let l = unsafe { libc::localeconv() };
     if l.is_null() {
         return Lconv::default();
@@ -421,8 +432,11 @@ pub fn localeconv() -> Lconv {
 /// `nl_langinfo(item)`.
 #[must_use]
 pub fn nl_langinfo(item: i32) -> Option<Vec<u8>> {
+    let _g = LOCALE_MUTEX
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // SAFETY: nl_langinfo accepts any item value and returns a pointer to
-    // a string valid until the next locale change; it is copied at once.
+    // a string valid until the next locale change; it is copied under LOCALE_MUTEX.
     from_cstr(unsafe { libc::nl_langinfo(item) })
 }
 
@@ -794,13 +808,19 @@ pub fn closelog() {
 
 // ------------------------------------------------------------- environment
 
+/// `tsrm_env_lock()`: serializes process environment reads and writes
+/// across threads while keeping process-wide semantics as in php-src ZTS.
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The raw `environ` entries, in order.
 #[must_use]
 pub fn environ_entries() -> Vec<Vec<u8>> {
+    let _g = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut out = Vec::new();
     // SAFETY: `environ` is a NULL-terminated array of C strings; each is
-    // copied immediately. The caller must not mutate the environment from
-    // another thread concurrently (same contract as PHP's tsrm_env_lock).
+    // copied immediately under ENV_LOCK.
     unsafe {
         let mut p = environ_ptr();
         while !p.is_null() && !(*p).is_null() {
@@ -815,7 +835,10 @@ pub fn environ_entries() -> Vec<Vec<u8>> {
 #[must_use]
 pub fn getenv(name: &[u8]) -> Option<Vec<u8>> {
     let c = cstring(name);
-    // SAFETY: valid C string; the result is copied immediately.
+    let _g = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // SAFETY: valid C string; the result is copied immediately under ENV_LOCK.
     from_cstr(unsafe { libc::getenv(c.as_ptr()) })
 }
 
@@ -823,14 +846,20 @@ pub fn getenv(name: &[u8]) -> Option<Vec<u8>> {
 #[must_use]
 pub fn setenv(name: &[u8], value: &[u8]) -> bool {
     let (n, v) = (cstring(name), cstring(value));
-    // SAFETY: valid C strings; setenv copies them.
+    let _g = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // SAFETY: valid C strings; setenv copies them under ENV_LOCK.
     unsafe { libc::setenv(n.as_ptr(), v.as_ptr(), 1) == 0 }
 }
 
 /// `unsetenv(name)`.
 pub fn unsetenv(name: &[u8]) {
     let n = cstring(name);
-    // SAFETY: valid C string.
+    let _g = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // SAFETY: valid C string under ENV_LOCK.
     unsafe {
         libc::unsetenv(n.as_ptr());
     }
@@ -841,7 +870,10 @@ pub fn tzset() {
     extern "C" {
         fn tzset();
     }
-    // SAFETY: no preconditions.
+    let _g = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // SAFETY: serialized with environment mutations under ENV_LOCK.
     unsafe { tzset() };
 }
 
