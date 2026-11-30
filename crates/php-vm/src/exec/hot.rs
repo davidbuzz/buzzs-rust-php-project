@@ -150,10 +150,7 @@ pub(super) fn is_hot(op: &Op) -> bool {
                 ..
             }
             | Op::FeFetch { .. }
-            | Op::FeReset {
-                kind: ForeachKind::Value,
-                ..
-            }
+            | Op::FeReset { .. }
             | Op::FeFree { .. }
             | Op::KeyExists { .. }
             | Op::InArray { .. }
@@ -1011,6 +1008,18 @@ pub(super) fn step_ext(f: &mut Frame, ops: &[Op], lits: &[Value], at: usize) -> 
             Some(false) => ip = end as usize,
             None => return DECLINED,
         },
+        // `FE_RESET_RW` of an array held by a compiled variable.
+        Op::FeReset {
+            place,
+            kind: ForeachKind::Ref,
+            iter,
+            end,
+            ..
+        } => match fe_reset_ref_array_in(f, place, iter) {
+            Some(true) => {}
+            Some(false) => ip = end as usize,
+            None => return DECLINED,
+        },
         Op::FeFree { iter } => {
             if !fe_free_array_in(f, iter) {
                 return DECLINED;
@@ -1078,6 +1087,56 @@ pub(super) fn step_ext(f: &mut Frame, ops: &[Op], lits: &[Value], at: usize) -> 
 /// anything else (objects, the warning of a non-iterable value or of an
 /// undefined variable, an occupied iterator slot: the generic op).
 #[inline]
+/// `foreach ($cv as &$v)` over an array (`ZEND_FE_RESET_RW` of a
+/// compiled variable, as [`Vm::op_fe_reset`] makes it): the variable
+/// becomes a reference to its array in place (`ZVAL_MAKE_REF`, as
+/// [`Vm::cv_make_ref_fast`] makes it), an empty array skips the loop, and
+/// otherwise the iterator is registered on the (separated) array. The
+/// by-value reset was a hot op and this one was not: every by-reference
+/// loop took its frame back to `Vm::run` (and the frame's next ops with
+/// it). `None`, nothing changed, for any other place, value or frame state
+/// (an undefined variable, an object, a scalar's warning: the generic op).
+pub(super) fn fe_reset_ref_array_in(
+    f: &mut Frame,
+    place: Option<crate::opcode::PlaceId>,
+    iter: u32,
+) -> Option<bool> {
+    if f.symtab_attached
+        || !matches!(f.kind(), FrameKind::Main | FrameKind::Function)
+        || f.iters.get(iter as usize)?.is_some()
+    {
+        return None;
+    }
+    let cv = {
+        let p = f.code().places.get(place? as usize)?;
+        let (crate::opcode::PlaceBase::Cv(cv), true) = (&p.base, p.segs.is_empty()) else {
+            return None;
+        };
+        *cv as usize
+    };
+    let is_array = match f.slots.cvs().get(cv)?.get()? {
+        Value::Array(_) => true,
+        Value::Reference(r) => matches!(&*r.try_borrow()?, Value::Array(_)),
+        _ => false,
+    };
+    if !is_array {
+        return None;
+    }
+    let r = f.slots.cvs_mut().get_mut(cv)?.as_mut().as_mut()?.make_ref();
+    let id = {
+        let mut held = r.try_borrow_mut()?;
+        let Value::Array(a) = &mut *held else {
+            return None;
+        };
+        if a.is_empty() {
+            return Some(false);
+        }
+        a.make_mut().iterator_add(0)
+    };
+    *f.iters.get_mut(iter as usize)? = Some(crate::vm::ForeachIter::ArrayRef { r, id });
+    Some(true)
+}
+
 pub(super) fn fe_reset_array_in(
     f: &mut Frame,
     lits: &[Value],
