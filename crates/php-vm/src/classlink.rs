@@ -3163,7 +3163,7 @@ fn build_class(
             add_const(
                 Rc::new(ClassConst {
                     name: cname.clone(),
-                    value: RefCell::new(None),
+                    value: crate::class::ResetCell::new(None),
                     expr: value.clone().unwrap_or(ConstExpr::Value(Value::Null)),
                     flags: flags::PUBLIC,
                     class: name.clone(),
@@ -3219,7 +3219,7 @@ fn build_class(
         add_const(
             Rc::new(ClassConst {
                 name: cd.name.clone(),
-                value: RefCell::new(value),
+                value: crate::class::ResetCell::new(value),
                 expr: cd.value.clone(),
                 flags: cd.flags,
                 class: name.clone(),
@@ -3272,7 +3272,7 @@ fn build_class(
             }
             let nc = ClassConst {
                 class: name.clone(),
-                value: RefCell::new(None),
+                value: crate::class::ResetCell::new(None),
                 evaluating: Cell::new(false),
                 ..(**c).clone()
             };
@@ -3793,9 +3793,9 @@ fn build_class(
         method_order,
         reflection_methods: std::cell::OnceCell::new(),
         magic,
-        defaults: RefCell::new(None),
+        defaults: crate::class::ResetCell::new(None),
         backing: decl.backing,
-        enum_cases: RefCell::new(NameMap::default()),
+        enum_cases: crate::class::ResetCell::new(NameMap::default()),
         decl: Some(decl.clone()),
         internal,
         attributes: decl.attributes.clone(),
@@ -3941,6 +3941,13 @@ impl FreshState {
         {
             return None;
         }
+        // What the link left is the fresh state [`FreshState::restore`]
+        // puts back.
+        for (k, _) in &consts {
+            k.value.mark_fresh();
+        }
+        cls.defaults.mark_fresh();
+        cls.enum_cases.mark_fresh();
         Some(FreshState {
             statics,
             consts,
@@ -3953,15 +3960,19 @@ impl FreshState {
             *st.cell.borrow_mut() = st.value.clone();
             st.initialized.set(st.was_initialized);
         }
+        // Only what a request wrote since: an untouched class keeps its
+        // pages shared with the php-fpm master (see `ResetCell`).
         for (k, evaluated) in &self.consts {
             // One the request evaluated is evaluated again by the next.
             if !*evaluated {
-                *k.value.borrow_mut() = None;
+                k.value.restore_with(|| None);
             }
-            k.evaluating.set(false);
+            if k.evaluating.get() {
+                k.evaluating.set(false);
+            }
         }
-        *cls.defaults.borrow_mut() = self.defaults.clone();
-        cls.enum_cases.borrow_mut().clear();
+        cls.defaults.restore_with(|| self.defaults.clone());
+        cls.enum_cases.restore_with(NameMap::default);
     }
 }
 

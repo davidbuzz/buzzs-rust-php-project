@@ -376,7 +376,7 @@ impl ClassBuilder {
                 push_const(
                     Rc::new(ClassConst {
                         name: n.clone(),
-                        value: RefCell::new(Some(v.clone())),
+                        value: crate::class::ResetCell::new(Some(v.clone())),
                         expr: ConstExpr::Value(v.clone()),
                         flags: *f,
                         class: name.clone(),
@@ -394,7 +394,7 @@ impl ClassBuilder {
                 push_const(
                     Rc::new(ClassConst {
                         name: n.clone(),
-                        value: RefCell::new(None),
+                        value: crate::class::ResetCell::new(None),
                         expr: ConstExpr::Value(v.clone().unwrap_or(Value::Null)),
                         flags: flags::PUBLIC,
                         class: name.clone(),
@@ -531,9 +531,9 @@ impl ClassBuilder {
                 method_order: order,
                 reflection_methods: std::cell::OnceCell::new(),
                 magic,
-                defaults: RefCell::new(None),
+                defaults: crate::class::ResetCell::new(None),
                 backing: self.enum_backing.mask(),
-                enum_cases: RefCell::new(NameMap::default()),
+                enum_cases: crate::class::ResetCell::new(NameMap::default()),
                 decl: None,
                 internal,
                 attributes: Vec::new(),
