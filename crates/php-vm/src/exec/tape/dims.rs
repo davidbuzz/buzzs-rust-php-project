@@ -1312,8 +1312,12 @@ fn store_plain_into(f: &mut Frame, to: u32, v: Value) -> Option<Br> {
     ) {
         return None;
     }
-    // An old scalar owns nothing; an old string is released.
-    drop(slot.set(Some(v)));
+    // An old scalar owns nothing; an old string is released, inline (the
+    // drop glue of a whole value was a call, 11 instructions and more).
+    match slot.set(Some(v)) {
+        Some(Value::Str(s)) => drop(s),
+        other => std::mem::forget(other),
+    }
     Some(Br::Jump)
 }
 
@@ -1531,14 +1535,20 @@ fn isset_lean(f: &Frame, inst: &Inst) -> Option<bool> {
     let Some(Value::Array(arr)) = f.slots.cvs().get(inst.a as usize).and_then(CvSlot::get) else {
         return None;
     };
-    let key = match dim_kind(inst) {
+    let kind = dim_kind(inst);
+    let key = match kind {
         KIND_LIT => f.code().literals.get(inst.b as usize),
         KIND_CV => f.slots.cvs().get(inst.b as usize).and_then(CvSlot::get),
         KIND_TMP | KIND_TMPKEEP => f.slots.tmps().get(inst.b as usize),
         _ => None,
     };
     let found = match key? {
-        Value::Str(s) if ArrayKey::surely_str(s.as_bytes()) => arr.lean_find(s, s.hash_now()),
+        // A string literal has this row only when it is no integer key
+        // (`ArrayKey::from_zstr`, when the row is built): only a variable
+        // or a temporary is tested here.
+        Value::Str(s) if kind == KIND_LIT || ArrayKey::surely_str(s.as_bytes()) => {
+            arr.lean_find(s, s.hash_now())
+        }
         Value::Int(i) => arr.lean_get_int(*i),
         _ => return None,
     };

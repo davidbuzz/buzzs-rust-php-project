@@ -1507,6 +1507,10 @@ fn assign_plain(f: &mut Frame, pid: PlaceId, val: Operand, dst: Option<u32>) -> 
             _ => None,
         }
     };
+    // The result for `dst`, set beside the store: the arms return only the
+    // old value still to release (a `(old, result)` pair of options was
+    // moved through the stack byte-wise, 30 instructions a write).
+    let mut result = None;
     let old = match cell {
         // An initialized slot: a plain write.
         // (A reference nothing else holds is a plain value again: it is
@@ -1520,9 +1524,17 @@ fn assign_plain(f: &mut Frame, pid: PlaceId, val: Operand, dst: Option<u32>) -> 
                 Some(v) => v,
                 None => copy_value(src),
             };
-            let result = dst.map(|_| copy_value(&new_val));
+            if dst.is_some() {
+                result = Some(copy_value(&new_val));
+            }
             let old = std::mem::replace(cur, new_val);
-            (Some(old), result)
+            if owns_nothing {
+                // A scalar or null owns nothing: there is nothing to release.
+                std::mem::forget(old);
+                None
+            } else {
+                Some(old)
+            }
         }
         // An uninitialized one: its initialization (`PC_INIT`: no magic
         // applies, and a readonly property is written from its class). A
@@ -1536,15 +1548,16 @@ fn assign_plain(f: &mut Frame, pid: PlaceId, val: Operand, dst: Option<u32>) -> 
                 Some(v) => v,
                 None => copy_value(src),
             };
-            let result = dst.map(|_| copy_value(&new_val));
+            if dst.is_some() {
+                result = Some(copy_value(&new_val));
+            }
             *cell = Some(new_val);
             // (As `store_in`: the slot is no longer one `unset()` left.)
             od.set_slot_unset(slot, false);
-            (None, result)
+            None
         }
         _ => return false,
     };
-    let (old, result) = old;
     drop(slots);
     // The old value is released once nothing is borrowed (a destructor
     // may touch the object); one that stays referenced becomes a possible
@@ -3170,6 +3183,46 @@ r2x r2 2
 ~A2 | ~B2 
 s2+
 kept ~T2 
+"
+        );
+    }
+
+    /// Plain writes over values that own nothing (null, a bool, an int, a
+    /// float), with the result used and not, and the initialization of an
+    /// uninitialized typed slot: the old value is never released, the
+    /// result is a copy. Expected output from C PHP 8.5.
+    #[test]
+    fn property_writes_over_scalars_match_php() {
+        let out = run(r#"<?php
+class Q { public $p = 0; public int $i; public ?string $s = null; public $o = 1.5; }
+$q = new Q; $str = 'x'; $obj = new stdClass;
+for ($k = 0; $k < 3; $k++) {
+    $r = $q->p = $k; echo $r, ' ', $q->p, ' ';
+    $q->p = $str . $k; echo $q->p, ' ';
+    $r = $q->p = 7; echo $r, ' ', $q->p, ' ';
+    $q->p = true; var_dump($q->p);
+    $r = $q->o = null; var_dump($r, $q->o);
+    $q->o = $obj; echo get_class($q->o), ' ';
+    $r = $q->o = 2.5; echo $r, ' ';
+    if ($k == 0) { $r = $q->i = 5; echo $r, ' ', $q->i, ' '; } else { $q->i = $k; echo $q->i, ' '; }
+    $r = $q->s = $str; echo $r, $q->s, ' ';
+    $q->s = null; var_dump($q->s);
+}
+"#);
+        assert_eq!(
+            out,
+            r"0 0 x0 7 7 bool(true)
+NULL
+NULL
+stdClass 2.5 5 5 xx NULL
+1 1 x1 7 7 bool(true)
+NULL
+NULL
+stdClass 2.5 1 xx NULL
+2 2 x2 7 7 bool(true)
+NULL
+NULL
+stdClass 2.5 2 xx NULL
 "
         );
     }

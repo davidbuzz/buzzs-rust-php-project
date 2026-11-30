@@ -1177,6 +1177,79 @@ mod tests {
         String::from_utf8_lossy(&out).into_owned()
     }
 
+    /// Reads and `isset`/`empty` with string offsets that are integer keys
+    /// in digits ("123", "-5") and that are not ("0123", "1e3", " 1",
+    /// "1.0", "-0", an overflow): as literals (the lean rows take only the
+    /// latter), in variables and in temporaries. Expected output from C
+    /// PHP 8.5.
+    #[test]
+    fn string_offsets_in_digits_match_php() {
+        let out = run(r#"<?php
+$a = [123 => 'i123', -5 => 'm5', '0123' => 's0123', '1e3' => 's1e3', ' 1' => 'sp1', '1.0' => 's1.0', 'type' => 'T', 'n' => null, '' => 'empty'];
+$keys = ['123', '-5', '0123', '1e3', ' 1', '1.0', 'type', 'n', '', '9223372036854775808', '-0', 'nokey'];
+for ($r = 0; $r < 2; $r++) {
+    $x = 'old';
+    $x = $a['123']; echo $x, ' '; $x = $a['-5']; echo $x, ' '; $x = $a['0123']; echo $x, ' ';
+    $x = $a['1e3']; echo $x, ' '; $x = $a[' 1']; echo $x, ' '; $x = $a['1.0']; echo $x, ' ';
+    $x = $a['type']; echo $x, ' '; $x = $a['']; echo $x, "\n";
+    var_dump(isset($a['123']), isset($a['-5']), isset($a['0123']), isset($a['1e3']), isset($a[' 1']),
+        isset($a['1.0']), isset($a['type']), isset($a['n']), isset($a['']), isset($a['-0']), isset($a['nokey']));
+    var_dump(empty($a['123']), empty($a['1e3']), empty($a['n']), empty($a['nokey']));
+    foreach ($keys as $k) {
+        $x = 1; $x = $a[$k] ?? 'none'; echo $x, ' ';
+        $y = isset($a[$k]); echo $y ? 'Y' : 'N';
+        $z = isset($a[$k . '']); echo $z ? 'Y' : 'N', ' ';
+    }
+    echo "\n";
+    foreach ($keys as $k) { $t = "$k"; echo isset($a[$t]) ? 'Y' : 'N', isset($a["$k"]) ? 'Y' : 'N', ' '; }
+    echo "\n";
+    $s = 'str'; $s = $a['type']; $s = $a['type']; echo $s, "\n";
+}
+"#);
+        assert_eq!(
+            out,
+            r"i123 m5 s0123 s1e3 sp1 s1.0 T empty
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(false)
+bool(true)
+bool(false)
+bool(false)
+bool(false)
+bool(false)
+bool(true)
+bool(true)
+i123 YY m5 YY s0123 YY s1e3 YY sp1 YY s1.0 YY T YY none NN empty YY none NN none NN none NN 
+YY YY YY YY YY YY YY NN YY NN NN NN 
+T
+i123 m5 s0123 s1e3 sp1 s1.0 T empty
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(false)
+bool(true)
+bool(false)
+bool(false)
+bool(false)
+bool(false)
+bool(true)
+bool(true)
+i123 YY m5 YY s0123 YY s1e3 YY sp1 YY s1.0 YY T YY none NN empty YY none NN none NN none NN 
+YY YY YY YY YY YY YY NN YY NN NN NN 
+T
+"
+        );
+    }
+
     /// `foreach ($h as $k => $v)` over objects and arrays on the tape's
     /// second plain step, and what it leaves to the general step: a
     /// reference as the key variable, the old value's last handle, a symbol
