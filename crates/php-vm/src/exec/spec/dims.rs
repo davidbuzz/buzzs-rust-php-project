@@ -1177,12 +1177,6 @@ mod tests {
         String::from_utf8_lossy(&out).into_owned()
     }
 
-    /// `foreach` by value over objects and arrays on the tape's plain
-    /// step, and the cases it leaves to the general step: the old value's
-    /// last handle (its destructor's order), a reference as the loop
-    /// variable (`=&`, `global`, `static`), the array separated in the loop,
-    /// a symbol table mirroring the variables (`compact`, `extract`, `$$`).
-    /// Expected output from C PHP 8.5.
     /// `foreach ($h as $k => $v)` over objects and arrays on the tape's
     /// second plain step, and what it leaves to the general step: a
     /// reference as the key variable, the old value's last handle, a symbol
@@ -1214,6 +1208,12 @@ ae1 be1 7 ce1
         );
     }
 
+    /// `foreach` by value over objects and arrays on the tape's plain
+    /// step, and the cases it leaves to the general step: the old value's
+    /// last handle (its destructor's order), a reference as the loop
+    /// variable (`=&`, `global`, `static`), the array separated in the loop,
+    /// a symbol table mirroring the variables (`compact`, `extract`, `$$`).
+    /// Expected output from C PHP 8.5.
     #[test]
     fn foreach_over_objects_and_arrays_matches_php() {
         let out = run(r#"<?php

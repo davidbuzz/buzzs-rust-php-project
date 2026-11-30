@@ -387,10 +387,13 @@ pub(crate) struct ClassCtx {
     #[allow(dead_code)]
     pub is_interface: bool,
     pub is_anon: bool,
-    /// The class's constants declared so far whose value is a scalar or an
-    /// array (`Z_TYPE_P(c) < IS_ARRAY`, a constant array) and that are not
-    /// deprecated: what `zend_try_ct_eval_class_const()` substitutes for
-    /// `self::X` (and `ThisClass::X`) in its methods compiled after them.
+    /// The class's constants declared so far whose value is a scalar or a
+    /// string (`Z_TYPE_P(c) < IS_ARRAY`) and that are not deprecated: what
+    /// `zend_try_ct_eval_class_const()` substitutes for `self::X` (and
+    /// `ThisClass::X`) in its methods compiled after them. php-src also
+    /// substitutes a constant array, sharing the constant's own array; ours
+    /// would be a second handle, which `debug_zval_dump` shows, so arrays
+    /// are fetched at run time.
     pub ct_consts: Vec<(ZStr, Value)>,
 }
 

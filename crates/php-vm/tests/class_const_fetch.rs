@@ -142,3 +142,55 @@ str
 "#
     );
 }
+
+/// `self::ARR` of an array constant is fetched at run time, not
+/// substituted: a substituted literal was a second handle to the
+/// constant's array, and `debug_zval_dump` showed its nested array with a
+/// count of 4. Expected output: PHP 8.5's.
+#[test]
+fn array_constants_keep_their_counts() {
+    assert_eq!(
+        run_std(
+            r#"<?php
+class A { const ARR = [1, 'two' => [3]]; const S = 'x';
+  function f() { return self::ARR; }
+  function g() { return [self::S, self::ARR]; } }
+$a = new A;
+debug_zval_dump($a->f()); debug_zval_dump(A::ARR); debug_zval_dump($a->g());
+"#
+        ),
+        r#"array(2) refcount(2){
+  [0]=>
+  int(1)
+  ["two"]=>
+  array(1) packed refcount(1){
+    [0]=>
+    int(3)
+  }
+}
+array(2) refcount(2){
+  [0]=>
+  int(1)
+  ["two"]=>
+  array(1) packed refcount(1){
+    [0]=>
+    int(3)
+  }
+}
+array(2) packed refcount(1){
+  [0]=>
+  string(1) "x" interned
+  [1]=>
+  array(2) refcount(2){
+    [0]=>
+    int(1)
+    ["two"]=>
+    array(1) packed refcount(1){
+      [0]=>
+      int(3)
+    }
+  }
+}
+"#
+    );
+}

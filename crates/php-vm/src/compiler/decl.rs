@@ -1925,7 +1925,16 @@ impl Compiler<'_> {
                             let deprecated = attrs
                                 .iter()
                                 .any(|a| a.name.eq_ignore_ascii_case(b"Deprecated"));
-                            if !deprecated && !matches!(v, Value::Object(_) | Value::Reference(_)) {
+                            // Not an array: our literal would be a second handle to
+                            // the constant's array, which `debug_zval_dump`
+                            // shows (a nested array's count), where php-src's
+                            // literal is the constant's own array.
+                            if !deprecated
+                                && !matches!(
+                                    v,
+                                    Value::Array(_) | Value::Object(_) | Value::Reference(_)
+                                )
+                            {
                                 if let Some(cls) = self.classes.last_mut() {
                                     cls.ct_consts
                                         .push((ZStr::from(c.name.name.as_slice()), v.clone()));
