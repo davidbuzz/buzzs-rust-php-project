@@ -542,7 +542,7 @@ impl Compiler<'_> {
             required,
             return_type,
             flags: fl,
-            code: Rc::new(code),
+            code: crate::opcode::Code::new(code),
             line_start: spec.line_start,
             line_end: spec.line_end,
             doc_comment: spec.doc_comment.map(|d| ZStr::from(d.as_slice())),
