@@ -1474,6 +1474,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "libc",
  "php-cli-server",
  "php-vm",
  "tokio",
