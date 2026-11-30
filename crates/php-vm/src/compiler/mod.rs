@@ -53,8 +53,11 @@ const CV_SCAN: usize = 16;
 /// cost ~3% of a compile).
 #[derive(Debug, Default)]
 pub(crate) struct LitStrs {
-    /// Indexes of the string literals into the literal table, while few.
-    small: Vec<u32>,
+    /// Indexes of the string literals into the literal table, while few
+    /// (in place: grown from empty, the vector was reallocated twice per
+    /// function), and how many there are.
+    small: [u32; LitStrs::SMALL],
+    small_len: u8,
     /// All of them, once there are more than [`LitStrs::SMALL`].
     map: Option<crate::class::NameMap<u32>>,
 }
@@ -67,7 +70,7 @@ impl LitStrs {
         if let Some(m) = &self.map {
             return m.get(s).copied();
         }
-        self.small
+        self.small[..usize::from(self.small_len)]
             .iter()
             .copied()
             .find(|&i| matches!(literals.get(i as usize), Some(Value::Str(l)) if l.as_bytes() == s))
@@ -79,8 +82,9 @@ impl LitStrs {
             m.insert(s.clone(), i);
             return;
         }
-        if self.small.len() < Self::SMALL {
-            self.small.push(i);
+        if let Some(slot) = self.small.get_mut(usize::from(self.small_len)) {
+            *slot = i;
+            self.small_len += 1;
             return;
         }
         let mut m = crate::class::NameMap::default();
@@ -92,7 +96,7 @@ impl LitStrs {
         }
         m.insert(s.clone(), i);
         self.map = Some(m);
-        self.small = Vec::new();
+        self.small_len = 0;
     }
 }
 
