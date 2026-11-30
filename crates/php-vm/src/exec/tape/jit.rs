@@ -8476,8 +8476,49 @@ fn native_effects(row: NRow, inst: &Inst, ncvs: usize) -> (Vec<usize>, Vec<usize
 }
 
 /// Plan the user function `uf` for compiling whole, or refuse (`None`).
-#[allow(clippy::too_many_lines)] // one function's decode and its one analysis
 fn plan_native(uf: &Rc<crate::func::UserFunction>) -> Option<NPlan> {
+    plan_native_in(uf, None)
+}
+
+/// Whether `uf` can never be compiled whole, whatever the calls it makes
+/// resolve to: [`plan_native`]'s analysis refuses it before it reaches a
+/// call by name (whose callee only the run-time cache knows). Asked at a
+/// function's first counted call, so that one that cannot run as machine
+/// code (it reads a property, calls a method, handles a string, ...) is
+/// settled at once rather than after `NATIVE_HOT_CALLS` calls: until it
+/// is, its call sites get no call plan (`calls::plan_store`).
+pub(crate) fn never_native(uf: &Rc<crate::func::UserFunction>) -> bool {
+    let mut undecided = false;
+    plan_native_in(uf, Some(&mut undecided)).is_none() && !undecided
+}
+
+/// Settles a function not decided on yet when [`never_native`] can, once
+/// (its count of calls, then started, marks it looked at): `true` when it
+/// is refused, now or before.
+pub(crate) fn settle_early(uf: &Rc<crate::func::UserFunction>) -> bool {
+    let shape = &uf.call_shape;
+    match shape.native.get() {
+        0 => {}
+        entry => return entry == NATIVE_REFUSED,
+    }
+    if shape.native_count.get() != 0 {
+        return false;
+    }
+    if never_native(uf) {
+        shape.native.set(NATIVE_REFUSED);
+        return true;
+    }
+    shape.native_count.set(1);
+    false
+}
+
+/// [`plan_native`]; with `early`, a call by name stops the analysis and
+/// sets the flag (the answer then depends on what the call resolves to).
+#[allow(clippy::too_many_lines)] // one function's decode and its one analysis
+fn plan_native_in(
+    uf: &Rc<crate::func::UserFunction>,
+    mut early: Option<&mut bool>,
+) -> Option<NPlan> {
     macro_rules! no {
         ($($a:tt)*) => {{
             if debug_on() {
@@ -8548,6 +8589,10 @@ fn plan_native(uf: &Rc<crate::func::UserFunction>) -> Option<NPlan> {
                 }
             }
             Op::InitFCall { .. } => {
+                if let Some(undecided) = early.as_deref_mut() {
+                    *undecided = true;
+                    return None;
+                }
                 match native_call_seq(uf, &cst, tape, i, &mut rows, &mut inside) {
                     Some(next) => work.push(next),
                     None => no!("the call at op {i} is not one of an int function compiled whole"),
@@ -8873,6 +8918,9 @@ pub(crate) fn native_call(uf: &Rc<crate::func::UserFunction>, args: &[i64]) -> O
         return None;
     }
     if entry == 0 {
+        if shape.native_count.get() == 0 && settle_early(uf) {
+            return None;
+        }
         let n = shape.native_count.get() + 1;
         if n < NATIVE_HOT_CALLS {
             shape.native_count.set(n);
