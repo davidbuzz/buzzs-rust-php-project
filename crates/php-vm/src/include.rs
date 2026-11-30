@@ -29,11 +29,16 @@ pub type CompileHookFn = fn(&mut Vm, Rc<[u8]>, &ZStr, bool) -> VmResult<CompileO
 pub type CachedIncludeHookFn = fn(&mut Vm, &[u8]) -> VmResult<Option<(ZStr, Rc<CompiledUnit>)>>;
 
 /// A hook asked for a cached unit of an included file before the file is
-/// read (by its opened path): a script cache serves the include without
-/// reading the source, as opcache loads a script before
+/// read (by its opened path or raw include name): a script cache serves the
+/// include without reading the source, as opcache loads a script before
 /// `zend_stream_fixup` reads it. `None` falls back to reading and
 /// compiling.
 pub type PrecompiledHookFn = fn(&mut Vm, &ZStr) -> VmResult<Option<Rc<CompiledUnit>>>;
+
+/// `persistent_zend_resolve_path`: resolves an include name through a script
+/// cache's key table before touching the filesystem, returning the cached
+/// script's full path when found without counting a hit.
+pub type PrecompiledResolveHookFn = fn(&mut Vm, &ZStr) -> Option<ZStr>;
 
 /// `tsrm_realpath()` as the stream layer implements it, with
 /// `CWDG(realpath_cache)`: the real path of an existing file, `None` when
@@ -49,6 +54,7 @@ thread_local! {
     static CACHED_INCLUDE_HOOK: std::cell::Cell<Option<CachedIncludeHookFn>> = const { std::cell::Cell::new(None) };
     static COMPILE_HOOK: std::cell::Cell<Option<CompileHookFn>> = const { std::cell::Cell::new(None) };
     static PRECOMPILED_HOOK: std::cell::Cell<Option<PrecompiledHookFn>> = const { std::cell::Cell::new(None) };
+    static PRECOMPILED_RESOLVE_HOOK: std::cell::Cell<Option<PrecompiledResolveHookFn>> = const { std::cell::Cell::new(None) };
     static REALPATH_HOOK: std::cell::Cell<Option<IncludeRealpathFn>> = const { std::cell::Cell::new(None) };
     /// Set while compiling a file opened through a stream wrapper other
     /// than `file://` and `phar://`: such source bypasses the compile hook
@@ -133,6 +139,12 @@ impl Vm {
     /// is read ([`PrecompiledHookFn`]).
     pub fn set_precompiled_hook(f: PrecompiledHookFn) {
         PRECOMPILED_HOOK.with(|h| h.set(Some(f)));
+    }
+
+    /// Installs the hook resolving include names via a script cache's key
+    /// table (`persistent_zend_resolve_path`).
+    pub fn set_precompiled_resolve_hook(f: PrecompiledResolveHookFn) {
+        PRECOMPILED_RESOLVE_HOOK.with(|h| h.set(Some(f)));
     }
 
     /// `zend_optimizer_register_pass`: `pass` runs after opcache's
@@ -1155,29 +1167,47 @@ impl Vm {
                 crate::ext::IncludeOpen::NotHandled => {}
             }
         }
-        // A script cache is asked for an absolute name before the file is
-        // looked up, as `persistent_compile_file` finds a script by
-        // `accel_make_persistent_key` (the name itself) before opening it:
-        // a hit costs no `stat`. The script counts as included under the
-        // path it was compiled under. A name already included once is
-        // answered first, so `include_once` does not load it again.
-        // Only a normalized name is its own key; one with `.`/`..`
-        // segments is resolved below through the realpath cache.
+        // A script cache is asked for the include name before resolving it on
+        // disk (`persistent_zend_resolve_path` / `accel_make_persistent_key`):
+        // a hit costs no `realpath` or `stat`, and `include_once` checks
+        // `included_set` against the cached full path before counting a hit.
         let mut asked: Option<&[u8]> = None;
-        if is_normalized_absolute(name) {
-            if matches!(kind, IncludeKind::IncludeOnce | IncludeKind::RequireOnce)
-                && self.included_set.contains(&s)
-            {
-                self.set_tmp(dst, Value::Bool(true));
-                return Ok(false);
-            }
-            if !self.source_filter_may_rewrite(&s) {
-                if let Some(hook) = PRECOMPILED_HOOK.with(std::cell::Cell::get) {
-                    if let Some(unit) = hook(self, &s)? {
-                        let path = unit.main.code.filename.clone();
-                        return self.include_cached(kind, kind_name, &unit, path, dst);
+        if !name.is_empty() {
+            if let Some(resolve_hook) = PRECOMPILED_RESOLVE_HOOK.with(std::cell::Cell::get) {
+                if let Some(cached_path) = resolve_hook(self, &s) {
+                    if matches!(kind, IncludeKind::IncludeOnce | IncludeKind::RequireOnce)
+                        && self.included_set.contains(&cached_path)
+                    {
+                        self.set_tmp(dst, Value::Bool(true));
+                        return Ok(false);
                     }
-                    asked = Some(name);
+                    if !self.source_filter_may_rewrite(&cached_path) {
+                        if let Some(hook) = PRECOMPILED_HOOK.with(std::cell::Cell::get) {
+                            if let Some(unit) = hook(self, &s)? {
+                                let path = unit.main.code.filename.clone();
+                                return self.include_cached(kind, kind_name, &unit, path, dst);
+                            }
+                            if cached_path.as_bytes() == name {
+                                asked = Some(name);
+                            }
+                        }
+                    }
+                }
+            } else if is_normalized_absolute(name) {
+                if matches!(kind, IncludeKind::IncludeOnce | IncludeKind::RequireOnce)
+                    && self.included_set.contains(&s)
+                {
+                    self.set_tmp(dst, Value::Bool(true));
+                    return Ok(false);
+                }
+                if !self.source_filter_may_rewrite(&s) {
+                    if let Some(hook) = PRECOMPILED_HOOK.with(std::cell::Cell::get) {
+                        if let Some(unit) = hook(self, &s)? {
+                            let path = unit.main.code.filename.clone();
+                            return self.include_cached(kind, kind_name, &unit, path, dst);
+                        }
+                        asked = Some(name);
+                    }
                 }
             }
         }

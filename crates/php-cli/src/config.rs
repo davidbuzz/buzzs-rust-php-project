@@ -453,7 +453,8 @@ pub fn startup_constant(name: &[u8]) -> Option<Vec<u8>> {
         b"E_USER_DEPRECATED" => 16384,
         b"E_ALL" => 30719,
         b"PHP_INT_MAX" => i64::MAX,
-        b"PHP_DEBUG" | b"PHP_ZTS" => 0,
+        // Booleans (`REGISTER_BOOL_CONSTANT`): false reads as "".
+        b"PHP_DEBUG" | b"PHP_ZTS" => return Some(Vec::new()),
         b"PHP_VERSION" => return Some(php_vm::PHP_VERSION.as_bytes().to_vec()),
         b"PHP_OS" | b"PHP_OS_FAMILY" => return Some(b"Linux".to_vec()),
         b"PHP_EOL" => return Some(b"\n".to_vec()),
@@ -466,6 +467,15 @@ pub fn startup_constant(name: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Boolean constants read as their string form in an ini file: false
+    /// is "" (`/usr/bin/php8.5` gives `x = PHP_ZTS` the value "").
+    #[test]
+    fn boolean_startup_constants_read_as_empty() {
+        assert_eq!(startup_constant(b"PHP_ZTS"), Some(Vec::new()));
+        assert_eq!(startup_constant(b"PHP_DEBUG"), Some(Vec::new()));
+        assert_eq!(startup_constant(b"PHP_INT_SIZE"), Some(b"8".to_vec()));
+    }
 
     fn tmpdir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("php-cli-config-{tag}-{}", std::process::id()));

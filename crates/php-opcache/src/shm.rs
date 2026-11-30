@@ -1,0 +1,1560 @@
+// Derived from php-src ext/opcache/zend_shared_alloc.c, ext/opcache/shared_alloc_mmap.c,
+// ext/opcache/zend_accelerator_hash.c, ext/opcache/ZendAccelerator.c.
+//   Copyright © The PHP Group and Contributors.
+//   Authors: Andi Gutmans <andi@php.net>
+//            Zeev Suraski <zeev@php.net>
+//            Stanislav Malyshev <stas@zend.com>
+//            Dmitry Stogov <dmitry@php.net>
+// Rust port: Copyright (c) 2025-2026 David Buzz <davidbuzz@gmail.com>
+// SPDX-License-Identifier: BSD-3-Clause
+//! opcache's shared memory: one anonymous `MAP_SHARED` segment of
+//! `opcache.memory_consumption` bytes, mapped once a process at module
+//! startup, so that every process forked afterwards (a pre-forking
+//! server's workers, `pcntl_fork()`) and every thread uses the same one.
+//! It holds what `zend_accel_shared_globals` and `zend_smm_shared_globals`
+//! hold in php-src: the counters, the restart state, the memory accounting
+//! and the script hash table (`zend_accelerator_hash.c`).
+//!
+//! The segment lives as long as a process maps it; the kernel frees it
+//! when the last one exits. A restart empties it in place.
+//!
+//! Changes take the lock file's write lock on byte 0
+//! (`zend_shared_alloc_lock`); a request that uses the segment holds a read
+//! lock on byte 1 (`accel_activate_add`), so a restart waits until no
+//! process is inside (`accel_is_inactive`). The lock file is a memfd, else
+//! an `O_TMPFILE` or an unlinked `.ZendSem.XXXXXX` in
+//! `opcache.lockfile_path` (`zend_shared_alloc_create_lock`).
+//!
+//! # Memory accounting
+//!
+//! `opcache_get_status()` reports the memory as php-src counts it, so the
+//! segment charges every allocation at php-src's size:
+//!
+//! * at startup, the shared globals (`SHARED_GLOBALS_SIZE`), the interned
+//!   strings buffer (`opcache.interned_strings_buffer` MiB, or one table
+//!   slot without one) and the script hash table (`HASH_SLOT_SIZE` bytes a
+//!   slot: an 8-byte bucket pointer and a 40-byte `zend_accel_hash_entry`);
+//! * each cached script, the size its persisted copy takes.
+//!
+//! The records this module keeps for those objects are smaller than
+//! php-src's; they are placed in the same segment, so what is charged
+//! always covers them.
+//!
+//! ref: ext/opcache/zend_shared_alloc.c, ext/opcache/shared_alloc_mmap.c,
+//! ext/opcache/zend_accelerator_hash.c, ext/opcache/ZendAccelerator.c
+//! (`zend_accel_init_shm`, `zend_accel_schedule_restart`,
+//! `accel_is_inactive`, `zend_reset_cache_vars`, `zend_accel_discard_script`)
+
+use std::sync::atomic::{
+    AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+};
+use std::sync::Mutex;
+
+/// What php-src charges at startup besides the interned strings buffer and
+/// the hash table: `sizeof(zend_smm_shared_globals)`, the segment list and
+/// `sizeof(zend_accel_shared_globals)`, each rounded up to 8 bytes. With
+/// `opcache.interned_strings_buffer=8` and a 16229-slot hash table
+/// `/usr/bin/php8.5` reports 9167944 bytes used by an empty cache:
+/// 8388608 + 48 × 16229 + 344.
+pub const SHARED_GLOBALS_SIZE: usize = 344;
+
+/// The bytes one hash table slot takes: `zend_accel_hash_entry *` and a
+/// `zend_accel_hash_entry` (`hash_value`, `key`, `next`, `data`,
+/// `indirect`, padded to 40).
+pub const HASH_SLOT_SIZE: usize = 48;
+
+/// `sizeof(zend_string_table_pos_t)` rounded up to 8: the one interned
+/// strings slot `zend_accel_init_shm` allocates without a buffer.
+const EMPTY_INTERNED_SLOT: usize = 8;
+
+/// `MIN_FREE_MEMORY`.
+pub const MIN_FREE_MEMORY: usize = 64 * 1024;
+
+/// `ZEND_ALIGNED_SIZE`: allocations are made in multiples of 8 bytes.
+#[must_use]
+pub const fn aligned(size: usize) -> usize {
+    (size + 7) & !7
+}
+
+/// `zend_accel_restart_reason`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RestartReason {
+    /// `ACCEL_RESTART_OOM`.
+    Oom = 0,
+    /// `ACCEL_RESTART_HASH`.
+    Hash = 1,
+    /// `ACCEL_RESTART_USER`.
+    User = 2,
+}
+
+impl RestartReason {
+    /// The text `zend_accel_schedule_restart` logs.
+    #[must_use]
+    pub fn text(self) -> &'static str {
+        match self {
+            RestartReason::Oom => "out of memory",
+            RestartReason::Hash => "hash overflow",
+            RestartReason::User => "user",
+        }
+    }
+
+    fn from_u8(v: u8) -> RestartReason {
+        match v {
+            1 => RestartReason::Hash,
+            2 => RestartReason::User,
+            _ => RestartReason::Oom,
+        }
+    }
+}
+
+/// The settings the segment is created with (`ZCG(accel_directives)` at
+/// startup).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    /// `opcache.memory_consumption`, in bytes.
+    pub memory_consumption: usize,
+    /// `opcache.interned_strings_buffer`, in MiB.
+    pub interned_strings_buffer: usize,
+    /// `opcache.max_accelerated_files`.
+    pub max_accelerated_files: usize,
+    /// `opcache.lockfile_path`.
+    pub lockfile_path: String,
+}
+
+/// A cached script's shared record (`zend_persistent_script`'s
+/// `timestamp`, `corrupted` and `dynamic_members`).
+#[repr(C)]
+#[derive(Debug)]
+pub struct SharedScript {
+    /// Unique for the life of the segment: a process keeps its compiled
+    /// copy under this id, so a script cached again after a restart or an
+    /// invalidation is never mistaken for the old one.
+    pub id: u64,
+    path: *const u8,
+    path_len: usize,
+    timestamp: AtomicI64,
+    corrupted: AtomicBool,
+    memory_consumption: usize,
+    hits: AtomicU64,
+    last_used: AtomicI64,
+    revalidate: AtomicI64,
+}
+
+// SAFETY: the record lives in the shared segment and is only changed
+// through atomics, or under the segment lock while no reader holds it
+// (a restart); `path` points into the same segment and is never written
+// after the record is published.
+unsafe impl Sync for SharedScript {}
+// SAFETY: as above.
+unsafe impl Send for SharedScript {}
+
+impl SharedScript {
+    /// The script's full path (`script.filename`).
+    #[must_use]
+    pub fn path(&self) -> &[u8] {
+        // SAFETY: `path` and `path_len` describe bytes copied into the
+        // segment when the record was made, never changed afterwards.
+        unsafe { std::slice::from_raw_parts(self.path, self.path_len) }
+    }
+
+    /// `timestamp` (0 once discarded, and for preloaded scripts).
+    #[must_use]
+    pub fn timestamp(&self) -> i64 {
+        self.timestamp.load(Ordering::Relaxed)
+    }
+
+    /// `corrupted`: discarded, waiting for the next restart.
+    #[must_use]
+    pub fn corrupted(&self) -> bool {
+        self.corrupted.load(Ordering::Acquire)
+    }
+
+    /// `dynamic_members.memory_consumption`.
+    #[must_use]
+    pub fn memory_consumption(&self) -> usize {
+        self.memory_consumption
+    }
+
+    /// `dynamic_members.hits`.
+    #[must_use]
+    pub fn hits(&self) -> u64 {
+        self.hits.load(Ordering::Relaxed)
+    }
+
+    /// `dynamic_members.last_used`.
+    #[must_use]
+    pub fn last_used(&self) -> i64 {
+        self.last_used.load(Ordering::Relaxed)
+    }
+
+    /// `dynamic_members.revalidate`: when the timestamp is next checked.
+    #[must_use]
+    pub fn revalidate(&self) -> i64 {
+        self.revalidate.load(Ordering::Relaxed)
+    }
+
+    /// Sets `dynamic_members.revalidate`.
+    pub fn set_revalidate(&self, at: i64) {
+        self.revalidate.store(at, Ordering::Relaxed);
+    }
+
+    /// Counts a hit at `now` (`ZCSG(hits)++` and the script's own count,
+    /// with `last_used`).
+    pub fn record_hit(&self, now: i64) {
+        self.last_used.store(now, Ordering::Relaxed);
+        self.hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Sets `last_used` without counting a hit.
+    pub fn touch(&self, now: i64) {
+        self.last_used.store(now, Ordering::Relaxed);
+    }
+}
+
+/// `zend_accel_hash_entry`, with links as indexes into the entry array
+/// (1-based; 0 ends a chain).
+#[repr(C)]
+struct Entry {
+    hash_value: u64,
+    key: *const u8,
+    key_len: usize,
+    next: u32,
+    /// The script (a direct entry), or the 1-based index of the entry this
+    /// key stands for (an indirect one).
+    data: AtomicUsize,
+    indirect: bool,
+}
+
+/// The segment's header: `zend_accel_shared_globals` and
+/// `zend_smm_shared_globals`.
+#[repr(C)]
+struct Globals {
+    hits: AtomicU64,
+    misses: AtomicU64,
+    blacklist_misses: AtomicU64,
+    oom_restarts: AtomicU64,
+    hash_restarts: AtomicU64,
+    manual_restarts: AtomicU64,
+    start_time: AtomicI64,
+    last_restart_time: AtomicI64,
+    force_restart_time: AtomicI64,
+    accelerator_enabled: AtomicBool,
+    restart_pending: AtomicBool,
+    restart_reason: AtomicU8,
+    cache_status_before_restart: AtomicBool,
+    restart_in_progress: AtomicBool,
+    /// `ZSMMG(memory_exhausted)`.
+    memory_exhausted: AtomicBool,
+    /// `ZSMMG(wasted_shared_memory)`.
+    wasted: AtomicU64,
+    /// The memory charged so far, at php-src's sizes.
+    charged: AtomicU64,
+    /// [`Globals::charged`] after startup: what a restart goes back to
+    /// (`zend_shared_alloc_restore_state`).
+    charged_at_startup: u64,
+    /// The next free byte of the segment, as an offset.
+    top: AtomicU64,
+    /// [`Globals::top`] after startup.
+    top_at_startup: u64,
+    /// The hash table (`ZCSG(hash)`).
+    num_entries: AtomicU32,
+    num_direct_entries: AtomicU32,
+    max_num_entries: u32,
+    /// Offsets of the bucket heads and the entries.
+    table: u64,
+    entries: u64,
+    /// The id the next cached script gets.
+    next_id: AtomicU64,
+}
+
+/// opcache's shared segment.
+#[derive(Debug)]
+pub struct Shm {
+    base: *mut u8,
+    size: usize,
+    lock_fd: i32,
+    /// `ZCG(accel_directives).memory_consumption`.
+    memory_consumption: usize,
+    /// The threads of one process take the file lock one at a time
+    /// (`zts_lock`): `fcntl` locks belong to the process.
+    thread_lock: Mutex<()>,
+}
+
+// SAFETY: the segment is shared memory meant to be used by every thread
+// and process at once: its header is atomics, and everything else is
+// written under the segment lock (see the module docs).
+unsafe impl Send for Shm {}
+// SAFETY: as above.
+unsafe impl Sync for Shm {}
+
+/// Why the segment could not be set up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartupError {
+    /// `mmap` failed (`no_memory_bailout`).
+    Map(String),
+    /// The lock file could not be created.
+    Lock(String),
+    /// The shared globals and interned strings buffer do not fit
+    /// ("Insufficient shared memory for interned strings buffer!").
+    InternedStrings(usize),
+    /// The hash table does not fit ("Insufficient shared memory!").
+    Hash,
+}
+
+/// Why [`Shm::add_script`] did not store a script.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddRefused {
+    /// No more entries in the hash table.
+    HashFull,
+    /// The script does not fit (`SHARED_ALLOC_FAILED`).
+    OutOfMemory {
+        /// The script's size.
+        size: usize,
+        /// The memory left.
+        free: usize,
+    },
+}
+
+/// What [`Shm::add_script`] did.
+#[derive(Debug)]
+pub enum Added<'a> {
+    /// The script is now cached.
+    Stored(&'a SharedScript),
+    /// Another process stored it first; that copy is kept
+    /// ("prefer the script already stored in SHM").
+    Existing(&'a SharedScript),
+}
+
+/// Holds the segment lock (`zend_shared_alloc_lock`) until dropped.
+pub struct Locked<'a> {
+    shm: &'a Shm,
+    _thread: std::sync::MutexGuard<'a, ()>,
+}
+
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        self.shm.fcntl(libc::F_SETLK, libc::F_UNLCK, 0);
+    }
+}
+
+impl std::fmt::Debug for Locked<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Locked")
+    }
+}
+
+impl Shm {
+    /// `zend_shared_alloc_startup` and `zend_accel_init_shm`: maps the
+    /// segment and sets up the shared globals and the hash table, at
+    /// `now` (`ZCSG(start_time)`).
+    ///
+    /// # Errors
+    /// Why it could not be set up; php-src treats each as fatal.
+    pub fn startup(config: &Config, now: i64) -> Result<Shm, StartupError> {
+        let size = config.memory_consumption;
+        // SAFETY: an anonymous shared mapping; the arguments are valid and
+        // the result is checked.
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        if base == libc::MAP_FAILED {
+            return Err(StartupError::Map(
+                std::io::Error::last_os_error().to_string(),
+            ));
+        }
+        let lock_fd = match create_lock(&config.lockfile_path) {
+            Ok(fd) => fd,
+            Err(e) => {
+                // SAFETY: the mapping made above, not yet shared.
+                unsafe { libc::munmap(base, size) };
+                return Err(StartupError::Lock(e));
+            }
+        };
+        let shm = Shm {
+            base: base.cast(),
+            size,
+            lock_fd,
+            memory_consumption: size,
+            thread_lock: Mutex::new(()),
+        };
+        shm.init(config, now)?;
+        Ok(shm)
+    }
+
+    fn init(&self, config: &Config, now: i64) -> Result<(), StartupError> {
+        let globals_size = if config.interned_strings_buffer > 0 {
+            SHARED_GLOBALS_SIZE + config.interned_strings_buffer * 1024 * 1024
+        } else {
+            SHARED_GLOBALS_SIZE + EMPTY_INTERNED_SLOT
+        };
+        if globals_size > self.memory_consumption {
+            return Err(StartupError::InternedStrings(globals_size));
+        }
+        let hash_size = crate::accel_hash_size(config.max_accelerated_files);
+        let max = u32::try_from(hash_size).map_err(|_| StartupError::Hash)?;
+        let charged = globals_size + hash_size * HASH_SLOT_SIZE;
+        if charged > self.memory_consumption {
+            return Err(StartupError::Hash);
+        }
+        // The records: the header, then the bucket heads and the entries.
+        let header = aligned(std::mem::size_of::<Globals>());
+        let table = header;
+        let entries = aligned(table + hash_size * 4);
+        let top = aligned(entries + hash_size * std::mem::size_of::<Entry>());
+        if top > self.size {
+            return Err(StartupError::Hash);
+        }
+        // SAFETY: the segment is at least `top` bytes, freshly mapped
+        // (zeroed) and not yet shared: nothing else reads it.
+        unsafe {
+            self.base.cast::<Globals>().write(Globals {
+                hits: AtomicU64::new(0),
+                misses: AtomicU64::new(0),
+                blacklist_misses: AtomicU64::new(0),
+                oom_restarts: AtomicU64::new(0),
+                hash_restarts: AtomicU64::new(0),
+                manual_restarts: AtomicU64::new(0),
+                start_time: AtomicI64::new(now),
+                last_restart_time: AtomicI64::new(0),
+                force_restart_time: AtomicI64::new(0),
+                accelerator_enabled: AtomicBool::new(true),
+                restart_pending: AtomicBool::new(false),
+                restart_reason: AtomicU8::new(0),
+                cache_status_before_restart: AtomicBool::new(false),
+                restart_in_progress: AtomicBool::new(false),
+                memory_exhausted: AtomicBool::new(false),
+                wasted: AtomicU64::new(0),
+                charged: AtomicU64::new(charged as u64),
+                charged_at_startup: charged as u64,
+                top: AtomicU64::new(top as u64),
+                top_at_startup: top as u64,
+                num_entries: AtomicU32::new(0),
+                num_direct_entries: AtomicU32::new(0),
+                max_num_entries: max,
+                table: table as u64,
+                entries: entries as u64,
+                next_id: AtomicU64::new(1),
+            });
+        }
+        Ok(())
+    }
+
+    fn g(&self) -> &Globals {
+        // SAFETY: `init` wrote the header at the segment's start; it lives
+        // as long as the mapping, and is only changed through atomics.
+        unsafe { &*self.base.cast::<Globals>() }
+    }
+
+    fn heads(&self) -> &[AtomicU32] {
+        let g = self.g();
+        // SAFETY: `init` reserved `max_num_entries` zeroed `u32` heads at
+        // `table`; `AtomicU32` has `u32`'s layout.
+        unsafe {
+            std::slice::from_raw_parts(
+                self.base.add(g.table as usize).cast::<AtomicU32>(),
+                g.max_num_entries as usize,
+            )
+        }
+    }
+
+    fn entry(&self, idx: u32) -> &Entry {
+        // SAFETY: `idx` is 1-based and below `num_entries`, set up by
+        // `hash_update` under the lock before it was linked.
+        unsafe {
+            &*self
+                .base
+                .add(self.g().entries as usize)
+                .cast::<Entry>()
+                .add(idx as usize - 1)
+        }
+    }
+
+    /// # Safety
+    /// The caller holds the segment lock, and `idx` is a free or owned
+    /// entry slot.
+    unsafe fn entry_mut(&self, idx: u32) -> *mut Entry {
+        // SAFETY: see the function's contract.
+        unsafe {
+            self.base
+                .add(self.g().entries as usize)
+                .cast::<Entry>()
+                .add(idx as usize - 1)
+        }
+    }
+
+    fn fcntl(&self, cmd: i32, kind: i32, start: i64) -> bool {
+        // SAFETY: a plain `struct flock` on the lock file descriptor.
+        unsafe {
+            let mut fl: libc::flock = std::mem::zeroed();
+            fl.l_type = kind as libc::c_short;
+            fl.l_whence = libc::SEEK_SET as libc::c_short;
+            fl.l_start = start;
+            fl.l_len = 1;
+            loop {
+                if libc::fcntl(self.lock_fd, cmd, &raw mut fl) == 0 {
+                    return true;
+                }
+                if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    /// `zend_shared_alloc_lock`: the exclusive lock every change takes.
+    pub fn lock(&self) -> Locked<'_> {
+        let guard = self
+            .thread_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.fcntl(libc::F_SETLKW, libc::F_WRLCK, 0);
+        Locked {
+            shm: self,
+            _thread: guard,
+        }
+    }
+
+    /// `accel_activate_add`: this process uses the segment until
+    /// [`Shm::deactivate`].
+    #[must_use]
+    pub fn activate(&self) -> bool {
+        self.fcntl(libc::F_SETLK, libc::F_RDLCK, 1)
+    }
+
+    /// `accel_deactivate_sub`.
+    pub fn deactivate(&self) {
+        self.fcntl(libc::F_SETLK, libc::F_UNLCK, 1);
+    }
+
+    /// `accel_is_inactive`: whether no other process uses the segment
+    /// (`F_GETLK` does not report this process's own read lock). With
+    /// `force_restart_timeout` passed since the restart was scheduled, the
+    /// processes holding it are killed (`kill_all_lockers`), and the
+    /// restart waits for the next request.
+    pub fn is_inactive(
+        &self,
+        force_restart_timeout: i64,
+        now: i64,
+        log: &mut dyn FnMut(&str),
+    ) -> bool {
+        // SAFETY: a plain `struct flock` query on the lock file.
+        let mut fl: libc::flock = unsafe { std::mem::zeroed() };
+        fl.l_type = libc::F_WRLCK as libc::c_short;
+        fl.l_whence = libc::SEEK_SET as libc::c_short;
+        fl.l_start = 1;
+        fl.l_len = 1;
+        fl.l_pid = -1;
+        // SAFETY: as above.
+        if unsafe { libc::fcntl(self.lock_fd, libc::F_GETLK, &raw mut fl) } == -1 {
+            return false;
+        }
+        if i32::from(fl.l_type) == libc::F_UNLCK {
+            return true;
+        }
+        let force_at = self.g().force_restart_time.load(Ordering::Relaxed);
+        if force_restart_timeout > 0 && force_at > 0 && now >= force_at {
+            log(&format!(
+                "Forced restart at {now} (after {force_restart_timeout} seconds), locked by {}",
+                fl.l_pid
+            ));
+            self.kill_all_lockers(fl);
+        }
+        false
+    }
+
+    /// `kill_all_lockers`: kills each process holding the read lock, then
+    /// checks the lock again, until none is left (or a kill fails).
+    fn kill_all_lockers(&self, mut fl: libc::flock) {
+        while i32::from(fl.l_type) != libc::F_UNLCK && fl.l_pid > 0 {
+            let pid = fl.l_pid;
+            // SAFETY: plain signal sends to the reported lock holder.
+            unsafe {
+                if libc::kill(pid, libc::SIGKILL) != 0 {
+                    return;
+                }
+            }
+            // Wait for it to go (php-src: up to 20 tries of 20 ms).
+            for _ in 0..20 {
+                // SAFETY: signal 0 only checks that the process exists.
+                if unsafe { libc::kill(pid, 0) } != 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            fl.l_type = libc::F_WRLCK as libc::c_short;
+            fl.l_whence = libc::SEEK_SET as libc::c_short;
+            fl.l_start = 1;
+            fl.l_len = 1;
+            fl.l_pid = -1;
+            // SAFETY: as in `is_inactive`.
+            if unsafe { libc::fcntl(self.lock_fd, libc::F_GETLK, &raw mut fl) } == -1 {
+                return;
+            }
+        }
+    }
+
+    // ---- counters and state (`ZCSG`, `ZSMMG`) ----
+
+    /// `ZCSG(hits)`.
+    #[must_use]
+    pub fn hits(&self) -> u64 {
+        self.g().hits.load(Ordering::Relaxed)
+    }
+    /// `ZCSG(misses)`.
+    #[must_use]
+    pub fn misses(&self) -> u64 {
+        self.g().misses.load(Ordering::Relaxed)
+    }
+    /// `ZCSG(blacklist_misses)`.
+    #[must_use]
+    pub fn blacklist_misses(&self) -> u64 {
+        self.g().blacklist_misses.load(Ordering::Relaxed)
+    }
+    /// `ZCSG(oom_restarts)`.
+    #[must_use]
+    pub fn oom_restarts(&self) -> u64 {
+        self.g().oom_restarts.load(Ordering::Relaxed)
+    }
+    /// `ZCSG(hash_restarts)`.
+    #[must_use]
+    pub fn hash_restarts(&self) -> u64 {
+        self.g().hash_restarts.load(Ordering::Relaxed)
+    }
+    /// `ZCSG(manual_restarts)`.
+    #[must_use]
+    pub fn manual_restarts(&self) -> u64 {
+        self.g().manual_restarts.load(Ordering::Relaxed)
+    }
+    /// Counts a hit (`ZCSG(hits)++`).
+    pub fn count_hit(&self) {
+        self.g().hits.fetch_add(1, Ordering::Relaxed);
+    }
+    /// Counts a miss (`ZCSG(misses)++`).
+    pub fn count_miss(&self) {
+        self.g().misses.fetch_add(1, Ordering::Relaxed);
+    }
+    /// Counts a blacklisted script (`ZCSG(blacklist_misses)++`).
+    pub fn count_blacklist_miss(&self) {
+        self.g().blacklist_misses.fetch_add(1, Ordering::Relaxed);
+    }
+    /// `ZCSG(start_time)`.
+    #[must_use]
+    pub fn start_time(&self) -> i64 {
+        self.g().start_time.load(Ordering::Relaxed)
+    }
+    /// `ZCSG(last_restart_time)`.
+    #[must_use]
+    pub fn last_restart_time(&self) -> i64 {
+        self.g().last_restart_time.load(Ordering::Relaxed)
+    }
+    /// `ZCSG(force_restart_time)`.
+    #[must_use]
+    pub fn force_restart_time(&self) -> i64 {
+        self.g().force_restart_time.load(Ordering::Relaxed)
+    }
+    /// `ZCSG(accelerator_enabled)`.
+    #[must_use]
+    pub fn accelerator_enabled(&self) -> bool {
+        self.g().accelerator_enabled.load(Ordering::Acquire)
+    }
+    /// `ZCSG(restart_pending)`.
+    #[must_use]
+    pub fn restart_pending(&self) -> bool {
+        self.g().restart_pending.load(Ordering::Acquire)
+    }
+    /// `ZCSG(restart_in_progress)`.
+    #[must_use]
+    pub fn restart_in_progress(&self) -> bool {
+        self.g().restart_in_progress.load(Ordering::Acquire)
+    }
+    /// `ZSMMG(memory_exhausted)` (`cache_full`).
+    #[must_use]
+    pub fn memory_exhausted(&self) -> bool {
+        self.g().memory_exhausted.load(Ordering::Relaxed)
+    }
+    /// `ZSMMG(wasted_shared_memory)`.
+    #[must_use]
+    pub fn wasted_memory(&self) -> usize {
+        self.g().wasted.load(Ordering::Relaxed) as usize
+    }
+    /// `zend_shared_alloc_get_free_memory()`.
+    #[must_use]
+    pub fn free_memory(&self) -> usize {
+        self.memory_consumption
+            .saturating_sub(self.g().charged.load(Ordering::Relaxed) as usize)
+    }
+    /// `memory_consumption - free - wasted`: `used_memory`.
+    #[must_use]
+    pub fn used_memory(&self) -> usize {
+        self.memory_consumption
+            .saturating_sub(self.free_memory())
+            .saturating_sub(self.wasted_memory())
+    }
+    /// `ZCG(accel_directives).memory_consumption`.
+    #[must_use]
+    pub fn memory_consumption(&self) -> usize {
+        self.memory_consumption
+    }
+    /// `ZCSG(hash).num_direct_entries` (`num_cached_scripts`).
+    #[must_use]
+    pub fn num_direct_entries(&self) -> u32 {
+        self.g().num_direct_entries.load(Ordering::Relaxed)
+    }
+    /// `ZCSG(hash).num_entries` (`num_cached_keys`).
+    #[must_use]
+    pub fn num_entries(&self) -> u32 {
+        self.g().num_entries.load(Ordering::Relaxed)
+    }
+    /// `ZCSG(hash).max_num_entries` (`max_cached_keys`).
+    #[must_use]
+    pub fn max_num_entries(&self) -> u32 {
+        self.g().max_num_entries
+    }
+    /// `zend_accel_hash_is_full`.
+    #[must_use]
+    pub fn hash_is_full(&self) -> bool {
+        self.num_entries() >= self.max_num_entries()
+    }
+
+    // ---- the hash table ----
+
+    /// `zend_accel_hash_find`: the script under `key` (following an
+    /// indirect key to its script).
+    #[must_use]
+    pub fn find(&self, key: &[u8], root_hash: u64) -> Option<&SharedScript> {
+        let idx = self.find_entry(key, root_hash)?;
+        let e = self.entry(idx);
+        let script = if e.indirect {
+            let target = e.data.load(Ordering::Acquire) as u32;
+            self.entry(target).data.load(Ordering::Acquire)
+        } else {
+            e.data.load(Ordering::Acquire)
+        };
+        // SAFETY: a direct entry's data is a script record in the segment,
+        // published before the entry was linked.
+        Some(unsafe { &*(script as *const SharedScript) })
+    }
+
+    /// Whether `key` is an extra key standing for another one's script.
+    #[must_use]
+    pub fn is_indirect(&self, key: &[u8], root_hash: u64) -> bool {
+        self.find_entry(key, root_hash)
+            .is_some_and(|idx| self.entry(idx).indirect)
+    }
+
+    fn hash(key: &[u8], root_hash: u64) -> u64 {
+        php_runtime::string::zend_hash_bytes(key) ^ root_hash
+    }
+
+    fn find_entry(&self, key: &[u8], root_hash: u64) -> Option<u32> {
+        let hash = Self::hash(key, root_hash);
+        let heads = self.heads();
+        let mut idx =
+            heads[(hash % u64::from(self.max_num_entries())) as usize].load(Ordering::Acquire);
+        while idx != 0 {
+            let e = self.entry(idx);
+            // SAFETY: an entry's key was copied into the segment before
+            // the entry was linked.
+            if e.hash_value == hash
+                && unsafe { std::slice::from_raw_parts(e.key, e.key_len) } == key
+            {
+                return Some(idx);
+            }
+            idx = e.next;
+        }
+        None
+    }
+
+    /// Every script, in php-src's order (`accelerator_get_scripts`): by
+    /// bucket, newest first within one.
+    pub fn scripts(&self) -> Vec<&SharedScript> {
+        let mut out = Vec::new();
+        for head in self.heads() {
+            let mut idx = head.load(Ordering::Acquire);
+            while idx != 0 {
+                let e = self.entry(idx);
+                if !e.indirect {
+                    // SAFETY: as in `find`.
+                    out.push(unsafe { &*(e.data.load(Ordering::Acquire) as *const SharedScript) });
+                }
+                idx = e.next;
+            }
+        }
+        out
+    }
+
+    /// Copies `bytes` into the segment, without charging them.
+    fn copy_in(&self, lock: &Locked<'_>, bytes: &[u8]) -> Option<*const u8> {
+        let p = self.reserve(lock, bytes.len().max(1))?;
+        // SAFETY: `reserve` handed out `bytes.len()` free bytes.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len()) };
+        Some(p)
+    }
+
+    /// Takes `size` bytes for this module's own records.
+    fn reserve(&self, _lock: &Locked<'_>, size: usize) -> Option<*mut u8> {
+        let g = self.g();
+        let top = g.top.load(Ordering::Relaxed) as usize;
+        let end = top.checked_add(aligned(size))?;
+        if end > self.size {
+            return None;
+        }
+        g.top.store(end as u64, Ordering::Relaxed);
+        // SAFETY: `top..end` is inside the mapping.
+        Some(unsafe { self.base.add(top) })
+    }
+
+    /// `zend_shared_alloc`: charges `size` bytes. On failure, logs as
+    /// `SHARED_ALLOC_FAILED` does and marks the memory exhausted when less
+    /// than [`MIN_FREE_MEMORY`] is left.
+    fn charge(&self, _lock: &Locked<'_>, size: usize) -> Result<(), AddRefused> {
+        let g = self.g();
+        let size = aligned(size);
+        let free = self.free_memory();
+        if size > free {
+            if free < MIN_FREE_MEMORY {
+                g.memory_exhausted.store(true, Ordering::Relaxed);
+            }
+            return Err(AddRefused::OutOfMemory { size, free });
+        }
+        g.charged.fetch_add(size as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// `zend_accel_hash_update` for a new key; `None` when the table is
+    /// full.
+    fn hash_insert(
+        &self,
+        lock: &Locked<'_>,
+        key: &[u8],
+        root_hash: u64,
+        data: usize,
+        indirect: bool,
+    ) -> Option<u32> {
+        let g = self.g();
+        let n = g.num_entries.load(Ordering::Relaxed);
+        if n >= g.max_num_entries {
+            return None;
+        }
+        let key_ptr = self.copy_in(lock, key)?;
+        let hash = Self::hash(key, root_hash);
+        let bucket = &self.heads()[(hash % u64::from(g.max_num_entries)) as usize];
+        let idx = n + 1;
+        // SAFETY: slot `idx` is the next unused entry, and the lock is held.
+        unsafe {
+            self.entry_mut(idx).write(Entry {
+                hash_value: hash,
+                key: key_ptr,
+                key_len: key.len(),
+                next: bucket.load(Ordering::Relaxed),
+                data: AtomicUsize::new(data),
+                indirect,
+            });
+        }
+        g.num_entries.store(idx, Ordering::Relaxed);
+        if !indirect {
+            g.num_direct_entries.fetch_add(1, Ordering::Relaxed);
+        }
+        // Published last: readers follow the head without the lock.
+        bucket.store(idx, Ordering::Release);
+        Some(idx)
+    }
+
+    /// `cache_script_in_shared_memory`'s storing, under the lock: a script
+    /// another process stored first (and did not discard) is kept; a full
+    /// hash table refuses the script and marks the memory exhausted; else
+    /// `memory` bytes are charged (refused when they do not fit) and the
+    /// script is linked under its path, and under `key` too when that
+    /// differs (`zend_accel_add_key`).
+    ///
+    /// A refusal schedules a restart when enough memory is wasted
+    /// (`zend_accel_schedule_restart_if_necessary`), as the caller's
+    /// `restart` callback reports; it is called with the lock held.
+    ///
+    /// # Errors
+    /// Why the script was not stored.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_script(
+        &self,
+        path: &[u8],
+        key: Option<&[u8]>,
+        timestamp: i64,
+        validate_timestamps: bool,
+        memory: usize,
+        now: i64,
+        root_hash: u64,
+        max_wasted_percentage: f64,
+        force_restart_timeout: i64,
+        log: &mut dyn FnMut(LogEvent<'_>),
+    ) -> Result<Added<'_>, AddRefused> {
+        let lock = self.lock();
+        if let Some(idx) = self.find_entry(path, root_hash) {
+            let e = self.entry(idx);
+            if !e.indirect {
+                // SAFETY: direct entry points to a published `SharedScript`.
+                let existing = unsafe { &*(e.data.load(Ordering::Acquire) as *const SharedScript) };
+                if !existing.corrupted() {
+                    if let Some(key) = key {
+                        if !key.starts_with(b"phar://")
+                            && key != path
+                            && (!validate_timestamps || timestamp == existing.timestamp())
+                            && self.find_entry(key, root_hash).is_none()
+                        {
+                            self.insert_indirect_locked(
+                                &lock,
+                                key,
+                                idx as usize,
+                                root_hash,
+                                max_wasted_percentage,
+                                force_restart_timeout,
+                                now,
+                                log,
+                            );
+                        }
+                    }
+                    return Ok(Added::Existing(existing));
+                }
+            }
+        }
+        if self.hash_is_full() {
+            log(LogEvent::HashFull);
+            self.g().memory_exhausted.store(true, Ordering::Relaxed);
+            self.schedule_restart_if_necessary(
+                &lock,
+                RestartReason::Hash,
+                max_wasted_percentage,
+                force_restart_timeout,
+                now,
+                log,
+            );
+            return Err(AddRefused::HashFull);
+        }
+        if let Err(e) = self.charge(&lock, memory) {
+            if let AddRefused::OutOfMemory { size, free } = e {
+                log(LogEvent::OutOfMemory { size, free });
+            }
+            self.schedule_restart_if_necessary(
+                &lock,
+                RestartReason::Oom,
+                max_wasted_percentage,
+                force_restart_timeout,
+                now,
+                log,
+            );
+            return Err(e);
+        }
+        let Some(path_ptr) = self.copy_in(&lock, path) else {
+            return Err(AddRefused::OutOfMemory {
+                size: memory,
+                free: 0,
+            });
+        };
+        let Some(rec) = self.reserve(&lock, std::mem::size_of::<SharedScript>()) else {
+            return Err(AddRefused::OutOfMemory {
+                size: memory,
+                free: 0,
+            });
+        };
+        let rec = rec.cast::<SharedScript>();
+        let id = self.g().next_id.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: `reserve` handed out room for one record, 8-aligned.
+        unsafe {
+            rec.write(SharedScript {
+                id,
+                path: path_ptr,
+                path_len: path.len(),
+                timestamp: AtomicI64::new(timestamp),
+                corrupted: AtomicBool::new(false),
+                memory_consumption: aligned(memory),
+                hits: AtomicU64::new(0),
+                last_used: AtomicI64::new(now),
+                revalidate: AtomicI64::new(0),
+            });
+        }
+        // An entry under the path already exists when the script was
+        // discarded: it now stands for the new record.
+        let target_idx = if let Some(idx) = self.find_entry(path, root_hash) {
+            self.entry(idx).data.store(rec as usize, Ordering::Release);
+            idx
+        } else {
+            let Some(idx) = self.hash_insert(&lock, path, root_hash, rec as usize, false) else {
+                return Err(AddRefused::HashFull);
+            };
+            idx
+        };
+        log(LogEvent::Cached(path));
+        if let Some(key) = key {
+            if !key.starts_with(b"phar://")
+                && key != path
+                && self.find_entry(key, root_hash).is_none()
+            {
+                self.insert_indirect_locked(
+                    &lock,
+                    key,
+                    target_idx as usize,
+                    root_hash,
+                    max_wasted_percentage,
+                    force_restart_timeout,
+                    now,
+                    log,
+                );
+            }
+        }
+        // SAFETY: the record was just written.
+        Ok(Added::Stored(unsafe { &*rec }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_indirect_locked(
+        &self,
+        lock: &Locked<'_>,
+        key: &[u8],
+        target: usize,
+        root_hash: u64,
+        max_wasted_percentage: f64,
+        force_restart_timeout: i64,
+        now: i64,
+        log: &mut dyn FnMut(LogEvent<'_>),
+    ) {
+        if self.hash_is_full() {
+            log(LogEvent::HashFull);
+            self.g().memory_exhausted.store(true, Ordering::Relaxed);
+            self.schedule_restart_if_necessary(
+                lock,
+                RestartReason::Hash,
+                max_wasted_percentage,
+                force_restart_timeout,
+                now,
+                log,
+            );
+        } else if self
+            .hash_insert(lock, key, root_hash, target, true)
+            .is_some()
+        {
+            log(LogEvent::AddedKey(key));
+        }
+    }
+
+    /// `zend_accel_add_key`: links `key` to the script cached under
+    /// `path`, unless it is already a key.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_key(
+        &self,
+        key: &[u8],
+        path: &[u8],
+        root_hash: u64,
+        max_wasted_percentage: f64,
+        force_restart_timeout: i64,
+        now: i64,
+        log: &mut dyn FnMut(LogEvent<'_>),
+    ) {
+        if key.starts_with(b"phar://") || key == path {
+            return;
+        }
+        let lock = self.lock();
+        if self.find_entry(key, root_hash).is_some() {
+            return;
+        }
+        let Some(target) = self.find_entry(path, root_hash) else {
+            return;
+        };
+        self.insert_indirect_locked(
+            &lock,
+            key,
+            target as usize,
+            root_hash,
+            max_wasted_percentage,
+            force_restart_timeout,
+            now,
+            log,
+        );
+    }
+
+    /// `zend_accel_discard_script` under the lock: marks the script
+    /// discarded, its memory wasted until the next restart; with the
+    /// memory exhausted, schedules a restart when enough is wasted.
+    pub fn discard(
+        &self,
+        script: &SharedScript,
+        max_wasted_percentage: f64,
+        force_restart_timeout: i64,
+        now: i64,
+        log: &mut dyn FnMut(LogEvent<'_>),
+    ) {
+        let lock = self.lock();
+        if script.corrupted() {
+            return;
+        }
+        script.corrupted.store(true, Ordering::Release);
+        script.timestamp.store(0, Ordering::Relaxed);
+        self.g()
+            .wasted
+            .fetch_add(script.memory_consumption as u64, Ordering::Relaxed);
+        if self.memory_exhausted() {
+            let reason = if self.hash_is_full() {
+                RestartReason::Hash
+            } else {
+                RestartReason::Oom
+            };
+            self.schedule_restart_if_necessary(
+                &lock,
+                reason,
+                max_wasted_percentage,
+                force_restart_timeout,
+                now,
+                log,
+            );
+        }
+    }
+
+    /// `zend_accel_schedule_restart_if_necessary`: when the wasted memory
+    /// reaches `max_wasted_percentage` (a fraction) of the segment.
+    fn schedule_restart_if_necessary(
+        &self,
+        lock: &Locked<'_>,
+        reason: RestartReason,
+        max_wasted_percentage: f64,
+        force_restart_timeout: i64,
+        now: i64,
+        log: &mut dyn FnMut(LogEvent<'_>),
+    ) {
+        #[allow(clippy::cast_precision_loss)]
+        let wasted = self.wasted_memory() as f64 / self.memory_consumption as f64;
+        if wasted >= max_wasted_percentage {
+            self.schedule_restart_locked(lock, reason, now, force_restart_timeout, log);
+        }
+    }
+
+    /// `zend_accel_schedule_restart`: the cache is turned off in every
+    /// process until a later request restarts it (`force_restart_timeout`
+    /// seconds from `now` at the latest, when positive). Scheduled once.
+    pub fn schedule_restart(
+        &self,
+        reason: RestartReason,
+        now: i64,
+        force_restart_timeout: i64,
+        log: &mut dyn FnMut(LogEvent<'_>),
+    ) {
+        let lock = self.lock();
+        self.schedule_restart_locked(&lock, reason, now, force_restart_timeout, log);
+    }
+
+    fn schedule_restart_locked(
+        &self,
+        _lock: &Locked<'_>,
+        reason: RestartReason,
+        now: i64,
+        force_restart_timeout: i64,
+        log: &mut dyn FnMut(LogEvent<'_>),
+    ) {
+        let g = self.g();
+        if g.restart_pending.load(Ordering::Acquire) {
+            return;
+        }
+        log(LogEvent::RestartScheduled(reason));
+        g.restart_reason.store(reason as u8, Ordering::Relaxed);
+        g.cache_status_before_restart.store(
+            g.accelerator_enabled.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        g.accelerator_enabled.store(false, Ordering::Release);
+        g.force_restart_time.store(
+            if force_restart_timeout > 0 {
+                now + force_restart_timeout
+            } else {
+                0
+            },
+            Ordering::Relaxed,
+        );
+        g.restart_pending.store(true, Ordering::Release);
+    }
+
+    /// The restart `accel_activate` performs at a request's start when one
+    /// is pending and no other process uses the segment: the counters are
+    /// reset (`zend_reset_cache_vars`), the hash table and the memory
+    /// emptied, the reason counted, and `last_restart_time` set to the
+    /// request time (one more than before when that is not later).
+    /// Returns the reason when it restarted.
+    pub fn restart_if_pending(
+        &self,
+        request_time: i64,
+        force_restart_timeout: i64,
+        log: &mut dyn FnMut(LogEvent<'_>),
+    ) -> Option<RestartReason> {
+        let g = self.g();
+        if !g.restart_pending.load(Ordering::Acquire) {
+            return None;
+        }
+        let _lock = self.lock();
+        if !g.restart_pending.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut msg = |m: &str| log(LogEvent::Warning(m));
+        if !self.is_inactive(force_restart_timeout, request_time, &mut msg) {
+            return None;
+        }
+        log(LogEvent::Restarting);
+        g.restart_pending.store(false, Ordering::Relaxed);
+        let reason = RestartReason::from_u8(g.restart_reason.load(Ordering::Relaxed));
+        match reason {
+            RestartReason::Oom => g.oom_restarts.fetch_add(1, Ordering::Relaxed),
+            RestartReason::Hash => g.hash_restarts.fetch_add(1, Ordering::Relaxed),
+            RestartReason::User => g.manual_restarts.fetch_add(1, Ordering::Relaxed),
+        };
+        g.restart_in_progress.store(true, Ordering::Release);
+        // `zend_reset_cache_vars`.
+        g.memory_exhausted.store(false, Ordering::Relaxed);
+        g.hits.store(0, Ordering::Relaxed);
+        g.misses.store(0, Ordering::Relaxed);
+        g.blacklist_misses.store(0, Ordering::Relaxed);
+        g.wasted.store(0, Ordering::Relaxed);
+        g.force_restart_time.store(0, Ordering::Relaxed);
+        // `zend_accel_hash_clean`, `zend_shared_alloc_restore_state`.
+        for head in self.heads() {
+            head.store(0, Ordering::Relaxed);
+        }
+        g.num_entries.store(0, Ordering::Relaxed);
+        g.num_direct_entries.store(0, Ordering::Relaxed);
+        g.charged.store(g.charged_at_startup, Ordering::Relaxed);
+        g.top.store(g.top_at_startup, Ordering::Relaxed);
+        g.accelerator_enabled.store(
+            g.cache_status_before_restart.load(Ordering::Relaxed),
+            Ordering::Release,
+        );
+        let last = g.last_restart_time.load(Ordering::Relaxed);
+        g.last_restart_time.store(
+            if last < request_time {
+                request_time
+            } else {
+                last + 1
+            },
+            Ordering::Relaxed,
+        );
+        g.restart_in_progress.store(false, Ordering::Release);
+        Some(reason)
+    }
+}
+
+impl Drop for Shm {
+    fn drop(&mut self) {
+        // SAFETY: the mapping and descriptor made by `startup`, released
+        // once; another process's mapping is not affected.
+        unsafe {
+            libc::munmap(self.base.cast(), self.size);
+            libc::close(self.lock_fd);
+        }
+    }
+}
+
+/// What the segment reports for the caller to log (`zend_accel_error`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogEvent<'a> {
+    /// Debug: "No more entries in hash table!".
+    HashFull,
+    /// Warning: "Not enough free shared space to allocate %zu bytes (%zu
+    /// bytes free)".
+    OutOfMemory {
+        /// The size asked for.
+        size: usize,
+        /// What was free.
+        free: usize,
+    },
+    /// Info: "Cached script '%s'".
+    Cached(&'a [u8]),
+    /// Info: "Added key '%s'".
+    AddedKey(&'a [u8]),
+    /// Debug: "Restart Scheduled! Reason: %s".
+    RestartScheduled(RestartReason),
+    /// Debug: "Restarting!".
+    Restarting,
+    /// Warning: a message as is.
+    Warning(&'a str),
+}
+
+/// `zend_shared_alloc_create_lock`.
+fn create_lock(lockfile_path: &str) -> Result<i32, String> {
+    // SAFETY: plain system calls; every result is checked.
+    unsafe {
+        let fd = libc::memfd_create(c"opcache_lock".as_ptr(), libc::MFD_CLOEXEC);
+        if fd >= 0 {
+            return Ok(fd);
+        }
+        let dir = std::ffi::CString::new(lockfile_path).map_err(|e| e.to_string())?;
+        let fd = libc::open(
+            dir.as_ptr(),
+            libc::O_RDWR | libc::O_TMPFILE | libc::O_EXCL | libc::O_CLOEXEC,
+            0o666,
+        );
+        if fd >= 0 {
+            return Ok(fd);
+        }
+        let template = format!("{lockfile_path}/.ZendSem.XXXXXX");
+        let mut name = std::ffi::CString::new(template)
+            .map_err(|e| e.to_string())?
+            .into_bytes_with_nul();
+        let fd = libc::mkstemp(name.as_mut_ptr().cast());
+        if fd == -1 {
+            let e = std::io::Error::last_os_error();
+            return Err(format!(
+                "Unable to create opcache lock file in {lockfile_path}: {e} ({})",
+                e.raw_os_error().unwrap_or(0)
+            ));
+        }
+        libc::fchmod(fd, 0o666);
+        let flags = libc::fcntl(fd, libc::F_GETFD, 0);
+        libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+        libc::unlink(name.as_ptr().cast());
+        Ok(fd)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(mib: usize, interned: usize, files: usize) -> Config {
+        Config {
+            memory_consumption: mib * 1024 * 1024,
+            interned_strings_buffer: interned,
+            max_accelerated_files: files,
+            lockfile_path: "/tmp".into(),
+        }
+    }
+
+    fn quiet() -> impl FnMut(LogEvent<'_>) {
+        |_| {}
+    }
+
+    /// The empty cache's figures `/usr/bin/php8.5 -d opcache.enable_cli=1`
+    /// reports for these settings.
+    #[test]
+    fn startup_charges_what_php_src_reports() {
+        for (interned, files, used) in [
+            (8, 10000, 9_167_944),
+            (8, 4000, 8_771_176),
+            (16, 4000, 17_159_784),
+            (0, 4000, 382_576),
+            (0, 10000, 779_344),
+        ] {
+            let shm = Shm::startup(&config(128, interned, files), 1).unwrap();
+            assert_eq!(shm.used_memory(), used, "interned={interned} files={files}");
+            assert_eq!(shm.free_memory(), 128 * 1024 * 1024 - used);
+            assert_eq!(shm.wasted_memory(), 0);
+        }
+    }
+
+    #[test]
+    fn scripts_are_found_under_their_path_and_extra_keys() {
+        let shm = Shm::startup(&config(32, 0, 200), 1).unwrap();
+        let mut log = quiet();
+        let s = shm
+            .add_script(
+                b"/a/b.php",
+                Some(b"b.php:/a"),
+                7,
+                true,
+                1000,
+                5,
+                0,
+                0.05,
+                180,
+                &mut log,
+            )
+            .unwrap();
+        let Added::Stored(s) = s else { panic!() };
+        assert_eq!(s.path(), b"/a/b.php");
+        assert_eq!(s.memory_consumption(), 1000);
+        assert_eq!(shm.num_direct_entries(), 1);
+        assert_eq!(shm.num_entries(), 2);
+        assert_eq!(shm.find(b"b.php:/a", 0).map(|s| s.id), Some(s.id));
+        assert!(shm.is_indirect(b"b.php:/a", 0));
+        let again = shm
+            .add_script(
+                b"/a/b.php",
+                Some(b"b.php:/other"),
+                7,
+                true,
+                1000,
+                5,
+                0,
+                0.05,
+                180,
+                &mut log,
+            )
+            .unwrap();
+        assert!(matches!(again, Added::Existing(e) if e.id == s.id));
+        assert_eq!(shm.num_entries(), 3);
+        assert_eq!(shm.find(b"b.php:/other", 0).map(|s| s.id), Some(s.id));
+    }
+
+    #[test]
+    fn a_discarded_script_wastes_its_memory_until_a_restart() {
+        let shm = Shm::startup(&config(32, 0, 200), 1).unwrap();
+        let mut log = quiet();
+        let used = shm.used_memory();
+        let Added::Stored(s) = shm
+            .add_script(b"/x.php", None, 7, true, 4096, 5, 0, 0.05, 180, &mut log)
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(shm.used_memory(), used + 4096);
+        shm.discard(s, 0.05, 180, 6, &mut log);
+        assert!(s.corrupted());
+        assert_eq!(s.timestamp(), 0);
+        assert_eq!(shm.wasted_memory(), 4096);
+        assert_eq!(shm.used_memory(), used);
+        // Still listed and keyed: a new copy replaces it in place.
+        assert_eq!(shm.num_direct_entries(), 1);
+        let Added::Stored(t) = shm
+            .add_script(b"/x.php", None, 8, true, 4096, 6, 0, 0.05, 180, &mut log)
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_ne!(t.id, s.id);
+        assert_eq!(shm.num_direct_entries(), 1);
+        assert_eq!(shm.find(b"/x.php", 0).map(|x| x.id), Some(t.id));
+    }
+
+    #[test]
+    fn a_restart_waits_for_a_request_and_resets_the_counters() {
+        let shm = Shm::startup(&config(32, 0, 200), 1).unwrap();
+        let mut log = quiet();
+        shm.add_script(b"/x.php", None, 7, true, 4096, 5, 0, 0.05, 180, &mut log)
+            .unwrap();
+        shm.count_hit();
+        shm.count_miss();
+        assert_eq!(shm.restart_if_pending(10, 180, &mut log), None);
+        shm.schedule_restart(RestartReason::User, 10, 180, &mut log);
+        assert!(shm.restart_pending());
+        assert!(!shm.accelerator_enabled());
+        assert_eq!(shm.force_restart_time(), 190);
+        assert_eq!(
+            shm.restart_if_pending(11, 180, &mut log),
+            Some(RestartReason::User)
+        );
+        assert!(!shm.restart_pending());
+        assert!(shm.accelerator_enabled());
+        assert_eq!(shm.manual_restarts(), 1);
+        assert_eq!((shm.hits(), shm.misses()), (0, 0));
+        assert_eq!(shm.num_entries(), 0);
+        assert!(shm.find(b"/x.php", 0).is_none());
+        assert_eq!(shm.last_restart_time(), 11);
+        // A second restart in the same second still moves the time on.
+        shm.schedule_restart(RestartReason::User, 11, 0, &mut log);
+        assert_eq!(shm.force_restart_time(), 0);
+        shm.restart_if_pending(11, 0, &mut log);
+        assert_eq!(shm.last_restart_time(), 12);
+    }
+
+    #[test]
+    fn a_full_table_or_segment_refuses_scripts() {
+        let shm = Shm::startup(&config(8, 0, 5), 1).unwrap();
+        let mut log = quiet();
+        for i in 0..5 {
+            shm.add_script(
+                format!("/{i}.php").as_bytes(),
+                None,
+                1,
+                true,
+                100,
+                1,
+                0,
+                0.05,
+                180,
+                &mut log,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            shm.add_script(b"/5.php", None, 1, true, 100, 1, 0, 0.05, 180, &mut log)
+                .unwrap_err(),
+            AddRefused::HashFull
+        );
+        assert!(shm.memory_exhausted());
+        let shm = Shm::startup(&config(8, 0, 200), 1).unwrap();
+        let free = shm.free_memory();
+        let err = shm
+            .add_script(
+                b"/big.php",
+                None,
+                1,
+                true,
+                free + 8,
+                1,
+                0,
+                0.05,
+                180,
+                &mut log,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            AddRefused::OutOfMemory {
+                size: free + 8,
+                free
+            }
+        );
+        assert!(!shm.memory_exhausted(), "more than MIN_FREE_MEMORY is left");
+    }
+
+    #[test]
+    fn scripts_are_listed_by_bucket_newest_first() {
+        let shm = Shm::startup(&config(8, 0, 5), 1).unwrap();
+        let mut log = quiet();
+        for p in ["/a", "/b", "/c", "/d"] {
+            shm.add_script(p.as_bytes(), None, 1, true, 8, 1, 0, 0.05, 180, &mut log)
+                .unwrap();
+        }
+        let mut expected: Vec<(u64, usize, &str)> = ["/a", "/b", "/c", "/d"]
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                (
+                    php_runtime::string::zend_hash_bytes(p.as_bytes()) % 5,
+                    usize::MAX - i,
+                    *p,
+                )
+            })
+            .collect();
+        expected.sort_unstable();
+        let got: Vec<&[u8]> = shm.scripts().iter().map(|s| s.path()).collect();
+        let want: Vec<&[u8]> = expected.iter().map(|e| e.2.as_bytes()).collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn a_forked_child_shares_the_segment() {
+        let shm = Shm::startup(&config(8, 0, 200), 1).unwrap();
+        let mut log = quiet();
+        // SAFETY: the child only touches the segment and exits at once.
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            let mut log = |_: LogEvent<'_>| {};
+            let ok = shm
+                .add_script(b"/child.php", None, 1, true, 64, 1, 0, 0.05, 180, &mut log)
+                .is_ok();
+            shm.count_hit();
+            // SAFETY: leaves the forked test process at once.
+            unsafe { libc::_exit(i32::from(!ok)) };
+        }
+        let mut status = 0;
+        // SAFETY: waits for the child forked above.
+        unsafe { libc::waitpid(pid, &raw mut status, 0) };
+        assert_eq!(status, 0);
+        assert!(shm.find(b"/child.php", 0).is_some());
+        assert_eq!(shm.hits(), 1);
+        shm.add_script(b"/parent.php", None, 1, true, 64, 1, 0, 0.05, 180, &mut log)
+            .unwrap();
+        assert_eq!(shm.num_direct_entries(), 2);
+    }
+}

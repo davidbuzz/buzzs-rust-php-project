@@ -300,6 +300,7 @@ impl Vm {
             fibers: Vec::new(),
             loaded_extensions: Vec::new(),
             shutdown_hooks: Vec::new(),
+            request_time: current_epoch_secs(),
             bailouts: 0,
             startup_hooks: Vec::new(),
             module_startup_hooks: Vec::new(),
@@ -434,10 +435,23 @@ impl Vm {
     /// collector's `gc_reset()`) and the request's execution timer
     /// ([`Vm::request_timer`]).
     pub fn activate(&mut self) {
+        self.request_time = current_epoch_secs();
         // `PG(connection_status) = PHP_CONNECTION_NORMAL`.
         php_sapi::connection::request_startup();
         gc::mark_activated();
         self.request_timer();
+    }
+
+    /// Unix timestamp in seconds when the current request started
+    /// (`(time_t)sapi_get_request_time()`).
+    #[must_use]
+    pub fn request_time(&self) -> i64 {
+        self.request_time
+    }
+
+    /// Overrides the current request's start timestamp (`sapi_get_request_time`).
+    pub fn set_request_time(&mut self, ts: i64) {
+        self.request_time = ts;
     }
 
     /// Request shutdown: runs shutdown functions, destructors, extension
@@ -736,6 +750,15 @@ pub fn parse_cli_define(arg: &[u8]) -> Vec<(String, String)> {
         &mut out,
     );
     out.0
+}
+
+/// Current Unix timestamp in seconds (`(time_t)time(NULL)`).
+fn current_epoch_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or(0)
 }
 
 #[cfg(test)]

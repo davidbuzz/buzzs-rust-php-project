@@ -1,4 +1,4 @@
-// Derived from php-src ext/opcache/zend_accelerator_module.c. Similarity metric to original: 18%
+// Derived from php-src ext/opcache/zend_accelerator_module.c, ext/opcache/ZendAccelerator.c.
 //   Copyright © The PHP Group and Contributors.
 //   Authors: Andi Gutmans <andi@php.net>
 //            Zeev Suraski <zeev@php.net>
@@ -9,11 +9,13 @@
 //! `ext/opcache` for the phprust VM: binds the `php-opcache` library
 //! through the `php_vm::ext` extension API.
 //!
-//! ref: ext/opcache/zend_accelerator_module.c, ext/opcache/opcache.stub.php
+//! ref: ext/opcache/zend_accelerator_module.c, ext/opcache/ZendAccelerator.c,
+//! ext/opcache/opcache.stub.php
 
 use php_opcache::blacklist::Blacklist;
 use php_opcache::file_cache;
-use php_opcache::{CacheLookup, InsertRefused, PreloadStats, ScriptCache};
+use php_opcache::shm::{self, Added, LogEvent, RestartReason, SharedScript, Shm, StartupError};
+use php_opcache::PreloadStats;
 pub use php_opcache::{JitBuffer, JitConfig, JitTraceInfo, JitTraceTracker};
 use php_runtime::{Value, ZArray, ZStr};
 use php_support::ini::{Access, IniDirective, ModifyHandler};
@@ -21,19 +23,79 @@ use php_vm::compiler::CompiledUnit;
 use php_vm::ext::{Args, Extension, InfoItem, ModuleBuilder, Throw, VmResult};
 use php_vm::include::CompileOutcome;
 use php_vm::Vm;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+
+/// Process-wide shared memory segment (`zend_shared_alloc_startup`), mapped
+/// once at module startup (`MINIT` / `process_startup`) and shared by every
+/// forked child and every thread.
+static SHM: OnceLock<Shm> = OnceLock::new();
+
+/// `accel_startup_ok`: opcache started cleanly (SHM mapped, or
+/// `file_cache_only` enabled).
+static ACCEL_STARTUP_OK: AtomicBool = AtomicBool::new(false);
+
+/// `file_cache_only`: running without SHM, using only `opcache.file_cache`.
+static FILE_CACHE_ONLY: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
-    static GLOBAL_CACHE: RefCell<ScriptCache<Rc<CompiledUnit>>> = RefCell::new(ScriptCache::new(10000));
-    /// `accel_blacklist`, with the `opcache.blacklist_filename` it was
-    /// loaded from.
+    /// `accel_blacklist`, loaded once per process/thread from
+    /// `opcache.blacklist_filename`.
     static BLACKLIST: RefCell<Option<(String, Rc<Blacklist>)>> = const { RefCell::new(None) };
-    /// `ZCSG(restart_pending)`.
-    static RESTART_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// `JIT_G(enabled)`: decided at startup, cleared by a run-time
     /// `opcache.jit=disable`.
-    static JIT_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static JIT_ENABLED: Cell<bool> = const { Cell::new(true) };
+    /// Per-thread / per-request opcache globals (`ZCG`).
+    static ZCG: RefCell<ThreadGlobals> = RefCell::new(ThreadGlobals::default());
+}
+
+/// Per-thread / per-request opcache state (`zend_accel_globals`).
+#[derive(Default)]
+struct ThreadGlobals {
+    /// `ZCG(accelerator_enabled)` for the current request.
+    accelerator_enabled: bool,
+    /// `ZCG(counted)`: whether this request holds the SHM byte-1 read lock.
+    counted: bool,
+    /// `ZCG(request_time)`: `(time_t)sapi_get_request_time()`.
+    request_time: i64,
+    /// `ZCG(last_restart_time)`: last SHM restart observed by this thread.
+    last_restart_time: i64,
+    /// `ZCG(root_hash)`: inode of `/` when `opcache.validate_root=1`.
+    root_hash: u64,
+    /// `ZCG(pcre_reseted)`.
+    pcre_reseted: bool,
+    /// Process/thread-local compiled units keyed by `SharedScript::id`
+    /// (until O6 moves compiled bytecode into SHM).
+    local_units: HashMap<u64, Rc<CompiledUnit>>,
+    /// Preload statistics (until O7 moves preload into SHM).
+    preload_stats: Option<PreloadStats>,
+    /// Accounting-only JIT buffer (until O8 moves JIT into SHM).
+    jit_buffer: Option<JitBuffer>,
+    /// Relative key computed by `opcache_resolve_hook` for the current
+    /// include, consumed by `opcache_precompiled_hook` or
+    /// `opcache_compile_hook`.
+    pending_key: Option<(ZStr, Vec<u8>)>,
+    /// Script whose lookup `opcache_precompiled_hook` just missed, with its
+    /// modification time taken before the VM read the file.
+    lookup_missed: Option<(ZStr, Option<i64>)>,
+    /// A script that hit in SHM (cached by another process) but is not yet
+    /// in `local_units`: compiled locally without counting a miss or
+    /// re-adding to SHM.
+    hydrate_hit: Option<(ZStr, u64)>,
+}
+
+/// Current Unix timestamp in seconds (`zend_accel_get_time()`).
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or(0)
 }
 
 /// `accel_blacklist`: loaded once from `opcache.blacklist_filename`
@@ -75,29 +137,104 @@ impl Extension for Opcache {
         "Zend OPcache"
     }
 
-    /// `accel_startup` in the parent of a pre-forking server: the restart
-    /// counters are shared with the workers forked next (GH-8739). Only
-    /// `php -S` calls this, a web SAPI, so `opcache.enable_cli` does not apply.
+    /// `accel_startup` in the parent of a pre-forking server (`php -S`):
+    /// maps the shared segment before workers fork so every worker shares
+    /// scripts, counters, invalidations and restarts. `php -S` is a web
+    /// SAPI, so `opcache.enable_cli` does not apply.
     fn process_startup(&self, ini: &[(String, String)]) {
-        let setting = |name: &str, default: bool| {
+        let get_str = |name: &str, default: &str| -> String {
+            ini.iter()
+                .rev()
+                .find(|(k, _)| k == name)
+                .map_or_else(|| default.to_owned(), |(_, v)| v.clone())
+        };
+        let get_bool = |name: &str, default: bool| -> bool {
             ini.iter()
                 .rev()
                 .find(|(k, _)| k == name)
                 .map_or(default, |(_, v)| {
-                    matches!(
-                        v.trim().to_ascii_lowercase().as_str(),
-                        "1" | "on" | "yes" | "true"
-                    )
+                    php_support::ini::quantity::parse_bool(v.as_bytes())
                 })
         };
-        if setting("opcache.enable", true) {
-            php_opcache::shared_index::init_restarts();
+        let get_long = |name: &str, default: i64| -> i64 {
+            ini.iter()
+                .rev()
+                .find(|(k, _)| k == name)
+                .and_then(|(_, v)| v.trim().parse::<i64>().ok())
+                .unwrap_or(default)
+        };
+        if !get_bool("opcache.enable", true) {
+            return;
+        }
+        let verbosity = get_long("opcache.log_verbosity_level", 1);
+        let error_log = get_str("opcache.error_log", "");
+        let file_cache = get_str("opcache.file_cache", "");
+        if get_bool("opcache.file_cache_read_only", false) && file_cache.is_empty() {
+            accel_log(
+                verbosity,
+                &error_log,
+                AccelLog::Fatal,
+                "opcache.file_cache_read_only is set without a proper setting of opcache.file_cache",
+            );
+            std::process::exit(254);
+        }
+        if get_bool("opcache.file_cache_only", false) {
+            if file_cache.is_empty() {
+                accel_log(
+                    verbosity,
+                    &error_log,
+                    AccelLog::Fatal,
+                    "opcache.file_cache_only is set without a proper setting of opcache.file_cache",
+                );
+                std::process::exit(254);
+            }
+            FILE_CACHE_ONLY.store(true, Ordering::Release);
+            ACCEL_STARTUP_OK.store(true, Ordering::Release);
+            return;
+        }
+        let mut mem_mb = get_long("opcache.memory_consumption", 128);
+        if mem_mb < 8 {
+            mem_mb = 128;
+        }
+        let mut interned = get_long("opcache.interned_strings_buffer", 8);
+        if !(0..=32767).contains(&interned) {
+            interned = 8;
+        }
+        let mut files = get_long("opcache.max_accelerated_files", 16229);
+        if !(200..=1_000_000).contains(&files) {
+            files = 16229;
+        }
+        let lockfile_path = get_str("opcache.lockfile_path", "/tmp");
+        let cfg = shm::Config {
+            memory_consumption: usize::try_from(mem_mb).unwrap_or(128) * 1024 * 1024,
+            interned_strings_buffer: usize::try_from(interned).unwrap_or(8),
+            max_accelerated_files: usize::try_from(files).unwrap_or(16229),
+            lockfile_path,
+        };
+        if SHM.get().is_none() {
+            match Shm::startup(&cfg, now_secs()) {
+                Ok(shm) => {
+                    let _ = SHM.set(shm);
+                    ACCEL_STARTUP_OK.store(true, Ordering::Release);
+                }
+                Err(e) => {
+                    accel_log(
+                        verbosity,
+                        &error_log,
+                        AccelLog::Fatal,
+                        &startup_error_message(&e, cfg.memory_consumption),
+                    );
+                    std::process::exit(254);
+                }
+            }
         }
     }
 
     fn register(&self, module: &mut ModuleBuilder<'_>) {
-        // Register INI directives
+        // Register INI directives and lifecycle hooks
         register_ini(module);
+        module.on_request_startup(opcache_request_startup);
+        module.on_request_shutdown(opcache_request_shutdown);
 
         // Includes of deleted files served from the cache (`validate_timestamps=0`).
         Vm::set_cached_include_hook(opcache_cached_include);
@@ -136,9 +273,10 @@ impl Extension for Opcache {
 
         module.info(module_info);
 
-        // Install additive compile hook
+        // Install compile, precompiled and key-resolution hooks
         Vm::set_compile_hook(opcache_compile_hook);
         Vm::set_precompiled_hook(opcache_precompiled_hook);
+        Vm::set_precompiled_resolve_hook(opcache_resolve_hook);
     }
 }
 
@@ -161,16 +299,13 @@ pub enum AccelLog {
 /// `opcache.log_verbosity_level` (`verbosity`) admits `kind`, writes
 /// "<asctime> (<pid>): <Kind> <message>" and a newline to
 /// `opcache.error_log` (`error_log`; stderr when empty or "stderr", or
-/// when the file cannot be opened). The caller does what the level implies
-/// (a fatal exits, an error bails out).
+/// when the file cannot be opened).
 pub fn accel_log(verbosity: i64, error_log: &str, kind: AccelLog, message: &str) {
     use std::io::Write as _;
     if kind as i64 > verbosity {
         return;
     }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+    let now = now_secs();
     let label = match kind {
         AccelLog::Fatal => "Fatal Error",
         AccelLog::Error => "Error",
@@ -215,9 +350,34 @@ fn vm_accel_log(vm: &mut Vm, kind: AccelLog, message: &str) {
     );
 }
 
-/// `zend_accel_error(ACCEL_LOG_WARNING, ...)` for the startup INI checks,
-/// whose messages end in their own newline, as php-src's do (the line
-/// then ends in two).
+/// Translates [`shm::LogEvent`] to `zend_accel_error` lines.
+fn log_shm_event(vm: &mut Vm, event: LogEvent<'_>) {
+    match event {
+        LogEvent::HashFull => vm_accel_log(vm, AccelLog::Debug, "No more entries in hash table!"),
+        LogEvent::OutOfMemory { size, free } => accel_log_warning(
+            vm,
+            &format!("Not enough free shared space to allocate {size} bytes ({free} bytes free)"),
+        ),
+        LogEvent::Cached(path) => vm_accel_log(
+            vm,
+            AccelLog::Info,
+            &format!("Cached script '{}'", String::from_utf8_lossy(path)),
+        ),
+        LogEvent::AddedKey(key) => vm_accel_log(
+            vm,
+            AccelLog::Info,
+            &format!("Added key '{}'", String::from_utf8_lossy(key)),
+        ),
+        LogEvent::RestartScheduled(reason) => vm_accel_log(
+            vm,
+            AccelLog::Debug,
+            &format!("Restart Scheduled! Reason: {}", reason.text()),
+        ),
+        LogEvent::Restarting => vm_accel_log(vm, AccelLog::Debug, "Restarting!"),
+        LogEvent::Warning(msg) => accel_log_warning(vm, msg),
+    }
+}
+
 /// `zend_accel_error_noreturn(ACCEL_LOG_FATAL, ...)`: logged when
 /// `opcache.log_verbosity_level` admits fatal errors, and the process
 /// exits with status 254 (-2) whether logged or not.
@@ -235,18 +395,35 @@ fn accel_log_warning(vm: &mut Vm, message: &str) {
     vm_accel_log(vm, AccelLog::Warning, message);
 }
 
-/// The startup-stage checks of opcache's INI handlers
-/// (`OnUpdateMemoryConsumption`, `OnUpdateInternedStringsBuffer`,
-/// `OnUpdateMaxAcceleratedFiles`, `OnUpdateMaxWastedPercentage`): a value
-/// out of range is logged and the directive keeps its default. Runs at
-/// module startup, as the handlers do: what it logs comes before anything
-/// a request prints (`php --repeat`'s "Executing for the first time...",
-/// which run-tests keeps the output before). Every VM of the thread puts
-/// the refused values back to their defaults; only the first one logs and
-/// sets the cache up.
+fn startup_error_message(e: &StartupError, mem_bytes: usize) -> String {
+    match e {
+        StartupError::InternedStrings(size) => format!(
+            "Insufficient shared memory for interned strings buffer! (tried to allocate {size} bytes)"
+        ),
+        StartupError::Hash => "Insufficient shared memory!".to_owned(),
+        StartupError::Map(err) => {
+            format!("Unable to allocate shared memory segment of {mem_bytes} bytes: mmap: {err}")
+        }
+        StartupError::Lock(err) => err.clone(),
+    }
+}
+
+/// `max_wasted_percentage` as a fraction (0.01..=0.50), as
+/// `OnUpdateMaxWastedPercentage` stores it in `ZCG(accel_directives)`.
+fn max_wasted_fraction(vm: &Vm) -> f64 {
+    let raw = vm
+        .ini_string("opcache.max_wasted_percentage")
+        .and_then(|v| std::str::from_utf8(&v).ok()?.trim().parse::<f64>().ok())
+        .unwrap_or(5.0);
+    raw / 100.0
+}
+
+/// The startup-stage checks of opcache's INI handlers and `accel_startup`
+/// (`zend_accel_init_shm`). Runs at module startup (`MINIT`), before any
+/// request or `pcntl_fork()`.
 fn check_startup_ini(vm: &mut Vm) {
     thread_local! {
-        static CHECKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static CHECKED: Cell<bool> = const { Cell::new(false) };
     }
     let first = !CHECKED.with(|c| c.replace(true));
     let warn = |vm: &mut Vm, message: &str| {
@@ -262,7 +439,7 @@ fn check_startup_ini(vm: &mut Vm) {
     /// The sizes `OnUpdateMaxAcceleratedFiles` accepts without a warning
     /// (the primes of `zend_accel_hash`).
     const ACCEL_FILES_PRIMES: [i64; 13] = [
-        223, 463, 983, 1979, 3907, 7963, 16229, 32531, 65407, 130987, 262237, 524521, 1048793,
+        223, 463, 983, 1979, 3907, 7963, 16229, 32531, 65407, 130_987, 262_237, 524_521, 1_048_793,
     ];
     if vm.ini_long("opcache.memory_consumption") < 8 {
         warn(
@@ -275,7 +452,9 @@ fn check_startup_ini(vm: &mut Vm) {
     if size < 0 {
         warn(
             vm,
-            &format!("opcache.interned_strings_buffer must be greater than or equal to 0, {size} given.\n"),
+            &format!(
+                "opcache.interned_strings_buffer must be greater than or equal to 0, {size} given.\n"
+            ),
         );
     } else if size > MAX_INTERNED_STRINGS_BUFFER_SIZE {
         warn(
@@ -292,7 +471,9 @@ fn check_startup_ini(vm: &mut Vm) {
     if files < MIN_ACCEL_FILES {
         warn(
             vm,
-            &format!("opcache.max_accelerated_files is set below the required minimum ({MIN_ACCEL_FILES}).\n"),
+            &format!(
+                "opcache.max_accelerated_files is set below the required minimum ({MIN_ACCEL_FILES}).\n"
+            ),
         );
     } else if files > MAX_ACCEL_FILES {
         warn(
@@ -320,14 +501,8 @@ fn check_startup_ini(vm: &mut Vm) {
     if !first {
         return;
     }
-    check_startup_shm(vm);
-    configure_cache(vm);
+    init_startup_shm(vm);
     let mut jit = jit_enabled_at_startup(vm);
-    // `zend_jit_check_support()`, which `accel_post_startup` calls when the
-    // JIT is configured with a buffer: an extension that replaced
-    // `zend_execute_ex` (ext/zend_test with
-    // `zend_test.replace_zend_execute_ex=1`) turns the JIT off, with a
-    // warning.
     if jit && is_opcache_enabled(vm) && vm.ini_bool("zend_test.replace_zend_execute_ex") {
         let headers_sent = vm.headers_sent;
         let _ = vm.error_at(
@@ -342,47 +517,189 @@ fn check_startup_ini(vm: &mut Vm) {
     JIT_ENABLED.with(|c| c.set(jit));
 }
 
-/// Sizes the in-memory cache as `zend_accel_init_shm` does: as many
-/// scripts as the hash table for `opcache.max_accelerated_files` holds,
-/// in `opcache.memory_consumption` (less the 1 MiB that
-/// `opcache_get_status()` counts as used without any script).
-fn configure_cache(vm: &Vm) {
-    const MIB: usize = 1024 * 1024;
-    let files = usize::try_from(vm.ini_long("opcache.max_accelerated_files")).unwrap_or(0);
-    let memory = usize::try_from(vm.ini_long("opcache.memory_consumption")).unwrap_or(0);
-    let limit = memory.saturating_mul(MIB).saturating_sub(MIB);
-    GLOBAL_CACHE.with(|c| c.borrow_mut().configure(files, limit));
+/// `accel_startup` / `zend_accel_init_shm`: validates file-cache directives
+/// and maps the shared segment once per process.
+fn init_startup_shm(vm: &Vm) {
+    if !is_opcache_enabled(vm) {
+        return;
+    }
+    if vm.ini_bool("opcache.file_cache_read_only")
+        && get_ini_string(vm, "opcache.file_cache").is_empty()
+    {
+        accel_fatal(
+            vm,
+            "opcache.file_cache_read_only is set without a proper setting of opcache.file_cache",
+        );
+    }
+    if vm.ini_bool("opcache.file_cache_only") {
+        if get_ini_string(vm, "opcache.file_cache").is_empty() {
+            accel_fatal(
+                vm,
+                "opcache.file_cache_only is set without a proper setting of opcache.file_cache",
+            );
+        }
+        FILE_CACHE_ONLY.store(true, Ordering::Release);
+        ACCEL_STARTUP_OK.store(true, Ordering::Release);
+        return;
+    }
+    if SHM.get().is_some() {
+        ACCEL_STARTUP_OK.store(true, Ordering::Release);
+        return;
+    }
+    let mem_mb = usize::try_from(vm.ini_long("opcache.memory_consumption")).unwrap_or(128);
+    let interned = usize::try_from(vm.ini_long("opcache.interned_strings_buffer")).unwrap_or(8);
+    let files = usize::try_from(vm.ini_long("opcache.max_accelerated_files")).unwrap_or(16229);
+    let cfg = shm::Config {
+        memory_consumption: mem_mb.saturating_mul(1024 * 1024),
+        interned_strings_buffer: interned,
+        max_accelerated_files: files,
+        lockfile_path: get_ini_string(vm, "opcache.lockfile_path"),
+    };
+    match Shm::startup(&cfg, now_secs()) {
+        Ok(shm) => {
+            let _ = SHM.set(shm);
+            ACCEL_STARTUP_OK.store(true, Ordering::Release);
+        }
+        Err(e) => {
+            accel_fatal(vm, &startup_error_message(&e, cfg.memory_consumption));
+        }
+    }
 }
 
-/// `cache_script_in_shared_memory`: stores a compiled script in the
-/// in-memory cache, logging as php-src does when it does not fit. A
-/// script that is not stored is still run, only compiled again next time.
-fn cache_in_memory(
-    vm: &mut Vm,
-    path: &str,
-    mtime: i64,
-    memory: usize,
-    now: i64,
-    unit: &Rc<php_vm::compiler::CompiledUnit>,
-) {
-    let stored = GLOBAL_CACHE.with(|c| {
-        c.borrow_mut()
-            .insert(path.to_owned(), mtime, memory, now, unit.clone())
+/// `ZEND_RINIT_FUNCTION(zend_accelerator)` (`ZendAccelerator.c:3024`):
+/// captures `ZCG(request_time)`, performs any pending SHM restart when no
+/// other process holds the read lock, sets `ZCG(accelerator_enabled)` from
+/// `ZCSG(accelerator_enabled)`, and cleans local caches after a restart.
+fn opcache_request_startup(vm: &mut Vm) {
+    let request_time = vm.request_time();
+    ZCG.with(|g| {
+        let mut g = g.borrow_mut();
+        g.request_time = request_time;
+        g.pending_key = None;
+        g.lookup_missed = None;
+        g.hydrate_hit = None;
     });
-    match stored {
-        Ok(()) => {
-            vm_accel_log(vm, AccelLog::Info, &format!("Cached script '{path}'"));
-            // Listed for the processes forked from the same startup.
-            php_opcache::shared_index::record_cached(path);
+
+    if !ACCEL_STARTUP_OK.load(Ordering::Acquire) || !is_opcache_enabled(vm) {
+        ZCG.with(|g| g.borrow_mut().accelerator_enabled = false);
+        return;
+    }
+    if FILE_CACHE_ONLY.load(Ordering::Acquire) {
+        ZCG.with(|g| g.borrow_mut().accelerator_enabled = false);
+        return;
+    }
+    let Some(shm) = SHM.get() else {
+        ZCG.with(|g| g.borrow_mut().accelerator_enabled = false);
+        return;
+    };
+
+    let root_hash = if vm.ini_bool("opcache.validate_root") {
+        std::fs::metadata("/").map_or(0, |m| m.ino())
+    } else {
+        0
+    };
+    let stuck = ZCG.with(|g| {
+        let mut g = g.borrow_mut();
+        g.root_hash = root_hash;
+        std::mem::replace(&mut g.counted, false)
+    });
+    if stuck {
+        accel_log_warning(vm, &format!("Stuck count for pid {}", std::process::id()));
+        shm.deactivate();
+    }
+
+    let force_timeout = vm.ini_long("opcache.force_restart_timeout");
+    let _ = shm.restart_if_pending(request_time, force_timeout, &mut |ev| {
+        log_shm_event(vm, ev);
+    });
+
+    let accel_enabled = shm.accelerator_enabled();
+    let shm_last_restart = shm.last_restart_time();
+    let mut clean_realpath = false;
+    ZCG.with(|g| {
+        let mut g = g.borrow_mut();
+        g.accelerator_enabled = accel_enabled;
+        if accel_enabled && shm_last_restart != g.last_restart_time {
+            g.last_restart_time = shm_last_restart;
+            g.local_units.clear();
+            g.pcre_reseted = false;
+            clean_realpath = true;
+        } else if !accel_enabled && !g.pcre_reseted {
+            g.pcre_reseted = true;
         }
-        Err(InsertRefused::Full) => {}
-        Err(InsertRefused::HashFull) => {
-            vm_accel_log(vm, AccelLog::Debug, "No more entries in hash table!");
+    });
+    if clean_realpath {
+        php_streams::vcwd::cache_clean();
+    }
+}
+
+/// `accel_post_deactivate` (`ZendAccelerator.c:3206`): releases the
+/// per-request SHM byte-1 read lock and turns `ZCG(accelerator_enabled)`
+/// off until the next RINIT.
+fn opcache_request_shutdown(_vm: &mut Vm) {
+    let was_counted = ZCG.with(|g| {
+        let mut g = g.borrow_mut();
+        g.pending_key = None;
+        g.lookup_missed = None;
+        g.hydrate_hit = None;
+        g.accelerator_enabled = false;
+        std::mem::replace(&mut g.counted, false)
+    });
+    if was_counted {
+        if let Some(shm) = SHM.get() {
+            shm.deactivate();
         }
-        Err(InsertRefused::OutOfMemory { size, free }) => accel_log_warning(
-            vm,
-            &format!("Not enough free shared space to allocate {size} bytes ({free} bytes free)"),
-        ),
+    }
+}
+
+/// Acquires the request's byte-1 read lock once (`accel_activate_add`),
+/// held until `opcache_request_shutdown`.
+fn ensure_counted(shm: &Shm) -> bool {
+    let already = ZCG.with(|g| g.borrow().counted);
+    if already {
+        return true;
+    }
+    if shm.activate() {
+        ZCG.with(|g| g.borrow_mut().counted = true);
+        true
+    } else {
+        false
+    }
+}
+
+/// RAII guard for `accelerator_shm_read_lock` / `accelerator_shm_read_unlock`:
+/// only acquires and releases the byte-1 lock if the request does not
+/// already hold it (`ZCG(counted)`).
+struct ShmReadGuard<'a> {
+    shm: &'a Shm,
+    acquired: bool,
+}
+
+impl<'a> ShmReadGuard<'a> {
+    fn lock(shm: &'a Shm) -> Option<Self> {
+        let already = ZCG.with(|g| g.borrow().counted);
+        if already {
+            return Some(Self {
+                shm,
+                acquired: false,
+            });
+        }
+        if shm.activate() {
+            Some(Self {
+                shm,
+                acquired: true,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for ShmReadGuard<'_> {
+    fn drop(&mut self) {
+        if self.acquired {
+            self.shm.deactivate();
+        }
     }
 }
 
@@ -405,7 +722,7 @@ fn on_update_jit(vm: &mut Vm, value: &[u8]) -> VmResult<bool> {
     if vm.ini_modify_stage() == php_vm::ext::IniStage::Restore {
         return Ok(true);
     }
-    if !JIT_ENABLED.with(std::cell::Cell::get) {
+    if !JIT_ENABLED.with(Cell::get) {
         vm.raise(
             2,
             "Cannot change opcache.jit setting at run-time (JIT is disabled)",
@@ -418,73 +735,26 @@ fn on_update_jit(vm: &mut Vm, value: &[u8]) -> VmResult<bool> {
     Ok(true)
 }
 
-/// The shared-memory set-up of `accel_post_startup` /
-/// `zend_accel_init_shm`, for its fatal errors: the interned strings
-/// buffer must fit in `opcache.memory_consumption`, and file-cache-only
-/// mode needs `opcache.file_cache`.
-fn check_startup_shm(vm: &Vm) {
-    /// `sizeof(zend_accel_shared_globals)` on 64-bit builds.
-    const SHARED_GLOBALS_SIZE: i64 = 1088;
-    const MIB: i64 = 1024 * 1024;
-    if !is_opcache_enabled(vm) {
-        return;
-    }
-    if vm.ini_bool("opcache.file_cache_read_only")
-        && get_ini_string(vm, "opcache.file_cache").is_empty()
-    {
-        accel_fatal(
-            vm,
-            "opcache.file_cache_read_only is set without a proper setting of opcache.file_cache",
-        );
-    }
-    if vm.ini_bool("opcache.file_cache_only") {
-        if get_ini_string(vm, "opcache.file_cache").is_empty() {
-            accel_fatal(
-                vm,
-                "opcache.file_cache_only is set without a proper setting of opcache.file_cache",
-            );
-        }
-        return;
-    }
-    let interned = vm.ini_long("opcache.interned_strings_buffer");
-    let size = if interned > 0 {
-        SHARED_GLOBALS_SIZE + interned.saturating_mul(MIB)
-    } else {
-        SHARED_GLOBALS_SIZE + 4
-    };
-    if size
-        > vm.ini_long("opcache.memory_consumption")
-            .saturating_mul(MIB)
-    {
-        accel_fatal(
-            vm,
-            &format!(
-                "Insufficient shared memory for interned strings buffer! (tried to allocate {size} bytes)"
-            ),
-        );
-    }
-}
-
 /// `OnEnable` (`zend_accelerator_module.c`): at run time opcache may only be
 /// disabled; enabling it again warns and is rejected, unless it is already
 /// on (a no-op).
 fn on_update_enable(vm: &mut Vm, value: &[u8]) -> VmResult<bool> {
-    if vm.ini_modify_stage() == php_vm::ext::IniStage::Restore
-        || !php_support::ini::quantity::parse_bool(value)
-        || vm.ini_bool("opcache.enable")
-    {
+    let want_enable = php_support::ini::quantity::parse_bool(value);
+    if vm.ini_modify_stage() == php_vm::ext::IniStage::Restore {
+        return Ok(true);
+    }
+    if !want_enable {
+        ZCG.with(|g| g.borrow_mut().accelerator_enabled = false);
+        return Ok(true);
+    }
+    if vm.ini_bool("opcache.enable") {
         return Ok(true);
     }
     if vm.ini_modify_stage() == php_vm::ext::IniStage::Activate {
-        // `ZEND_INI_STAGE_ACTIVATE` (a pool's `php_admin_value`, a
-        // per-directory value): logged, not raised.
-        // `strcmp(sapi_module.name, "fpm-fcgi") == 0`.
         let fpm = vm
             .constants
-            .get(&php_runtime::ZStr::from("PHP_SAPI"))
-            .is_some_and(
-                |v| matches!(v, php_runtime::Value::Str(s) if s.as_bytes() == b"fpm-fcgi"),
-            );
+            .get(&ZStr::from("PHP_SAPI"))
+            .is_some_and(|v| matches!(v, Value::Str(s) if s.as_bytes() == b"fpm-fcgi"));
         accel_log_warning(
             vm,
             if fpm {
@@ -495,7 +765,6 @@ fn on_update_enable(vm: &mut Vm, value: &[u8]) -> VmResult<bool> {
         );
         return Ok(false);
     }
-    // `zend_error(E_WARNING, ...)`: no function-name prefix.
     vm.raise(
         2,
         "Zend OPcache can't be temporarily enabled (it may be only disabled until the end of request)",
@@ -722,8 +991,6 @@ fn register_ini(m: &mut ModuleBuilder<'_>) {
         ModifyHandler::None,
     ))
     .ini(d(
-        // php-src master's default (`zend_accelerator_module.c`): the JIT
-        // is off until a script's INI asks for it.
         "opcache.jit",
         Some("disable"),
         Access::ALL,
@@ -839,10 +1106,7 @@ fn register_ini(m: &mut ModuleBuilder<'_>) {
     ));
 }
 
-/// `zend_finalize_system_id` for the file cache, from the internal
-/// function table as it stands after `disable_functions` (GH-17733), and
-/// the bytecode format (php-src hashes its build id in): entries written
-/// by another build or format land in another directory and are never read.
+/// `zend_finalize_system_id` for the file cache.
 fn ensure_system_id(vm: &Vm) {
     if file_cache::system_id_is_final() {
         return;
@@ -857,8 +1121,7 @@ fn ensure_system_id(vm: &Vm) {
     file_cache::set_system_id(file_cache::compute_system_id(names));
 }
 
-/// `opcache.enable_cli` for the CLI and phpdbg, always on for the web
-/// SAPIs: the `accel_startup` check "Opcode Caching is disabled for CLI".
+/// `opcache.enable_cli` for the CLI and phpdbg, always on for the web SAPIs.
 fn enabled_for_sapi(vm: &Vm) -> bool {
     vm.ini_bool("opcache.enable_cli") || !vm.sapi_is_cli()
 }
@@ -873,6 +1136,28 @@ fn get_ini_string(vm: &Vm, name: &str) -> String {
         .unwrap_or_default()
 }
 
+/// `validate_api_restriction()` (`zend_accelerator_module.c:62`).
+fn validate_api_restriction(vm: &mut Vm) -> VmResult<bool> {
+    let restrict = get_ini_string(vm, "opcache.restrict_api");
+    if restrict.is_empty() {
+        return Ok(true);
+    }
+    let path = vm
+        .request_info
+        .path_translated
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| vm.script_path.as_bytes());
+    if path.starts_with(restrict.as_bytes()) {
+        return Ok(true);
+    }
+    vm.raise(
+        2,
+        "Zend OPcache API is restricted by \"restrict_api\" configuration directive",
+    )?;
+    Ok(false)
+}
+
 fn format_ctime(ts: i64) -> String {
     let sec_per_day = 86400i64;
     let mut day = ts.div_euclid(sec_per_day);
@@ -884,9 +1169,9 @@ fn format_ctime(ts: i64) -> String {
     let wdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
     day += 719468;
-    let era = if day >= 0 { day } else { day - 146096 } / 146097;
-    let doe = (day - era * 146097) as u32;
-    let yoe = (doe - doe / 1020 + doe / 1461 - doe / 146096) / 365;
+    let era = if day >= 0 { day } else { day - 146_096 } / 146_097;
+    let doe = (day - era * 146_097) as u32;
+    let yoe = (doe - doe / 1020 + doe / 1461 - doe / 146_096) / 365;
     let y = (yoe as i64) + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
@@ -902,9 +1187,35 @@ fn format_ctime(ts: i64) -> String {
     )
 }
 
+fn format_iso8601_utc(ts: i64) -> String {
+    let sec_per_day = 86400i64;
+    let mut day = ts.div_euclid(sec_per_day);
+    let sec_of_day = ts.rem_euclid(sec_per_day);
+    let hour = sec_of_day / 3600;
+    let min = (sec_of_day % 3600) / 60;
+    let sec = sec_of_day % 60;
+    day += 719468;
+    let era = if day >= 0 { day } else { day - 146_096 } / 146_097;
+    let doe = (day - era * 146_097) as u32;
+    let yoe = (doe - doe / 1020 + doe / 1461 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}+0000")
+}
+
 fn module_info(vm: &mut Vm) -> Vec<InfoItem> {
     let row = |a: &str, b: &str| InfoItem::Row(vec![a.to_string(), b.to_string()]);
-    let enabled = is_opcache_enabled(vm);
+    let startup_ok = ACCEL_STARTUP_OK.load(Ordering::Acquire);
+    let file_cache_only = FILE_CACHE_ONLY.load(Ordering::Acquire);
+    let accel_enabled = ZCG.with(|g| g.borrow().accelerator_enabled);
+    let enabled = accel_enabled || file_cache_only;
+    let opt_enabled = vm.ini_bool("opcache.enable")
+        && startup_ok
+        && vm.ini_long("opcache.optimization_level") != 0;
     let file_cache_set = !get_ini_string(vm, "opcache.file_cache").is_empty();
     let raw_buf = vm.ini_string("opcache.jit_buffer_size").unwrap_or_default();
     let (raw_size, _) = php_support::ini::parse_quantity(&raw_buf);
@@ -929,7 +1240,7 @@ fn module_info(vm: &mut Vm) -> Vec<InfoItem> {
         "On"
     };
 
-    vec![
+    let mut items = vec![
         InfoItem::TableStart,
         InfoItem::Header(vec![
             "Opcode Caching".into(),
@@ -939,8 +1250,18 @@ fn module_info(vm: &mut Vm) -> Vec<InfoItem> {
                 "Disabled".into()
             },
         ]),
-        row("Optimization", if enabled { "Enabled" } else { "Disabled" }),
-        row("SHM Cache", if enabled { "Enabled" } else { "Disabled" }),
+        row(
+            "Optimization",
+            if opt_enabled { "Enabled" } else { "Disabled" },
+        ),
+        row(
+            "SHM Cache",
+            if !file_cache_only {
+                "Enabled"
+            } else {
+                "Disabled"
+            },
+        ),
         row(
             "File Cache",
             if file_cache_set {
@@ -950,9 +1271,57 @@ fn module_info(vm: &mut Vm) -> Vec<InfoItem> {
             },
         ),
         row("JIT", jit_status_str),
-        InfoItem::TableEnd,
-        InfoItem::IniEntries,
-    ]
+    ];
+
+    if file_cache_only {
+        items.push(row("Startup", if startup_ok { "OK" } else { "Failed" }));
+    } else if vm.ini_bool("opcache.enable") && startup_ok {
+        if let Some(shm) = SHM.get() {
+            items.push(row("Startup", "OK"));
+            items.push(row("Shared memory model", "mmap"));
+            items.push(row("Cache hits", &shm.hits().to_string()));
+            let misses = if shm.memory_exhausted() {
+                shm.misses()
+            } else {
+                shm.misses().saturating_sub(shm.blacklist_misses())
+            };
+            items.push(row("Cache misses", &misses.to_string()));
+            items.push(row("Used memory", &shm.used_memory().to_string()));
+            items.push(row("Free memory", &shm.free_memory().to_string()));
+            items.push(row("Wasted memory", &shm.wasted_memory().to_string()));
+            items.push(row("Cached scripts", &shm.num_direct_entries().to_string()));
+            items.push(row("Cached keys", &shm.num_entries().to_string()));
+            items.push(row("Max keys", &shm.max_num_entries().to_string()));
+            items.push(row("OOM restarts", &shm.oom_restarts().to_string()));
+            items.push(row("Hash keys restarts", &shm.hash_restarts().to_string()));
+            items.push(row("Manual restarts", &shm.manual_restarts().to_string()));
+            items.push(row("Start time", &format_iso8601_utc(shm.start_time())));
+            let last_r = shm.last_restart_time();
+            items.push(row(
+                "Last restart time",
+                if last_r != 0 {
+                    format_iso8601_utc(last_r)
+                } else {
+                    "none".into()
+                }
+                .as_str(),
+            ));
+            let force_r = shm.force_restart_time();
+            items.push(row(
+                "Last force restart time",
+                if force_r != 0 {
+                    format_iso8601_utc(force_r)
+                } else {
+                    "none".into()
+                }
+                .as_str(),
+            ));
+        }
+    }
+
+    items.push(InfoItem::TableEnd);
+    items.push(InfoItem::IniEntries);
+    items
 }
 
 #[allow(dead_code)]
@@ -961,8 +1330,6 @@ fn parse_jit_mode(s: &str) -> (i64, i64, i64) {
         Ok(cfg) => {
             if cfg.enabled && cfg.on {
                 (cfg.kind, cfg.opt_level, cfg.opt_flags)
-            } else if cfg.enabled && !cfg.on {
-                (0, 0, 0)
             } else {
                 (0, 0, 0)
             }
@@ -972,11 +1339,9 @@ fn parse_jit_mode(s: &str) -> (i64, i64, i64) {
 }
 
 /// Fills the preload statistics of `opcache_get_status()` from what the
-/// startup preload (`accel_preload()`, run once by the SAPI before the
-/// first request: [`Vm::run_preload`]) made persistent. The preload script
-/// itself never runs in a request.
+/// startup preload made persistent.
 fn sync_preload_stats() {
-    if GLOBAL_CACHE.with(|c| c.borrow().preload_stats.is_some()) {
+    if ZCG.with(|g| g.borrow().preload_stats.is_some()) {
         return;
     }
     let Some(info) = Vm::preload_info() else {
@@ -987,17 +1352,19 @@ fn sync_preload_stats() {
     let preloaded_classes: Vec<String> = info.classes.iter().map(name).collect();
     let preloaded_scripts: Vec<String> = info.scripts.iter().map(name).collect();
 
-    // The preload request compiled the scripts through the compile hook,
-    // which cached them (the cache is per thread, as preloading is).
-    // Calculate memory consumption
     let base_preload_mem = 16384;
-    let script_mem: usize = GLOBAL_CACHE.with(|c| {
-        let cache = c.borrow();
+    let script_mem: usize = if let Some(shm) = SHM.get() {
+        let root_hash = ZCG.with(|g| g.borrow().root_hash);
         preloaded_scripts
             .iter()
-            .filter_map(|s| cache.scripts.get(s).map(|e| e.memory_consumption))
+            .filter_map(|s| {
+                shm.find(s.as_bytes(), root_hash)
+                    .map(|e| e.memory_consumption())
+            })
             .sum()
-    });
+    } else {
+        0
+    };
     let func_class_mem = (preloaded_functions.len() + preloaded_classes.len()) * 512;
     let memory_consumption = base_preload_mem + script_mem + func_class_mem;
 
@@ -1008,47 +1375,29 @@ fn sync_preload_stats() {
         scripts: preloaded_scripts,
     };
 
-    GLOBAL_CACHE.with(|c| {
-        c.borrow_mut().preload_stats = Some(stats);
+    ZCG.with(|g| {
+        g.borrow_mut().preload_stats = Some(stats);
     });
 }
 
-/// What opcache found out about a script before compiling it.
-struct Probe {
-    /// The script's key: its resolved path.
-    realpath: std::path::PathBuf,
-    real_str: String,
-    /// The directives the include is served under.
-    dirs: Rc<Directives>,
-    /// Modification time (`zend_get_file_handle_timestamp`), determined
-    /// on first use (see [`Probe::mtime`]).
-    mtime: std::cell::OnceCell<Option<i64>>,
-    now_sec: i64,
-    /// `opcache.file_cache`, empty when unset.
-    file_cache_dir: Rc<str>,
-    file_cache_only: bool,
-    /// `opcache.file_cache_read_only`: entries are only read, never
-    /// written or removed.
-    file_cache_read_only: bool,
-}
-
-/// The directives every include reads (`ZCG(accel_directives)`, which
-/// php-src's INI handlers keep up to date), read again only when the
-/// registry's values may have changed (`IniRegistry::generation`:
-/// an `ini_set()`, a restore, the end of a request), not once per include.
+/// The directives every include reads (`ZCG(accel_directives)`), cached per
+/// `IniRegistry::generation`.
 struct Directives {
     generation: u64,
-    /// `opcache.enable`.
     enable: bool,
-    /// [`enabled_for_sapi`].
     for_sapi: bool,
+    revalidate_path: bool,
     file_cache_only: bool,
     file_cache: Rc<str>,
     file_cache_read_only: bool,
     blacklist_filename: String,
     validate_timestamps: bool,
     revalidate_freq: i64,
+    file_update_protection: i64,
+    max_file_size: i64,
     record_warnings: bool,
+    max_wasted_fraction: f64,
+    force_restart_timeout: i64,
 }
 
 impl Directives {
@@ -1057,17 +1406,21 @@ impl Directives {
             generation: vm.ini.generation(),
             enable: vm.ini_bool("opcache.enable"),
             for_sapi: enabled_for_sapi(vm),
+            revalidate_path: vm.ini_bool("opcache.revalidate_path"),
             file_cache_only: vm.ini_bool("opcache.file_cache_only"),
             file_cache: Rc::from(get_ini_string(vm, "opcache.file_cache")),
             file_cache_read_only: vm.ini_bool("opcache.file_cache_read_only"),
             blacklist_filename: get_ini_string(vm, "opcache.blacklist_filename"),
             validate_timestamps: vm.ini_bool("opcache.validate_timestamps"),
             revalidate_freq: vm.ini_long("opcache.revalidate_freq"),
+            file_update_protection: vm.ini_long("opcache.file_update_protection"),
+            max_file_size: vm.ini_long("opcache.max_file_size"),
             record_warnings: vm.ini_bool("opcache.record_warnings"),
+            max_wasted_fraction: max_wasted_fraction(vm),
+            force_restart_timeout: vm.ini_long("opcache.force_restart_timeout"),
         }
     }
 
-    /// The directives as `vm` has them now.
     fn current(vm: &Vm) -> Rc<Directives> {
         thread_local! {
             static DIRECTIVES: RefCell<Option<Rc<Directives>>> = const { RefCell::new(None) };
@@ -1087,43 +1440,80 @@ impl Directives {
     }
 }
 
-impl Probe {
-    /// The script's modification time, `None` when it cannot be
-    /// determined. It is only looked up when needed: a hit in the
-    /// in-memory cache between revalidations (`opcache.revalidate_freq`)
-    /// costs no `stat`, as in `validate_timestamp_and_record`.
-    fn mtime(&self) -> Option<i64> {
-        *self.mtime.get_or_init(|| script_timestamp(&self.realpath))
+/// Whether `path` is a stream path (`scheme://`), and whether opcache can
+/// cache it (`file://` or `phar://`).
+fn stream_path_kind(path: &[u8]) -> Option<bool> {
+    let scheme = php_streams::wrapper::scheme_len(path);
+    if scheme > 1 && path[scheme..].starts_with(b"://") {
+        let cacheable = path.starts_with(b"file://") || path.starts_with(b"phar://");
+        Some(cacheable)
+    } else {
+        None
     }
+}
 
-    /// The modification time to cache a freshly compiled script under,
-    /// as `opcache_compile_file` checks before compiling: `None` (compile
-    /// without caching) when the time cannot be determined or the file is
-    /// newer than `opcache.file_update_protection` seconds, as it may not
-    /// be written completely yet.
-    fn cacheable_mtime(&self, vm: &Vm) -> Option<i64> {
-        let mtime = self.mtime()?;
-        let update_prot = vm.ini_long("opcache.file_update_protection");
-        if update_prot > 0 && self.now_sec - update_prot < mtime {
+/// `accel_make_persistent_key` (`ZendAccelerator.c:1354`): builds the cache
+/// key for `filename` without calling `realpath()`.
+fn accel_make_persistent_key(vm: &mut Vm, filename: &[u8]) -> Option<Vec<u8>> {
+    if filename.starts_with(b"/") {
+        return Some(filename.to_vec());
+    }
+    if let Some(cacheable) = stream_path_kind(filename) {
+        return cacheable.then(|| filename.to_vec());
+    }
+    if !vm.ini_bool("opcache.use_cwd") {
+        return Some(filename.to_vec());
+    }
+    let cwd = match std::env::current_dir() {
+        Ok(c) => c.into_os_string().into_encoded_bytes(),
+        Err(e) => {
+            vm_accel_log(
+                vm,
+                AccelLog::Info,
+                &format!(
+                    "getcwd() failed for '{}' ({}), please try to set opcache.use_cwd to 0 in ini file",
+                    String::from_utf8_lossy(filename),
+                    e.raw_os_error().unwrap_or(0)
+                ),
+            );
             return None;
         }
-        Some(mtime)
+    };
+    let include_path = vm.ini.get("include_path").unwrap_or(b"");
+    let mut key = Vec::with_capacity(filename.len() + cwd.len() + include_path.len() + 64);
+    key.extend_from_slice(filename);
+    key.push(b':');
+    key.extend_from_slice(&cwd);
+    if !include_path.is_empty() {
+        key.push(b':');
+        key.extend_from_slice(include_path);
     }
+    if vm.is_executing() {
+        let (parent, _) = vm.current_location();
+        let pbytes = parent.as_bytes();
+        if pbytes != b"Command line code" && pbytes != b"Standard input code" {
+            let mut len = pbytes.len();
+            while len > 0 {
+                len -= 1;
+                if pbytes[len] == b'/' {
+                    break;
+                }
+            }
+            key.push(b':');
+            key.extend_from_slice(&pbytes[..len]);
+        }
+    }
+    Some(key)
 }
 
-thread_local! {
-    /// The script whose lookup [`opcache_precompiled_hook`] just missed,
-    /// with its modification time then: the VM then reads and compiles
-    /// it, and the compile hook need not look it up again.
-    static LOOKUP_MISSED: std::cell::RefCell<Option<(ZStr, Option<i64>)>> = const { std::cell::RefCell::new(None) };
+/// Whether `filename` is a synthetic CLI eval/stdin name that C compiles
+/// through `zend_eval_string` rather than `persistent_compile_file`.
+fn is_non_file_script(filename: &[u8]) -> bool {
+    filename == b"Command line code" || filename == b"Standard input code" || filename.is_empty()
 }
 
-/// The key path of `filename`. The VM passes the opened path of a plain
-/// include, already resolved (`tsrm_realpath`); resolving it again costs a
-/// `readlink` per path component. Only a path that is not absolute and
-/// normalized is resolved here.
+/// The key path of `filename`.
 fn script_key_path(filename: &ZStr) -> std::path::PathBuf {
-    use std::os::unix::ffi::OsStrExt;
     let bytes = filename.as_bytes();
     let path = std::path::Path::new(std::ffi::OsStr::from_bytes(bytes));
     if is_normalized_absolute(bytes) {
@@ -1144,154 +1534,255 @@ fn is_normalized_absolute(path: &[u8]) -> bool {
             .all(|seg| !seg.is_empty() && seg != b"." && seg != b"..")
 }
 
-/// The cache key of a resolved path: the path itself when it is UTF-8,
-/// as it always is in practice (checked without building a lossy copy).
+/// The cache key of a resolved path as UTF-8.
+#[allow(dead_code)]
 fn key_string(path: &std::path::Path) -> String {
-    use std::os::unix::ffi::OsStrExt;
     match std::str::from_utf8(path.as_os_str().as_bytes()) {
         Ok(s) => s.to_owned(),
         Err(_) => path.to_string_lossy().into_owned(),
     }
 }
 
-/// `persistent_compile_file`'s checks: whether opcache handles `filename`
-/// at all, and under which key. `None` when it is compiled without the
-/// cache (opcache off or blacklisted). The script is not stat'ed here;
-/// see [`Probe::mtime`].
-fn probe(vm: &mut Vm, filename: &ZStr) -> Option<Probe> {
-    use std::os::unix::ffi::OsStrExt;
-    let dirs = Directives::current(vm);
-    let file_cache_only = dirs.file_cache_only;
-    ensure_system_id(vm);
-    // `accel_startup()` gives up before it looks at the file cache when
-    // the SAPI is the CLI and `opcache.enable_cli` is off ("Opcode Caching
-    // is disabled for CLI"): `opcache.file_cache_only` does not turn the
-    // cache on for it. (It did here: a script that rewrote its include got
-    // the first copy back from the file cache with `enable_cli=0`.)
-    if !dirs.enable || !dirs.for_sapi {
-        return None;
+/// `validate_timestamp_and_record` (`ZendAccelerator.c:1327`): checks if
+/// `script` is still up to date at `request_time`, updating its `revalidate`
+/// timestamp on success.
+fn validate_timestamp_and_record(
+    script: &SharedScript,
+    check_path: &std::path::Path,
+    request_time: i64,
+    revalidate_freq: i64,
+) -> bool {
+    let stored_ts = script.timestamp();
+    if stored_ts == 0 {
+        return true; // preloaded script
     }
-    // The index the processes forked from this one share (opened before
-    // the script that may fork runs: its own compile comes first).
-    php_opcache::shared_index::init();
-    let realpath = script_key_path(filename);
-    // A blacklisted script is compiled, never cached (`persistent_compile_file`).
-    if !dirs.blacklist_filename.is_empty()
-        && blacklist_from(vm, &dirs.blacklist_filename)
-            .is_some_and(|l| l.is_blacklisted(realpath.as_os_str().as_bytes()))
-    {
-        return None;
+    if revalidate_freq > 0 && script.revalidate() >= request_time {
+        return true;
     }
-    let now_sec = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_secs()).ok())
-        .unwrap_or(0);
-    Some(Probe {
-        real_str: key_string(&realpath),
-        realpath,
-        mtime: std::cell::OnceCell::new(),
-        now_sec,
-        file_cache_dir: dirs.file_cache.clone(),
-        file_cache_only,
-        file_cache_read_only: dirs.file_cache_read_only,
-        dirs,
-    })
+    let ok = if script_timestamp(check_path) == Some(stored_ts) {
+        true
+    } else {
+        let orig = std::path::Path::new(std::ffi::OsStr::from_bytes(script.path()));
+        script_timestamp(orig) == Some(stored_ts)
+    };
+    if ok {
+        script.set_revalidate(request_time + revalidate_freq);
+    }
+    ok
 }
 
-/// The cached unit of a probed script: from the in-memory cache, else
-/// from the file cache (`zend_file_cache_script_load`). Replays the
-/// recorded warnings under `opcache.record_warnings`.
-fn lookup(
-    vm: &mut Vm,
-    p: &Probe,
-    filename: &ZStr,
-) -> VmResult<Option<Rc<php_vm::compiler::CompiledUnit>>> {
-    let validate_timestamps = p.dirs.validate_timestamps;
-    let revalidate_freq = p.dirs.revalidate_freq;
+/// `persistent_zend_resolve_path` (`ZendAccelerator.c:2922`): resolves an
+/// include name through SHM's key table before touching the filesystem,
+/// returning the cached full path without counting a hit. On miss, stashes
+/// the relative key for `opcache_precompiled_hook` / `opcache_compile_hook`.
+fn opcache_resolve_hook(vm: &mut Vm, filename: &ZStr) -> Option<ZStr> {
+    let (accel_enabled, root_hash) = ZCG.with(|g| {
+        let g = g.borrow();
+        (g.accelerator_enabled, g.root_hash)
+    });
+    if !accel_enabled || FILE_CACHE_ONLY.load(Ordering::Acquire) {
+        ZCG.with(|g| g.borrow_mut().pending_key = None);
+        return None;
+    }
+    let shm = SHM.get()?;
+    let dirs = Directives::current(vm);
+    if dirs.revalidate_path {
+        ZCG.with(|g| g.borrow_mut().pending_key = None);
+        return None;
+    }
+    let Some(key) = accel_make_persistent_key(vm, filename.as_bytes()) else {
+        ZCG.with(|g| g.borrow_mut().pending_key = None);
+        return None;
+    };
+    if let Some(script) = shm.find(&key, root_hash) {
+        if !script.corrupted() {
+            ZCG.with(|g| g.borrow_mut().pending_key = None);
+            return Some(ZStr::from(script.path()));
+        }
+    }
+    ZCG.with(|g| g.borrow_mut().pending_key = Some((filename.clone(), key)));
+    None
+}
 
-    // 1. In-memory cache check (unless file_cache_only)
-    if !p.file_cache_only {
-        let hit = GLOBAL_CACHE.with(|c| {
-            let mut cache = c.borrow_mut();
-            match cache.get(
-                &p.real_str,
-                || p.mtime(),
-                validate_timestamps,
-                revalidate_freq,
-                p.now_sec,
-            ) {
-                CacheLookup::Hit(unit) => Some(unit.clone()),
-                _ => None,
+/// Tries to serve `filename` from SHM (by key or resolved path) or file cache.
+/// Returns `Ok(Some(unit))` on hit, or `Ok(None)` on miss (or hydrate-hit).
+fn lookup_shm_or_file_cache(
+    vm: &mut Vm,
+    dirs: &Directives,
+    filename: &ZStr,
+) -> VmResult<Option<Rc<CompiledUnit>>> {
+    let (accel_enabled, request_time, root_hash) = ZCG.with(|g| {
+        let g = g.borrow();
+        (g.accelerator_enabled, g.request_time, g.root_hash)
+    });
+    let file_cache_only = FILE_CACHE_ONLY.load(Ordering::Acquire) || dirs.file_cache_only;
+
+    // 1. SHM lookup
+    if accel_enabled && !file_cache_only {
+        if let Some(shm) = SHM.get() {
+            if !shm.restart_in_progress() {
+                let mut found: Option<(&SharedScript, Option<Vec<u8>>)> = None;
+                if !dirs.revalidate_path {
+                    if let Some(key) = accel_make_persistent_key(vm, filename.as_bytes()) {
+                        if let Some(script) = shm.find(&key, root_hash) {
+                            if !script.corrupted() {
+                                found = Some((script, None));
+                            }
+                        }
+                    }
+                }
+                if found.is_none() {
+                    let realpath = script_key_path(filename);
+                    let real_bytes = realpath.as_os_str().as_bytes();
+                    if let Some(script) = shm.find(real_bytes, root_hash) {
+                        if !script.corrupted() {
+                            let pending = ZCG.with(|g| {
+                                g.borrow_mut()
+                                    .pending_key
+                                    .take()
+                                    .map(|(_, k)| k)
+                                    .filter(|k| k.as_slice() != real_bytes)
+                            });
+                            found = Some((script, pending));
+                        }
+                    }
+                }
+
+                if let Some((script, extra_key)) = found {
+                    if ensure_counted(shm) {
+                        if let Some(key) = extra_key {
+                            shm.add_key(
+                                &key,
+                                script.path(),
+                                root_hash,
+                                dirs.max_wasted_fraction,
+                                dirs.force_restart_timeout,
+                                request_time,
+                                &mut |ev| log_shm_event(vm, ev),
+                            );
+                        }
+                        let valid = if dirs.validate_timestamps {
+                            let check_path =
+                                std::path::Path::new(std::ffi::OsStr::from_bytes(script.path()));
+                            if validate_timestamp_and_record(
+                                script,
+                                check_path,
+                                request_time,
+                                dirs.revalidate_freq,
+                            ) {
+                                true
+                            } else {
+                                shm.discard(
+                                    script,
+                                    dirs.max_wasted_fraction,
+                                    dirs.force_restart_timeout,
+                                    request_time,
+                                    &mut |ev| log_shm_event(vm, ev),
+                                );
+                                false
+                            }
+                        } else {
+                            true
+                        };
+
+                        if valid {
+                            let script_path = ZStr::from(script.path());
+                            let local =
+                                ZCG.with(|g| g.borrow().local_units.get(&script.id).cloned());
+                            if let Some(unit) = local {
+                                unit.clear_runtime_caches();
+                                if vm.install_cached_unit(&unit, &script_path) {
+                                    shm.count_hit();
+                                    script.record_hit(request_time);
+                                    if dirs.record_warnings {
+                                        vm.emit_compile_warnings(&unit, &script_path)?;
+                                    }
+                                    return Ok(Some(unit));
+                                }
+                                // Cannot reuse anonymous class counter; recompile below.
+                                return Ok(None);
+                            }
+                            // Cached in SHM by another process (before O6 puts
+                            // bytecode in SHM): count the SHM hit now and compile
+                            // locally into `local_units` without counting a miss.
+                            shm.count_hit();
+                            script.record_hit(request_time);
+                            ZCG.with(|g| {
+                                g.borrow_mut().hydrate_hit = Some((script_path, script.id));
+                            });
+                            return Ok(None);
+                        }
+                    }
+                }
             }
-        });
-        if let Some(unit) = hit {
-            unit.clear_runtime_caches();
-            // As a file cache hit: what compiling the script set up in this
-            // request (`__COMPILER_HALT_OFFSET__`, the auto-globals it
-            // uses, the anonymous class counter) is set up again; a long-
-            // running worker reset it since the script was cached. A unit
-            // whose anonymous classes were named for another counter is
-            // compiled again.
-            if !vm.install_cached_unit(&unit, filename) {
-                return Ok(None);
-            }
-            if p.dirs.record_warnings {
-                vm.emit_compile_warnings(&unit, filename)?;
-            }
-            return Ok(Some(unit));
         }
     }
 
-    // 2. File cache check: the entry holds compiled bytecode, valid only
-    // for the compiler inputs it was compiled under (`fingerprint`).
+    // 2. Second-level file cache lookup
+    if dirs.file_cache.is_empty() {
+        return Ok(None);
+    }
     let Some(fingerprint) = vm.compile_fingerprint() else {
         return Ok(None);
     };
-    if p.file_cache_dir.is_empty() {
-        return Ok(None);
-    }
-    // An entry is validated by the script's modification time, so with
-    // `validate_timestamps` a script whose time cannot be determined is
-    // not loaded (`zend_file_cache_script_load_ex`).
-    let expected_mtime = if validate_timestamps {
-        match p.mtime() {
-            Some(mtime) => mtime,
+    let realpath = script_key_path(filename);
+    let expected_mtime = if dirs.validate_timestamps {
+        match script_timestamp(&realpath) {
+            Some(m) => m,
             None => return Ok(None),
         }
     } else {
         0
     };
-    let cache_dir = std::path::Path::new(&*p.file_cache_dir);
+    let cache_dir = std::path::Path::new(&*dirs.file_cache);
     let consistency_checks = vm.ini_bool("opcache.file_cache_consistency_checks");
     match file_cache::read_file_cache(
         cache_dir,
-        &p.realpath,
+        &realpath,
         expected_mtime,
-        validate_timestamps,
+        dirs.validate_timestamps,
         consistency_checks,
-        p.file_cache_read_only,
+        dirs.file_cache_read_only,
     ) {
         Ok(Some(payload)) => {
-            if let Some(unit) = load_cached_unit(vm, &payload, fingerprint, filename) {
-                if vm.ini_bool("opcache.record_warnings") {
-                    vm.emit_compile_warnings(&unit, filename)?;
+            let real_z = ZStr::from(realpath.as_os_str().as_bytes());
+            if let Some(unit) = load_cached_unit(vm, &payload, fingerprint, &real_z) {
+                if dirs.record_warnings {
+                    vm.emit_compile_warnings(&unit, &real_z)?;
                 }
-                if !p.file_cache_only {
-                    cache_in_memory(
-                        vm,
-                        &p.real_str,
-                        payload.mtime(),
-                        payload.len(),
-                        p.now_sec,
-                        &unit,
-                    );
+                if accel_enabled && !file_cache_only {
+                    if let Some(shm) = SHM.get() {
+                        if ensure_counted(shm) && !shm.memory_exhausted() && !shm.restart_pending()
+                        {
+                            let pending =
+                                ZCG.with(|g| g.borrow_mut().pending_key.take().map(|(_, k)| k));
+                            if let Ok(added) = shm.add_script(
+                                realpath.as_os_str().as_bytes(),
+                                pending.as_deref(),
+                                payload.mtime(),
+                                dirs.validate_timestamps,
+                                payload.len(),
+                                request_time,
+                                root_hash,
+                                dirs.max_wasted_fraction,
+                                dirs.force_restart_timeout,
+                                &mut |ev| log_shm_event(vm, ev),
+                            ) {
+                                let s = match added {
+                                    Added::Stored(s) | Added::Existing(s) => s,
+                                };
+                                s.touch(request_time);
+                                ZCG.with(|g| {
+                                    g.borrow_mut().local_units.insert(s.id, unit.clone());
+                                });
+                            }
+                        }
+                    }
                 }
                 return Ok(Some(unit));
             }
         }
         Err(corrupted_msg) => {
-            // zend_accel_error(ACCEL_LOG_WARNING, "...\n").
             accel_log_warning(vm, &format!("{corrupted_msg}\n"));
         }
         Ok(None) => {}
@@ -1300,31 +1791,30 @@ fn lookup(
 }
 
 /// The hook the VM asks before it reads an included file: a cached unit
-/// serves the include without the file being read, as
-/// `persistent_compile_file` loads a script from the cache before
-/// `zend_stream_fixup` would read it.
-fn opcache_precompiled_hook(
-    vm: &mut Vm,
-    filename: &ZStr,
-) -> VmResult<Option<Rc<php_vm::compiler::CompiledUnit>>> {
+/// serves the include without reading the file from disk.
+fn opcache_precompiled_hook(vm: &mut Vm, filename: &ZStr) -> VmResult<Option<Rc<CompiledUnit>>> {
     sync_preload_stats();
-    let Some(p) = probe(vm, filename) else {
+    ensure_system_id(vm);
+    let dirs = Directives::current(vm);
+    if !ACCEL_STARTUP_OK.load(Ordering::Acquire) || !dirs.enable || !dirs.for_sapi {
         return Ok(None);
-    };
-    let unit = lookup(vm, &p, filename)?;
+    }
+    let unit = lookup_shm_or_file_cache(vm, &dirs, filename)?;
     if unit.is_none() {
-        // The time to cache the script under is taken now, before the VM
-        // reads the file, as `zend_get_file_handle_timestamp` precedes the
-        // read in `persistent_compile_file`: a write in between then makes
-        // the cached copy look older than the file, and it is compiled
-        // again, instead of the old source being cached under the new time.
-        let mtime = p.mtime();
-        LOOKUP_MISSED.with(|m| *m.borrow_mut() = Some((filename.clone(), mtime)));
+        let is_hydrating = ZCG.with(|g| g.borrow().hydrate_hit.is_some());
+        if !is_hydrating && is_normalized_absolute(filename.as_bytes()) {
+            let realpath = script_key_path(filename);
+            let mtime = script_timestamp(&realpath);
+            ZCG.with(|g| {
+                g.borrow_mut().lookup_missed = Some((filename.clone(), mtime));
+            });
+        }
     }
     Ok(unit)
 }
 
-/// The compile hook overriding `compile_source` for files.
+/// The compile hook overriding `compile_source` for files
+/// (`persistent_compile_file`).
 fn opcache_compile_hook(
     vm: &mut Vm,
     src: Rc<[u8]>,
@@ -1332,50 +1822,211 @@ fn opcache_compile_hook(
     skip_shebang: bool,
 ) -> VmResult<CompileOutcome> {
     sync_preload_stats();
-    let Some(p) = probe(vm, filename) else {
+    if is_non_file_script(filename.as_bytes()) {
         return vm.compile_source_default(src, filename, false, skip_shebang);
-    };
-    let missed = LOOKUP_MISSED.with(|m| {
-        m.borrow_mut()
+    }
+    ensure_system_id(vm);
+
+    // Check if this compile is hydrating a SHM hit from another process.
+    let hydrate_id = ZCG.with(|g| {
+        let mut g = g.borrow_mut();
+        match &g.hydrate_hit {
+            Some((path, id)) if path.as_bytes() == filename.as_bytes() => {
+                let id = *id;
+                g.hydrate_hit = None;
+                Some(id)
+            }
+            _ => None,
+        }
+    });
+    if let Some(id) = hydrate_id {
+        let res = vm.with_ignore_other_files(|vm| {
+            vm.compile_source_default(src, filename, false, skip_shebang)
+        })?;
+        if let CompileOutcome::Ok(ref unit) = res {
+            vm.call_registered_optimizer_passes();
+            ZCG.with(|g| {
+                g.borrow_mut().local_units.insert(id, unit.clone());
+            });
+        }
+        return Ok(res);
+    }
+
+    let dirs = Directives::current(vm);
+    if !ACCEL_STARTUP_OK.load(Ordering::Acquire) || !dirs.enable || !dirs.for_sapi {
+        return vm.compile_source_default(src, filename, false, skip_shebang);
+    }
+
+    let (accel_enabled, request_time, root_hash) = ZCG.with(|g| {
+        let g = g.borrow();
+        (g.accelerator_enabled, g.request_time, g.root_hash)
+    });
+    let file_cache_only = FILE_CACHE_ONLY.load(Ordering::Acquire) || dirs.file_cache_only;
+
+    // Uncacheable stream wrappers bypass opcache.
+    if matches!(stream_path_kind(filename.as_bytes()), Some(false)) {
+        return vm.compile_source_default(src, filename, false, skip_shebang);
+    }
+
+    let missed = ZCG.with(|g| {
+        g.borrow_mut()
+            .lookup_missed
             .take()
-            .filter(|(missed, _)| missed.as_bytes() == filename.as_bytes())
+            .filter(|(m, _)| m.as_bytes() == filename.as_bytes())
     });
     let just_missed = missed.is_some();
-    if let Some((_, before_read)) = missed {
-        // The time taken before the file was read.
-        let _ = p.mtime.set(before_read);
-    }
+
     if !just_missed {
-        if let Some(unit) = lookup(vm, &p, filename)? {
+        if let Some(unit) = lookup_shm_or_file_cache(vm, &dirs, filename)? {
             return Ok(CompileOutcome::Ok(unit));
+        }
+        // Did lookup_shm_or_file_cache find a cross-process SHM hit to hydrate?
+        let hydrate_id = ZCG.with(|g| {
+            let mut g = g.borrow_mut();
+            match &g.hydrate_hit {
+                Some((_, id)) => {
+                    let id = *id;
+                    g.hydrate_hit = None;
+                    Some(id)
+                }
+                None => None,
+            }
+        });
+        if let Some(id) = hydrate_id {
+            let res = vm.with_ignore_other_files(|vm| {
+                vm.compile_source_default(src, filename, false, skip_shebang)
+            })?;
+            if let CompileOutcome::Ok(ref unit) = res {
+                vm.call_registered_optimizer_passes();
+                ZCG.with(|g| {
+                    g.borrow_mut().local_units.insert(id, unit.clone());
+                });
+            }
+            return Ok(res);
         }
     }
 
-    // Cache miss. The time to cache the script under is taken before
-    // compiling (`opcache_compile_file`: otherwise a change during the
-    // compile would go unnoticed); a script that is not to be cached is
-    // compiled plainly.
-    let Some(mtime) = p.cacheable_mtime(vm) else {
-        return vm.compile_source_default(src, filename, false, skip_shebang);
+    let pending_key = ZCG.with(|g| g.borrow_mut().pending_key.take().map(|(_, k)| k));
+    let realpath = script_key_path(filename);
+    let real_bytes = realpath.as_os_str().as_bytes();
+
+    // If SHM is disabled for this request (e.g. restart pending from another
+    // request, or file_cache_only), only use file cache if configured.
+    let use_shm = if accel_enabled && !file_cache_only {
+        if let Some(shm) = SHM.get() {
+            if shm.restart_in_progress() || !ensure_counted(shm) {
+                false
+            } else {
+                shm.count_miss();
+                if shm.memory_exhausted() || shm.restart_pending() {
+                    // Behave like without the Accelerator (except file cache).
+                    return compile_for_file_cache_only(
+                        vm,
+                        &dirs,
+                        src,
+                        filename,
+                        &realpath,
+                        skip_shebang,
+                        missed.and_then(|(_, m)| m),
+                    );
+                }
+                true
+            }
+        } else {
+            false
+        }
+    } else {
+        false
     };
-    // Like `persistent_compile_file`, compile with
-    // `ZEND_COMPILE_IGNORE_OTHER_FILES`, so the cached code does not
-    // depend on the functions other files happened to declare first.
+
+    if !use_shm && !file_cache_only {
+        return compile_for_file_cache_only(
+            vm,
+            &dirs,
+            src,
+            filename,
+            &realpath,
+            skip_shebang,
+            missed.and_then(|(_, m)| m),
+        );
+    }
+
+    // Blacklist check (`opcache_compile_file` in ZendAccelerator.c:1913).
+    if !dirs.blacklist_filename.is_empty()
+        && blacklist_from(vm, &dirs.blacklist_filename)
+            .is_some_and(|l| l.is_blacklisted(real_bytes))
+    {
+        if use_shm {
+            if let Some(shm) = SHM.get() {
+                shm.count_blacklist_miss();
+            }
+        }
+        return vm.compile_source_default(src, filename, false, skip_shebang);
+    }
+
+    // Timestamp, file_update_protection, and max_file_size checks
+    // (`ZendAccelerator.c:1921-1953`).
+    let mtime =
+        if dirs.validate_timestamps || dirs.file_update_protection > 0 || dirs.max_file_size > 0 {
+            let mtime = match missed.and_then(|(_, m)| m) {
+                Some(m) => Some(m),
+                None => script_timestamp(&realpath),
+            };
+            let Some(mtime) = mtime else {
+                return vm.compile_source_default(src, filename, false, skip_shebang);
+            };
+            if dirs.file_update_protection > 0 && request_time - dirs.file_update_protection < mtime
+            {
+                return vm.compile_source_default(src, filename, false, skip_shebang);
+            }
+            if dirs.max_file_size > 0
+                && src.len() > usize::try_from(dirs.max_file_size).unwrap_or(usize::MAX)
+            {
+                if use_shm {
+                    if let Some(shm) = SHM.get() {
+                        shm.count_blacklist_miss();
+                    }
+                }
+                return vm.compile_source_default(src, filename, false, skip_shebang);
+            }
+            mtime
+        } else {
+            0
+        };
+
     let res = vm.with_ignore_other_files(|vm| {
         vm.compile_source_default(src.clone(), filename, false, skip_shebang)
     })?;
     if let CompileOutcome::Ok(ref unit) = res {
-        // `zend_accel_script_optimize` -> `zend_optimize_script`.
         vm.call_registered_optimizer_passes();
-        if !p.file_cache_only {
-            // `cache_script_in_shared_memory()`.
-            cache_in_memory(vm, &p.real_str, mtime, src.len() + 1024, p.now_sec, unit);
+        if use_shm {
+            if let Some(shm) = SHM.get() {
+                if let Ok(added) = shm.add_script(
+                    real_bytes,
+                    pending_key.as_deref(),
+                    mtime,
+                    dirs.validate_timestamps,
+                    src.len() + 1024,
+                    request_time,
+                    root_hash,
+                    dirs.max_wasted_fraction,
+                    dirs.force_restart_timeout,
+                    &mut |ev| log_shm_event(vm, ev),
+                ) {
+                    let s = match added {
+                        Added::Stored(s) | Added::Existing(s) => s,
+                    };
+                    s.touch(request_time);
+                    ZCG.with(|g| {
+                        g.borrow_mut().local_units.insert(s.id, unit.clone());
+                    });
+                }
+            }
         }
-        let writable = !p.file_cache_dir.is_empty() && !p.file_cache_read_only;
+        let writable = !dirs.file_cache.is_empty() && !dirs.file_cache_read_only;
         if let (true, Some(fingerprint)) = (writable, vm.compile_fingerprint()) {
-            let cache_dir = std::path::Path::new(&*p.file_cache_dir);
-            if let Err(msg) = store_in_file_cache(cache_dir, &p.realpath, mtime, fingerprint, unit)
-            {
+            let cache_dir = std::path::Path::new(&*dirs.file_cache);
+            if let Err(msg) = store_in_file_cache(cache_dir, &realpath, mtime, fingerprint, unit) {
                 accel_log_warning(vm, &format!("{msg}\n"));
             }
         }
@@ -1383,16 +2034,51 @@ fn opcache_compile_hook(
     Ok(res)
 }
 
-/// `zend_file_cache_script_store`: writes `unit` as a file cache entry
-/// (the compiler fingerprint, then the bytecode image). A unit that
-/// cannot be encoded (it holds a value without a compile-time form) is
-/// silently not stored.
+/// Compiles `src` and stores only in the file cache (when SHM is bypassed or
+/// `file_cache_only=1`).
+fn compile_for_file_cache_only(
+    vm: &mut Vm,
+    dirs: &Directives,
+    src: Rc<[u8]>,
+    filename: &ZStr,
+    realpath: &std::path::Path,
+    skip_shebang: bool,
+    cached_mtime: Option<i64>,
+) -> VmResult<CompileOutcome> {
+    let writable = !dirs.file_cache.is_empty() && !dirs.file_cache_read_only;
+    if !writable {
+        return vm.compile_source_default(src, filename, false, skip_shebang);
+    }
+    let request_time = ZCG.with(|g| g.borrow().request_time);
+    let mtime = match cached_mtime.or_else(|| script_timestamp(realpath)) {
+        Some(m) => m,
+        None => return vm.compile_source_default(src, filename, false, skip_shebang),
+    };
+    if dirs.file_update_protection > 0 && request_time - dirs.file_update_protection < mtime {
+        return vm.compile_source_default(src, filename, false, skip_shebang);
+    }
+    let res = vm.with_ignore_other_files(|vm| {
+        vm.compile_source_default(src, filename, false, skip_shebang)
+    })?;
+    if let CompileOutcome::Ok(ref unit) = res {
+        vm.call_registered_optimizer_passes();
+        if let Some(fingerprint) = vm.compile_fingerprint() {
+            let cache_dir = std::path::Path::new(&*dirs.file_cache);
+            if let Err(msg) = store_in_file_cache(cache_dir, realpath, mtime, fingerprint, unit) {
+                accel_log_warning(vm, &format!("{msg}\n"));
+            }
+        }
+    }
+    Ok(res)
+}
+
+/// `zend_file_cache_script_store`.
 fn store_in_file_cache(
     cache_dir: &std::path::Path,
     realpath: &std::path::Path,
     mtime_sec: i64,
     fingerprint: u64,
-    unit: &php_vm::compiler::CompiledUnit,
+    unit: &CompiledUnit,
 ) -> Result<(), String> {
     let Ok(image) = php_vm::bytecode_cache::encode(unit) else {
         return Ok(());
@@ -1405,15 +2091,9 @@ fn store_in_file_cache(
         .map_err(|(msg, _)| msg)
 }
 
-/// `zend_get_file_handle_timestamp`: the script's modification time in
-/// seconds. A plain file is stat'ed; a stream path (`phar://...`) is
-/// stat'ed through its wrapper's `url_stat` (`zend_get_stream_timestamp`),
-/// and a wrapper without `url_stat` gives the constant 1, as in php-src
-/// ("anything other than 0 is considered to be a valid timestamp").
-/// `None` when the script cannot be stat'ed.
+/// `zend_get_file_handle_timestamp`.
 fn script_timestamp(path: &std::path::Path) -> Option<i64> {
     use php_streams::wrapper::{locate, STREAM_LOCATE_WRAPPERS_ONLY, URL_STAT_QUIET};
-    use std::os::unix::ffi::OsStrExt;
     let bytes = path.as_os_str().as_bytes();
     let scheme = php_streams::wrapper::scheme_len(bytes);
     let is_url = scheme > 1 && bytes[scheme..].starts_with(b"://");
@@ -1440,16 +2120,13 @@ fn script_timestamp(path: &std::path::Path) -> Option<i64> {
     i64::try_from(secs).ok()
 }
 
-/// Decodes a file cache entry (compiler fingerprint, then the bytecode
-/// image) and installs it. `None` when the entry was compiled under other
-/// compiler inputs, is unreadable, or cannot be installed in this request;
-/// the caller then compiles the file and overwrites the entry.
+/// Decodes a file cache entry and installs it.
 fn load_cached_unit(
     vm: &mut Vm,
     payload: &[u8],
     fingerprint: u64,
     filename: &ZStr,
-) -> Option<Rc<php_vm::compiler::CompiledUnit>> {
+) -> Option<Rc<CompiledUnit>> {
     let (stored, image) = payload.split_first_chunk::<8>()?;
     if u64::from_le_bytes(*stored) != fingerprint {
         return None;
@@ -1458,57 +2135,65 @@ fn load_cached_unit(
     vm.install_cached_unit(&unit, filename).then_some(unit)
 }
 
-/// An include of a file that cannot be opened: `persistent_compile_file`
-/// looks the script up by its key before opening the file, so with
+/// An include of a file that cannot be opened: with
 /// `opcache.validate_timestamps=0` a cached script runs even after its file
 /// was deleted (until `opcache_invalidate()`).
 fn opcache_cached_include(vm: &mut Vm, name: &[u8]) -> VmResult<Option<(ZStr, Rc<CompiledUnit>)>> {
-    use std::os::unix::ffi::OsStrExt;
-    if !is_opcache_enabled(vm)
-        || vm.ini_bool("opcache.file_cache_only")
+    let (accel_enabled, request_time, root_hash) = ZCG.with(|g| {
+        let g = g.borrow();
+        (g.accelerator_enabled, g.request_time, g.root_hash)
+    });
+    if !accel_enabled
+        || FILE_CACHE_ONLY.load(Ordering::Acquire)
         || vm.ini_bool("opcache.validate_timestamps")
     {
         return Ok(None);
     }
-    let path = std::path::Path::new(std::ffi::OsStr::from_bytes(name));
-    let full = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        match std::env::current_dir() {
-            Ok(cwd) => cwd.join(path),
-            Err(_) => return Ok(None),
-        }
+    let Some(shm) = SHM.get() else {
+        return Ok(None);
     };
-    // The file is gone: resolve its directory.
-    let key = match (full.parent(), full.file_name()) {
-        (Some(dir), Some(base)) => {
-            std::fs::canonicalize(dir).map_or(full.clone(), |d| d.join(base))
+    let mut found: Option<&SharedScript> = None;
+    if !vm.ini_bool("opcache.revalidate_path") {
+        if let Some(key) = accel_make_persistent_key(vm, name) {
+            found = shm.find(&key, root_hash).filter(|s| !s.corrupted());
         }
-        _ => full,
+    }
+    if found.is_none() {
+        let path = std::path::Path::new(std::ffi::OsStr::from_bytes(name));
+        let full = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            match std::env::current_dir() {
+                Ok(cwd) => cwd.join(path),
+                Err(_) => return Ok(None),
+            }
+        };
+        let key = match (full.parent(), full.file_name()) {
+            (Some(dir), Some(base)) => {
+                std::fs::canonicalize(dir).map_or(full.clone(), |d| d.join(base))
+            }
+            _ => full,
+        };
+        found = shm
+            .find(key.as_os_str().as_bytes(), root_hash)
+            .filter(|s| !s.corrupted());
+    }
+    let Some(script) = found else {
+        return Ok(None);
     };
-    let key = key.to_string_lossy().into_owned();
-    let now_sec = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
-    let hit = GLOBAL_CACHE.with(|c| {
-        let mut cache = c.borrow_mut();
-        if !cache.is_cached(&key) {
-            return None;
-        }
-        match cache.get(&key, || None, false, 0, now_sec) {
-            CacheLookup::Hit(unit) => Some(unit.clone()),
-            _ => None,
-        }
-    });
-    let Some(unit) = hit else {
+    if !ensure_counted(shm) {
+        return Ok(None);
+    }
+    let Some(unit) = ZCG.with(|g| g.borrow().local_units.get(&script.id).cloned()) else {
         return Ok(None);
     };
     unit.clear_runtime_caches();
-    let filename = ZStr::from(key.as_bytes());
-    // See `lookup`: the request state compiling the script set up.
+    let filename = ZStr::from(script.path());
     if !vm.install_cached_unit(&unit, &filename) {
         return Ok(None);
     }
+    shm.count_hit();
+    script.record_hit(request_time);
     if vm.ini_bool("opcache.record_warnings") {
         vm.emit_compile_warnings(&unit, &filename)?;
     }
@@ -1516,196 +2201,245 @@ fn opcache_cached_include(vm: &mut Vm, name: &[u8]) -> VmResult<Option<(ZStr, Rc
 }
 
 fn opcache_reset(vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
-    let enabled = is_opcache_enabled(vm);
-    if !enabled || vm.ini_bool("opcache.file_cache_only") {
+    if !validate_api_restriction(vm)? {
         return Ok(Value::Bool(false));
     }
-    // `zend_accel_schedule_restart(ACCEL_RESTART_USER)`, which does not
-    // schedule (or log) a pending restart twice.
-    if !RESTART_PENDING.with(|r| r.replace(true)) {
-        vm_accel_log(vm, AccelLog::Debug, "Restart Scheduled! Reason: user");
+    if !ACCEL_STARTUP_OK.load(Ordering::Acquire)
+        || !vm.ini_bool("opcache.enable")
+        || FILE_CACHE_ONLY.load(Ordering::Acquire)
+    {
+        return Ok(Value::Bool(false));
     }
-    GLOBAL_CACHE.with(|c| c.borrow_mut().reset());
-    php_opcache::shared_index::record_reset();
-    php_opcache::shared_index::record_manual_restart();
+    let Some(shm) = SHM.get() else {
+        return Ok(Value::Bool(false));
+    };
+    if !shm.accelerator_enabled() {
+        return Ok(Value::Bool(false));
+    }
+    let force_timeout = vm.ini_long("opcache.force_restart_timeout");
+    shm.schedule_restart(RestartReason::User, now_secs(), force_timeout, &mut |ev| {
+        log_shm_event(vm, ev);
+    });
     Ok(Value::Bool(true))
 }
 
 fn opcache_get_status(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     sync_preload_stats();
     let include_scripts = if a.has(0) { a.bool(0) } else { true };
-    let enabled = is_opcache_enabled(vm);
-    let file_cache_only = vm.ini_bool("opcache.file_cache_only");
-
-    if !enabled {
+    if !validate_api_restriction(vm)? {
+        return Ok(Value::Bool(false));
+    }
+    if !ACCEL_STARTUP_OK.load(Ordering::Acquire) {
         return Ok(Value::Bool(false));
     }
 
-    if file_cache_only {
-        let mut map = ZArray::new();
-        map.make_mut()
-            .insert(ZStr::from("opcache_enabled"), Value::Bool(false));
-        map.make_mut().insert(
+    let accel_enabled = ZCG.with(|g| g.borrow().accelerator_enabled);
+    let file_cache_only = FILE_CACHE_ONLY.load(Ordering::Acquire);
+    let file_cache_dir = get_ini_string(vm, "opcache.file_cache");
+
+    let mut status = ZArray::new();
+    status
+        .make_mut()
+        .insert(ZStr::from("opcache_enabled"), Value::Bool(accel_enabled));
+    if !file_cache_dir.is_empty() {
+        status.make_mut().insert(
             ZStr::from("file_cache"),
-            Value::Str(ZStr::from(get_ini_string(vm, "opcache.file_cache"))),
+            Value::Str(ZStr::from(file_cache_dir)),
         );
-        map.make_mut()
+    }
+    if file_cache_only {
+        status
+            .make_mut()
             .insert(ZStr::from("file_cache_only"), Value::Bool(true));
-        return Ok(Value::Array(map));
+        return Ok(Value::Array(status));
     }
 
-    GLOBAL_CACHE.with(|c| {
-        let mut cache = c.borrow_mut();
-        let mut status = ZArray::new();
-        status
-            .make_mut()
-            .insert(ZStr::from("opcache_enabled"), Value::Bool(true));
-        status
-            .make_mut()
-            .insert(ZStr::from("cache_full"), Value::Bool(cache.full));
-        status
-            .make_mut()
-            .insert(ZStr::from("restart_pending"), Value::Bool(false));
-        status
-            .make_mut()
-            .insert(ZStr::from("restart_in_progress"), Value::Bool(false));
+    let Some(shm) = SHM.get() else {
+        return Ok(Value::Bool(false));
+    };
 
-        let memory_consumption_mb = vm.ini_long("opcache.memory_consumption");
-        let total_memory = (memory_consumption_mb as usize) * 1024 * 1024;
-        let used_memory = cache.total_memory_consumption() + 1024 * 1024;
-        let free_memory = total_memory.saturating_sub(used_memory);
+    status.make_mut().insert(
+        ZStr::from("cache_full"),
+        Value::Bool(shm.memory_exhausted()),
+    );
+    status.make_mut().insert(
+        ZStr::from("restart_pending"),
+        Value::Bool(shm.restart_pending()),
+    );
+    status.make_mut().insert(
+        ZStr::from("restart_in_progress"),
+        Value::Bool(shm.restart_in_progress()),
+    );
 
-        let mut mem = ZArray::new();
-        mem.make_mut()
-            .insert(ZStr::from("used_memory"), Value::Int(used_memory as i64));
-        mem.make_mut()
-            .insert(ZStr::from("free_memory"), Value::Int(free_memory as i64));
-        mem.make_mut()
-            .insert(ZStr::from("wasted_memory"), Value::Int(0));
-        mem.make_mut()
-            .insert(ZStr::from("current_wasted_percentage"), Value::Float(0.0));
-        status
-            .make_mut()
-            .insert(ZStr::from("memory_usage"), Value::Array(mem));
+    let total_memory = shm.memory_consumption();
+    let used_memory = shm.used_memory();
+    let free_memory = shm.free_memory();
+    let wasted_memory = shm.wasted_memory();
+    #[allow(clippy::cast_precision_loss)]
+    let wasted_pct = if total_memory > 0 {
+        (wasted_memory as f64 / total_memory as f64) * 100.0
+    } else {
+        0.0
+    };
 
-        let interned_mb = vm.ini_long("opcache.interned_strings_buffer");
+    let mut mem = ZArray::new();
+    mem.make_mut()
+        .insert(ZStr::from("used_memory"), Value::Int(used_memory as i64));
+    mem.make_mut()
+        .insert(ZStr::from("free_memory"), Value::Int(free_memory as i64));
+    mem.make_mut().insert(
+        ZStr::from("wasted_memory"),
+        Value::Int(wasted_memory as i64),
+    );
+    mem.make_mut().insert(
+        ZStr::from("current_wasted_percentage"),
+        Value::Float(wasted_pct),
+    );
+    status
+        .make_mut()
+        .insert(ZStr::from("memory_usage"), Value::Array(mem));
+
+    let interned_mb = vm.ini_long("opcache.interned_strings_buffer");
+    if interned_mb > 0 {
+        let buf_size = interned_mb * 1024 * 1024;
         let mut interned = ZArray::new();
-        interned.make_mut().insert(
-            ZStr::from("buffer_size"),
-            Value::Int(interned_mb * 1024 * 1024),
-        );
+        interned
+            .make_mut()
+            .insert(ZStr::from("buffer_size"), Value::Int(buf_size));
         interned
             .make_mut()
             .insert(ZStr::from("used_memory"), Value::Int(1024));
-        interned.make_mut().insert(
-            ZStr::from("free_memory"),
-            Value::Int(interned_mb * 1024 * 1024 - 1024),
-        );
+        interned
+            .make_mut()
+            .insert(ZStr::from("free_memory"), Value::Int(buf_size - 1024));
         interned
             .make_mut()
             .insert(ZStr::from("number_of_strings"), Value::Int(100));
         status
             .make_mut()
             .insert(ZStr::from("interned_strings_usage"), Value::Array(interned));
+    }
 
-        let mut stats = ZArray::new();
-        let num_scripts = if cache.preload_stats.is_some() {
-            cache.len() + 1
-        } else {
-            cache.len()
-        };
-        stats.make_mut().insert(
-            ZStr::from("num_cached_scripts"),
-            Value::Int(num_scripts as i64),
+    let preload_stats = ZCG.with(|g| g.borrow().preload_stats.clone());
+    let extra_preload = u64::from(preload_stats.is_some());
+    let hits = shm.hits();
+    let raw_misses = shm.misses();
+    let blacklist_misses = shm.blacklist_misses();
+    let shown_misses = if shm.memory_exhausted() {
+        raw_misses
+    } else {
+        raw_misses.saturating_sub(blacklist_misses)
+    };
+    let reqs = hits.saturating_add(raw_misses);
+    #[allow(clippy::cast_precision_loss)]
+    let blacklist_miss_ratio = if reqs > 0 {
+        (blacklist_misses as f64 / reqs as f64) * 100.0
+    } else {
+        0.0
+    };
+    #[allow(clippy::cast_precision_loss)]
+    let hit_rate = if reqs > 0 {
+        (hits as f64 / reqs as f64) * 100.0
+    } else {
+        0.0
+    };
+
+    let mut stats = ZArray::new();
+    stats.make_mut().insert(
+        ZStr::from("num_cached_scripts"),
+        Value::Int(i64::from(shm.num_direct_entries()) + extra_preload as i64),
+    );
+    stats.make_mut().insert(
+        ZStr::from("num_cached_keys"),
+        Value::Int(i64::from(shm.num_entries()) + extra_preload as i64),
+    );
+    stats.make_mut().insert(
+        ZStr::from("max_cached_keys"),
+        Value::Int(i64::from(shm.max_num_entries())),
+    );
+    stats
+        .make_mut()
+        .insert(ZStr::from("hits"), Value::Int(hits as i64));
+    stats
+        .make_mut()
+        .insert(ZStr::from("start_time"), Value::Int(shm.start_time()));
+    stats.make_mut().insert(
+        ZStr::from("last_restart_time"),
+        Value::Int(shm.last_restart_time()),
+    );
+    stats.make_mut().insert(
+        ZStr::from("oom_restarts"),
+        Value::Int(shm.oom_restarts() as i64),
+    );
+    stats.make_mut().insert(
+        ZStr::from("hash_restarts"),
+        Value::Int(shm.hash_restarts() as i64),
+    );
+    stats.make_mut().insert(
+        ZStr::from("manual_restarts"),
+        Value::Int(shm.manual_restarts() as i64),
+    );
+    stats
+        .make_mut()
+        .insert(ZStr::from("misses"), Value::Int(shown_misses as i64));
+    stats.make_mut().insert(
+        ZStr::from("blacklist_misses"),
+        Value::Int(blacklist_misses as i64),
+    );
+    stats.make_mut().insert(
+        ZStr::from("blacklist_miss_ratio"),
+        Value::Float(blacklist_miss_ratio),
+    );
+    stats
+        .make_mut()
+        .insert(ZStr::from("opcache_hit_rate"), Value::Float(hit_rate));
+    status
+        .make_mut()
+        .insert(ZStr::from("opcache_statistics"), Value::Array(stats));
+
+    if let Some(ref pstats) = preload_stats {
+        let mut preload_arr = ZArray::new();
+        preload_arr.make_mut().insert(
+            ZStr::from("memory_consumption"),
+            Value::Int(pstats.memory_consumption as i64),
         );
-        stats.make_mut().insert(
-            ZStr::from("num_cached_keys"),
-            Value::Int(num_scripts as i64),
+        preload_arr.make_mut().insert(
+            ZStr::from("functions"),
+            Value::Array(ZArray::from_values(
+                pstats
+                    .functions
+                    .iter()
+                    .map(|f| Value::Str(ZStr::from(f.as_str()))),
+            )),
         );
-        stats.make_mut().insert(
-            ZStr::from("max_cached_keys"),
-            Value::Int(i64::try_from(cache.max_cached_keys).unwrap_or(i64::MAX)),
+        preload_arr.make_mut().insert(
+            ZStr::from("classes"),
+            Value::Array(ZArray::from_values(
+                pstats
+                    .classes
+                    .iter()
+                    .map(|c| Value::Str(ZStr::from(c.as_str()))),
+            )),
         );
-        stats
-            .make_mut()
-            .insert(ZStr::from("hits"), Value::Int(cache.hits as i64));
-        stats
-            .make_mut()
-            .insert(ZStr::from("start_time"), Value::Int(cache.start_time));
-        stats.make_mut().insert(
-            ZStr::from("last_restart_time"),
-            Value::Int(cache.last_restart_time),
-        );
-        stats
-            .make_mut()
-            .insert(ZStr::from("oom_restarts"), Value::Int(0));
-        stats
-            .make_mut()
-            .insert(ZStr::from("hash_restarts"), Value::Int(0));
-        // Counted by every process forked after startup when shared.
-        let manual = php_opcache::shared_index::manual_restarts().unwrap_or(cache.manual_restarts);
-        stats.make_mut().insert(
-            ZStr::from("manual_restarts"),
-            Value::Int(i64::try_from(manual).unwrap_or(i64::MAX)),
-        );
-        stats
-            .make_mut()
-            .insert(ZStr::from("misses"), Value::Int(cache.misses as i64));
-        stats
-            .make_mut()
-            .insert(ZStr::from("blacklist_misses"), Value::Int(0));
-        stats
-            .make_mut()
-            .insert(ZStr::from("blacklist_miss_ratio"), Value::Float(0.0));
-        stats.make_mut().insert(
-            ZStr::from("opcache_hit_rate"),
-            Value::Float(cache.hit_rate()),
+        preload_arr.make_mut().insert(
+            ZStr::from("scripts"),
+            Value::Array(ZArray::from_values(
+                pstats
+                    .scripts
+                    .iter()
+                    .map(|s| Value::Str(ZStr::from(s.as_str()))),
+            )),
         );
         status
             .make_mut()
-            .insert(ZStr::from("opcache_statistics"), Value::Array(stats));
+            .insert(ZStr::from("preload_statistics"), Value::Array(preload_arr));
+    }
 
-        if let Some(ref pstats) = cache.preload_stats {
-            let mut preload_arr = ZArray::new();
-            preload_arr.make_mut().insert(
-                ZStr::from("memory_consumption"),
-                Value::Int(pstats.memory_consumption as i64),
-            );
-            preload_arr.make_mut().insert(
-                ZStr::from("functions"),
-                Value::Array(ZArray::from_values(
-                    pstats
-                        .functions
-                        .iter()
-                        .map(|f| Value::Str(ZStr::from(f.as_str()))),
-                )),
-            );
-            preload_arr.make_mut().insert(
-                ZStr::from("classes"),
-                Value::Array(ZArray::from_values(
-                    pstats
-                        .classes
-                        .iter()
-                        .map(|c| Value::Str(ZStr::from(c.as_str()))),
-                )),
-            );
-            preload_arr.make_mut().insert(
-                ZStr::from("scripts"),
-                Value::Array(ZArray::from_values(
-                    pstats
-                        .scripts
-                        .iter()
-                        .map(|s| Value::Str(ZStr::from(s.as_str()))),
-                )),
-            );
-            status
-                .make_mut()
-                .insert(ZStr::from("preload_statistics"), Value::Array(preload_arr));
-        }
-
-        if include_scripts {
+    if include_scripts && accel_enabled {
+        if let Some(_guard) = ShmReadGuard::lock(shm) {
+            let validate_timestamps = vm.ini_bool("opcache.validate_timestamps");
             let mut scripts_arr = ZArray::new();
-            if let Some(ref pstats) = cache.preload_stats {
+            if let Some(ref pstats) = preload_stats {
                 let mut p = ZArray::new();
                 p.make_mut()
                     .insert(ZStr::from("full_path"), Value::Str(ZStr::from("$PRELOAD$")));
@@ -1720,210 +2454,160 @@ fn opcache_get_status(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
                 );
                 p.make_mut()
                     .insert(ZStr::from("last_used_timestamp"), Value::Int(0));
-                p.make_mut().insert(ZStr::from("timestamp"), Value::Int(0));
+                if validate_timestamps {
+                    p.make_mut().insert(ZStr::from("timestamp"), Value::Int(0));
+                }
                 p.make_mut().insert(ZStr::from("revalidate"), Value::Int(0));
                 scripts_arr
                     .make_mut()
                     .insert(ZStr::from("$PRELOAD$"), Value::Array(p));
             }
-            for (path, entry) in &cache.scripts {
+            for script in shm.scripts() {
+                let path = ZStr::from(script.path());
+                let last_used = script.last_used();
                 let mut s = ZArray::new();
-                s.make_mut().insert(
-                    ZStr::from("full_path"),
-                    Value::Str(ZStr::from(entry.full_path.as_str())),
-                );
                 s.make_mut()
-                    .insert(ZStr::from("hits"), Value::Int(entry.hits as i64));
+                    .insert(ZStr::from("full_path"), Value::Str(path.clone()));
+                s.make_mut()
+                    .insert(ZStr::from("hits"), Value::Int(script.hits() as i64));
                 s.make_mut().insert(
                     ZStr::from("memory_consumption"),
-                    Value::Int(entry.memory_consumption as i64),
+                    Value::Int(script.memory_consumption() as i64),
                 );
                 s.make_mut().insert(
                     ZStr::from("last_used"),
-                    Value::Str(ZStr::from(format_ctime(entry.last_used))),
-                );
-                s.make_mut().insert(
-                    ZStr::from("last_used_timestamp"),
-                    Value::Int(entry.last_used),
+                    Value::Str(ZStr::from(format_ctime(last_used))),
                 );
                 s.make_mut()
-                    .insert(ZStr::from("timestamp"), Value::Int(entry.timestamp));
-                let reval = entry.last_revalidate + vm.ini_long("opcache.revalidate_freq");
-                s.make_mut()
-                    .insert(ZStr::from("revalidate"), Value::Int(reval));
-                scripts_arr
-                    .make_mut()
-                    .insert(ZStr::from(path.as_str()), Value::Array(s));
-            }
-            // The scripts the processes sharing this one's cache (forked
-            // from the same startup) cached.
-            for path in php_opcache::shared_index::cached_elsewhere() {
-                if cache.scripts.contains_key(&path) {
-                    continue;
+                    .insert(ZStr::from("last_used_timestamp"), Value::Int(last_used));
+                if validate_timestamps {
+                    s.make_mut()
+                        .insert(ZStr::from("timestamp"), Value::Int(script.timestamp()));
                 }
-                let size = std::fs::metadata(&path).map_or(0, |m| m.len());
-                let mut s = ZArray::new();
-                s.make_mut().insert(
-                    ZStr::from("full_path"),
-                    Value::Str(ZStr::from(path.as_str())),
-                );
-                s.make_mut().insert(ZStr::from("hits"), Value::Int(0));
-                s.make_mut().insert(
-                    ZStr::from("memory_consumption"),
-                    Value::Int(i64::try_from(size).unwrap_or(0) + 1024),
-                );
-                s.make_mut().insert(
-                    ZStr::from("last_used"),
-                    Value::Str(ZStr::from(format_ctime(0))),
-                );
                 s.make_mut()
-                    .insert(ZStr::from("last_used_timestamp"), Value::Int(0));
-                s.make_mut().insert(ZStr::from("timestamp"), Value::Int(0));
-                s.make_mut().insert(
-                    ZStr::from("revalidate"),
-                    Value::Int(vm.ini_long("opcache.revalidate_freq")),
-                );
-                scripts_arr
-                    .make_mut()
-                    .insert(ZStr::from(path.as_str()), Value::Array(s));
+                    .insert(ZStr::from("revalidate"), Value::Int(script.revalidate()));
+                scripts_arr.make_mut().insert(path, Value::Array(s));
             }
             status
                 .make_mut()
                 .insert(ZStr::from("scripts"), Value::Array(scripts_arr));
         }
+    }
 
-        let raw_buf = vm.ini_string("opcache.jit_buffer_size").unwrap_or_default();
-        let (raw_size_signed, _) = php_support::ini::parse_quantity(&raw_buf);
-        let raw_size = raw_size_signed.max(0) as usize;
-        let jit_setting = get_ini_string(vm, "opcache.jit");
-        let jit_setting_trimmed = jit_setting.trim();
+    let jit = build_jit_status(vm);
+    status
+        .make_mut()
+        .insert(ZStr::from("jit"), Value::Array(jit));
 
-        let parsed_jit = JitConfig::parse(jit_setting_trimmed);
+    Ok(Value::Array(status))
+}
 
-        let mut jit = ZArray::new();
-        match parsed_jit {
-            Ok(cfg) if !cfg.enabled => {
-                // "disable": completely disabled in php-src
+fn build_jit_status(vm: &Vm) -> ZArray {
+    let raw_buf = vm.ini_string("opcache.jit_buffer_size").unwrap_or_default();
+    let (raw_size_signed, _) = php_support::ini::parse_quantity(&raw_buf);
+    let raw_size = raw_size_signed.max(0) as usize;
+    let jit_setting = get_ini_string(vm, "opcache.jit");
+    let jit_setting_trimmed = jit_setting.trim();
+    let parsed_jit = JitConfig::parse(jit_setting_trimmed);
+
+    let ensure_buf = |raw_size: usize| -> (i64, i64) {
+        ZCG.with(|g| {
+            let mut g = g.borrow_mut();
+            if g.jit_buffer.as_ref().map(|b| b.raw_size) != Some(raw_size) {
+                g.jit_buffer = Some(JitBuffer::new(raw_size));
+            }
+            g.jit_buffer
+                .as_ref()
+                .map_or((0, 0), |b| (b.size() as i64, b.free() as i64))
+        })
+    };
+
+    let mut jit = ZArray::new();
+    match parsed_jit {
+        Ok(cfg) if !cfg.enabled => {
+            jit.make_mut()
+                .insert(ZStr::from("enabled"), Value::Bool(false));
+            jit.make_mut().insert(ZStr::from("on"), Value::Bool(false));
+            jit.make_mut().insert(ZStr::from("kind"), Value::Int(0));
+            jit.make_mut()
+                .insert(ZStr::from("opt_level"), Value::Int(0));
+            jit.make_mut()
+                .insert(ZStr::from("opt_flags"), Value::Int(0));
+            jit.make_mut()
+                .insert(ZStr::from("buffer_size"), Value::Int(0));
+            jit.make_mut()
+                .insert(ZStr::from("buffer_free"), Value::Int(0));
+        }
+        Ok(cfg) if raw_size == 0 => {
+            jit.make_mut()
+                .insert(ZStr::from("enabled"), Value::Bool(false));
+            jit.make_mut().insert(ZStr::from("on"), Value::Bool(false));
+            jit.make_mut()
+                .insert(ZStr::from("kind"), Value::Int(cfg.kind));
+            jit.make_mut()
+                .insert(ZStr::from("opt_level"), Value::Int(cfg.opt_level));
+            jit.make_mut()
+                .insert(ZStr::from("opt_flags"), Value::Int(cfg.opt_flags));
+            jit.make_mut()
+                .insert(ZStr::from("buffer_size"), Value::Int(0));
+            jit.make_mut()
+                .insert(ZStr::from("buffer_free"), Value::Int(0));
+        }
+        Ok(cfg) => {
+            let (buf_size, buf_free) = ensure_buf(raw_size);
+            jit.make_mut()
+                .insert(ZStr::from("enabled"), Value::Bool(cfg.enabled));
+            jit.make_mut().insert(ZStr::from("on"), Value::Bool(cfg.on));
+            jit.make_mut()
+                .insert(ZStr::from("kind"), Value::Int(cfg.kind));
+            jit.make_mut()
+                .insert(ZStr::from("opt_level"), Value::Int(cfg.opt_level));
+            jit.make_mut()
+                .insert(ZStr::from("opt_flags"), Value::Int(cfg.opt_flags));
+            jit.make_mut()
+                .insert(ZStr::from("buffer_size"), Value::Int(buf_size));
+            jit.make_mut()
+                .insert(ZStr::from("buffer_free"), Value::Int(buf_free));
+        }
+        Err(_) => {
+            if raw_size == 0 {
                 jit.make_mut()
                     .insert(ZStr::from("enabled"), Value::Bool(false));
                 jit.make_mut().insert(ZStr::from("on"), Value::Bool(false));
-                jit.make_mut().insert(ZStr::from("kind"), Value::Int(0));
+                jit.make_mut().insert(ZStr::from("kind"), Value::Int(5));
                 jit.make_mut()
-                    .insert(ZStr::from("opt_level"), Value::Int(0));
+                    .insert(ZStr::from("opt_level"), Value::Int(4));
                 jit.make_mut()
-                    .insert(ZStr::from("opt_flags"), Value::Int(0));
+                    .insert(ZStr::from("opt_flags"), Value::Int(6));
                 jit.make_mut()
                     .insert(ZStr::from("buffer_size"), Value::Int(0));
                 jit.make_mut()
                     .insert(ZStr::from("buffer_free"), Value::Int(0));
-            }
-            Ok(cfg) if raw_size == 0 => {
-                // Buffer size 0: enabled and on become false, but kind/opt_level/opt_flags reflect configured mode
+            } else {
+                let (buf_size, buf_free) = ensure_buf(raw_size);
                 jit.make_mut()
-                    .insert(ZStr::from("enabled"), Value::Bool(false));
-                jit.make_mut().insert(ZStr::from("on"), Value::Bool(false));
+                    .insert(ZStr::from("enabled"), Value::Bool(true));
+                jit.make_mut().insert(ZStr::from("on"), Value::Bool(true));
+                jit.make_mut().insert(ZStr::from("kind"), Value::Int(5));
                 jit.make_mut()
-                    .insert(ZStr::from("kind"), Value::Int(cfg.kind));
+                    .insert(ZStr::from("opt_level"), Value::Int(4));
                 jit.make_mut()
-                    .insert(ZStr::from("opt_level"), Value::Int(cfg.opt_level));
-                jit.make_mut()
-                    .insert(ZStr::from("opt_flags"), Value::Int(cfg.opt_flags));
-                jit.make_mut()
-                    .insert(ZStr::from("buffer_size"), Value::Int(0));
-                jit.make_mut()
-                    .insert(ZStr::from("buffer_free"), Value::Int(0));
-            }
-            Ok(cfg) => {
-                // Configured with buffer_size > 0
-                if cache.jit_buffer.is_none()
-                    || cache.jit_buffer.as_ref().map(|b| b.raw_size) != Some(raw_size)
-                {
-                    let max_root = vm.ini_long("opcache.jit_max_root_traces").max(0) as usize;
-                    let max_side = vm.ini_long("opcache.jit_max_side_traces").max(0) as usize;
-                    let max_exit = vm.ini_long("opcache.jit_max_exit_counters").max(0) as usize;
-                    let max_len = vm.ini_long("opcache.jit_max_trace_length").max(0) as usize;
-                    cache.init_jit(raw_size, max_root, max_side, max_exit, max_len);
-                }
-                let (buf_size, buf_free) = if let Some(ref buf) = cache.jit_buffer {
-                    (buf.size() as i64, buf.free() as i64)
-                } else {
-                    (0, 0)
-                };
-
-                jit.make_mut()
-                    .insert(ZStr::from("enabled"), Value::Bool(cfg.enabled));
-                jit.make_mut().insert(ZStr::from("on"), Value::Bool(cfg.on));
-                jit.make_mut()
-                    .insert(ZStr::from("kind"), Value::Int(cfg.kind));
-                jit.make_mut()
-                    .insert(ZStr::from("opt_level"), Value::Int(cfg.opt_level));
-                jit.make_mut()
-                    .insert(ZStr::from("opt_flags"), Value::Int(cfg.opt_flags));
+                    .insert(ZStr::from("opt_flags"), Value::Int(6));
                 jit.make_mut()
                     .insert(ZStr::from("buffer_size"), Value::Int(buf_size));
                 jit.make_mut()
                     .insert(ZStr::from("buffer_free"), Value::Int(buf_free));
             }
-            Err(_) => {
-                // Invalid opcache.jit setting falls back to tracing default
-                if raw_size == 0 {
-                    jit.make_mut()
-                        .insert(ZStr::from("enabled"), Value::Bool(false));
-                    jit.make_mut().insert(ZStr::from("on"), Value::Bool(false));
-                    jit.make_mut().insert(ZStr::from("kind"), Value::Int(5));
-                    jit.make_mut()
-                        .insert(ZStr::from("opt_level"), Value::Int(4));
-                    jit.make_mut()
-                        .insert(ZStr::from("opt_flags"), Value::Int(6));
-                    jit.make_mut()
-                        .insert(ZStr::from("buffer_size"), Value::Int(0));
-                    jit.make_mut()
-                        .insert(ZStr::from("buffer_free"), Value::Int(0));
-                } else {
-                    if cache.jit_buffer.is_none()
-                        || cache.jit_buffer.as_ref().map(|b| b.raw_size) != Some(raw_size)
-                    {
-                        let max_root = vm.ini_long("opcache.jit_max_root_traces").max(0) as usize;
-                        let max_side = vm.ini_long("opcache.jit_max_side_traces").max(0) as usize;
-                        let max_exit = vm.ini_long("opcache.jit_max_exit_counters").max(0) as usize;
-                        let max_len = vm.ini_long("opcache.jit_max_trace_length").max(0) as usize;
-                        cache.init_jit(raw_size, max_root, max_side, max_exit, max_len);
-                    }
-                    let (buf_size, buf_free) = if let Some(ref buf) = cache.jit_buffer {
-                        (buf.size() as i64, buf.free() as i64)
-                    } else {
-                        (0, 0)
-                    };
-
-                    jit.make_mut()
-                        .insert(ZStr::from("enabled"), Value::Bool(true));
-                    jit.make_mut().insert(ZStr::from("on"), Value::Bool(true));
-                    jit.make_mut().insert(ZStr::from("kind"), Value::Int(5));
-                    jit.make_mut()
-                        .insert(ZStr::from("opt_level"), Value::Int(4));
-                    jit.make_mut()
-                        .insert(ZStr::from("opt_flags"), Value::Int(6));
-                    jit.make_mut()
-                        .insert(ZStr::from("buffer_size"), Value::Int(buf_size));
-                    jit.make_mut()
-                        .insert(ZStr::from("buffer_free"), Value::Int(buf_free));
-                }
-            }
         }
-        status
-            .make_mut()
-            .insert(ZStr::from("jit"), Value::Array(jit));
-
-        Ok(Value::Array(status))
-    })
+    }
+    jit
 }
 
 fn opcache_compile_file(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     sync_preload_stats();
     let filename_z = a.str(0);
 
-    let enabled = vm.ini_bool("opcache.enable") && enabled_for_sapi(vm);
-    if !enabled {
+    if !ACCEL_STARTUP_OK.load(Ordering::Acquire) {
         let (file, line) = vm.current_location();
         let file_s = file.to_string_lossy();
         vm.error(
@@ -1935,60 +2619,46 @@ fn opcache_compile_file(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
         return Ok(Value::Bool(false));
     }
 
-    use std::os::unix::ffi::OsStrExt;
     let path = std::path::Path::new(std::ffi::OsStr::from_bytes(filename_z.as_bytes()));
     let realpath = match std::fs::canonicalize(path) {
         Ok(p) => p,
         Err(_) => return Ok(Value::Bool(false)),
     };
-    let src = match std::fs::read(&realpath) {
-        Ok(s) => s,
-        Err(_) => return Ok(Value::Bool(false)),
-    };
+    let real_z = ZStr::from(realpath.as_os_str().as_bytes());
+    let dirs = Directives::current(vm);
 
-    let mtime_sec = std::fs::metadata(&realpath)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let now_sec = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-
-    let update_prot = vm.ini_long("opcache.file_update_protection");
-    if update_prot > 0 && (now_sec - mtime_sec) < update_prot {
-        return Ok(Value::Bool(false));
+    // Compute relative key if `filename` was relative and `revalidate_path=0`.
+    if !dirs.revalidate_path && filename_z.as_bytes() != real_z.as_bytes() {
+        if let Some(key) = accel_make_persistent_key(vm, filename_z.as_bytes()) {
+            ZCG.with(|g| g.borrow_mut().pending_key = Some((filename_z.clone(), key)));
+        }
     }
 
-    let real_z = ZStr::from(realpath.as_os_str().as_bytes());
-    let res = vm.with_ignore_other_files(|vm| {
-        vm.compile_source_default(Rc::from(src.clone()), &real_z, false, true)
-    })?;
-    match res {
-        CompileOutcome::Ok(unit) => {
-            let file_cache_dir = get_ini_string(vm, "opcache.file_cache");
-            ensure_system_id(vm);
-            if !file_cache_dir.is_empty() && !vm.ini_bool("opcache.file_cache_read_only") {
-                if let Some(fingerprint) = vm.compile_fingerprint() {
-                    // The write error is not reported here, as before.
-                    let _ = store_in_file_cache(
-                        std::path::Path::new(&file_cache_dir),
-                        &realpath,
-                        mtime_sec,
-                        fingerprint,
-                        &unit,
-                    );
-                }
-            }
-            let file_cache_only = vm.ini_bool("opcache.file_cache_only");
-            if !file_cache_only {
-                let real_str = realpath.to_string_lossy().into_owned();
-                cache_in_memory(vm, &real_str, mtime_sec, src.len() + 1024, now_sec, &unit);
-            }
-            Ok(Value::Bool(true))
+    if let Some(_unit) = lookup_shm_or_file_cache(vm, &dirs, &real_z)? {
+        return Ok(Value::Bool(true));
+    }
+
+    let src = match std::fs::read(&realpath) {
+        Ok(s) => s,
+        Err(_) => {
+            ZCG.with(|g| {
+                let mut g = g.borrow_mut();
+                g.pending_key = None;
+                g.hydrate_hit = None;
+            });
+            return Ok(Value::Bool(false));
         }
+    };
+
+    // Pass through `opcache_compile_hook` so misses, blacklist,
+    // file_update_protection, max_file_size, SHM and file_cache match
+    // `persistent_compile_file`.
+    let mtime = script_timestamp(&realpath);
+    ZCG.with(|g| {
+        g.borrow_mut().lookup_missed = Some((real_z.clone(), mtime));
+    });
+    match opcache_compile_hook(vm, Rc::from(src), &real_z, true)? {
+        CompileOutcome::Ok(_) => Ok(Value::Bool(true)),
         CompileOutcome::ParseError(e) => Err(Throw::Exception(e)),
         CompileOutcome::Fatal => Ok(Value::Bool(false)),
     }
@@ -1997,44 +2667,57 @@ fn opcache_compile_file(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
 fn opcache_invalidate(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     let filename_z = a.str(0);
     let force = if a.has(1) { a.bool(1) } else { false };
-    let enabled = is_opcache_enabled(vm);
-    if !enabled || vm.ini_bool("opcache.file_cache_only") {
+    if !validate_api_restriction(vm)? {
         return Ok(Value::Bool(false));
     }
+    let (accel_enabled, request_time, root_hash) = ZCG.with(|g| {
+        let g = g.borrow();
+        (g.accelerator_enabled, g.request_time, g.root_hash)
+    });
+    if !accel_enabled || FILE_CACHE_ONLY.load(Ordering::Acquire) {
+        return Ok(Value::Bool(false));
+    }
+    let Some(shm) = SHM.get() else {
+        return Ok(Value::Bool(false));
+    };
+    let Some(_guard) = ShmReadGuard::lock(shm) else {
+        return Ok(Value::Bool(false));
+    };
 
-    use std::os::unix::ffi::OsStrExt;
     let path = std::path::Path::new(std::ffi::OsStr::from_bytes(filename_z.as_bytes()));
-    let (realpath, file_found) = match std::fs::canonicalize(path) {
+    let (realpath, mut file_found) = match std::fs::canonicalize(path) {
         Ok(p) => (p, true),
         Err(_) => (path.to_path_buf(), false),
     };
-    let real_str = realpath.to_string_lossy().into_owned();
 
     let file_cache_dir = get_ini_string(vm, "opcache.file_cache");
-
     ensure_system_id(vm);
-    // `zend_file_cache_invalidate` leaves a read-only cache alone.
     if !file_cache_dir.is_empty() && !vm.ini_bool("opcache.file_cache_read_only") {
         let cache_dir = std::path::Path::new(&file_cache_dir);
         file_cache::invalidate_file_cache(cache_dir, &realpath);
     }
 
     let validate_timestamps = vm.ini_bool("opcache.validate_timestamps");
-    let mtime_sec = std::fs::metadata(&realpath)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64);
+    let max_wasted = max_wasted_fraction(vm);
+    let force_timeout = vm.ini_long("opcache.force_restart_timeout");
 
-    let was_cached = GLOBAL_CACHE.with(|c| {
-        c.borrow_mut()
-            .invalidate(&real_str, force, mtime_sec, validate_timestamps)
-    });
-    if was_cached {
-        php_opcache::shared_index::record_invalidated(&real_str);
+    if let Some(script) = shm.find(realpath.as_os_str().as_bytes(), root_hash) {
+        if !script.corrupted() {
+            let stale = if force || !validate_timestamps || script.timestamp() == 0 {
+                true
+            } else {
+                script_timestamp(&realpath) != Some(script.timestamp())
+            };
+            if stale {
+                shm.discard(script, max_wasted, force_timeout, request_time, &mut |ev| {
+                    log_shm_event(vm, ev)
+                });
+            }
+            file_found = true;
+        }
     }
 
-    Ok(Value::Bool(file_found || was_cached))
+    Ok(Value::Bool(file_found))
 }
 
 fn opcache_jit_blacklist(_vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
@@ -2043,6 +2726,9 @@ fn opcache_jit_blacklist(_vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
 }
 
 fn opcache_get_configuration(vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
+    if !validate_api_restriction(vm)? {
+        return Ok(Value::Bool(false));
+    }
     let mut config = ZArray::new();
 
     let mut dirs = ZArray::new();
@@ -2096,7 +2782,7 @@ fn opcache_get_configuration(vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
     );
     dirs.make_mut().insert(
         ZStr::from("opcache.max_wasted_percentage"),
-        Value::Float(0.05),
+        Value::Float(max_wasted_fraction(vm)),
     );
     dirs.make_mut().insert(
         ZStr::from("opcache.force_restart_timeout"),
@@ -2143,7 +2829,7 @@ fn opcache_get_configuration(vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
     );
     dirs.make_mut().insert(
         ZStr::from("opcache.optimization_level"),
-        Value::Int(2147401727),
+        Value::Int(vm.ini_long("opcache.optimization_level")),
     );
     dirs.make_mut().insert(
         ZStr::from("opcache.lockfile_path"),
@@ -2288,7 +2974,6 @@ fn opcache_get_configuration(vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
         .make_mut()
         .insert(ZStr::from("version"), Value::Array(ver));
 
-    // `add_blacklist_path` over `accel_blacklist`.
     let mut entries = ZArray::new();
     if let Some(list) = blacklist(vm) {
         for entry in &list.entries {
@@ -2307,45 +2992,70 @@ fn opcache_get_configuration(vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
 fn opcache_is_script_cached(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     sync_preload_stats();
     let filename_z = a.str(0);
-    let enabled = is_opcache_enabled(vm);
-    if !enabled || vm.ini_bool("opcache.file_cache_only") {
+    if !validate_api_restriction(vm)? {
         return Ok(Value::Bool(false));
     }
-
-    use std::os::unix::ffi::OsStrExt;
-    let path = std::path::Path::new(std::ffi::OsStr::from_bytes(filename_z.as_bytes()));
-    let realpath = match std::fs::canonicalize(path) {
-        Ok(p) => p,
-        Err(_) => return Ok(Value::Bool(false)),
+    let (accel_enabled, request_time, root_hash) = ZCG.with(|g| {
+        let g = g.borrow();
+        (g.accelerator_enabled, g.request_time, g.root_hash)
+    });
+    if !accel_enabled || FILE_CACHE_ONLY.load(Ordering::Acquire) {
+        return Ok(Value::Bool(false));
+    }
+    let Some(shm) = SHM.get() else {
+        return Ok(Value::Bool(false));
     };
-    let real_str = realpath.to_string_lossy().into_owned();
-    let cached = GLOBAL_CACHE.with(|c| c.borrow().is_cached(&real_str))
-        || php_opcache::shared_index::cached_elsewhere().contains(&real_str);
+    let Some(_guard) = ShmReadGuard::lock(shm) else {
+        return Ok(Value::Bool(false));
+    };
+
+    let validate_timestamps = vm.ini_bool("opcache.validate_timestamps");
+    let revalidate_freq = vm.ini_long("opcache.revalidate_freq");
+
+    let mut script = None;
+    if let Some(key) = accel_make_persistent_key(vm, filename_z.as_bytes()) {
+        script = shm.find(&key, root_hash);
+    }
+    if script.is_none() {
+        let path = std::path::Path::new(std::ffi::OsStr::from_bytes(filename_z.as_bytes()));
+        if let Ok(realpath) = std::fs::canonicalize(path) {
+            script = shm.find(realpath.as_os_str().as_bytes(), root_hash);
+        }
+    }
+    let cached = match script {
+        Some(s) if !s.corrupted() => {
+            if validate_timestamps {
+                let check_path = std::path::Path::new(std::ffi::OsStr::from_bytes(s.path()));
+                validate_timestamp_and_record(s, check_path, request_time, revalidate_freq)
+            } else {
+                true
+            }
+        }
+        _ => false,
+    };
     Ok(Value::Bool(cached))
 }
 
 fn opcache_is_script_cached_in_file_cache(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     let filename_z = a.str(0);
-    let enabled = vm.ini_bool("opcache.enable")
-        && (enabled_for_sapi(vm) || vm.ini_bool("opcache.file_cache_only"));
+    if !validate_api_restriction(vm)? {
+        return Ok(Value::Bool(false));
+    }
+    let accel_enabled = ZCG.with(|g| g.borrow().accelerator_enabled);
+    let file_cache_only = FILE_CACHE_ONLY.load(Ordering::Acquire);
     let file_cache_dir = get_ini_string(vm, "opcache.file_cache");
     ensure_system_id(vm);
-    if !enabled || file_cache_dir.is_empty() {
+    if !(accel_enabled || file_cache_only) || file_cache_dir.is_empty() {
         return Ok(Value::Bool(false));
     }
 
-    use std::os::unix::ffi::OsStrExt;
     let path = std::path::Path::new(std::ffi::OsStr::from_bytes(filename_z.as_bytes()));
     let realpath = match std::fs::canonicalize(path) {
         Ok(p) => p,
         Err(_) => return Ok(Value::Bool(false)),
     };
     let validate_timestamps = vm.ini_bool("opcache.validate_timestamps");
-    let mtime_sec = std::fs::metadata(&realpath)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64);
+    let mtime_sec = script_timestamp(&realpath);
     let cache_dir = std::path::Path::new(&file_cache_dir);
     let cached = file_cache::is_script_cached_in_file_cache(
         cache_dir,
@@ -2395,7 +3105,6 @@ mod tests {
 
     #[test]
     fn cache_keys_are_the_path_text() {
-        use std::os::unix::ffi::OsStrExt;
         let p = std::path::Path::new("/srv/www/\u{e9}t\u{e9}.php");
         assert_eq!(key_string(p), "/srv/www/\u{e9}t\u{e9}.php");
         let raw = std::path::Path::new(std::ffi::OsStr::from_bytes(b"/a/\xff.php"));
@@ -2443,7 +3152,6 @@ mod tests {
         assert!(lines[0].contains(&pid) && lines[0].ends_with("Message Cached script '/x.php'"));
         assert!(lines[1].ends_with("Debug Restart Scheduled! Reason: user"));
         assert!(lines[2].ends_with("Fatal Error Preloading failed to getpwnam(\"nobody-x\")"));
-        // asctime(): "Www Mmm dd hh:mm:ss yyyy".
         assert_eq!(lines[0].find(" (").map(|i| i == 24), Some(true));
     }
 }

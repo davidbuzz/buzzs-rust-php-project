@@ -163,3 +163,13 @@ fn magic_constants_fold_into_compile_time_arrays() {
         "B,1"
     );
 }
+
+/// `PHP_ZTS`, `PHP_DEBUG`, `ZEND_THREAD_SAFE` and `ZEND_DEBUG_BUILD` are
+/// booleans (`REGISTER_BOOL_CONSTANT` in main/main_arginfo.h and
+/// Zend/zend_constants_arginfo.h); `/usr/bin/php8.5` dumps `bool(false)`
+/// for each in a non-thread-safe, non-debug build.
+#[test]
+fn build_constants_are_booleans() {
+    let out = run("<?php var_dump(PHP_ZTS, PHP_DEBUG, ZEND_THREAD_SAFE, ZEND_DEBUG_BUILD);");
+    assert_eq!(out, "bool(false)\nbool(false)\nbool(false)\nbool(false)\n");
+}

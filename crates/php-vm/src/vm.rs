@@ -4534,6 +4534,9 @@ pub struct Vm {
     pub loaded_extensions: Vec<String>,
     /// Request shutdown hooks of extensions.
     pub shutdown_hooks: Vec<fn(&mut Vm)>,
+    /// Unix timestamp in seconds when the current request started
+    /// (`(time_t)sapi_get_request_time()`).
+    pub request_time: i64,
     /// Bailouts so far (fatal errors that end the script): a module's
     /// `RSHUTDOWN` that bails out ends the process (`zend_deactivate_modules`).
     pub bailouts: u32,

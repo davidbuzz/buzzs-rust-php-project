@@ -3056,8 +3056,6 @@ pub(crate) fn register(vm: &mut Vm) {
         ("PHP_MINOR_VERSION", 7),
         ("PHP_RELEASE_VERSION", 0),
         ("PHP_VERSION_ID", 80700),
-        ("PHP_DEBUG", 0),
-        ("PHP_ZTS", 0),
         ("PHP_MAXPATHLEN", 4096),
         ("PHP_INT_SIZE", 8),
         ("PHP_FLOAT_DIG", 15),
@@ -3077,6 +3075,9 @@ pub(crate) fn register(vm: &mut Vm) {
     );
     constant(vm, "ZEND_THREAD_SAFE", Value::Bool(false));
     constant(vm, "ZEND_DEBUG_BUILD", Value::Bool(false));
+    // `REGISTER_BOOL_CONSTANT` in main/main_arginfo.h.
+    constant(vm, "PHP_ZTS", Value::Bool(false));
+    constant(vm, "PHP_DEBUG", Value::Bool(false));
     // `zend_register_standard_constants()`: real constants, which
     // `get_defined_constants()` lists and `defined()` finds.
     constant(vm, "TRUE", Value::Bool(true));
