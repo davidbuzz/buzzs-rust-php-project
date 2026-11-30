@@ -84,6 +84,7 @@ use std::mem::ManuallyDrop;
 use std::ops::Deref;
 use std::ptr::{self, NonNull};
 use std::slice;
+use std::sync::atomic::{AtomicPtr, Ordering as AtomicOrdering};
 
 #[cfg(not(target_pointer_width = "64"))]
 compile_error!("php-runtime's string representation needs a 64-bit target");
@@ -2589,6 +2590,16 @@ impl Interner {
     fn add(&mut self, hash: u64, bytes: &[u8], permanent: bool) -> *mut u8 {
         // The thread now owns memory to give back when it ends.
         let _ = INTERNER_GUARD.try_with(|_| ());
+        if let Some(hook) = shm_intern_hook() {
+            if let Some(p) = hook(hash, bytes) {
+                if permanent || self.depth == 0 {
+                    self.perm.insert(hash, p);
+                } else {
+                    self.req.insert(hash, p);
+                }
+                return p;
+            }
+        }
         if permanent || self.depth == 0 {
             let p = self.perm_arena.block(bytes, hash, F_INTERNED | F_PERMANENT);
             self.perm.insert(hash, p);
@@ -2598,6 +2609,49 @@ impl Interner {
             self.req.insert(hash, p);
             p
         }
+    }
+
+    /// Removes cached entries whose block address lies in `[start, end)`
+    /// (called after an opcache SHM restart wipes post-startup interned strings).
+    fn drop_entries_in_range(&mut self, start: usize, end: usize) {
+        if start >= end {
+            return;
+        }
+        let filter_table = |t: &mut Table| {
+            if t.slots.is_empty() {
+                return;
+            }
+            let mut kept = Vec::new();
+            let mut removed = false;
+            for e in &t.slots {
+                if !e.block.is_null() {
+                    let addr = e.block.addr();
+                    if addr >= start && addr < end {
+                        removed = true;
+                    } else {
+                        kept.push(*e);
+                    }
+                }
+            }
+            if removed {
+                let cap = t.slots.len();
+                let mut slots = vec![
+                    Entry {
+                        hash: 0,
+                        block: ptr::null_mut(),
+                    };
+                    cap
+                ];
+                for e in &kept {
+                    Table::place(&mut slots, *e);
+                }
+                t.slots = slots;
+                t.len = kept.len();
+            }
+        };
+        filter_table(&mut self.perm);
+        filter_table(&mut self.req);
+        lower_cache_clear();
     }
 
     /// Ends the request scope: its strings are freed.
@@ -2656,6 +2710,122 @@ fn with_interner<R>(f: impl FnOnce(&mut Interner) -> R) -> R {
     // own thread, and `f` never re-enters it: the closures passed here call
     // no code outside this module.
     INTERNER.with(|c| f(unsafe { &mut **c.get() }))
+}
+
+/// Hook installed by `ext/opcache` to intern strings into opcache's shared
+/// memory buffer (`accel_new_interned_string`). Returns an uncounted block
+/// pointer (`slot + 1`) in SHM, or `None` to fall back to the local arena.
+pub type ShmInternFn = fn(u64, &[u8]) -> Option<*mut u8>;
+
+static SHM_INTERN_HOOK: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
+
+#[inline]
+fn shm_intern_hook() -> Option<ShmInternFn> {
+    let p = SHM_INTERN_HOOK.load(AtomicOrdering::Acquire);
+    if p.is_null() {
+        None
+    } else {
+        // SAFETY: only ever set from a `ShmInternFn` function pointer via
+        // `set_shm_intern_hook`.
+        Some(unsafe { std::mem::transmute::<*mut (), ShmInternFn>(p) })
+    }
+}
+
+/// Installs (or clears) opcache's SHM interned-string hook.
+pub fn set_shm_intern_hook(hook: Option<ShmInternFn>) {
+    let p = hook.map_or(ptr::null_mut(), |f| f as *mut ());
+    SHM_INTERN_HOOK.store(p, AtomicOrdering::Release);
+}
+
+/// Byte size of an 8-aligned uncounted `ZStr` block slot for `len` bytes.
+#[must_use]
+pub const fn uncounted_block_size(len: usize) -> usize {
+    8 + exact_size(len)
+}
+
+/// Fast `ZStr` hash for `bytes` (top bit set, matches `ZStr::hash`).
+#[must_use]
+pub fn hash_bytes_fast(bytes: &[u8]) -> u64 {
+    hash_slice(bytes)
+}
+
+/// Writes an immutable, read-only uncounted `ZStr` block into an 8-aligned
+/// `slot` of at least [`uncounted_block_size`]`(bytes.len())` bytes, returning
+/// the odd uncounted block pointer (`slot + 1`).
+///
+/// # Safety
+/// `slot` must be 8-aligned and point to at least
+/// `uncounted_block_size(bytes.len())` writable bytes that outlive every
+/// `ZStr` referencing the returned block.
+pub unsafe fn write_uncounted_block(slot: *mut u8, bytes: &[u8], hash: u64) -> *mut u8 {
+    let len = bytes.len();
+    let flags = F_INTERNED | F_PERMANENT | F_STATIC;
+    // SAFETY: caller guarantees `slot` holds `8 + exact_size(len)` bytes.
+    unsafe {
+        let p = slot.add(1);
+        wr32(p, 1);
+        wr32(p.add(OFF_FLAGS), flags);
+        wr64(p.add(OFF_HASH), hash);
+        wr64(p.add(OFF_LEN), len as u64);
+        wr64(p.add(HDR + area(len) - 8), 0);
+        ptr::copy_nonoverlapping(bytes.as_ptr(), p.add(HDR), len);
+        p
+    }
+}
+
+/// Reads the byte slice of a live uncounted block previously written by
+/// [`write_uncounted_block`].
+///
+/// # Safety
+/// `block` must point to a valid uncounted block for lifetime `'a`.
+pub unsafe fn uncounted_block_bytes<'a>(block: *const u8) -> &'a [u8] {
+    // SAFETY: caller guarantees `block` is a live uncounted block.
+    unsafe {
+        let len = len_of(block);
+        slice::from_raw_parts(block.add(HDR), len)
+    }
+}
+
+/// Reads the cached hash of a live uncounted block.
+///
+/// # Safety
+/// `block` must point to a valid uncounted block.
+pub unsafe fn uncounted_block_hash(block: *const u8) -> u64 {
+    // SAFETY: caller guarantees `block` is a live uncounted block.
+    unsafe { rd64(block.add(OFF_HASH)) }
+}
+
+/// Wraps an uncounted block pointer as a [`ZStr`].
+///
+/// # Safety
+/// `block` must be an odd uncounted block pointer that outlives the returned
+/// `ZStr`.
+pub unsafe fn zstr_from_uncounted(block: *mut u8) -> ZStr {
+    // SAFETY: caller upholds `ZStr::from_block` invariants.
+    unsafe { ZStr::from_block(block) }
+}
+
+/// Returns `(hash, bytes)` for every permanent interned string in this
+/// thread's interner (`accel_copy_permanent_strings`).
+#[must_use]
+pub fn permanent_interned_strings() -> Vec<(u64, Vec<u8>)> {
+    with_interner(|i| {
+        let mut out = Vec::with_capacity(i.perm.len);
+        for e in &i.perm.slots {
+            if !e.block.is_null() {
+                // SAFETY: `e.block` is a live permanent uncounted block.
+                let bytes = unsafe { uncounted_block_bytes(e.block) }.to_vec();
+                out.push((e.hash, bytes));
+            }
+        }
+        out
+    })
+}
+
+/// Removes cached local interner entries pointing into `[start, end)` after
+/// an opcache SHM restart clears post-startup interned strings.
+pub fn drop_intern_entries_in_range(start: usize, end: usize) {
+    with_interner(|i| i.drop_entries_in_range(start, end));
 }
 
 #[inline(never)]

@@ -226,6 +226,18 @@ struct Entry {
     indirect: bool,
 }
 
+/// Header placed directly before each uncounted `ZStr` block inside the
+/// shared interned-strings buffer (`ZCSG(interned_strings)`).
+#[repr(C)]
+struct InternHeader {
+    /// Byte offset from `istr_buf_start` of the next entry in the hash chain
+    /// (`0` ends the chain).
+    next: u32,
+    /// Total 8-aligned byte length of this record (header + `ZStr` block),
+    /// used to walk permanent entries linearly during a restart rehash.
+    size: u32,
+}
+
 /// The segment's header: `zend_accel_shared_globals` and
 /// `zend_smm_shared_globals`.
 #[repr(C)]
@@ -257,6 +269,14 @@ struct Globals {
     top: AtomicU64,
     /// [`Globals::top`] after startup.
     top_at_startup: u64,
+    /// Shared interned-strings buffer (`ZCSG(interned_strings)`).
+    istr_buf_start: u64,
+    istr_buf_end: u64,
+    istr_data_start: u64,
+    istr_buckets: u32,
+    istr_top: AtomicU64,
+    istr_saved_top: AtomicU64,
+    istr_count: AtomicU32,
     /// The hash table (`ZCSG(hash)`).
     num_entries: AtomicU32,
     num_direct_entries: AtomicU32,
@@ -410,9 +430,32 @@ impl Shm {
         if charged > self.memory_consumption {
             return Err(StartupError::Hash);
         }
-        // The records: the header, then the bucket heads and the entries.
+        // The records: header, optional interned-strings buffer, then script
+        // hash bucket heads and entries.
         let header = aligned(std::mem::size_of::<Globals>());
-        let table = header;
+        let istr_buf_start = header;
+        let (istr_buf_end, istr_data_start, istr_buckets) = if config.interned_strings_buffer > 0 {
+            let buf_bytes = config.interned_strings_buffer * 1024 * 1024;
+            // `zend_hash_next_power_of_2` (decrement first, so an exact
+            // power of two keeps its size).
+            let mask = config
+                .interned_strings_buffer
+                .saturating_mul(32 * 1024)
+                .next_power_of_two();
+            let buckets = u32::try_from(mask).unwrap_or(1 << 20);
+            let table_bytes = aligned((buckets as usize) * 4);
+            if table_bytes >= buf_bytes {
+                return Err(StartupError::InternedStrings(globals_size));
+            }
+            (
+                istr_buf_start + buf_bytes,
+                istr_buf_start + table_bytes,
+                buckets,
+            )
+        } else {
+            (istr_buf_start, istr_buf_start, 0)
+        };
+        let table = istr_buf_end;
         let entries = aligned(table + hash_size * 4);
         let top = aligned(entries + hash_size * std::mem::size_of::<Entry>());
         if top > self.size {
@@ -442,6 +485,13 @@ impl Shm {
                 charged_at_startup: charged as u64,
                 top: AtomicU64::new(top as u64),
                 top_at_startup: top as u64,
+                istr_buf_start: istr_buf_start as u64,
+                istr_buf_end: istr_buf_end as u64,
+                istr_data_start: istr_data_start as u64,
+                istr_buckets,
+                istr_top: AtomicU64::new(istr_data_start as u64),
+                istr_saved_top: AtomicU64::new(istr_data_start as u64),
+                istr_count: AtomicU32::new(0),
                 num_entries: AtomicU32::new(0),
                 num_direct_entries: AtomicU32::new(0),
                 max_num_entries: max,
@@ -760,6 +810,202 @@ impl Shm {
     #[must_use]
     pub fn hash_is_full(&self) -> bool {
         self.num_entries() >= self.max_num_entries()
+    }
+
+    // ---- shared interned strings (`ZCSG(interned_strings)`) ----
+
+    /// `interned_strings_usage.buffer_size` (0 when disabled).
+    #[must_use]
+    pub fn interned_buffer_size(&self) -> usize {
+        let g = self.g();
+        (g.istr_buf_end - g.istr_buf_start) as usize
+    }
+
+    /// `interned_strings_usage.used_memory`.
+    #[must_use]
+    pub fn interned_used_memory(&self) -> usize {
+        let g = self.g();
+        let top = g.istr_top.load(Ordering::Acquire);
+        top.saturating_sub(g.istr_buf_start) as usize
+    }
+
+    /// `interned_strings_usage.free_memory`.
+    #[must_use]
+    pub fn interned_free_memory(&self) -> usize {
+        let g = self.g();
+        let top = g.istr_top.load(Ordering::Acquire);
+        g.istr_buf_end.saturating_sub(top) as usize
+    }
+
+    /// `interned_strings_usage.number_of_strings`.
+    #[must_use]
+    pub fn interned_string_count(&self) -> u32 {
+        self.g().istr_count.load(Ordering::Relaxed)
+    }
+
+    /// Virtual address range `[start, end)` of non-permanent interned strings
+    /// cleared on SHM restart, so local caches can drop stale pointers.
+    #[must_use]
+    pub fn interned_volatile_addr_range(&self) -> (usize, usize) {
+        let g = self.g();
+        if g.istr_buckets == 0 {
+            return (0, 0);
+        }
+        let saved = g.istr_saved_top.load(Ordering::Acquire) as usize;
+        let end = g.istr_buf_end as usize;
+        // SAFETY: both offsets lie within the mapped segment.
+        let base = self.base as usize;
+        (base + saved, base + end)
+    }
+
+    fn istr_heads(&self) -> &[AtomicU32] {
+        let g = self.g();
+        if g.istr_buckets == 0 {
+            return &[];
+        }
+        // SAFETY: `init` reserved `istr_buckets` zeroed `u32` heads at
+        // `istr_buf_start`.
+        unsafe {
+            std::slice::from_raw_parts(
+                self.base.add(g.istr_buf_start as usize).cast::<AtomicU32>(),
+                g.istr_buckets as usize,
+            )
+        }
+    }
+
+    /// Lockless lookup in the shared interned-strings table
+    /// (`accel_find_interned_string`).
+    #[must_use]
+    pub fn find_interned(&self, hash: u64, bytes: &[u8]) -> Option<*mut u8> {
+        let g = self.g();
+        if g.istr_buckets == 0 {
+            return None;
+        }
+        let mask = (g.istr_buckets - 1) as usize;
+        let heads = self.istr_heads();
+        let mut off = heads[(hash as usize) & mask].load(Ordering::Acquire);
+        let buf_base = g.istr_buf_start as usize;
+        let hdr_size = std::mem::size_of::<InternHeader>();
+        while off != 0 {
+            // SAFETY: `off` was published after writing `InternHeader` and its
+            // uncounted `ZStr` block inside `[istr_data_start..istr_buf_end)`.
+            unsafe {
+                let rec = self.base.add(buf_base + off as usize);
+                let hdr = &*rec.cast::<InternHeader>();
+                let block = rec.add(hdr_size + 1);
+                if php_runtime::string::uncounted_block_hash(block) == hash
+                    && php_runtime::string::uncounted_block_bytes(block) == bytes
+                {
+                    return Some(block);
+                }
+                off = hdr.next;
+            }
+        }
+        None
+    }
+
+    /// `accel_new_interned_string`: finds or inserts `bytes` (with `ZStr`
+    /// hash `hash`) in the shared interned-strings buffer, returning its
+    /// odd uncounted block pointer. Returns `None` if the buffer is disabled
+    /// or full.
+    pub fn intern_string(
+        &self,
+        hash: u64,
+        bytes: &[u8],
+        log: &mut dyn FnMut(LogEvent<'_>),
+    ) -> Option<*mut u8> {
+        let g = self.g();
+        if g.istr_buckets == 0 {
+            return None;
+        }
+        if let Some(p) = self.find_interned(hash, bytes) {
+            return Some(p);
+        }
+        let _lock = self.lock();
+        if let Some(p) = self.find_interned(hash, bytes) {
+            return Some(p);
+        }
+        let hdr_size = std::mem::size_of::<InternHeader>();
+        let block_size = php_runtime::string::uncounted_block_size(bytes.len());
+        let rec_size = aligned(hdr_size.checked_add(block_size)?);
+        let top = g.istr_top.load(Ordering::Relaxed) as usize;
+        let end = top.checked_add(rec_size)?;
+        if end > g.istr_buf_end as usize {
+            log(LogEvent::Warning("Interned string buffer overflow"));
+            return None;
+        }
+        let buf_base = g.istr_buf_start as usize;
+        let rel_off = u32::try_from(top - buf_base).ok()?;
+        let rec_size_u32 = u32::try_from(rec_size).ok()?;
+        let mask = (g.istr_buckets - 1) as usize;
+        let bucket = &self.istr_heads()[(hash as usize) & mask];
+        let prev = bucket.load(Ordering::Relaxed);
+        // SAFETY: `top..end` lies within the interned-strings buffer, 8-aligned,
+        // and the segment lock is held.
+        let block = unsafe {
+            let rec = self.base.add(top);
+            rec.cast::<InternHeader>().write(InternHeader {
+                next: prev,
+                size: rec_size_u32,
+            });
+            php_runtime::string::write_uncounted_block(rec.add(hdr_size), bytes, hash)
+        };
+        g.istr_top.store(end as u64, Ordering::Release);
+        g.istr_count.fetch_add(1, Ordering::Relaxed);
+        bucket.store(rel_off, Ordering::Release);
+        Some(block)
+    }
+
+    /// `accel_interned_strings_save_state`: records the end of permanent
+    /// startup strings so restarts preserve them.
+    pub fn save_interned_strings_state(&self) {
+        let _lock = self.lock();
+        let g = self.g();
+        let top = g.istr_top.load(Ordering::Relaxed);
+        g.istr_saved_top.store(top, Ordering::Release);
+    }
+
+    /// `accel_interned_strings_restore_state`: wipes strings added after
+    /// startup and rehashes only the permanent startup strings. Caller holds
+    /// the segment lock and `local_readers == 0`.
+    fn restore_interned_strings_state(&self) {
+        let g = self.g();
+        if g.istr_buckets == 0 {
+            return;
+        }
+        let saved_top = g.istr_saved_top.load(Ordering::Relaxed) as usize;
+        let top = g.istr_top.load(Ordering::Relaxed) as usize;
+        if top > saved_top {
+            // SAFETY: no readers are active; `saved_top..top` is inside the segment.
+            unsafe {
+                std::ptr::write_bytes(self.base.add(saved_top), 0, top - saved_top);
+            }
+        }
+        g.istr_top.store(saved_top as u64, Ordering::Relaxed);
+        let heads = self.istr_heads();
+        for h in heads {
+            h.store(0, Ordering::Relaxed);
+        }
+        let buf_base = g.istr_buf_start as usize;
+        let hdr_size = std::mem::size_of::<InternHeader>();
+        let mask = (g.istr_buckets - 1) as usize;
+        let mut cur = g.istr_data_start as usize;
+        let mut count = 0u32;
+        while cur < saved_top {
+            // SAFETY: `cur` walks permanent records written before `saved_top`.
+            unsafe {
+                let rec = self.base.add(cur);
+                let hdr = &mut *rec.cast::<InternHeader>();
+                let block = rec.add(hdr_size + 1);
+                let hash = php_runtime::string::uncounted_block_hash(block);
+                let bucket = &heads[(hash as usize) & mask];
+                hdr.next = bucket.load(Ordering::Relaxed);
+                bucket.store((cur - buf_base) as u32, Ordering::Relaxed);
+                cur += hdr.size as usize;
+                count += 1;
+            }
+        }
+        g.istr_count.store(count, Ordering::Relaxed);
     }
 
     // ---- the hash table ----
@@ -1262,12 +1508,14 @@ impl Shm {
         g.blacklist_misses.store(0, Ordering::Relaxed);
         g.wasted.store(0, Ordering::Relaxed);
         g.force_restart_time.store(0, Ordering::Relaxed);
-        // `zend_accel_hash_clean`, `zend_shared_alloc_restore_state`.
+        // `zend_accel_hash_clean`, `accel_interned_strings_restore_state`,
+        // `zend_shared_alloc_restore_state`.
         for head in self.heads() {
             head.store(0, Ordering::Relaxed);
         }
         g.num_entries.store(0, Ordering::Relaxed);
         g.num_direct_entries.store(0, Ordering::Relaxed);
+        self.restore_interned_strings_state();
         g.charged.store(g.charged_at_startup, Ordering::Relaxed);
         g.top.store(g.top_at_startup, Ordering::Relaxed);
         g.accelerator_enabled.store(
@@ -1624,5 +1872,55 @@ mod tests {
             Some(RestartReason::User)
         );
         assert_eq!(shm.manual_restarts(), 1);
+    }
+
+    #[test]
+    fn interned_strings_buffer_shares_across_fork_and_restores_on_restart() {
+        let shm = Shm::startup(&config(32, 2, 200), 1).unwrap();
+        let mut log = quiet();
+        assert_eq!(shm.interned_buffer_size(), 2 * 1024 * 1024);
+        assert_eq!(
+            shm.interned_used_memory() + shm.interned_free_memory(),
+            shm.interned_buffer_size()
+        );
+        // Permanent startup string.
+        let perm_bytes = b"permanent_startup_identifier";
+        let perm_hash = php_runtime::string::hash_bytes_fast(perm_bytes);
+        let p_perm = shm.intern_string(perm_hash, perm_bytes, &mut log).unwrap();
+        assert_eq!(shm.interned_string_count(), 1);
+        shm.save_interned_strings_state();
+
+        // Child interns a post-startup string across fork().
+        let dyn_bytes = b"child_post_startup_identifier";
+        let dyn_hash = php_runtime::string::hash_bytes_fast(dyn_bytes);
+        // SAFETY: child only interns into SHM and exits immediately.
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            let mut log = |_: LogEvent<'_>| {};
+            let ok = shm.intern_string(dyn_hash, dyn_bytes, &mut log).is_some();
+            // SAFETY: exit child immediately.
+            unsafe { libc::_exit(i32::from(!ok)) };
+        }
+        let mut status = 0;
+        // SAFETY: wait for child.
+        unsafe { libc::waitpid(pid, &raw mut status, 0) };
+        assert_eq!(status, 0);
+        assert_eq!(shm.interned_string_count(), 2);
+        let p_dyn = shm.find_interned(dyn_hash, dyn_bytes).unwrap();
+        // SAFETY: block lives in SHM until restart.
+        let zs = unsafe { php_runtime::string::zstr_from_uncounted(p_dyn) };
+        assert_eq!(zs.as_bytes(), dyn_bytes);
+        assert!(zs.is_interned());
+        drop(zs);
+
+        // Restart wipes post-startup string but keeps permanent string.
+        shm.schedule_restart(RestartReason::User, 10, 180, &mut log);
+        assert_eq!(
+            shm.restart_if_pending(11, 180, &mut log),
+            Some(RestartReason::User)
+        );
+        assert_eq!(shm.interned_string_count(), 1);
+        assert_eq!(shm.find_interned(perm_hash, perm_bytes), Some(p_perm));
+        assert!(shm.find_interned(dyn_hash, dyn_bytes).is_none());
     }
 }

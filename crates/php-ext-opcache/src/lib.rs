@@ -517,6 +517,37 @@ fn check_startup_ini(vm: &mut Vm) {
     JIT_ENABLED.with(|c| c.set(jit));
 }
 
+/// `accel_new_interned_string` hook for `php_runtime::string`: interns
+/// strings into opcache's shared interned-strings buffer while opcache is
+/// active for this request.
+fn shm_intern_hook(hash: u64, bytes: &[u8]) -> Option<*mut u8> {
+    let accel_enabled = ZCG.with(|g| g.borrow().accelerator_enabled);
+    if !accel_enabled || FILE_CACHE_ONLY.load(Ordering::Acquire) {
+        return None;
+    }
+    let shm = SHM.get()?;
+    if shm.restart_in_progress() {
+        return None;
+    }
+    let mut noop = |_: LogEvent<'_>| {};
+    shm.intern_string(hash, bytes, &mut noop)
+}
+
+/// Copies this process's permanent startup strings into SHM
+/// (`accel_copy_permanent_strings`), saves the state for restarts, and
+/// installs `shm_intern_hook`.
+fn init_shm_interned_strings(shm: &Shm) {
+    if shm.interned_buffer_size() == 0 {
+        return;
+    }
+    let mut noop = |_: LogEvent<'_>| {};
+    for (hash, bytes) in php_runtime::string::permanent_interned_strings() {
+        let _ = shm.intern_string(hash, &bytes, &mut noop);
+    }
+    shm.save_interned_strings_state();
+    php_runtime::string::set_shm_intern_hook(Some(shm_intern_hook));
+}
+
 /// `accel_startup` / `zend_accel_init_shm`: validates file-cache directives
 /// and maps the shared segment once per process.
 fn init_startup_shm(vm: &Vm) {
@@ -542,7 +573,10 @@ fn init_startup_shm(vm: &Vm) {
         ACCEL_STARTUP_OK.store(true, Ordering::Release);
         return;
     }
-    if SHM.get().is_some() {
+    if let Some(shm) = SHM.get() {
+        if shm.interned_buffer_size() > 0 {
+            php_runtime::string::set_shm_intern_hook(Some(shm_intern_hook));
+        }
         ACCEL_STARTUP_OK.store(true, Ordering::Release);
         return;
     }
@@ -557,6 +591,7 @@ fn init_startup_shm(vm: &Vm) {
     };
     match Shm::startup(&cfg, now_secs()) {
         Ok(shm) => {
+            init_shm_interned_strings(&shm);
             let _ = SHM.set(shm);
             ACCEL_STARTUP_OK.store(true, Ordering::Release);
         }
@@ -613,6 +648,7 @@ fn opcache_request_startup(vm: &mut Vm) {
         log_shm_event(vm, ev);
     });
 
+    #[cfg_attr(not(feature = "zts"), allow(unused_mut))]
     let mut accel_enabled = shm.accelerator_enabled();
     #[cfg(feature = "zts")]
     if accel_enabled {
@@ -637,6 +673,8 @@ fn opcache_request_startup(vm: &mut Vm) {
         }
     });
     if clean_realpath {
+        let (v_start, v_end) = shm.interned_volatile_addr_range();
+        php_runtime::string::drop_intern_entries_in_range(v_start, v_end);
         php_streams::vcwd::cache_clean();
     }
 }
@@ -1297,6 +1335,16 @@ fn module_info(vm: &mut Vm) -> Vec<InfoItem> {
             items.push(row("Used memory", &shm.used_memory().to_string()));
             items.push(row("Free memory", &shm.free_memory().to_string()));
             items.push(row("Wasted memory", &shm.wasted_memory().to_string()));
+            if shm.interned_buffer_size() > 0 {
+                items.push(row(
+                    "Interned Strings Used memory",
+                    &shm.interned_used_memory().to_string(),
+                ));
+                items.push(row(
+                    "Interned Strings Free memory",
+                    &shm.interned_free_memory().to_string(),
+                ));
+            }
             items.push(row("Cached scripts", &shm.num_direct_entries().to_string()));
             items.push(row("Cached keys", &shm.num_entries().to_string()));
             items.push(row("Max keys", &shm.max_num_entries().to_string()));
@@ -2308,22 +2356,24 @@ fn opcache_get_status(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
         .make_mut()
         .insert(ZStr::from("memory_usage"), Value::Array(mem));
 
-    let interned_mb = vm.ini_long("opcache.interned_strings_buffer");
-    if interned_mb > 0 {
-        let buf_size = interned_mb * 1024 * 1024;
+    let interned_buf_size = shm.interned_buffer_size();
+    if interned_buf_size > 0 {
         let mut interned = ZArray::new();
         interned
             .make_mut()
-            .insert(ZStr::from("buffer_size"), Value::Int(buf_size));
-        interned
-            .make_mut()
-            .insert(ZStr::from("used_memory"), Value::Int(1024));
-        interned
-            .make_mut()
-            .insert(ZStr::from("free_memory"), Value::Int(buf_size - 1024));
-        interned
-            .make_mut()
-            .insert(ZStr::from("number_of_strings"), Value::Int(100));
+            .insert(ZStr::from("buffer_size"), Value::Int(interned_buf_size as i64));
+        interned.make_mut().insert(
+            ZStr::from("used_memory"),
+            Value::Int(shm.interned_used_memory() as i64),
+        );
+        interned.make_mut().insert(
+            ZStr::from("free_memory"),
+            Value::Int(shm.interned_free_memory() as i64),
+        );
+        interned.make_mut().insert(
+            ZStr::from("number_of_strings"),
+            Value::Int(i64::from(shm.interned_string_count())),
+        );
         status
             .make_mut()
             .insert(ZStr::from("interned_strings_usage"), Value::Array(interned));
