@@ -986,45 +986,57 @@ pub fn array_column<C: ArrayContext + ?Sized>(
 // array_sum / array_product
 // ---------------------------------------------------------------------------
 
-fn binop<C: RuntimeContext + ?Sized>(
+fn binop_step<C: RuntimeContext + ?Sized>(
     ctx: &mut C,
     func: &str,
     op_name: &str,
-    input: &HashTable,
-    initial: i64,
+    acc: &mut Value,
+    entry: &Value,
+    op: fn(&Value, &Value, &mut C) -> RtResult<Value>,
+) -> RtResult<()> {
+    if let Value::Object(o) = entry {
+        match ctx.cast_object(o, CastTarget::Number)? {
+            Some(dst @ (Value::Int(_) | Value::Float(_))) => {
+                *acc = op(acc, &dst, ctx)?;
+            }
+            _ => warn(
+                ctx,
+                func,
+                &format!("{op_name} is not supported on type {}", entry.type_name()),
+            )?,
+        }
+        return Ok(());
+    }
+    if let Ok(v) = op(acc, entry, ctx) {
+        *acc = v;
+        return Ok(());
+    }
+    // The operation threw (and PHP clears the exception): resources and
+    // strings keep their pre-8.3 integer behaviour, then warn.
+    match entry {
+        Value::Resource(r) => *acc = op(acc, &Value::Int(r.handle()), ctx)?,
+        Value::Str(_) => *acc = op(acc, &Value::Int(0), ctx)?,
+        _ => {}
+    }
+    warn(
+        ctx,
+        func,
+        &format!("{op_name} is not supported on type {}", entry.type_name()),
+    )
+}
+
+fn binop_rest<'a, C: RuntimeContext + ?Sized>(
+    ctx: &mut C,
+    func: &str,
+    op_name: &str,
+    mut acc: Value,
+    first: &'a Value,
+    rest: impl Iterator<Item = &'a Value>,
     op: fn(&Value, &Value, &mut C) -> RtResult<Value>,
 ) -> RtResult<Value> {
-    let mut acc = Value::Int(initial);
-    for entry in input.values() {
-        if let Value::Object(o) = entry {
-            match ctx.cast_object(o, CastTarget::Number)? {
-                Some(dst @ (Value::Int(_) | Value::Float(_))) => {
-                    acc = op(&acc, &dst, ctx)?;
-                }
-                _ => warn(
-                    ctx,
-                    func,
-                    &format!("{op_name} is not supported on type {}", entry.type_name()),
-                )?,
-            }
-            continue;
-        }
-        if let Ok(v) = op(&acc, entry, ctx) {
-            acc = v;
-            continue;
-        }
-        // The operation threw (and PHP clears the exception): resources and
-        // strings keep their pre-8.3 integer behaviour, then warn.
-        match entry {
-            Value::Resource(r) => acc = op(&acc, &Value::Int(r.handle()), ctx)?,
-            Value::Str(_) => acc = op(&acc, &Value::Int(0), ctx)?,
-            _ => {}
-        }
-        warn(
-            ctx,
-            func,
-            &format!("{op_name} is not supported on type {}", entry.type_name()),
-        )?;
+    binop_step(ctx, func, op_name, &mut acc, first, op)?;
+    for entry in rest {
+        binop_step(ctx, func, op_name, &mut acc, entry, op)?;
     }
     Ok(acc)
 }
@@ -1039,7 +1051,54 @@ fn mul_op<C: RuntimeContext + ?Sized>(a: &Value, b: &Value, ctx: &mut C) -> RtRe
 
 /// `array_sum(array $array): int|float`.
 pub fn array_sum<C: RuntimeContext + ?Sized>(ctx: &mut C, input: &HashTable) -> RtResult<Value> {
-    binop(ctx, "array_sum", "Addition", input, 0, add_op::<C>)
+    let mut int_acc: i64 = 0;
+    let mut float_acc: f64 = 0.0;
+    let mut is_float = false;
+    let mut iter = input.values();
+    while let Some(entry) = iter.next() {
+        match entry {
+            Value::Int(n) => {
+                if is_float {
+                    #[allow(clippy::cast_precision_loss)]
+                    {
+                        float_acc += *n as f64;
+                    }
+                } else if let Some(s) = int_acc.checked_add(*n) {
+                    int_acc = s;
+                } else {
+                    #[allow(clippy::cast_precision_loss)]
+                    {
+                        float_acc = int_acc as f64 + *n as f64;
+                    }
+                    is_float = true;
+                }
+            }
+            Value::Float(f) => {
+                if is_float {
+                    float_acc += *f;
+                } else {
+                    #[allow(clippy::cast_precision_loss)]
+                    {
+                        float_acc = int_acc as f64 + *f;
+                    }
+                    is_float = true;
+                }
+            }
+            _ => {
+                let acc = if is_float {
+                    Value::Float(float_acc)
+                } else {
+                    Value::Int(int_acc)
+                };
+                return binop_rest(ctx, "array_sum", "Addition", acc, entry, iter, add_op::<C>);
+            }
+        }
+    }
+    Ok(if is_float {
+        Value::Float(float_acc)
+    } else {
+        Value::Int(int_acc)
+    })
 }
 
 /// `array_product(array $array): int|float`.
@@ -1047,14 +1106,62 @@ pub fn array_product<C: RuntimeContext + ?Sized>(
     ctx: &mut C,
     input: &HashTable,
 ) -> RtResult<Value> {
-    binop(
-        ctx,
-        "array_product",
-        "Multiplication",
-        input,
-        1,
-        mul_op::<C>,
-    )
+    let mut int_acc: i64 = 1;
+    let mut float_acc: f64 = 1.0;
+    let mut is_float = false;
+    let mut iter = input.values();
+    while let Some(entry) = iter.next() {
+        match entry {
+            Value::Int(n) => {
+                if is_float {
+                    #[allow(clippy::cast_precision_loss)]
+                    {
+                        float_acc *= *n as f64;
+                    }
+                } else if let Some(p) = int_acc.checked_mul(*n) {
+                    int_acc = p;
+                } else {
+                    #[allow(clippy::cast_precision_loss)]
+                    {
+                        float_acc = int_acc as f64 * *n as f64;
+                    }
+                    is_float = true;
+                }
+            }
+            Value::Float(f) => {
+                if is_float {
+                    float_acc *= *f;
+                } else {
+                    #[allow(clippy::cast_precision_loss)]
+                    {
+                        float_acc = int_acc as f64 * *f;
+                    }
+                    is_float = true;
+                }
+            }
+            _ => {
+                let acc = if is_float {
+                    Value::Float(float_acc)
+                } else {
+                    Value::Int(int_acc)
+                };
+                return binop_rest(
+                    ctx,
+                    "array_product",
+                    "Multiplication",
+                    acc,
+                    entry,
+                    iter,
+                    mul_op::<C>,
+                );
+            }
+        }
+    }
+    Ok(if is_float {
+        Value::Float(float_acc)
+    } else {
+        Value::Int(int_acc)
+    })
 }
 
 #[cfg(test)]

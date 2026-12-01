@@ -301,41 +301,42 @@ thread_local! {
 }
 
 /// The stack `zend.max_allowed_stack_size` less `zend.reserved_stack_size`
-/// leaves, in bytes: read from the INI registry once per change of its values
-/// (`IniRegistry::generation`), as every printed or serialized value
-/// asked for both by name.
-fn stack_budget(vm: &Vm) -> i64 {
+/// leaves, in bytes (`None` when `-1`, unlimited).
+fn stack_budget(vm: &Vm) -> Option<i64> {
     let generation = vm.ini.generation();
     STACK_BUDGET.with(|c| {
         let (g, budget) = c.get();
         if g == generation && g != 0 {
-            return budget;
+            return (budget >= 0).then_some(budget);
         }
-        let max = vm.ini_long("zend.max_allowed_stack_size");
-        let max = if max <= 0 { DEFAULT_STACK } else { max };
-        let budget = (max - vm.ini_long("zend.reserved_stack_size").max(0)).max(FRAME_BYTES);
+        let budget = match vm.call_stack_usable_size() {
+            None => -1,
+            Some(sz) => i64::try_from(sz).unwrap_or(i64::MAX).max(FRAME_BYTES),
+        };
         c.set((generation, budget));
-        budget
+        (budget >= 0).then_some(budget)
     })
 }
 
 /// The nesting a native recursion of `frame_bytes` a level reaches before
 /// PHP's C stack would overflow (`zend_call_stack_overflowed()`).
 pub(crate) fn recursion_limit(vm: &Vm, frame_bytes: i64) -> usize {
-    usize::try_from(stack_budget(vm) / frame_bytes.max(1)).unwrap_or(usize::MAX)
+    match stack_budget(vm) {
+        None => usize::MAX,
+        Some(b) => usize::try_from(b / frame_bytes.max(1)).unwrap_or(usize::MAX),
+    }
 }
 
-/// One nesting level of a printer; `None` when PHP's C stack would have
+/// One nesting level of a printer; `None` when the real native stack has
 /// overflowed (`zend_call_stack_overflowed()`).
 pub(super) struct Depth;
 
 impl Depth {
-    pub(super) fn enter(vm: &Vm) -> Option<Depth> {
-        let limit = usize::try_from(stack_budget(vm) / FRAME_BYTES).unwrap_or(usize::MAX);
+    pub(super) fn enter(vm: &mut Vm) -> Option<Depth> {
+        if vm.native_stack_exhausted() {
+            return None;
+        }
         DEPTH.with(|d| {
-            if d.get() >= limit {
-                return None;
-            }
             d.set(d.get() + 1);
             Some(Depth)
         })
@@ -350,7 +351,7 @@ impl Drop for Depth {
 
 /// `zend_call_stack_size_error()`.
 pub(crate) fn stack_size_error(vm: &mut Vm) -> crate::vm::Throw {
-    let size = stack_budget(vm);
+    let size = stack_budget(vm).unwrap_or(DEFAULT_STACK);
     vm.make_throw(
         "Error",
         &format!(

@@ -229,13 +229,13 @@ pub fn array_column(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
 }
 
 pub fn array_sum(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
-    let h = a.array(0);
+    let h = a.array_ref(0);
     let r = sa::basic::array_sum(vm, &h);
     rt(vm, r)
 }
 
 pub fn array_product(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
-    let h = a.array(0);
+    let h = a.array_ref(0);
     let r = sa::basic::array_product(vm, &h);
     rt(vm, r)
 }
@@ -375,8 +375,18 @@ pub fn array_multisort(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
 
 pub fn array_push(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     let arr = by_ref(a, 0);
-    let vals = rest(a, 1);
-    let r = sa::stack::array_push_owned(&arr, vals);
+    let r = match a.values.len() {
+        0 | 1 => sa::stack::array_push_owned(&arr, Vec::new()),
+        2 => sa::stack::array_push_one(&arr, a.values[1].deref()),
+        _ => {
+            let rest_slice = &a.values[1..];
+            if rest_slice.iter().any(|v| matches!(v, Value::Reference(_))) {
+                sa::stack::array_push_owned(&arr, rest(a, 1))
+            } else {
+                sa::stack::array_push_plain(&arr, rest_slice)
+            }
+        }
+    };
     Ok(Value::Int(rt(vm, r)?))
 }
 

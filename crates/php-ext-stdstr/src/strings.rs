@@ -74,18 +74,24 @@ fn strcoll(_vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
 
 fn trim_impl(vm: &mut Vm, a: &Args, mode: TrimMode) -> VmResult<Value> {
     let s = a.zstr(0);
-    let what = a.has(1).then(|| a.zstr(1));
+    if !a.has(1) {
+        let r = transform::trim_default(s.as_bytes(), mode);
+        let out = if r.len() == s.len() {
+            s.into_owned()
+        } else if r.is_empty() {
+            ZStr::empty()
+        } else {
+            ZStr::from(r)
+        };
+        return Ok(Value::Str(out));
+    }
+    let what = a.zstr(1);
     let mut n = Notices::new();
-    let r = transform::trim(
-        s.as_bytes(),
-        what.as_deref().map(ZStr::as_bytes),
-        mode,
-        &mut n,
-    );
+    let r = transform::trim(s.as_bytes(), Some(what.as_bytes()), mode, &mut n);
     // `php_trim_int()`: the string itself when nothing was trimmed, the
     // shared empty string when everything was, else a copy.
     let out = if r.len() == s.len() {
-        ZStr::clone(&s)
+        s.into_owned()
     } else if r.is_empty() {
         ZStr::empty()
     } else {
@@ -780,7 +786,11 @@ fn addcslashes(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
 }
 
 fn addslashes(_vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
-    Ok(bytes(slashes::addslashes(a.zstr(0).as_bytes())))
+    let s = a.zstr(0);
+    if !slashes::needs_addslashes(s.as_bytes()) {
+        return Ok(Value::Str(s.into_owned()));
+    }
+    Ok(bytes(slashes::addslashes(s.as_bytes())))
 }
 
 fn stripcslashes(_vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
@@ -788,7 +798,11 @@ fn stripcslashes(_vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
 }
 
 fn stripslashes(_vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
-    Ok(bytes(slashes::stripslashes(a.zstr(0).as_bytes())))
+    let s = a.zstr(0);
+    if search::find_byte(s.as_bytes(), b'\\').is_none() {
+        return Ok(Value::Str(s.into_owned()));
+    }
+    Ok(bytes(slashes::stripslashes(s.as_bytes())))
 }
 
 /// `php_str_replace_in_subject()`: applies `search`/`replace` to one
@@ -1022,15 +1036,22 @@ fn hebrev(_vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
 }
 
 fn nl2br(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
+    let s = a.zstr(0);
+    let bytes_in = s.as_bytes();
+    let Some(first) = search::find_any_byte2(bytes_in, b'\n', b'\r') else {
+        return Ok(Value::Str(s.into_owned()));
+    };
     let xhtml = !a.has(1) || a.bool(1);
-    let s = a.str(0);
-    let breaks = s.iter().filter(|&&c| c == b'\n' || c == b'\r').count();
+    let breaks = bytes_in[first..]
+        .iter()
+        .filter(|&&c| c == b'\n' || c == b'\r')
+        .count();
     let tag = if xhtml { 6 } else { 4 };
     mem::check(
         vm,
-        mem::zstr(s.len().saturating_add(breaks.saturating_mul(tag))),
+        mem::zstr(bytes_in.len().saturating_add(breaks.saturating_mul(tag))),
     )?;
-    let out = transform::nl2br(s.as_bytes(), xhtml);
+    let out = transform::nl2br(bytes_in, xhtml);
     Ok(bytes(out))
 }
 

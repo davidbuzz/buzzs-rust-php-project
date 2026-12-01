@@ -11,7 +11,9 @@
 // Native handlers share one signature even when they cannot fail.
 #![allow(clippy::unnecessary_wraps)]
 
-use std::sync::Arc;
+use std::cell::RefCell;
+use std::ffi::OsString;
+use std::sync::{Arc, OnceLock};
 
 use php_calendar::{self as cal, CalError, DayOfWeek};
 use php_date::tz::TzInfo;
@@ -33,27 +35,63 @@ fn ok_or_throw<T>(vm: &mut Vm, func: &str, r: Result<T, CalError>) -> VmResult<T
     r.map_err(|e| throw(vm, func, &e))
 }
 
-/// The C library's local time zone: `$TZ`, else `/etc/timezone` or the
-/// `/etc/localtime` link target, else UTC (`None`: no zone database).
-fn system_tz() -> Option<Arc<TzInfo>> {
-    let name = std::env::var("TZ")
-        .ok()
-        .map(|s| s.trim_start_matches(':').to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            std::fs::read_to_string("/etc/timezone")
+/// The OS default timezone (`/etc/timezone`, `/etc/localtime`, or `"UTC"`),
+/// read once per process.
+fn os_default_tz() -> Option<&'static Arc<TzInfo>> {
+    static OS_TZ: OnceLock<Option<Arc<TzInfo>>> = OnceLock::new();
+    OS_TZ
+        .get_or_init(|| {
+            let name = std::fs::read_to_string("/etc/timezone")
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    std::fs::read_link("/etc/localtime").ok().and_then(|p| {
+                        let p = p.to_string_lossy().into_owned();
+                        p.split_once("zoneinfo/").map(|(_, z)| z.to_string())
+                    })
+                });
+            name.and_then(|n| php_date::tz::get(&n))
+                .or_else(|| php_date::tz::get("UTC"))
         })
-        .or_else(|| {
-            std::fs::read_link("/etc/localtime").ok().and_then(|p| {
-                let p = p.to_string_lossy().into_owned();
-                p.split_once("zoneinfo/").map(|(_, z)| z.to_string())
-            })
-        });
-    name.and_then(|n| php_date::tz::get(&n))
-        .or_else(|| php_date::tz::get("UTC"))
+        .as_ref()
+}
+
+thread_local! {
+    /// Cached resolution of `$TZ` so repeated `unixtojd()` / `easter_*()`
+    /// calls do not re-query the timezone database unless `$TZ` changes.
+    static ENV_TZ_CACHE: RefCell<Option<(OsString, Option<Arc<TzInfo>>)>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` with the C library's local time zone (`$TZ`, else
+/// `/etc/timezone` or `/etc/localtime`, else UTC), avoiding per-call
+/// filesystem I/O, tzdb lookups, and `Arc` refcount traffic.
+fn with_system_tz<R>(f: impl FnOnce(Option<&Arc<TzInfo>>) -> R) -> R {
+    let Some(raw) = std::env::var_os("TZ") else {
+        return f(os_default_tz());
+    };
+    if raw.is_empty() {
+        return f(os_default_tz());
+    }
+    ENV_TZ_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some((cached_raw, tz)) = cache.as_ref() {
+            if cached_raw == &raw {
+                return f(tz.as_ref());
+            }
+        }
+        let tz = match raw
+            .to_str()
+            .map(|s| s.trim_start_matches(':'))
+            .filter(|s| !s.is_empty())
+        {
+            Some(name) => php_date::tz::get(name).or_else(|| php_date::tz::get("UTC")),
+            None => os_default_tz().cloned(),
+        };
+        let out = f(tz.as_ref());
+        *cache = Some((raw, tz));
+        out
+    })
 }
 
 fn now() -> i64 {
@@ -64,10 +102,10 @@ fn now() -> i64 {
 
 /// `localtime_r(ts)` as `(year, month, day)`.
 fn local_ymd(ts: i64) -> (i64, i64, i64) {
-    let t = match system_tz() {
-        Some(tz) => php_date::time::Time::from_timestamp_in(ts, &tz),
+    let t = with_system_tz(|tz| match tz {
+        Some(tz) => php_date::time::Time::from_timestamp_in(ts, tz),
         None => php_date::time::Time::from_gmt(ts),
-    };
+    });
     (t.y, t.m, t.d)
 }
 
@@ -127,10 +165,7 @@ fn cal_to_jd(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
 
 /// The `?int $year = null` argument of the easter functions.
 fn easter_year(a: &Args) -> i64 {
-    match a.opt(0) {
-        Some(Value::Int(y)) => y,
-        _ => local_ymd(now()).0,
-    }
+    a.opt_int(0).unwrap_or_else(|| local_ymd(now()).0)
 }
 
 fn easter_mode(a: &Args) -> i64 {
@@ -144,17 +179,9 @@ fn easter_mode(a: &Args) -> i64 {
 fn easter_date(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     let (year, mode) = (easter_year(a), easter_mode(a));
     let r = cal::easter_date(year, mode, |y, m, d| {
-        let tz = system_tz();
-        php_date::api::mktime(
-            0,
-            Some(0),
-            Some(0),
-            Some(m),
-            Some(d),
-            Some(y),
-            now(),
-            tz.as_ref(),
-        )
+        with_system_tz(|tz| {
+            php_date::api::mktime(0, Some(0), Some(0), Some(m), Some(d), Some(y), now(), tz)
+        })
     });
     ok_or_throw(vm, "easter_date", r).map(Value::Int)
 }
@@ -222,10 +249,7 @@ fn jdtounix(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
 }
 
 fn unixtojd(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
-    let ts = match a.opt(0) {
-        Some(Value::Int(t)) => t,
-        _ => now(),
-    };
+    let ts = a.opt_int(0).unwrap_or_else(now);
     let r = cal::unixtojd(ts, |t| Some(local_ymd(t)));
     Ok(ok_or_throw(vm, "unixtojd", r)?.map_or(Value::Bool(false), Value::Int))
 }

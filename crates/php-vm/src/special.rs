@@ -589,7 +589,18 @@ pub(crate) fn leaf_id(lc: &[u8]) -> u8 {
     match lc {
         b"defined" => leaf::DEFINED,
         b"microtime" | b"hrtime" => leaf::CLOCK,
-        b"time" => leaf::NO_ARGS,
+        b"time"
+        | b"get_current_user"
+        | b"pi"
+        | b"getrandmax"
+        | b"mt_getrandmax"
+        | b"date_default_timezone_get"
+        | b"date_get_last_errors"
+        | b"preg_last_error"
+        | b"json_last_error"
+        | b"http_get_last_response_headers"
+        | b"unixtojd"
+        | b"easter_days" => leaf::NO_ARGS,
         b"explode" => leaf::EXPLODE,
         b"implode" | b"join" => leaf::IMPLODE,
         b"class_uses" | b"class_parents" | b"class_implements" => leaf::CLASS_INFO,
@@ -606,9 +617,13 @@ pub(crate) fn leaf_id(lc: &[u8]) -> u8 {
         b"array_reverse" => leaf::ARRAY_BOOL,
         b"array_merge" => leaf::ARRAYS,
         b"array_slice" => leaf::ARRAY_SLICE,
-        b"strcspn" | b"strspn" | b"strcmp" | b"strcasecmp" => leaf::STR2,
+        b"strcspn" | b"strspn" | b"strcmp" | b"strcasecmp" | b"strrpos" | b"stripos"
+        | b"strripos" => leaf::STR2,
         b"preg_quote" => leaf::PREG_QUOTE,
-        b"ucfirst" | b"lcfirst" | b"crc32" | b"function_exists" => leaf::STR1,
+        b"ucfirst" | b"lcfirst" | b"crc32" | b"function_exists" | b"chop" | b"rtrim"
+        | b"ltrim" | b"trim" | b"nl2br" | b"addslashes" | b"stripslashes" | b"strrev"
+        | b"str_rot13" | b"bin2hex" | b"base64_encode" | b"urlencode" | b"urldecode"
+        | b"rawurlencode" | b"rawurldecode" | b"md5" | b"sha1" | b"get_cfg_var" => leaf::STR1,
         b"preg_match" => leaf::PREG_MATCH,
         b"preg_replace" => leaf::PREG_REPLACE,
         b"is_callable" => leaf::IS_CALLABLE,
@@ -669,7 +684,8 @@ impl Vm {
             | (leaf::METHOD_EXISTS, [Str(name), Str(_)])
             | (leaf::CLASS_EXISTS, [Str(name)] | [Str(name), Bool(true)]) => loaded(name),
             (leaf::MB_STRLEN, [Str(_), Str(enc)])
-            | (leaf::MB_SUBSTR, [Str(_), Int(_), Int(_) | Null, Str(enc)]) => {
+            | (leaf::MB_SUBSTR, [Str(_), Int(_), Int(_) | Null, Str(enc)])
+            | (leaf::MB_STRPOS, [Str(_), Str(_), Int(_), Str(enc)]) => {
                 is_utf8_name(enc.as_bytes())
             }
             (leaf::ARRAYS, [_, ..]) => args.iter().all(|a| matches!(a, Array(_))),

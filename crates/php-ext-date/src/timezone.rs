@@ -17,7 +17,7 @@ use crate::datetime::{
 };
 use crate::functions::{timezone_abbreviations_list, timezone_identifiers_list};
 use crate::objects::{
-    class, instantiate, require_time, require_tz, set_tz, std_props, tz_of, TzObj,
+    class, instantiate, require_time, require_tz, set_tz, std_props, tz_name, tz_of, TzObj,
 };
 
 /// `timezone_initialize()`.
@@ -123,9 +123,15 @@ fn unserialize(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
 }
 
 fn get_name(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
-    let (o, _) = this_or_arg(a);
-    let z = require_tz(vm, &o)?;
-    Ok(Value::Str(ZStr::from(z.name())))
+    let name = if let Some(o) = a.this.as_ref() {
+        tz_name(vm, o)?
+    } else if let Some(Value::Object(o)) = a.values.first() {
+        tz_name(vm, o)?
+    } else {
+        let (o, _) = this_or_arg(a);
+        tz_name(vm, &o)?
+    };
+    Ok(Value::Str(name))
 }
 
 fn get_offset(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {

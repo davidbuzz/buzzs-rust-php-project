@@ -2359,9 +2359,10 @@ fn opcache_get_status(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     let interned_buf_size = shm.interned_buffer_size();
     if interned_buf_size > 0 {
         let mut interned = ZArray::new();
-        interned
-            .make_mut()
-            .insert(ZStr::from("buffer_size"), Value::Int(interned_buf_size as i64));
+        interned.make_mut().insert(
+            ZStr::from("buffer_size"),
+            Value::Int(interned_buf_size as i64),
+        );
         interned.make_mut().insert(
             ZStr::from("used_memory"),
             Value::Int(shm.interned_used_memory() as i64),

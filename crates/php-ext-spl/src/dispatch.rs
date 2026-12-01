@@ -512,60 +512,46 @@ fn downcast_aggregate(vm: &mut Vm, args: &mut Vec<Value>) -> VmResult<()> {
     }
 }
 
-/// Stack budget when `zend.max_allowed_stack_size` is 0 (auto): what is
-/// left of the default 8 MiB main-thread stack after the VM's own use.
-const DEFAULT_STACK_BUDGET: usize = 6 * 1024 * 1024;
-
-thread_local! {
-    /// Approximate stack address of the outermost SPL method call and the
-    /// nesting depth (`zend_call_stack_overflowed` emulation: SPL methods
-    /// recurse natively, e.g. an `AppendIterator` appended to itself).
-    static STACK: RefCell<(usize, usize)> = const { RefCell::new((0, 0)) };
-}
-
-/// Leaves one SPL call level on drop.
-struct StackLevel;
-
-impl Drop for StackLevel {
-    fn drop(&mut self) {
-        STACK.with(|s| {
-            let mut s = s.borrow_mut();
-            s.1 = s.1.saturating_sub(1);
-        });
+/// Checks the VM's real native call stack limit (`zend_call_stack_overflowed`)
+/// before entering an SPL method that may recurse natively (e.g. an
+/// `AppendIterator` appended to itself).
+fn check_stack(vm: &mut Vm) -> VmResult<()> {
+    if vm.native_stack_exhausted() {
+        return Err(vm.stack_size_error());
     }
+    Ok(())
 }
 
-/// Enters one SPL call level; `Err` with PHP's "Maximum call stack size"
-/// error when the native stack used since the outermost SPL call exceeds
-/// `zend.max_allowed_stack_size - zend.reserved_stack_size`.
-fn enter_stack(vm: &mut Vm) -> VmResult<StackLevel> {
-    let marker = 0u8;
-    let here = std::ptr::from_ref(&marker) as usize;
-    let used = STACK.with(|s| {
-        let mut s = s.borrow_mut();
-        if s.1 == 0 {
-            s.0 = here;
+/// Resolves the [`Target`] of a native SPL method on cache miss by looking up
+/// `(declaring_class, method_name)` in [`tables`].
+fn resolve_target(vm: &Vm, a: &Args, f: &php_vm::func::Builtin) -> Option<Target> {
+    let method_name = std::str::from_utf8(f.name.as_bytes()).ok()?;
+    let scope = vm
+        .frames
+        .last()
+        .and_then(|fr| fr.scope().cloned())
+        .or_else(|| a.called.clone())
+        .or_else(|| a.this.as_ref().map(|o| php_vm::object::class_of(o).clone()))?;
+    let mut cur = Some(scope);
+    while let Some(cls) = cur {
+        if let Ok(cls_name) = std::str::from_utf8(cls.name.as_bytes()) {
+            if let Some(c) = spl_class(cls_name) {
+                if let Some(d) = c
+                    .methods
+                    .iter()
+                    .find(|d| d.name.eq_ignore_ascii_case(method_name))
+                {
+                    return Some(Target {
+                        class: c.name,
+                        def: d,
+                        deprecated: d.deprecated.is_some(),
+                    });
+                }
+            }
         }
-        s.1 += 1;
-        s.0.saturating_sub(here)
-    });
-    let level = StackLevel;
-    let (max, reserved) = vm.stack_size_inis();
-    let reserved = usize::try_from(reserved).unwrap_or(0);
-    let budget = usize::try_from(max)
-        .ok()
-        .filter(|&m| m > 0)
-        .unwrap_or(DEFAULT_STACK_BUDGET)
-        .saturating_sub(reserved);
-    if used > budget {
-        return Err(vm.throw(
-            "Error",
-            &format!(
-                "Maximum call stack size of {budget} bytes (zend.max_allowed_stack_size - zend.reserved_stack_size) reached. Infinite recursion?"
-            ),
-        ));
+        cur = cls.parent.clone();
     }
-    Ok(level)
+    None
 }
 
 /// The native handler of every SPL method.
@@ -573,9 +559,15 @@ fn method_handler(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     let Some(f) = a.func.clone() else {
         return Err(vm.throw("Error", "SPL method called without a function"));
     };
-    let _level = enter_stack(vm)?;
+    check_stack(vm)?;
     let key = Rc::as_ptr(&f) as usize;
-    let Some(t) = METHODS.with(|m| m.borrow().get(&key).copied()) else {
+    let Some(t) = METHODS.with(|m| m.borrow().get(&key).copied()).or_else(|| {
+        let t = resolve_target(vm, a, &f)?;
+        METHODS.with(|m| {
+            m.borrow_mut().insert(key, t);
+        });
+        Some(t)
+    }) else {
         return Err(vm.throw(
             "Error",
             &format!("Unknown SPL method {}()", f.name.to_string_lossy()),

@@ -6,19 +6,36 @@
 use crate::analysis::charmask;
 use crate::error::Notices;
 
+/// Returns whether `s` contains any byte that [`addslashes`] escapes
+/// (`\0`, `'`, `"`, `\`).
+#[inline]
+#[must_use]
+pub fn needs_addslashes(s: &[u8]) -> bool {
+    crate::search::find_any_byte4(s, 0, b'\'', b'"', b'\\').is_some()
+}
+
 /// `php_addslashes()`; backs `addslashes(string $string): string`.
 ///
 /// Prefixes `'`, `"` and `\` with a backslash and turns NUL into `\0`.
 pub fn addslashes(s: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(s.len() + s.len() / 8);
-    for &c in s {
-        match c {
-            0 => out.extend_from_slice(b"\\0"),
-            b'\'' | b'"' | b'\\' => {
-                out.push(b'\\');
-                out.push(c);
+    let Some(first) = crate::search::find_any_byte4(s, 0, b'\'', b'"', b'\\') else {
+        return s.to_vec();
+    };
+    let mut out = Vec::with_capacity(s.len() + s.len() / 8 + 1);
+    let mut pos = 0;
+    let mut i = first;
+    loop {
+        out.extend_from_slice(&s[pos..i]);
+        let c = s[i];
+        out.push(b'\\');
+        out.push(if c == 0 { b'0' } else { c });
+        pos = i + 1;
+        match crate::search::find_any_byte4(&s[pos..], 0, b'\'', b'"', b'\\') {
+            Some(rel) => i = pos + rel,
+            None => {
+                out.extend_from_slice(&s[pos..]);
+                break;
             }
-            _ => out.push(c),
         }
     }
     out

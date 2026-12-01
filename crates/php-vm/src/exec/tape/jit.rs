@@ -1395,6 +1395,195 @@ unsafe extern "C" fn jit_row_new(frame: *mut crate::vm::Frame, inst: *const Inst
     unsafe { super::calls::new_plain(frame, &*inst) }
 }
 
+/// Pure/non-reentrant builtin call executed directly from a JIT trace
+/// ([`plan_builtin_row`]): reads 0..=6 arguments straight from the caller's
+/// slots/literals, verifies `b.accepts()`, invokes `b.handler` without
+/// pushing a builtin `Frame`, and writes the result to `dst` (or drops it).
+/// Returns `true` when completed, `false` to side-exit cleanly to the
+/// interpreter (on undefined CV, reference arg, ZPP coercion needed, active
+/// custom error handler, or thrown error/exception).
+///
+/// # Safety
+/// `frame` is the running frame and `inst` is the `TOp::CallInit` row inside
+/// `frame.code.tape`.
+#[allow(clippy::too_many_lines)]
+unsafe extern "C" fn jit_row_builtin(frame: *mut crate::vm::Frame, inst: *const Inst) -> bool {
+    let vm_ptr = TRACE_VM.with(Cell::get);
+    if vm_ptr.is_null() {
+        return false;
+    }
+    // SAFETY: `TRACE_VM` names the live VM running this trace; `frame` is its
+    // active boxed frame (pointer-stable) and `inst` points into `frame.code.tape`.
+    let (vm, f) = unsafe { (&mut *vm_ptr, &mut *frame) };
+    if !vm.error_handlers.is_empty() {
+        return false;
+    }
+    // SAFETY: `f.code` is immutable and lives for the entire call to `f`.
+    let code: &crate::opcode::OpArray = unsafe { &*Rc::as_ptr(&f.code) };
+    let Some(tape) = code.tape.as_slice() else {
+        return false;
+    };
+    let at_isize = unsafe { inst.offset_from(tape.as_ptr()) };
+    let Ok(at) = usize::try_from(at_isize) else {
+        return false;
+    };
+    let Some(Op::InitFCall { name, .. }) = code.ops.get(at) else {
+        return false;
+    };
+    let b = {
+        let Ok(cache) = code.fcall_cache.try_borrow() else {
+            return false;
+        };
+        let Some(Some(cell)) = cache.get(*name as usize) else {
+            return false;
+        };
+        match cell.get() {
+            Some(Func::Builtin(b)) => b,
+            _ => return false,
+        }
+    };
+    let table = b.accepts();
+    let last_accept = table.last().copied().unwrap_or(u32::MAX);
+    let mut args = vm.call_bufs.take_args();
+    let mut consumed_tmps: [u32; 6] = [u32::MAX; 6];
+    let mut n_consumed = 0usize;
+    let mut ci = at + 1;
+    let mut arg_idx = 0usize;
+    let dst = loop {
+        match code.ops.get(ci) {
+            Some(Op::Send { src }) => {
+                let (val_ref, tmp_to_clear): (&php_runtime::Value, Option<u32>) = match src {
+                    ArgSrc::Val(Operand::Lit(l)) => {
+                        let Some(v) = code.literals.get(*l as usize) else {
+                            args.release_in_place();
+                            vm.call_bufs.put_args(args);
+                            return false;
+                        };
+                        (v, None)
+                    }
+                    ArgSrc::Val(Operand::Cv(cv)) => {
+                        let Some(v) = f.slots.cvs().get(*cv as usize).and_then(|s| s.get()) else {
+                            args.release_in_place();
+                            vm.call_bufs.put_args(args);
+                            return false;
+                        };
+                        if matches!(v, php_runtime::Value::Reference(_)) {
+                            args.release_in_place();
+                            vm.call_bufs.put_args(args);
+                            return false;
+                        }
+                        (v, None)
+                    }
+                    ArgSrc::Val(Operand::Tmp(t)) | ArgSrc::CallResult(Operand::Tmp(t)) => {
+                        let Some(v) = f.slots.tmps().get(*t as usize) else {
+                            args.release_in_place();
+                            vm.call_bufs.put_args(args);
+                            return false;
+                        };
+                        if matches!(v, php_runtime::Value::Reference(_)) {
+                            args.release_in_place();
+                            vm.call_bufs.put_args(args);
+                            return false;
+                        }
+                        (v, Some(*t))
+                    }
+                    ArgSrc::Place(pid) => {
+                        let Some(cv) = super::calls::place_cv(&code, *pid) else {
+                            args.release_in_place();
+                            vm.call_bufs.put_args(args);
+                            return false;
+                        };
+                        let Some(v) = f.slots.cvs().get(cv as usize).and_then(|s| s.get()) else {
+                            args.release_in_place();
+                            vm.call_bufs.put_args(args);
+                            return false;
+                        };
+                        if matches!(v, php_runtime::Value::Reference(_)) {
+                            args.release_in_place();
+                            vm.call_bufs.put_args(args);
+                            return false;
+                        }
+                        (v, None)
+                    }
+                    _ => {
+                        args.release_in_place();
+                        vm.call_bufs.put_args(args);
+                        return false;
+                    }
+                };
+                if !table.is_empty() {
+                    let bits = table.get(arg_idx).copied().unwrap_or(last_accept);
+                    if crate::func::accept_bit(val_ref) & bits == 0 {
+                        args.release_in_place();
+                        vm.call_bufs.put_args(args);
+                        return false;
+                    }
+                }
+                args.values.push(crate::func::copy_arg(val_ref));
+                args.passed.push(true);
+                if let Some(t) = tmp_to_clear {
+                    if n_consumed < consumed_tmps.len() {
+                        consumed_tmps[n_consumed] = t;
+                        n_consumed += 1;
+                    }
+                }
+                arg_idx += 1;
+                ci += 1;
+            }
+            Some(Op::DoCall { dst }) => break *dst,
+            _ => {
+                args.release_in_place();
+                vm.call_bufs.put_args(args);
+                return false;
+            }
+        }
+    };
+    let sig = b.signature();
+    let nparams = sig.params.len();
+    let upto = if b.flags & crate::func::flags::VARIADIC != 0 {
+        nparams.saturating_sub(1)
+    } else {
+        nparams
+    };
+    while args.values.len() < upto {
+        let idx = args.values.len();
+        match vm.builtin_default(&b, idx) {
+            Some(d) if idx >= sig.required as usize => {
+                args.values.push(d);
+                args.passed.push(false);
+            }
+            _ => break,
+        }
+    }
+    f.set_ip(ci + 1);
+    let handler = b.handler;
+    args.func = Some(b);
+    let r = handler(vm, &mut args);
+    args.release_in_place();
+    vm.call_bufs.put_args(args);
+    match r {
+        Ok(val) => {
+            for &t in &consumed_tmps[..n_consumed] {
+                if let Some(slot) = f.slots.tmps_mut().get_mut(t as usize) {
+                    *slot = php_runtime::Value::Null;
+                }
+            }
+            if let Some(d) = dst {
+                if let Some(slot) = f.slots.tmps_mut().get_mut(d as usize) {
+                    *slot = val;
+                }
+            }
+            if crate::object::has_pending_destructors() {
+                if vm.run_pending_destructors().is_err() {
+                    return false;
+                }
+            }
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 /// The tape's concatenation into a temporary as a trace calls it
 /// ([`plan_row`]): `dims::concat_tmp` behind the helper convention, as
 /// [`jit_row_new`].
@@ -1569,6 +1758,163 @@ fn plan_new(code: &crate::opcode::OpArray, tape: &[Inst], i: usize) -> Option<(J
         ..JitMeta::default()
     };
     Some((m, end - i))
+}
+
+/// Whether builtin `name` (lowercase) is safe to invoke directly from a JIT
+/// `C_ROW` without pushing a builtin `Frame` (no caller-scope mutation, no
+/// backtrace inspection, no PHP re-entry, no process/control-flow side effects).
+fn jit_builtin_safe(b: &crate::func::Builtin, n_args: usize) -> bool {
+    use crate::func::flags;
+    if b.flags & (flags::DEPRECATED | flags::NODISCARD) != 0 {
+        return false;
+    }
+    if b.sends_ref_within(n_args) {
+        return false;
+    }
+    let sig = b.signature();
+    let nparams = sig.params.len();
+    let variadic = b.flags & flags::VARIADIC != 0;
+    if n_args < sig.required as usize || (!variadic && n_args > nparams) {
+        return false;
+    }
+    for p in &sig.params {
+        if p.by_ref {
+            return false;
+        }
+        if let Some(ty) = &p.ty {
+            if ty.mask & crate::types::mask::CALLABLE != 0 {
+                return false;
+            }
+        }
+    }
+    let lc = b.name.as_bytes().to_ascii_lowercase();
+    !matches!(
+        lc.as_slice(),
+        b"extract"
+            | b"compact"
+            | b"func_get_args"
+            | b"func_get_arg"
+            | b"func_num_args"
+            | b"get_defined_vars"
+            | b"assert"
+            | b"debug_backtrace"
+            | b"debug_print_backtrace"
+            | b"trigger_error"
+            | b"user_error"
+            | b"set_error_handler"
+            | b"restore_error_handler"
+            | b"set_exception_handler"
+            | b"restore_exception_handler"
+            | b"register_shutdown_function"
+            | b"register_tick_function"
+            | b"unregister_tick_function"
+            | b"call_user_func"
+            | b"call_user_func_array"
+            | b"forward_static_call"
+            | b"forward_static_call_array"
+            | b"ob_start"
+            | b"ob_end_flush"
+            | b"ob_end_clean"
+            | b"ob_get_clean"
+            | b"ob_get_flush"
+            | b"gc_collect_cycles"
+            | b"exit"
+            | b"die"
+            | b"eval"
+            | b"sleep"
+            | b"usleep"
+            | b"time_nanosleep"
+            | b"time_sleep_until"
+            | b"pcntl_fork"
+            | b"error_reporting"
+            | b"ini_set"
+            | b"ini_restore"
+            | b"define"
+            | b"chdir"
+            | b"chroot"
+            | b"setlocale"
+            | b"putenv"
+            | b"umask"
+            | b"date_default_timezone_set"
+    )
+}
+
+/// Plans a `TOp::CallInit` targeting a cached `Func::Builtin` as a `C_ROW`
+/// calling [`jit_row_builtin`], so loops calling any pure/non-reentrant
+/// internal PHP function stay in native JIT code.
+fn plan_builtin_row(
+    code: &crate::opcode::OpArray,
+    i: usize,
+) -> Option<(JitMeta, usize)> {
+    if OBSERVER_ON.load(Ordering::Relaxed) {
+        return None;
+    }
+    let Some(Op::InitFCall { name, .. }) = code.ops.get(i) else {
+        return None;
+    };
+    let b = {
+        let cache = code.fcall_cache.try_borrow().ok()?;
+        let cell = cache.get(*name as usize)?.as_ref()?;
+        match cell.get() {
+            Some(Func::Builtin(b)) => b,
+            _ => return None,
+        }
+    };
+    let mut ci = i + 1;
+    let mut n_args = 0usize;
+    let mut tmps = [NO_DST; 3];
+    let mut n_tmps = 0usize;
+    let dst = loop {
+        match code.ops.get(ci) {
+            Some(Op::Send { src }) => {
+                if n_args >= MAX_CALL_ARGS {
+                    return None;
+                }
+                match src {
+                    ArgSrc::Val(Operand::Lit(_) | Operand::Cv(_)) => {}
+                    ArgSrc::Val(Operand::Tmp(t)) | ArgSrc::CallResult(Operand::Tmp(t)) => {
+                        if n_tmps >= tmps.len() {
+                            return None;
+                        }
+                        tmps[n_tmps] = t.checked_shl(SLOT_SHIFT)?;
+                        n_tmps += 1;
+                    }
+                    ArgSrc::Place(pid) => {
+                        super::calls::place_cv(code, *pid)?;
+                    }
+                    _ => return None,
+                }
+                n_args += 1;
+                ci += 1;
+            }
+            Some(Op::DoCall { dst }) => break *dst,
+            _ => return None,
+        }
+    };
+    if !jit_builtin_safe(&b, n_args) {
+        return None;
+    }
+    let db = match dst {
+        Some(t) if t < code.num_tmps => t.checked_shl(SLOT_SHIFT)?,
+        Some(_) => return None,
+        None => NO_DST,
+    };
+    let handler = jit_row_builtin as *const ();
+    let m = JitMeta {
+        class: C_ROW,
+        ka: KI,
+        kb: KI,
+        db,
+        arith: ROW_VAL,
+        sb: tmps[0],
+        slot: tmps[1],
+        sw: tmps[2],
+        lit_c: -1,
+        inc: true,
+        lit_a: i64::try_from(handler as usize).ok()?,
+        ..JitMeta::default()
+    };
+    Some((m, (ci + 1) - i))
 }
 
 /// The handler row of the instruction at op `i`, for the rows the trace has
@@ -3663,6 +4009,7 @@ fn plan(
     // The `C_GREAD` rows so far: each one's index in the trace's table of
     // global slots is its rank among them.
     let mut greads = 0u32;
+    let mut has_builtin_row = false;
 
     // Class every instruction; a fused instruction's coverage marks
     // the ops it consumes, exactly as `run_core` skips them.
@@ -3675,6 +4022,9 @@ fn plan(
                 let Some((m, step)) = plan_new(code, tape, i) else {
                     rej!(format!("[{i}] new not a handler row"));
                 };
+                (C_ROW, m, step, None)
+            } else if let Some((m, step)) = plan_builtin_row(code, i) {
+                has_builtin_row = true;
                 (C_ROW, m, step, None)
             } else {
                 let Some(cp) = plan_call(st, code, i) else {
@@ -4456,9 +4806,10 @@ fn plan(
     // A pinned cell or constant fold is only as fresh as the runtime
     // caches that produced it; the prologue's version guard covers the
     // whole trace when any row of this trace depends on them.
-    let version_guard = class
-        .iter()
-        .any(|&c| matches!(c, C_SPROP | C_SPROPW | C_SPROPISSET | C_SPROPINC | C_CONSTI));
+    let version_guard = has_builtin_row
+        || class
+            .iter()
+            .any(|&c| matches!(c, C_SPROP | C_SPROPW | C_SPROPISSET | C_SPROPINC | C_CONSTI));
     Some(Plan {
         head,
         close,

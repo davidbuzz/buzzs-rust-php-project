@@ -41,6 +41,66 @@ pub fn find_byte(hay: &[u8], b: u8) -> Option<usize> {
         .map(|i| off + i)
 }
 
+/// Offset of the first `b1` or `b2` in `hay`, eight bytes a step (SWAR).
+#[must_use]
+pub fn find_any_byte2(hay: &[u8], b1: u8, b2: u8) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let p1 = LO * u64::from(b1);
+    let p2 = LO * u64::from(b2);
+    let mut chunks = hay.chunks_exact(8);
+    let mut off = 0;
+    for c in &mut chunks {
+        let w = u64::from_le_bytes(<[u8; 8]>::try_from(c).unwrap_or_default());
+        let w1 = w ^ p1;
+        let w2 = w ^ p2;
+        let z = ((w1.wrapping_sub(LO) & !w1) | (w2.wrapping_sub(LO) & !w2)) & HI;
+        if z != 0 {
+            return Some(off + (z.trailing_zeros() / 8) as usize);
+        }
+        off += 8;
+    }
+    chunks
+        .remainder()
+        .iter()
+        .position(|&c| c == b1 || c == b2)
+        .map(|i| off + i)
+}
+
+/// Offset of the first byte in `hay` matching any of `b1..=b4`, eight bytes a step (SWAR).
+#[must_use]
+pub fn find_any_byte4(hay: &[u8], b1: u8, b2: u8, b3: u8, b4: u8) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let p1 = LO * u64::from(b1);
+    let p2 = LO * u64::from(b2);
+    let p3 = LO * u64::from(b3);
+    let p4 = LO * u64::from(b4);
+    let mut chunks = hay.chunks_exact(8);
+    let mut off = 0;
+    for c in &mut chunks {
+        let w = u64::from_le_bytes(<[u8; 8]>::try_from(c).unwrap_or_default());
+        let w1 = w ^ p1;
+        let w2 = w ^ p2;
+        let w3 = w ^ p3;
+        let w4 = w ^ p4;
+        let z = ((w1.wrapping_sub(LO) & !w1)
+            | (w2.wrapping_sub(LO) & !w2)
+            | (w3.wrapping_sub(LO) & !w3)
+            | (w4.wrapping_sub(LO) & !w4))
+            & HI;
+        if z != 0 {
+            return Some(off + (z.trailing_zeros() / 8) as usize);
+        }
+        off += 8;
+    }
+    chunks
+        .remainder()
+        .iter()
+        .position(|&c| c == b1 || c == b2 || c == b3 || c == b4)
+        .map(|i| off + i)
+}
+
 pub fn memnstr(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     match needle.len() {
         0 => Some(0),
@@ -90,6 +150,30 @@ pub fn memnrstr(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         1 => haystack.iter().rposition(|&c| c == needle[0]),
         n if n > haystack.len() => None,
         n => haystack.windows(n).rposition(|w| w == needle),
+    }
+}
+
+/// `php_memnristr()`: offset of the last occurrence of `needle` in
+/// `haystack` under ASCII case folding, compared in place (what
+/// [`memnrstr`] over both strings lowercased finds, without the copies).
+pub fn memnristr(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    match needle.len() {
+        0 => Some(haystack.len()),
+        1 => {
+            let c = needle[0].to_ascii_lowercase();
+            haystack.iter().rposition(|&b| b.to_ascii_lowercase() == c)
+        }
+        n if n > haystack.len() => None,
+        n => {
+            let first = needle[0].to_ascii_lowercase();
+            let last = needle[n - 1].to_ascii_lowercase();
+            let end = haystack.len() - n;
+            (0..=end).rev().find(|&i| {
+                haystack[i].to_ascii_lowercase() == first
+                    && haystack[i + n - 1].to_ascii_lowercase() == last
+                    && haystack[i..i + n].eq_ignore_ascii_case(needle)
+            })
+        }
     }
 }
 
@@ -216,11 +300,22 @@ pub fn substr_count(
         }
         h = &h[..to_usize(l)];
     }
-    let mut count = 0;
+    if needle.len() > h.len() {
+        return Ok(0);
+    }
+    let mut count = 0i64;
     let mut p = 0;
-    while let Some(r) = memnstr(&h[p..], needle) {
-        p += r + needle.len();
-        count += 1;
+    if needle.len() == 1 {
+        let b = needle[0];
+        while let Some(r) = find_byte(&h[p..], b) {
+            p += r + 1;
+            count += 1;
+        }
+    } else {
+        while let Some(r) = memnstr(&h[p..], needle) {
+            p += r + needle.len();
+            count += 1;
+        }
     }
     Ok(count)
 }
@@ -317,9 +412,7 @@ pub fn strripos(haystack: &[u8], needle: &[u8], offset: i64) -> StdResult<Option
         }
     }
     let (p, e) = reverse_window("strripos", len, needle.len(), offset)?;
-    let h = haystack.to_ascii_lowercase();
-    let n = needle.to_ascii_lowercase();
-    Ok(memnrstr(&h[p..e], &n).map(|r| len_i64(p + r)))
+    Ok(memnristr(&haystack[p..e], needle).map(|r| len_i64(p + r)))
 }
 
 fn split_at_found(haystack: &[u8], found: Option<usize>, before: bool) -> Option<Vec<u8>> {

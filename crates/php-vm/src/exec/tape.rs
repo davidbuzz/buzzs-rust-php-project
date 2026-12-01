@@ -135,6 +135,12 @@ pub(crate) struct Tape {
 }
 
 impl Tape {
+    /// Returns the already-decoded instruction slice, if initialized.
+    #[inline]
+    pub(super) fn as_slice(&self) -> Option<&[Inst]> {
+        self.insts.get().map(Box::as_ref)
+    }
+
     /// The instructions, decoded from `code` on first use.
     #[inline]
     fn get(&self, code: &OpArray) -> &[Inst] {

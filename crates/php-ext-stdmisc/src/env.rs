@@ -11,8 +11,42 @@ use php_vm::ext::{Args, ModuleBuilder, VmResult};
 use php_vm::Vm;
 use std::cell::RefCell;
 
+/// Per-request cache of script `stat()` info (`BG(page_uid)` etc.) and owner
+/// login name (`BG(current_user)`), keyed by `vm.script_path`.
+struct PageCache {
+    script_path: Vec<u8>,
+    page: Option<PageInfo>,
+    current_user: Option<ZStr>,
+}
+
+impl PageCache {
+    const fn new() -> Self {
+        Self {
+            script_path: Vec::new(),
+            page: None,
+            current_user: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.script_path.clear();
+        self.page = None;
+        self.current_user = None;
+    }
+
+    fn ensure_path(&mut self, path: &[u8]) {
+        if self.script_path.as_slice() != path {
+            self.script_path.clear();
+            self.script_path.extend_from_slice(path);
+            self.page = None;
+            self.current_user = None;
+        }
+    }
+}
+
 thread_local! {
     static ENV: RefCell<EnvState> = RefCell::new(EnvState::default());
+    static PAGE_CACHE: RefCell<PageCache> = const { RefCell::new(PageCache::new()) };
 }
 
 fn getenv(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
@@ -48,11 +82,21 @@ fn getmypid(_vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
     Ok(Value::Int(system::getmypid()))
 }
 
-/// `php_statpage()` for the main script.
+/// `php_statpage()` for the main script, cached per request like `BG(page_uid)`.
 fn page_info(vm: &Vm) -> PageInfo {
     let path = vm.script_path.as_bytes();
-    let real = !path.is_empty() && path != b"Standard input code" && path != b"Command line code";
-    PageInfo::for_script(real.then_some(path))
+    PAGE_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        cache.ensure_path(path);
+        if let Some(page) = cache.page {
+            return page;
+        }
+        let real =
+            !path.is_empty() && path != b"Standard input code" && path != b"Command line code";
+        let page = PageInfo::for_script(real.then_some(path));
+        cache.page = Some(page);
+        page
+    })
 }
 
 /// The login name of `uid` from the passwd database (`getpwuid()`; files
@@ -69,21 +113,33 @@ fn user_name(uid: i64) -> Option<String> {
 
 /// `get_current_user()`: the owner of the main script (`""` when there is
 /// none, e.g. `php -r`, it cannot be stat'ed, or the uid has no passwd
-/// entry).
+/// entry), cached per request like `BG(current_user)`.
 #[allow(clippy::unnecessary_wraps)] // native handler signature
 fn get_current_user(vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
     let path = vm.script_path.as_bytes();
+    if let Some(user) = PAGE_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        cache.ensure_path(path);
+        cache.current_user.clone()
+    }) {
+        return Ok(Value::Str(user));
+    }
     let real = !path.is_empty() && path != b"Standard input code" && path != b"Command line code";
-    if !real {
-        return Ok(Value::from(""));
-    }
-    // `sapi_get_stat()` failed (e.g. the script was deleted): no user.
-    let page = page_info(vm);
-    if page.inode < 0 {
-        return Ok(Value::from(""));
-    }
-    let name = user_name(page.uid).unwrap_or_default();
-    Ok(Value::from(name))
+    let user = if !real {
+        ZStr::from("")
+    } else {
+        // `sapi_get_stat()` failed (e.g. the script was deleted): no user.
+        let page = page_info(vm);
+        if page.inode < 0 {
+            ZStr::from("")
+        } else {
+            ZStr::from(user_name(page.uid).unwrap_or_default())
+        }
+    };
+    PAGE_CACHE.with(|c| {
+        c.borrow_mut().current_user = Some(user.clone());
+    });
+    Ok(Value::Str(user))
 }
 
 #[allow(clippy::unnecessary_wraps)] // native handler signature
@@ -258,5 +314,8 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
         "get_cfg_var(string $option): string|array|false",
         get_cfg_var,
     )
-    .on_request_shutdown(|_| ENV.with(|e| e.borrow_mut().request_shutdown()));
+    .on_request_shutdown(|_| {
+        ENV.with(|e| e.borrow_mut().request_shutdown());
+        PAGE_CACHE.with(|c| c.borrow_mut().reset());
+    });
 }

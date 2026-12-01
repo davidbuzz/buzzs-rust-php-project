@@ -52,8 +52,13 @@ pub fn get_strlen(s: &[u8], enc: &'static Encoding) -> usize {
     if let Some(w) = enc.fixed_width() {
         return s.len() / w;
     }
-    if is_utf8_family(enc) && std::str::from_utf8(s).is_ok() {
-        return fast_strlen_utf8(s);
+    if is_utf8_family(enc) {
+        if s.is_ascii() {
+            return s.len();
+        }
+        if std::str::from_utf8(s).is_ok() {
+            return fast_strlen_utf8(s);
+        }
     }
     let mut buf = [0u32; 128];
     let mut state = 0;
@@ -168,15 +173,49 @@ fn utf8_slice(s: &[u8], from: usize, len: usize) -> &[u8] {
     &s[start..stop]
 }
 
+/// Word-at-a-time `memchr` (8 bytes per step).
+#[inline]
+fn find_byte(hay: &[u8], b: u8) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let pat = LO * u64::from(b);
+    let mut chunks = hay.chunks_exact(8);
+    let mut off = 0;
+    for c in &mut chunks {
+        let w = u64::from_le_bytes(<[u8; 8]>::try_from(c).unwrap_or_default()) ^ pat;
+        let z = w.wrapping_sub(LO) & !w & HI;
+        if z != 0 {
+            return Some(off + (z.trailing_zeros() / 8) as usize);
+        }
+        off += 8;
+    }
+    chunks
+        .remainder()
+        .iter()
+        .position(|&c| c == b)
+        .map(|i| off + i)
+}
+
 /// `memnstr`: first occurrence of `needle` in `hay`.
 fn memnstr(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() {
-        return Some(0);
+    match needle.len() {
+        0 => Some(0),
+        1 => find_byte(hay, needle[0]),
+        n if n > hay.len() => None,
+        n => {
+            let (first, last) = (needle[0], needle[n - 1]);
+            let end = hay.len() - n;
+            let mut i = 0;
+            while i <= end {
+                i += find_byte(&hay[i..=end], first)?;
+                if hay[i + n - 1] == last && &hay[i..i + n] == needle {
+                    return Some(i);
+                }
+                i += 1;
+            }
+            None
+        }
     }
-    if needle.len() > hay.len() {
-        return None;
-    }
-    hay.windows(needle.len()).position(|w| w == needle)
 }
 
 /// `zend_memnrstr`: last occurrence of `needle` in `hay`.
@@ -248,7 +287,44 @@ pub fn find_strpos(
     find_strpos_utf8(h, n, offset, reverse)
 }
 
-fn find_strpos_utf8(h: &[u8], n: &[u8], offset: i64, reverse: bool) -> Result<usize, StrposError> {
+/// UTF-8 `mb_strpos` / `mb_strrpos` core.
+pub fn find_strpos_utf8(
+    h: &[u8],
+    n: &[u8],
+    offset: i64,
+    reverse: bool,
+) -> Result<usize, StrposError> {
+    if h.is_ascii() {
+        let len = h.len();
+        let op = if offset >= 0 {
+            let Ok(o) = usize::try_from(offset) else {
+                return Err(StrposError::Offset);
+            };
+            if o > len {
+                return Err(StrposError::Offset);
+            }
+            o
+        } else {
+            let neg = offset.unsigned_abs();
+            if neg > len as u64 {
+                return Err(StrposError::Offset);
+            }
+            len - usize::try_from(neg).unwrap_or(len)
+        };
+        if len < n.len() {
+            return Err(StrposError::NotFound);
+        }
+        let found = if !reverse {
+            memnstr(&h[op..], n).map(|p| p + op)
+        } else if offset >= 0 {
+            memnrstr(&h[op..], n).map(|p| p + op)
+        } else {
+            let needle_len = fast_strlen_utf8(n);
+            let end = op.saturating_add(needle_len).min(len);
+            memnrstr(&h[..end], n)
+        };
+        return found.ok_or(StrposError::NotFound);
+    }
     let Some(mut op) = offset_to_pointer_utf8(h, 0, offset) else {
         return Err(StrposError::Offset);
     };
@@ -943,12 +1019,26 @@ impl MbState {
             _ => (num / 2, num - num / 2),
         };
         let fill = |out: &mut Vec<u8>, copies: usize| {
-            for _ in 0..copies {
-                out.extend_from_slice(pad);
+            if pad.len() == 1 {
+                out.resize(out.len() + copies, pad[0]);
+            } else {
+                for _ in 0..copies {
+                    out.extend_from_slice(pad);
+                }
             }
         };
-        let left_rem = self.substr(pad, 0, left % pad_length, enc);
-        let right_rem = self.substr(pad, 0, right % pad_length, enc);
+        let left_rem_len = left % pad_length;
+        let right_rem_len = right % pad_length;
+        let left_rem = if left_rem_len > 0 {
+            self.substr(pad, 0, left_rem_len, enc)
+        } else {
+            Vec::new()
+        };
+        let right_rem = if right_rem_len > 0 {
+            self.substr(pad, 0, right_rem_len, enc)
+        } else {
+            Vec::new()
+        };
         let total = (left / pad_length)
             .checked_mul(pad.len())
             .and_then(|a| (right / pad_length).checked_mul(pad.len()).map(|b| (a, b)))

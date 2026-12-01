@@ -8,6 +8,9 @@
 //! ICU's C API has no time-zone object, so a zone is represented by its
 //! ICU ID and every query goes through a `UCalendar` set to that zone.
 
+use std::borrow::Cow;
+use std::sync::OnceLock;
+
 use crate::common;
 use crate::error::{Error, Result, Scope, StatusExt, UErrorCode};
 use crate::sys::ucal::{self, caltype, Calendar};
@@ -58,6 +61,27 @@ pub mod zone_type {
 /// ICU's unknown zone ID.
 pub const UNKNOWN_ZONE_ID: &str = "Etc/Unknown";
 
+const UNKNOWN_U16: &[u16] = &[
+    b'E' as u16,
+    b't' as u16,
+    b'c' as u16,
+    b'/' as u16,
+    b'U' as u16,
+    b'n' as u16,
+    b'k' as u16,
+    b'n' as u16,
+    b'o' as u16,
+    b'w' as u16,
+    b'n' as u16,
+];
+const GMT_U16: &[u16] = &[b'G' as u16, b'M' as u16, b'T' as u16];
+const GMT_PLUS_U16: &[u16] = &[b'G' as u16, b'M' as u16, b'T' as u16, b'+' as u16];
+const GMT_MINUS_U16: &[u16] = &[b'G' as u16, b'M' as u16, b'T' as u16, b'-' as u16];
+
+/// Cached default ICU zone ID (`TimeZone::createDefault()` caches the default
+/// zone process-wide in ICU).
+static DEFAULT_ZONE_ID: OnceLock<Option<Vec<u16>>> = OnceLock::new();
+
 /// A PHP `DateTimeZone` (or the zone of a `DateTimeInterface`) as ext/date
 /// stores it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,7 +123,7 @@ pub enum TimeZoneArg<'a> {
 /// A PHP `IntlTimeZone` object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimeZone {
-    id: Vec<u16>,
+    id: Cow<'static, [u16]>,
     /// ICU's `TimeZone::getUnknown()` `SimpleTimeZone` (what invalid IDs
     /// resolve to), as opposed to the `Etc/Unknown` Olson zone.
     unknown: bool,
@@ -113,11 +137,10 @@ impl TimeZone {
     /// `TimeZone::createTimeZone(id)`: never fails; unknown IDs yield
     /// `Etc/Unknown`, custom IDs are normalised (`GMT+5` → `GMT+05:00`).
     pub fn create_u16(id: &[u16]) -> Self {
-        let unknown = ustr::str_u16(UNKNOWN_ZONE_ID);
         match zone_calendar(id).and_then(|c| c.time_zone_id()) {
-            Ok(r) if r == unknown && id != unknown.as_slice() => Self::unknown(),
+            Ok(r) if r.as_slice() == UNKNOWN_U16 && id != UNKNOWN_U16 => Self::unknown(),
             Ok(r) => Self {
-                id: r,
+                id: Cow::Owned(r),
                 unknown: false,
             },
             Err(_) => Self::unknown(),
@@ -126,7 +149,10 @@ impl TimeZone {
 
     /// Wraps an ID ICU has already resolved (e.g. from a calendar).
     pub(crate) fn from_resolved_id(id: Vec<u16>) -> Self {
-        Self { id, unknown: false }
+        Self {
+            id: Cow::Owned(id),
+            unknown: false,
+        }
     }
 
     /// `IntlTimeZone::createTimeZone($id)`.
@@ -138,13 +164,23 @@ impl TimeZone {
 
     /// `IntlTimeZone::createDefault()` (ICU's default, i.e. host, zone).
     pub fn create_default() -> Self {
-        ucal::default_time_zone().map_or_else(|_| Self::unknown(), |id| Self::create_u16(&id))
+        match DEFAULT_ZONE_ID.get_or_init(|| {
+            let id = ucal::default_time_zone().ok()?;
+            let tz = Self::create_u16(&id);
+            (!tz.unknown).then(|| tz.id.into_owned())
+        }) {
+            Some(id) => Self {
+                id: Cow::Borrowed(id.as_slice()),
+                unknown: false,
+            },
+            None => Self::unknown(),
+        }
     }
 
     /// `IntlTimeZone::getGMT()`.
     pub fn gmt() -> Self {
         Self {
-            id: ustr::str_u16("GMT"),
+            id: Cow::Borrowed(GMT_U16),
             unknown: false,
         }
     }
@@ -152,7 +188,7 @@ impl TimeZone {
     /// `IntlTimeZone::getUnknown()`.
     pub fn unknown() -> Self {
         Self {
-            id: ustr::str_u16(UNKNOWN_ZONE_ID),
+            id: Cow::Borrowed(UNKNOWN_U16),
             unknown: true,
         }
     }
@@ -297,8 +333,7 @@ impl TimeZone {
     /// zone) rather than a `SimpleTimeZone` (custom `GMT±hh:mm` IDs and
     /// `Etc/Unknown`).
     fn is_olson(&self) -> bool {
-        let custom = self.id.starts_with(&ustr::str_u16("GMT+"))
-            || self.id.starts_with(&ustr::str_u16("GMT-"));
+        let custom = self.id.starts_with(GMT_PLUS_U16) || self.id.starts_with(GMT_MINUS_U16);
         !self.unknown && !custom
     }
 
@@ -408,7 +443,7 @@ impl TimeZone {
 
     /// `IntlTimeZone::toDateTimeZone()`.
     pub fn to_date_time_zone(&self) -> Result<DateTimeZoneSpec> {
-        if self.id.starts_with(&ustr::str_u16("GMT")) {
+        if self.id.starts_with(GMT_U16) {
             return Ok(DateTimeZoneSpec::Offset(i64::from(
                 self.raw_offset() / 1000,
             )));
@@ -491,17 +526,29 @@ pub enum EnumerationFilter<'a> {
     RawOffset(i64),
 }
 
+/// Cached result of `ucal::all_time_zones()` for unfiltered
+/// `IntlTimeZone::createEnumeration()`.
+static ALL_TIME_ZONES: OnceLock<Vec<String>> = OnceLock::new();
+
+fn cached_all_time_zones() -> std::result::Result<&'static [String], UErrorCode> {
+    if let Some(v) = ALL_TIME_ZONES.get() {
+        return Ok(v.as_slice());
+    }
+    let v = ucal::all_time_zones()?;
+    Ok(ALL_TIME_ZONES.get_or_init(|| v).as_slice())
+}
+
 /// `IntlTimeZone::createEnumeration()` (the VM wraps the IDs in an
 /// `IntlIterator`).
-pub fn create_enumeration(filter: EnumerationFilter<'_>) -> Result<Vec<String>> {
-    let r = match filter {
-        EnumerationFilter::All => ucal::all_time_zones(),
-        EnumerationFilter::Country(c) => ucal::country_time_zones(c),
+pub fn create_enumeration(filter: EnumerationFilter<'_>) -> Result<Cow<'static, [String]>> {
+    let r: std::result::Result<Cow<'static, [String]>, UErrorCode> = match filter {
+        EnumerationFilter::All => cached_all_time_zones().map(Cow::Borrowed),
+        EnumerationFilter::Country(c) => ucal::country_time_zones(c).map(Cow::Owned),
         EnumerationFilter::RawOffset(o) => {
             let o = i32::try_from(o).map_err(|_| {
                 Error::arg_value(1, format!("must be between {} and {}", i32::MIN, i32::MAX))
             })?;
-            ucal::time_zone_id_enumeration(0, None, Some(o))
+            ucal::time_zone_id_enumeration(0, None, Some(o)).map(Cow::Owned)
         }
     };
     r.map_err(|_| {
@@ -648,7 +695,7 @@ pub fn equivalent_id(id: &[u8], index: i64) -> Result<String> {
 pub fn region(id: &[u8]) -> Result<String> {
     let u = conv_id(id)?;
     let fail = || Error::global(UErrorCode::ILLEGAL_ARGUMENT_ERROR, "error obtaining region");
-    if u == ustr::str_u16(UNKNOWN_ZONE_ID) {
+    if u.as_slice() == UNKNOWN_U16 {
         return Err(fail());
     }
     // TimeZone::getRegion: canonical IDs and links are in Names/Regions.

@@ -4,7 +4,7 @@
 //! References: `main/php_ini.c`, `ext/standard/basic_functions.c`.
 
 use php_runtime::{ArrayKey, HashTable, Value, ZArray, ZStr};
-use php_support::ini::{IniKey, IniMap, IniValue};
+use php_support::ini::{IniKey, IniMap, IniScalar, IniValue};
 
 use crate::Vm;
 
@@ -19,9 +19,7 @@ impl Vm {
     /// Embedders without a complete hash retain the scalar registry lookup.
     pub fn configuration_value(&self, name: &[u8]) -> Option<Value> {
         if let Some(configuration) = &self.configuration {
-            return configuration
-                .get(&IniKey::Str(name.to_vec()))
-                .map(configuration_value);
+            return configuration.get_bytes(name).map(configuration_value);
         }
         let name = String::from_utf8_lossy(name);
         self.ini
@@ -32,7 +30,10 @@ impl Vm {
 
 fn configuration_value(value: &IniValue) -> Value {
     match value {
-        IniValue::Scalar(value) => Value::Str(ZStr::from(value.to_bytes())),
+        IniValue::Scalar(IniScalar::Str(s)) => Value::Str(ZStr::from(s.as_slice())),
+        IniValue::Scalar(IniScalar::Bool(true)) => Value::Str(ZStr::from("1")),
+        IniValue::Scalar(IniScalar::Bool(false) | IniScalar::Null) => Value::Str(ZStr::from("")),
+        IniValue::Scalar(other) => Value::Str(ZStr::from(other.to_bytes())),
         IniValue::Array(map) => {
             let mut table = HashTable::new();
             for (key, value) in map.iter() {

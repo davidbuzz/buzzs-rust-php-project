@@ -109,6 +109,9 @@ pub struct FiberData {
     /// Whether this is the target of another fiber's `pipeTo()`
     /// (`fiber->previous != NULL` before `start()`).
     is_target: bool,
+    /// High-water native stack address of this fiber's coroutine stack,
+    /// preserved across yields/resumes for `zend_call_stack_overflowed()`.
+    native_stack_base: usize,
 }
 
 impl FiberData {
@@ -133,6 +136,7 @@ impl FiberData {
             nested: Vec::new(),
             target: None,
             is_target: false,
+            native_stack_base: 0,
         }
     }
 }
@@ -380,20 +384,22 @@ impl Vm {
         let active = self.fibers.len();
         self.fibers.push(fiber.clone());
         self.fibers.extend(nested);
-        // The fiber runs on its own native stack: stack-limit checks
-        // measure from its first execution there (approximate on resume).
+        // The fiber runs on its own native stack: preserve its high-water
+        // stack base across yields and resumes for `zend_call_stack_overflowed`.
         let fiber_stack = match self.ini.typed("fiber.stack_size") {
             php_support::ini::IniTyped::Long(n) => usize::try_from(n).unwrap_or(DEFAULT_STACK),
             _ => DEFAULT_STACK,
         }
         .saturating_mul(STACK_SCALE)
         .max(1 << 20);
+        let fiber_base = with(fiber, |d| d.native_stack_base).unwrap_or(0);
         let saved_stack = (
-            std::mem::replace(&mut self.native_stack_base, 0),
+            std::mem::replace(&mut self.native_stack_base, fiber_base),
             std::mem::replace(&mut self.native_stack_size, fiber_stack),
         );
         let finished = co.resume();
-        self.native_stack_base = saved_stack.0;
+        let updated_base = std::mem::replace(&mut self.native_stack_base, saved_stack.0);
+        with(fiber, |d| d.native_stack_base = updated_base);
         self.native_stack_size = saved_stack.1;
         // `fiber` and, when it was suspended from inside fibers it started
         // (of the other kind), those fibers.

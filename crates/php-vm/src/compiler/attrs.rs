@@ -6,8 +6,8 @@
 use super::{CResult, Compiler};
 use crate::class::{cflags, AttributeInfo};
 use php_runtime::ZStr;
-use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::{OnceLock, RwLock};
 
 /// The validator of an extension's internal attribute
 /// (`zend_internal_attribute.validator`): receives the target
@@ -17,11 +17,15 @@ pub type ExtAttributeValidator = fn(target: u32) -> Option<String>;
 /// An extension attribute: its target flags and optional validator.
 type ExtAttribute = (u32, Option<ExtAttributeValidator>);
 
-thread_local! {
-    /// Attribute classes registered by extensions
-    /// (`zend_mark_internal_attribute`), by lowercase name.
-    static EXT_ATTRIBUTES: RefCell<HashMap<Vec<u8>, ExtAttribute>> =
-        RefCell::new(HashMap::new());
+/// Attribute classes registered by extensions
+/// (`zend_mark_internal_attribute`), by lowercase name.
+///
+/// Process-wide so extension attributes registered at MINIT are visible on
+/// every thread without re-running `Extension::register()`.
+static EXT_ATTRIBUTES: OnceLock<RwLock<HashMap<Vec<u8>, ExtAttribute>>> = OnceLock::new();
+
+fn ext_attributes() -> &'static RwLock<HashMap<Vec<u8>, ExtAttribute>> {
+    EXT_ATTRIBUTES.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
 /// Registers an extension's internal attribute class.
@@ -34,16 +38,27 @@ pub(crate) fn register_internal_attribute(
         .trim_start_matches('\\')
         .to_ascii_lowercase()
         .into_bytes();
-    EXT_ATTRIBUTES.with(|m| m.borrow_mut().insert(key, (flags, validator)));
+    ext_attributes()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(key, (flags, validator));
 }
 
 /// The flags of an extension's internal attribute class.
 pub(crate) fn ext_attribute_flags(lcname: &[u8]) -> Option<u32> {
-    EXT_ATTRIBUTES.with(|m| m.borrow().get(lcname).map(|(f, _)| *f))
+    EXT_ATTRIBUTES
+        .get()?
+        .read()
+        .ok()
+        .and_then(|m| m.get(lcname).map(|(f, _)| *f))
 }
 
 fn ext_attribute_validator(lcname: &[u8]) -> Option<ExtAttributeValidator> {
-    EXT_ATTRIBUTES.with(|m| m.borrow().get(lcname).and_then(|(_, v)| *v))
+    EXT_ATTRIBUTES
+        .get()?
+        .read()
+        .ok()
+        .and_then(|m| m.get(lcname).and_then(|(_, v)| *v))
 }
 
 /// `Attribute::TARGET_*`.

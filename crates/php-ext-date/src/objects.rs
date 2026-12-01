@@ -27,6 +27,7 @@ pub(crate) struct DateObj {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TzObj {
     pub(crate) tz: Option<TimezoneSpec>,
+    pub(crate) name: Option<ZStr>,
 }
 
 /// `php_interval_obj`.
@@ -87,8 +88,13 @@ pub(crate) fn tz_of(o: &Obj) -> Option<TimezoneSpec> {
 
 /// Sets the zone of a `DateTimeZone` object.
 pub(crate) fn set_tz(o: &Obj, tz: Option<TimezoneSpec>) {
-    if object::internal::<TzObj, _>(o, |s| s.tz.clone_from(&tz)).is_none() {
-        object::set_internal(o, TzObj { tz });
+    if object::internal::<TzObj, _>(o, |s| {
+        s.tz.clone_from(&tz);
+        s.name = None;
+    })
+    .is_none()
+    {
+        object::set_internal(o, TzObj { tz, name: None });
     }
 }
 
@@ -96,6 +102,20 @@ pub(crate) fn set_tz(o: &Obj, tz: Option<TimezoneSpec>) {
 pub(crate) fn require_tz(vm: &mut Vm, o: &Obj) -> VmResult<TimezoneSpec> {
     match tz_of(o) {
         Some(t) => Ok(t),
+        None => Err(uninit_error(vm, object::class_of(o))),
+    }
+}
+
+/// Returns the cached `ZStr` name of a `DateTimeZone` object without
+/// cloning `TimezoneSpec` or re-allocating on repeated calls.
+pub(crate) fn tz_name(vm: &mut Vm, o: &Obj) -> VmResult<ZStr> {
+    let r = object::internal::<TzObj, _>(o, |s| {
+        let z = s.tz.as_ref()?;
+        Some(s.name.get_or_insert_with(|| ZStr::from(z.name())).clone())
+    })
+    .flatten();
+    match r {
+        Some(name) => Ok(name),
         None => Err(uninit_error(vm, object::class_of(o))),
     }
 }

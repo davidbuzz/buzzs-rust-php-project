@@ -3,7 +3,9 @@
 //! Values produced by the INI parser and the ordered map that
 //! `parse_ini_string()` returns.
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 
 /// A scalar value as the INI parser hands it to its callback.
 #[derive(Debug, Clone, PartialEq)]
@@ -37,12 +39,66 @@ impl IniScalar {
 }
 
 /// An array key (`zend_ulong` index or string).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IniKey {
     /// Integer key.
     Int(i64),
     /// String key.
     Str(Vec<u8>),
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum IniKeyRef<'a> {
+    Int(i64),
+    Str(&'a [u8]),
+}
+
+trait IniKeyLookup {
+    fn key_ref(&self) -> IniKeyRef<'_>;
+}
+
+impl IniKeyLookup for IniKey {
+    fn key_ref(&self) -> IniKeyRef<'_> {
+        match self {
+            IniKey::Int(i) => IniKeyRef::Int(*i),
+            IniKey::Str(s) => IniKeyRef::Str(s.as_slice()),
+        }
+    }
+}
+
+impl IniKeyLookup for IniKeyRef<'_> {
+    fn key_ref(&self) -> IniKeyRef<'_> {
+        match *self {
+            IniKeyRef::Int(i) => IniKeyRef::Int(i),
+            IniKeyRef::Str(s) => IniKeyRef::Str(s),
+        }
+    }
+}
+
+impl PartialEq for dyn IniKeyLookup + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.key_ref() == other.key_ref()
+    }
+}
+
+impl Eq for dyn IniKeyLookup + '_ {}
+
+impl Hash for dyn IniKeyLookup + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key_ref().hash(state);
+    }
+}
+
+impl Hash for IniKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key_ref().hash(state);
+    }
+}
+
+impl<'a> Borrow<dyn IniKeyLookup + 'a> for IniKey {
+    fn borrow(&self) -> &(dyn IniKeyLookup + 'a) {
+        self
+    }
 }
 
 impl IniKey {
@@ -119,9 +175,23 @@ impl IniMap {
         self.index.get(key).map(|&i| &self.entries[i].1)
     }
 
-    /// Looks up a string key with symtable semantics.
+    /// Looks up an exact byte-string key without allocating.
+    pub fn get_bytes(&self, key: &[u8]) -> Option<&IniValue> {
+        let lookup = IniKeyRef::Str(key);
+        self.index
+            .get(&lookup as &dyn IniKeyLookup)
+            .map(|&i| &self.entries[i].1)
+    }
+
+    /// Looks up a string key with symtable semantics without allocating.
     pub fn get_str(&self, key: &str) -> Option<&IniValue> {
-        self.get(&IniKey::symtable(key.as_bytes()))
+        let lookup = match canonical_int(key.as_bytes()) {
+            Some(i) => IniKeyRef::Int(i),
+            None => IniKeyRef::Str(key.as_bytes()),
+        };
+        self.index
+            .get(&lookup as &dyn IniKeyLookup)
+            .map(|&i| &self.entries[i].1)
     }
 
     /// Mutable lookup.

@@ -184,20 +184,26 @@ pub fn wchar_to_utf8(input: &[u32], buf: &mut ConvertBuf, _end: bool) {
     }
 }
 
-/// `mb_cut_utf8`.
-pub fn cut_utf8(s: &[u8], from: usize, len: usize) -> Vec<u8> {
+/// Byte range `[start, end)` for `mb_cut_utf8`.
+pub fn cut_utf8_range(s: &[u8], from: usize, len: usize) -> (usize, usize) {
     let is_cont = |b: u8| (0x80..0xC0).contains(&b);
     let mut start = from;
     while start > 0 && start < s.len() && is_cont(s[start]) {
         start -= 1;
     }
-    let mut end = start + len;
+    let mut end = start.saturating_add(len);
     if end >= s.len() {
-        return s[start..].to_vec();
+        return (start, s.len());
     }
     while end > start && is_cont(s[end]) {
         end -= 1;
     }
+    (start, end)
+}
+
+/// `mb_cut_utf8`.
+pub fn cut_utf8(s: &[u8], from: usize, len: usize) -> Vec<u8> {
+    let (start, end) = cut_utf8_range(s, from, len);
     s[start..end].to_vec()
 }
 

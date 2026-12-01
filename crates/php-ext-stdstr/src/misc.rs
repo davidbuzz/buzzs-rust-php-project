@@ -3,7 +3,7 @@
 //! `pack.c`, `scanf.c`, `uuencode.c`, `quot_print.c`, `versioning.c`,
 //! `soundex.c`, `metaphone.c` and `levenshtein.c`.
 
-use php_runtime::{Value, ZArray};
+use php_runtime::{Value, ZArray, ZStr};
 use std::cell::RefCell;
 
 use php_stdstr::error::{Notices, StdResult};
@@ -69,6 +69,66 @@ impl PackValue for PackConverted {
 
 fn pack_fn(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     let format = a.str(0);
+    let fmt = format.as_bytes();
+    if fmt.len() == 1 && a.values.len() == 2 {
+        let v = a.values[1].deref();
+        match fmt[0] {
+            b'c' | b'C' => {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let b = [vm.value_to_int(&v)? as u8];
+                return Ok(Value::Str(ZStr::from(&b[..])));
+            }
+            b'n' => {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let b = (vm.value_to_int(&v)? as u16).to_be_bytes();
+                return Ok(Value::Str(ZStr::from(&b[..])));
+            }
+            b's' | b'S' | b'v' => {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let b = (vm.value_to_int(&v)? as u16).to_le_bytes();
+                return Ok(Value::Str(ZStr::from(&b[..])));
+            }
+            b'N' => {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let b = (vm.value_to_int(&v)? as u32).to_be_bytes();
+                return Ok(Value::Str(ZStr::from(&b[..])));
+            }
+            b'i' | b'I' | b'l' | b'L' | b'V' => {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let b = (vm.value_to_int(&v)? as u32).to_le_bytes();
+                return Ok(Value::Str(ZStr::from(&b[..])));
+            }
+            b'J' => {
+                #[allow(clippy::cast_sign_loss)]
+                let b = (vm.value_to_int(&v)? as u64).to_be_bytes();
+                return Ok(Value::Str(ZStr::from(&b[..])));
+            }
+            b'q' | b'Q' | b'P' => {
+                #[allow(clippy::cast_sign_loss)]
+                let b = (vm.value_to_int(&v)? as u64).to_le_bytes();
+                return Ok(Value::Str(ZStr::from(&b[..])));
+            }
+            b'G' => {
+                #[allow(clippy::cast_possible_truncation)]
+                let b = (vm.value_to_float(&v)? as f32).to_be_bytes();
+                return Ok(Value::Str(ZStr::from(&b[..])));
+            }
+            b'f' | b'g' => {
+                #[allow(clippy::cast_possible_truncation)]
+                let b = (vm.value_to_float(&v)? as f32).to_le_bytes();
+                return Ok(Value::Str(ZStr::from(&b[..])));
+            }
+            b'E' => {
+                let b = vm.value_to_float(&v)?.to_be_bytes();
+                return Ok(Value::Str(ZStr::from(&b[..])));
+            }
+            b'd' | b'e' => {
+                let b = vm.value_to_float(&v)?.to_le_bytes();
+                return Ok(Value::Str(ZStr::from(&b[..])));
+            }
+            _ => {}
+        }
+    }
     let values: Vec<Value> = a.values.iter().skip(1).map(Value::deref).collect();
     let log = RefCell::new(Vec::new());
     {
@@ -77,7 +137,7 @@ fn pack_fn(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
             .collect();
         let mut sink = Notices::new();
         // Format errors are reported by the second pass.
-        let _ = pack::pack(format.as_bytes(), &rec, &mut sink);
+        let _ = pack::pack(fmt, &rec, &mut sink);
     }
     let mut conv: Vec<PackConverted> = values.iter().map(|_| PackConverted::default()).collect();
     for (idx, kind) in log.into_inner() {
@@ -89,20 +149,84 @@ fn pack_fn(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
         }
     }
     let mut n = Notices::new();
-    let r = pack::pack(format.as_bytes(), &conv, &mut n);
+    let r = pack::pack(fmt, &conv, &mut n);
     emit(vm, n)?;
     Ok(bytes(check(vm, r)?))
 }
 
 fn unpack_fn(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     let (format, data) = (a.str(0), a.str(1));
+    let off = a.int(2);
+    let fmt = format.as_bytes();
+    if fmt.len() == 1 && off >= 0 {
+        let db = data.as_bytes();
+        let off_u = usize::try_from(off).unwrap_or(usize::MAX);
+        if off_u <= db.len() {
+            let s = &db[off_u..];
+            let fast = match fmt[0] {
+                b'c' if !s.is_empty() => {
+                    #[allow(clippy::cast_possible_wrap)]
+                    Some(Value::Int(i64::from(s[0] as i8)))
+                }
+                b'C' if !s.is_empty() => Some(Value::Int(i64::from(s[0]))),
+                b's' if s.len() >= 2 => {
+                    Some(Value::Int(i64::from(i16::from_le_bytes([s[0], s[1]]))))
+                }
+                b'S' | b'v' if s.len() >= 2 => {
+                    Some(Value::Int(i64::from(u16::from_le_bytes([s[0], s[1]]))))
+                }
+                b'n' if s.len() >= 2 => {
+                    Some(Value::Int(i64::from(u16::from_be_bytes([s[0], s[1]]))))
+                }
+                b'i' | b'l' if s.len() >= 4 => Some(Value::Int(i64::from(i32::from_le_bytes([
+                    s[0], s[1], s[2], s[3],
+                ])))),
+                b'I' | b'L' | b'V' if s.len() >= 4 => Some(Value::Int(i64::from(
+                    u32::from_le_bytes([s[0], s[1], s[2], s[3]]),
+                ))),
+                b'N' if s.len() >= 4 => Some(Value::Int(i64::from(u32::from_be_bytes([
+                    s[0], s[1], s[2], s[3],
+                ])))),
+                b'q' | b'Q' | b'P' if s.len() >= 8 => {
+                    let b = [s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]];
+                    #[allow(clippy::cast_possible_wrap)]
+                    Some(Value::Int(u64::from_le_bytes(b) as i64))
+                }
+                b'J' if s.len() >= 8 => {
+                    let b = [s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]];
+                    #[allow(clippy::cast_possible_wrap)]
+                    Some(Value::Int(u64::from_be_bytes(b) as i64))
+                }
+                b'f' | b'g' if s.len() >= 4 => Some(Value::Float(f64::from(f32::from_le_bytes([
+                    s[0], s[1], s[2], s[3],
+                ])))),
+                b'G' if s.len() >= 4 => Some(Value::Float(f64::from(f32::from_be_bytes([
+                    s[0], s[1], s[2], s[3],
+                ])))),
+                b'd' | b'e' if s.len() >= 8 => {
+                    let b = [s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]];
+                    Some(Value::Float(f64::from_le_bytes(b)))
+                }
+                b'E' if s.len() >= 8 => {
+                    let b = [s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]];
+                    Some(Value::Float(f64::from_be_bytes(b)))
+                }
+                _ => None,
+            };
+            if let Some(val) = fast {
+                let mut arr = ZArray::with_capacity(1);
+                arr.make_mut().insert(php_runtime::ArrayKey::Int(1), val);
+                return Ok(Value::Array(arr));
+            }
+        }
+    }
     // `C*`/`c*` (one element per remaining byte) is the format that can
     // turn a script-sized string into a huge array.
-    if format.windows(2).any(|w| matches!(w, [b'c' | b'C', b'*'])) {
+    if fmt.windows(2).any(|w| matches!(w, [b'c' | b'C', b'*'])) {
         mem::check(vm, data.len().saturating_mul(mem::elem(0)))?;
     }
     let mut n = Notices::new();
-    let r = pack::unpack(format.as_bytes(), data.as_bytes(), a.int(2), &mut n);
+    let r = pack::unpack(fmt, data.as_bytes(), off, &mut n);
     emit(vm, n)?;
     let r = check(vm, r)?;
     Ok(match r {

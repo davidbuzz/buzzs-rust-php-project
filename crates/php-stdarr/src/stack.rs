@@ -30,6 +30,36 @@ pub fn array_push_owned(array: &PhpRef, values: Vec<Value>) -> RtResult<i64> {
     })?
 }
 
+/// [`array_push`] of a single owned value: avoids allocating an
+/// intermediate `Vec`.
+pub fn array_push_one(array: &PhpRef, value: Value) -> RtResult<i64> {
+    with_array_in_place(array, "array_push", 1, "array", |a| {
+        a.make_mut().push(value).map_err(|_| cannot_add_element())?;
+        Ok(len_i64(a))
+    })?
+}
+
+/// [`array_push`] of non-reference values borrowed from the argument list:
+/// avoids allocating an intermediate `Vec`.
+///
+/// The caller must ensure `values` contains no [`Value::Reference`], which
+/// could alias `array` under [`with_array_in_place`].
+pub fn array_push_plain(array: &PhpRef, values: &[Value]) -> RtResult<i64> {
+    with_array_in_place(array, "array_push", 1, "array", |a| {
+        if !values.is_empty() {
+            let t = a.make_mut();
+            for v in values {
+                let elem = match v {
+                    Value::Int(i) => Value::Int(*i),
+                    other => other.clone(),
+                };
+                t.push(elem).map_err(|_| cannot_add_element())?;
+            }
+        }
+        Ok(len_i64(a))
+    })?
+}
+
 /// `array_pop(array &$array): mixed`.
 pub fn array_pop(array: &PhpRef) -> RtResult<Value> {
     let v = with_array_in_place(array, "array_pop", 1, "array", |a| {

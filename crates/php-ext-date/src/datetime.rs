@@ -470,22 +470,39 @@ fn get_timezone(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     }
 }
 
+fn with_subject_time<R>(
+    vm: &mut Vm,
+    a: &Args,
+    f: impl FnOnce(&mut Time) -> R,
+) -> VmResult<R> {
+    if let Some(o) = a.this.as_ref() {
+        with_time(vm, o, f)
+    } else if let Some(Value::Object(o)) = a.values.first() {
+        with_time(vm, o, f)
+    } else {
+        let (o, _) = subject(a);
+        with_time(vm, &o, f)
+    }
+}
+
 fn get_offset(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
-    let (o, _) = subject(a);
-    let off = with_time(vm, &o, |t| api::offset(t))?;
+    let off = with_subject_time(vm, a, |t| api::offset(t))?;
     Ok(Value::Int(off))
 }
 
 fn get_timestamp(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
-    let (o, _) = subject(a);
-    let ts = with_time(vm, &o, api::timestamp)?;
+    let ts = with_subject_time(vm, a, api::timestamp)?;
     Ok(Value::Int(ts))
 }
 
 fn get_microsecond(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
-    let o = this(a);
-    let t = require_time(vm, &o)?;
-    Ok(Value::Int(t.us))
+    let us = if let Some(o) = a.this.as_ref() {
+        with_time(vm, o, |t| t.us)?
+    } else {
+        let o = this(a);
+        with_time(vm, &o, |t| t.us)?
+    };
+    Ok(Value::Int(us))
 }
 
 fn diff(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {

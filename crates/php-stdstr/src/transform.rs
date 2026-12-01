@@ -103,8 +103,24 @@ impl TrimMode {
 
 /// Default `$characters` of the trim family: `" \n\r\t\v\0"` plus `\f`
 /// (PHP 8.4 added form feed to `php_is_whitespace`).
+#[inline]
 fn is_trim_whitespace(c: u8) -> bool {
-    matches!(c, b' ' | b'\x0c' | b'\n' | b'\r' | b'\t' | b'\x0b' | 0)
+    const MASK: u64 = (1 << 0)
+        | (1 << b'\t')
+        | (1 << b'\n')
+        | (1 << b'\x0b')
+        | (1 << b'\x0c')
+        | (1 << b'\r')
+        | (1 << b' ');
+    c <= b' ' && ((MASK >> c) & 1) != 0
+}
+
+/// Fast path of [`trim`] for PHP's default whitespace set (no charmask
+/// parsing, no notices).
+#[inline]
+#[must_use]
+pub fn trim_default(s: &[u8], mode: TrimMode) -> &[u8] {
+    trim_by(s, mode, is_trim_whitespace)
 }
 
 /// `php_trim_int()`; backs `trim()`, `ltrim()`, `rtrim()` and `chop()`.
@@ -113,6 +129,7 @@ fn is_trim_whitespace(c: u8) -> bool {
 /// set).  A multi-byte `what` goes through [`charmask`], whose warnings are
 /// attributed to [`TrimMode::func_name`] (the VM should rewrite the name to
 /// `chop` for that alias via [`Notice::func`]).
+#[inline]
 pub fn trim<'a>(
     s: &'a [u8],
     what: Option<&[u8]>,
@@ -309,21 +326,31 @@ pub fn chunk_split(s: &[u8], chunklen: i64, end: &[u8]) -> StdResult<Vec<u8>> {
 /// Backs `nl2br(string $string, bool $use_xhtml = true)`: inserts `<br />`
 /// (or `<br>`) before every `\r\n`, `\n\r`, `\n` and `\r`.
 pub fn nl2br(s: &[u8], is_xhtml: bool) -> Vec<u8> {
+    let Some(first) = crate::search::find_any_byte2(s, b'\n', b'\r') else {
+        return s.to_vec();
+    };
     let tag: &[u8] = if is_xhtml { b"<br />" } else { b"<br>" };
-    let mut out = Vec::with_capacity(s.len());
-    let mut i = 0;
-    while i < s.len() {
+    let mut out = Vec::with_capacity(s.len() + tag.len());
+    let mut pos = 0;
+    let mut i = first;
+    loop {
+        out.extend_from_slice(&s[pos..i]);
+        out.extend_from_slice(tag);
         let c = s[i];
-        if c == b'\r' || c == b'\n' {
-            out.extend_from_slice(tag);
-            let next = s.get(i + 1).copied();
-            if (c == b'\r' && next == Some(b'\n')) || (c == b'\n' && next == Some(b'\r')) {
-                out.push(c);
-                i += 1;
-            }
+        let next = s.get(i + 1).copied();
+        if (c == b'\r' && next == Some(b'\n')) || (c == b'\n' && next == Some(b'\r')) {
+            out.push(c);
+            i += 1;
         }
         out.push(s[i]);
-        i += 1;
+        pos = i + 1;
+        match crate::search::find_any_byte2(&s[pos..], b'\n', b'\r') {
+            Some(rel) => i = pos + rel,
+            None => {
+                out.extend_from_slice(&s[pos..]);
+                break;
+            }
+        }
     }
     out
 }

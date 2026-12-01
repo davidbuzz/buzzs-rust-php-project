@@ -3,6 +3,8 @@
 //! `IntlIterator`: wraps a native element source (string enumerations,
 //! break iterator boundaries and parts) as a PHP `Iterator`.
 
+use std::borrow::Cow;
+
 use php_runtime::{Obj, Value, ZStr};
 use php_vm::ext::{Args, NativeFn, NativeIterator, VmResult};
 use php_vm::Vm;
@@ -52,18 +54,18 @@ pub(crate) fn gc_payload(d: &dyn std::any::Any, v: &mut php_vm::gc::GcVisitor<'_
     }
 }
 
-/// A string enumeration (a list fetched up front).
+/// A string enumeration (a list fetched up front, either owned or static).
 pub(crate) struct StringList {
-    items: Vec<String>,
+    items: Cow<'static, [String]>,
     pos: usize,
     started: bool,
 }
 
 impl StringList {
     /// Wraps a list.
-    pub(crate) fn new(items: Vec<String>) -> Self {
+    pub(crate) fn new(items: impl Into<Cow<'static, [String]>>) -> Self {
         Self {
-            items,
+            items: items.into(),
             pos: 0,
             started: false,
         }
@@ -115,7 +117,10 @@ pub(crate) fn wrap(vm: &mut Vm, class: &str, src: Box<dyn IterSource>) -> VmResu
 }
 
 /// Creates an `IntlIterator` over strings (`IntlIterator_from_StringEnumeration`).
-pub(crate) fn from_strings(vm: &mut Vm, items: Vec<String>) -> VmResult<Value> {
+pub(crate) fn from_strings(
+    vm: &mut Vm,
+    items: impl Into<Cow<'static, [String]>>,
+) -> VmResult<Value> {
     let o = wrap(vm, "IntlIterator", Box::new(StringList::new(items)))?;
     // `ZVAL_OBJ_COPY(&zoi->wrapping_obj, Z_OBJ_P(object))`.
     let this = o.clone();

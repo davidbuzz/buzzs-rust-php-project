@@ -4216,7 +4216,74 @@ pub fn try_reserve_memory(bytes: usize) -> bool {
     php_memlimit::try_reserve(bytes).is_ok()
 }
 
+/// `zend_call_stack_get_linux` (`Zend/zend_call_stack.c`): returns the
+/// current OS thread's `(stack_base_high_addr, stack_size)` via
+/// `pthread_getattr_np` + `pthread_attr_getstack` (clamped by
+/// `RLIMIT_STACK` when smaller).
+#[cfg(target_os = "linux")]
+fn os_thread_stack() -> Option<(usize, usize)> {
+    // SAFETY: POSIX pthread_getattr_np / pthread_attr_getstack / getrlimit
+    // read the current thread's stack bounds into stack-local out-params.
+    unsafe {
+        let mut attr: libc::pthread_attr_t = std::mem::zeroed();
+        if libc::pthread_getattr_np(libc::pthread_self(), &raw mut attr) != 0 {
+            return None;
+        }
+        let mut addr: *mut libc::c_void = std::ptr::null_mut();
+        let mut size: libc::size_t = 0;
+        let rc = libc::pthread_attr_getstack(&raw const attr, &raw mut addr, &raw mut size);
+        libc::pthread_attr_destroy(&raw mut attr);
+        if rc != 0 || addr.is_null() || size == 0 {
+            return None;
+        }
+        let mut rlim: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_STACK, &raw mut rlim) == 0
+            && rlim.rlim_cur != libc::RLIM_INFINITY
+            && rlim.rlim_cur > 0
+        {
+            let rlim_sz = usize::try_from(rlim.rlim_cur).unwrap_or(usize::MAX);
+            if rlim_sz < size {
+                size = rlim_sz;
+            }
+        }
+        let high = (addr as usize).saturating_add(size);
+        Some((high, size))
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn os_thread_stack() -> Option<(usize, usize)> {
+    None
+}
+
 impl Vm {
+    /// Default `zend.reserved_stack_size` when configured as 0
+    /// (`OnUpdateReservedStackSize`: `ZEND_ALLOCA_MAX_SIZE + 16K`).
+    pub(crate) const DEFAULT_RESERVED_STACK: usize = 48 << 10;
+
+    /// Usable call stack budget in bytes (`zend.max_allowed_stack_size -
+    /// zend.reserved_stack_size`), or `None` when `zend.max_allowed_stack_size`
+    /// is negative (`-1`, unlimited). Matches `Zend/zend_call_stack.c`.
+    #[must_use]
+    pub fn call_stack_usable_size(&self) -> Option<usize> {
+        let max = self.ini.get_long("zend.max_allowed_stack_size");
+        if max < 0 {
+            return None;
+        }
+        let reserved = match self.ini.get_long("zend.reserved_stack_size") {
+            r if r <= 0 => Self::DEFAULT_RESERVED_STACK,
+            r => usize::try_from(r).unwrap_or(usize::MAX),
+        };
+        let stack_size = if max == 0 {
+            os_thread_stack()
+                .map(|(_, sz)| sz)
+                .unwrap_or(self.native_stack_size.max(8 << 20))
+        } else {
+            usize::try_from(max).unwrap_or(usize::MAX)
+        };
+        Some(stack_size.saturating_sub(reserved))
+    }
+
     /// Whether the native stack used since the first execution exceeds the
     /// usable budget (`zend.max_allowed_stack_size` minus
     /// `zend.reserved_stack_size`, or the thread's stack minus a safety
@@ -4225,7 +4292,25 @@ impl Vm {
     pub fn native_stack_exhausted(&mut self) -> bool {
         let marker = 0u8;
         let here = std::ptr::addr_of!(marker) as usize;
-        if self.native_stack_base == 0 || here > self.native_stack_base {
+        if self.native_stack_base == 0 {
+            if let Some((high, sz)) = os_thread_stack() {
+                // Only adopt the OS thread stack base when `here` is actually
+                // inside the main/OS thread stack (not on a fiber coroutine
+                // stack whose address range lies outside it).
+                if here <= high && high.saturating_sub(here) <= sz {
+                    self.native_stack_base = high;
+                    if self.native_stack_size == (8 << 20) || self.native_stack_size == 0 {
+                        self.native_stack_size = sz;
+                    }
+                } else {
+                    self.native_stack_base = here;
+                    return false;
+                }
+            } else {
+                self.native_stack_base = here;
+                return false;
+            }
+        } else if here > self.native_stack_base {
             self.native_stack_base = here;
             return false;
         }
@@ -4237,7 +4322,7 @@ impl Vm {
             Some(t) => t,
             None => {
                 let reserved = match self.ini.get_long("zend.reserved_stack_size") {
-                    r if r <= 0 => 48 << 10,
+                    r if r <= 0 => Self::DEFAULT_RESERVED_STACK,
                     r => usize::try_from(r).unwrap_or(usize::MAX),
                 };
                 let t = (self.ini.get_long("zend.max_allowed_stack_size"), reserved);

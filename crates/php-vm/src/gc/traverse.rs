@@ -37,6 +37,7 @@ use rustc_hash::FxHashMap;
 use std::any::{Any, TypeId};
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::{Arc, OnceLock, RwLock};
 
 /// Receives the references held by an object's native state.
 pub struct GcVisitor<'a> {
@@ -170,11 +171,11 @@ pub(crate) fn root_frame(f: &Frame) {
 /// never offered to the collector once a run had seen it alive: a callback
 /// (`function () use ($parser)`) kept in a registry and dropped later.
 pub(crate) fn root_native_state(state: &dyn Any) {
-    // The traversal runs under the registry's borrow (it registers
+    // The traversal runs under the registry's read lock (it registers
     // nothing): no handle of the function is taken for the call, which
     // every closure and generator freed would pay.
-    let _ = REGISTRY.try_with(|r| {
-        if let Ok(r) = r.try_borrow() {
+    if let Some(reg) = REGISTRY.get() {
+        if let Ok(r) = reg.read() {
             if let Some(f) = r.get(&state.type_id()) {
                 let mut v = GcVisitor {
                     graph: None,
@@ -183,7 +184,7 @@ pub(crate) fn root_native_state(state: &dyn Any) {
                 f(state, &mut v);
             }
         }
-    });
+    }
 }
 
 /// Native object state whose references the collector can enumerate (the
@@ -194,12 +195,15 @@ pub trait GcTraverse: Any {
     fn gc_traverse(&self, v: &mut GcVisitor<'_>);
 }
 
-type TraverseFn = Rc<dyn Fn(&dyn Any, &mut GcVisitor<'_>)>;
+type TraverseFn = Arc<dyn Fn(&dyn Any, &mut GcVisitor<'_>) + Send + Sync>;
 
-thread_local! {
-    // Looked up once per object with native state in every run: a `TypeId`
-    // is already a hash, `SipHash` over it was 6% of a run.
-    static REGISTRY: RefCell<FxHashMap<TypeId, TraverseFn>> = RefCell::new(FxHashMap::default());
+// Looked up once per object with native state in every run: a `TypeId`
+// is already a hash, `SipHash` over it was 6% of a run.
+// Process-wide so traversals registered at MINIT are visible on every thread.
+static REGISTRY: OnceLock<RwLock<FxHashMap<TypeId, TraverseFn>>> = OnceLock::new();
+
+fn registry() -> &'static RwLock<FxHashMap<TypeId, TraverseFn>> {
+    REGISTRY.get_or_init(|| RwLock::new(FxHashMap::default()))
 }
 
 /// Registers `T` (stored with `object::set_internal`) as traversable.
@@ -216,32 +220,36 @@ pub fn register_traverse_with<T: Any>(f: fn(&T, &mut GcVisitor<'_>)) {
 }
 
 fn insert<T: Any>(f: fn(&T, &mut GcVisitor<'_>), replace: bool) {
-    let erased: TraverseFn = Rc::new(move |state: &dyn Any, v: &mut GcVisitor<'_>| {
+    let erased: TraverseFn = Arc::new(move |state: &dyn Any, v: &mut GcVisitor<'_>| {
         if let Some(s) = state.downcast_ref::<T>() {
             f(s, v);
         }
     });
-    REGISTRY.with(|r| {
-        let mut r = r.borrow_mut();
-        if replace {
-            r.insert(TypeId::of::<T>(), erased);
-        } else {
-            r.entry(TypeId::of::<T>()).or_insert(erased);
-        }
-    });
+    let mut r = registry()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if replace {
+        r.insert(TypeId::of::<T>(), erased);
+    } else {
+        r.entry(TypeId::of::<T>()).or_insert(erased);
+    }
 }
 
 pub(super) fn lookup(t: TypeId) -> Option<TraverseFn> {
     REGISTRY
-        .try_with(|r| r.try_borrow().ok().and_then(|r| r.get(&t).cloned()))
+        .get()?
+        .read()
         .ok()
-        .flatten()
+        .and_then(|r| r.get(&t).cloned())
 }
 
 /// Whether native state of this type is traversed (and hence dropped when
 /// its object is garbage).
 pub(super) fn is_traversed(state: &dyn Any) -> bool {
-    lookup(state.type_id()).is_some()
+    REGISTRY
+        .get()
+        .and_then(|reg| reg.read().ok())
+        .is_some_and(|r| r.contains_key(&state.type_id()))
 }
 
 /// The engine's own state types. A module may register a more complete

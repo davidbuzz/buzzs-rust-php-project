@@ -18,6 +18,7 @@ use std::cmp::Ordering;
 
 use crate::error::{StdError, StdResult};
 
+#[inline]
 fn three_way(a: usize, b: usize) -> i64 {
     match a.cmp(&b) {
         Ordering::Less => -1,
@@ -26,40 +27,62 @@ fn three_way(a: usize, b: usize) -> i64 {
     }
 }
 
-fn diff_bytes(a: &[u8], b: &[u8], fold: bool) -> Option<i64> {
-    a.iter().zip(b).find_map(|(&x, &y)| {
-        let (x, y) = if fold {
-            (x.to_ascii_lowercase(), y.to_ascii_lowercase())
-        } else {
-            (x, y)
-        };
-        (x != y).then(|| i64::from(x) - i64::from(y))
-    })
+#[inline]
+fn cmp_bytes(a: &[u8], b: &[u8]) -> i64 {
+    let n = a.len().min(b.len());
+    // Fast path: compiles directly to vectorised `memcmp` when equal.
+    if a[..n] == b[..n] {
+        return three_way(a.len(), b.len());
+    }
+    for (&x, &y) in a[..n].iter().zip(&b[..n]) {
+        if x != y {
+            return i64::from(x) - i64::from(y);
+        }
+    }
+    three_way(a.len(), b.len())
+}
+
+#[inline]
+fn cmp_bytes_ci(a: &[u8], b: &[u8]) -> i64 {
+    for (&x, &y) in a.iter().zip(b) {
+        if x != y {
+            let lx = x.to_ascii_lowercase();
+            let ly = y.to_ascii_lowercase();
+            if lx != ly {
+                return i64::from(lx) - i64::from(ly);
+            }
+        }
+    }
+    three_way(a.len(), b.len())
 }
 
 /// `zend_binary_strcmp()`; backs `strcmp(string $string1, string $string2): int`.
+#[inline]
 pub fn strcmp(s1: &[u8], s2: &[u8]) -> i64 {
-    diff_bytes(s1, s2, false).unwrap_or_else(|| three_way(s1.len(), s2.len()))
+    cmp_bytes(s1, s2)
 }
 
 /// `zend_binary_strcasecmp()` (ASCII case folding); backs
 /// `strcasecmp(string $string1, string $string2): int`.
+#[inline]
 pub fn strcasecmp(s1: &[u8], s2: &[u8]) -> i64 {
-    diff_bytes(s1, s2, true).unwrap_or_else(|| three_way(s1.len(), s2.len()))
+    cmp_bytes_ci(s1, s2)
 }
 
 /// `zend_binary_strncmp()` for a non-negative length.
+#[inline]
 pub fn binary_strncmp(s1: &[u8], s2: &[u8], length: usize) -> i64 {
     let a = &s1[..length.min(s1.len())];
     let b = &s2[..length.min(s2.len())];
-    diff_bytes(a, b, false).unwrap_or_else(|| three_way(a.len(), b.len()))
+    cmp_bytes(a, b)
 }
 
 /// `zend_binary_strncasecmp()` for a non-negative length.
+#[inline]
 pub fn binary_strncasecmp(s1: &[u8], s2: &[u8], length: usize) -> i64 {
     let a = &s1[..length.min(s1.len())];
     let b = &s2[..length.min(s2.len())];
-    diff_bytes(a, b, true).unwrap_or_else(|| three_way(a.len(), b.len()))
+    cmp_bytes_ci(a, b)
 }
 
 fn check_length(func: &'static str, length: i64) -> StdResult<usize> {
