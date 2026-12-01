@@ -725,7 +725,22 @@ impl Connection {
             if hdr.version < VERSION_1 {
                 return self.lost();
             }
-            if hdr.id == self.id.get() && hdr.kind == STDIN {
+            // `STDIN` the script has not read yet: its body, still the
+            // script's to read (`php://input`), or a partly-read record
+            // with more to come. The watch stops before it, as php-src
+            // reads nothing of the connection while a script runs; what
+            // the web server does after it (closing its side once it
+            // sent everything) is then not seen either. Only the empty
+            // record that ends a body already read is not the script's:
+            // `handle_record` takes it, and the watch goes on, so an
+            // abort, or a connection closed after the body, is still
+            // seen. (`read_request` leaves that record on the socket
+            // for the next request to skip; php-src reads the body out
+            // before running the script, but not its terminator.)
+            if hdr.id == self.id.get()
+                && hdr.kind == STDIN
+                && (hdr.len != 0 || self.in_len.get() != 0)
+            {
                 return self.stop_watching();
             }
             let mut rec = vec![0u8; HEADER_LEN + hdr.len + hdr.padding];
