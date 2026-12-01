@@ -705,9 +705,18 @@ pub(crate) fn var_dump(
             out.put(s.as_bytes());
             match zv {
                 Some(z) if !s.is_interned() => {
-                    let n = match identity(value) {
-                        Some(id) => rc_of(s.refcount() as usize, z, id),
-                        None => rc(s.refcount() as usize, z),
+                    // A string kept in the handle is never counted: no
+                    // other handle shares it, so the count php-src would
+                    // read is the one PHP itself adds to a value as it is
+                    // dumped — the variable and the sent temporary for an
+                    // argument, one holder for anything inside a container.
+                    let n = if s.is_counted() {
+                        match identity(value) {
+                            Some(id) => rc_of(s.refcount() as usize, z, id),
+                            None => rc(s.refcount() as usize, z),
+                        }
+                    } else {
+                        z.extra.max(1)
                     };
                     out.put(format!("\" refcount({n})\n").as_bytes());
                 }
