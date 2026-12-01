@@ -28,45 +28,59 @@ They run when app-tests/apps/ has the two applications and the database is
 reachable (see timing_apps.py), and are skipped with a note otherwise.
 
 usage: python3 perf/bench/timing.py [<candidate-php>] [--ref PHP (default /usr/bin/php8.5)] [--filter RX] [--rounds N]
-                                    [--no-build] [--no-apps | --apps-only]
+                                    [--no-build] [--no-apps | --apps-only] [--no-funcs | --funcs-only]
+                                    [--func-threshold F (default 1.10)]
   Without <candidate-php>, it first builds the release `php` from this checkout
   (`cargo build --release -p php-cli`, so target/release/php, or CARGO_TARGET_DIR
   when set; a few seconds when nothing changed, up to ~15 minutes after source
   changes) and measures that. --no-build measures the binary already there.
-  --no-apps leaves the apps out; --apps-only times only them. --filter applies to
-  their names too (apps/wordpress/home, apps/mediawiki/article, ...).
+  --no-apps leaves the apps out; --apps-only times only them. --no-funcs skips
+  dynamic internal-function discovery; --funcs-only times only the dynamically
+  discovered internal functions slower than C by >= --func-threshold (1.10x).
+  --filter applies to all names (ops/<fn>.php, apps/wordpress/home, ...).
 Exit status: 0 = every total within 1.10 x C, 1 = over, 2 = usage / environment error.
 """
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import timing_apps  # noqa: E402 (beside this script, also under python3 -I)
+import timing_funcs  # noqa: E402
 ROOT = os.path.abspath(os.path.join(HERE, '..', '..'))
 ZEND = os.path.join(ROOT, 'modules', 'php-src', 'Zend')
 FLOOR = 1.10
-OPS = ['empty_loop', 'int_add', 'float_mul', 'is_smaller_jmp', 'concat_assign', 'dim_read',
-       'dim_write', 'hash_read', 'prop_read', 'prop_write', 'strlen', 'abs', 'count',
-       'userfunc', 'userfunc_typed', 'method', 'static_method', 'closure', 'new_obj',
-       'date', 'preg_match', 'sprintf', 'str_repeat']
+# Non-function VM micro-ops on disk; PHP internal function micro-ops are
+# discovered dynamically on the fly by timing_funcs (only those >= 1.10x C).
+VM_OPS = ['empty_loop', 'int_add', 'float_mul', 'is_smaller_jmp', 'concat_assign', 'dim_read',
+          'dim_write', 'hash_read', 'prop_read', 'prop_write', 'userfunc', 'userfunc_typed',
+          'method', 'static_method', 'closure', 'new_obj']
 # memory_limit only so that an unbounded script cannot take the box down
 # (CLAUDE.md); opcache.enable_cli is C's CLI default, stated for clarity.
 COMMON = ['-d', 'memory_limit=1G', '-d', 'opcache.enable_cli=0']
 
 
-def inputs():
-    yield 'zend/bench.php', os.path.join(ZEND, 'bench.php')
-    yield 'zend/micro_bench.php', os.path.join(ZEND, 'micro_bench.php')
-    suite = os.path.join(HERE, 'suite')
-    for f in sorted(os.listdir(suite)):
-        if f.endswith('.php'):
-            yield f'suite/{f}', os.path.join(suite, f)
-    for op in OPS:
-        yield f'ops/{op}.php', os.path.join(HERE, f'{op}.php')
+def inputs(slow_funcs=(), vdir=None, funcs_only=False):
+    if not funcs_only:
+        yield 'zend/bench.php', os.path.join(ZEND, 'bench.php')
+        yield 'zend/micro_bench.php', os.path.join(ZEND, 'micro_bench.php')
+        suite = os.path.join(HERE, 'suite')
+        for f in sorted(os.listdir(suite)):
+            if f.endswith('.php'):
+                yield f'suite/{f}', os.path.join(suite, f)
+        for op in VM_OPS:
+            yield f'ops/{op}.php', os.path.join(HERE, f'{op}.php')
+    for spec in slow_funcs:
+        name = spec['name']
+        path = os.path.join(vdir, f'{name}.php')
+        with open(path, 'w') as fh:
+            fh.write(timing_funcs.make_virtual_script(spec))
+        yield f'ops/{name}.php', path
 
 
 def run_once(binary, script, cores):
@@ -103,6 +117,8 @@ def main():
     filt = None
     build = True
     apps = 'yes'
+    funcs = 'yes'
+    func_threshold = FLOOR
     rounds = int(os.environ.get('ROUNDS', '5'))
     while args:
         a = args.pop(0)
@@ -121,6 +137,13 @@ def main():
             apps = 'no'
         elif a == '--apps-only':
             apps = 'only'
+        elif a == '--no-funcs':
+            funcs = 'no'
+        elif a == '--funcs-only':
+            funcs = 'only'
+            apps = 'no'
+        elif a == '--func-threshold':
+            func_threshold = float(args.pop(0))
         elif not a.startswith('-') and cand is None:
             cand = os.path.abspath(a)
         else:
@@ -144,29 +167,43 @@ def main():
             return 2
     print(f'# candidate {cand}\n# reference {ref}\n# {rounds} rounds, cores {cores or "any"}, '
           'fastest round per input\n', flush=True)
-    if apps != 'only':
-        print(f"{'input':<28} {'C wall s':>9} {'ours wall s':>11} {'ratio':>6}   "
-              f"{'C cpu s':>8} {'ours cpu s':>10} {'ratio':>6}")
-    tot = {'cw': 0.0, 'ow': 0.0, 'cc': 0.0, 'oc': 0.0}
-    failed = []
-    for name, script in (inputs() if apps != 'only' else ()):
-        if filt and not filt.search(name):
-            continue
-        best = {'c': [float('inf'), float('inf')], 'o': [float('inf'), float('inf')]}
-        for _ in range(rounds):
-            for key, binary in (('c', ref), ('o', cand)):
-                wall, cpu, rc = run_once(binary, script, cores)
-                if rc != 0:
-                    failed.append(f'{name} ({"C" if key == "c" else "ours"} exit {rc})')
-                best[key][0] = min(best[key][0], wall)
-                best[key][1] = min(best[key][1], cpu)
-        (cw, cc), (ow, oc) = best['c'], best['o']
-        tot['cw'] += cw
-        tot['ow'] += ow
-        tot['cc'] += cc
-        tot['oc'] += oc
-        print(f'{name:<28} {cw:9.3f} {ow:11.3f} {ow / cw:6.2f}   {cc:8.3f} {oc:10.3f} '
-              f'{(oc / cc if cc else 0):6.2f}', flush=True)
+    slow_funcs = []
+    vdir = None
+    if apps != 'only' and funcs != 'no':
+        slow_funcs, tested = timing_funcs.discover_slow_funcs(
+            cand, ref, cores, threshold=func_threshold)
+        print(f'# dynamic virtual ops: {len(slow_funcs)} of {tested} testable PHP functions '
+              f'slower than C by >= {func_threshold:.2f}x', flush=True)
+        print(f'# testable_slow_funcs = {[s["name"] for s in slow_funcs]!r}\n', flush=True)
+        vdir = tempfile.mkdtemp(prefix='php_timing_vops_')
+    try:
+        if apps != 'only':
+            print(f"{'input':<28} {'C wall s':>9} {'ours wall s':>11} {'ratio':>6}   "
+                  f"{'C cpu s':>8} {'ours cpu s':>10} {'ratio':>6}")
+        tot = {'cw': 0.0, 'ow': 0.0, 'cc': 0.0, 'oc': 0.0}
+        failed = []
+        work = inputs(slow_funcs, vdir, funcs_only=(funcs == 'only')) if apps != 'only' else ()
+        for name, script in work:
+            if filt and not filt.search(name):
+                continue
+            best = {'c': [float('inf'), float('inf')], 'o': [float('inf'), float('inf')]}
+            for _ in range(rounds):
+                for key, binary in (('c', ref), ('o', cand)):
+                    wall, cpu, rc = run_once(binary, script, cores)
+                    if rc != 0:
+                        failed.append(f'{name} ({"C" if key == "c" else "ours"} exit {rc})')
+                    best[key][0] = min(best[key][0], wall)
+                    best[key][1] = min(best[key][1], cpu)
+            (cw, cc), (ow, oc) = best['c'], best['o']
+            tot['cw'] += cw
+            tot['ow'] += ow
+            tot['cc'] += cc
+            tot['oc'] += oc
+            print(f'{name:<28} {cw:9.3f} {ow:11.3f} {ow / cw:6.2f}   {cc:8.3f} {oc:10.3f} '
+                  f'{(oc / cc if cc else 0):6.2f}', flush=True)
+    finally:
+        if vdir:
+            shutil.rmtree(vdir, ignore_errors=True)
     ok = True
     if apps != 'only':
         wall_ratio = tot['ow'] / tot['cw'] if tot['cw'] else float('inf')
