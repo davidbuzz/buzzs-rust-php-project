@@ -4912,6 +4912,13 @@ pub struct Vm {
     /// `global $name` slots by the address of the name literal (see
     /// `Vm::global_ref_lit`): (address, slot of the global table).
     pub(crate) global_slot_cache: [(usize, u32); crate::place::GLOBAL_SLOT_CACHE],
+    /// Beside each entry of `global_slot_cache`: which compiled variable of
+    /// the global scope's code has the name (`u32::MAX`: none), as
+    /// [`Vm::bind_global_cached`] last found it by name, for that literal
+    /// (its address) and that code. The `Weak` keeps the op array's
+    /// allocation, so an equal address is the same code.
+    pub(crate) global_main_cv:
+        [(usize, std::rc::Weak<OpArray>, u32); crate::place::GLOBAL_SLOT_CACHE],
     /// Source filter hook.
     pub source_filter: Option<crate::ext::SourceFilterFn>,
     /// Which scripts the source filter may rewrite.
@@ -5210,7 +5217,19 @@ impl Vm {
             let main_cv = if main_slots.is_empty() {
                 (idx < names.len()).then_some(idx)
             } else {
-                match main.code.cv_named(bytes) {
+                // The name's variable in this code, as found last time
+                // (`global_main_cv`), else by name.
+                let entry = &self.global_main_cv[crate::place::global_slot_entry(addr)];
+                let cached =
+                    if entry.0 == addr && std::ptr::eq(entry.1.as_ptr(), Rc::as_ptr(&main.code)) {
+                        (entry.2 != u32::MAX).then_some(entry.2)
+                    } else {
+                        let found = main.code.cv_named(bytes);
+                        self.global_main_cv[crate::place::global_slot_entry(addr)] =
+                            (addr, Rc::downgrade(&main.code), found.unwrap_or(u32::MAX));
+                        found
+                    };
+                match cached {
                     Some(i)
                         if main_slots
                             .get(i as usize)
