@@ -1713,11 +1713,14 @@ fn plan_row(code: &crate::opcode::OpArray, i: usize, inst: &Inst) -> Option<(u16
             // Done, it jumps to the op after the call, which is where its
             // row in a trace ends: only a decline is told apart.
             m.mask = ROW_BR_RET;
-            (
-                C_ROW,
-                super::strs::frameless_quick as *const (),
-                1 + fc.tail(),
-            )
+            // A call site resolved by now: the handler without the test of
+            // its cache (the plan's version guard then covers it).
+            let handler = if super::strs::frameless_site_known(code, inst) {
+                super::strs::frameless_quick_known as *const ()
+            } else {
+                super::strs::frameless_quick as *const ()
+            };
+            (C_ROW, handler, 1 + fc.tail())
         }
         _ => return None,
     };
@@ -4472,10 +4475,15 @@ fn plan(
     guards.sort_by_key(|g| (g.base, g.off));
     // A pinned cell or constant fold is only as fresh as the runtime
     // caches that produced it; the prologue's version guard covers the
-    // whole trace when any row of this trace depends on them.
+    // whole trace when any row of this trace depends on them (and so does
+    // a builtin call row that skips its call site's cache test).
+    let known = super::strs::frameless_quick_known as *const () as usize;
     let version_guard = class
         .iter()
-        .any(|&c| matches!(c, C_SPROP | C_SPROPW | C_SPROPISSET | C_SPROPINC | C_CONSTI));
+        .any(|&c| matches!(c, C_SPROP | C_SPROPW | C_SPROPISSET | C_SPROPINC | C_CONSTI))
+        || meta
+            .iter()
+            .any(|m| m.class == C_ROW && usize::try_from(m.lit_a).is_ok_and(|a| a == known));
     Some(Plan {
         head,
         close,
