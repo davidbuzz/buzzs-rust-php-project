@@ -5202,6 +5202,12 @@ pub(super) fn call_native(
     }
     // A leaf builtin (`special::leaf`) whose arguments were computed
     // after the call started, so `leaf_now` could not take it.
+    // (Whether `leaf_prepared` looked at these arguments: then the leaf
+    // test below, which asks the same of them, is not made again.)
+    let leaf_tried = prep.by_name
+        && b.leaf_id() != crate::special::leaf::NONE
+        && !vm.observer.enabled
+        && prep.n <= LEAF_ARGS;
     if prep.by_name && b.leaf_id() != crate::special::leaf::NONE {
         if let Some(r) = vm.leaf_prepared(b, prep.n, prep.calls_len, dst, caller_ip) {
             return Ok(r);
@@ -5242,6 +5248,7 @@ pub(super) fn call_native(
     // a name (readied with its `$this` or scopes).
     let leaf = b.leaf_id();
     if leaf != crate::special::leaf::NONE
+        && !leaf_tried
         && b.flags & (flags::DEPRECATED | flags::NODISCARD) == 0
         && !b.sends_ref_within(n)
     {
@@ -5299,7 +5306,13 @@ pub(super) fn call_native(
             }),
     );
     let given = args.values.len();
-    args.passed.resize(given, true);
+    // (The record comes back emptied: `passed` is empty. A push per
+    // argument, not `resize`, an out-of-line call of ~30 instructions.)
+    debug_assert_eq!(args.passed.len(), 0);
+    args.passed.reserve(given);
+    for _ in 0..given {
+        args.passed.push(true);
+    }
     let sig = b.signature();
     let nparams = sig.params.len();
     let upto = if b.flags & flags::VARIADIC != 0 {
