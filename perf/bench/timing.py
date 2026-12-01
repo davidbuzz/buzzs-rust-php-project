@@ -197,6 +197,9 @@ def main():
                         failed.append(f'{name} ({"C" if key == "c" else "ours"} exit {rc})')
                     best[key][0] = min(best[key][0], wall)
                     best[key][1] = min(best[key][1], cpu)
+                # Zero repeats for very slow functions (ratio > 5.0).
+                if best['c'][0] > 0 and (best['o'][0] / best['c'][0]) > 5.0:
+                    break
             (cw, cc), (ow, oc) = best['c'], best['o']
             tot['cw'] += cw
             tot['ow'] += ow

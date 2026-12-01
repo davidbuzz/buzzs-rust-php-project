@@ -387,11 +387,12 @@ if ($mode === 'screen') {
             }
             // Calibrate to ~2ms per function (between 500 and 50,000 iters)
             $iters = (int)max(500, min(50000, (int)(2_000_000 / max(10.0, $ns1))));
-            // Best of 3 quick rounds to cancel noise
+            // Best of 3 quick rounds to cancel noise (zero repeats if > 5ms)
             $best = INF;
             for ($r = 0; $r < 3; $r++) {
                 $ns = $runner($iters);
                 if ($ns < $best) $best = $ns;
+                if ($ns * $iters > 5_000_000) break;
             }
             $out = ob_get_clean();
             if (!$had_error && $out === '') {
@@ -425,19 +426,24 @@ def _run_probe(binary, mode, extra_args=(), cores=''):
             pass
 
 
-def make_virtual_script(spec, target_ns_total=60_000_000):
+def make_virtual_script(spec, target_ns_total=60_000_000, max_ours_ns_total=150_000_000):
     """Build a virtual PHP micro-op script with the same format as perf/bench/*.php."""
     name = spec['name']
     setup = spec['setup']
     call = spec['call']
     c_ns = max(5.0, float(spec.get('c_ns', 100.0)))
-    # Choose default $n so C takes ~60ms (clamped to [10_000, 1_000_000]).
-    default_n = max(10_000, min(1_000_000, int(target_ns_total / c_ns)))
+    ours_ns = max(c_ns, float(spec.get('ours_ns', c_ns)))
+    # Choose default $n so C takes ~60ms and candidate stays <= ~150ms.
+    n_c = int(target_ns_total / c_ns)
+    n_o = int(max_ours_ns_total / ours_ns)
+    default_n = max(1_000, min(1_000_000, min(n_c, n_o)))
     # Round to a clean step.
     if default_n >= 100_000:
         default_n = (default_n // 50_000) * 50_000
-    else:
+    elif default_n >= 10_000:
         default_n = (default_n // 10_000) * 10_000
+    else:
+        default_n = (default_n // 1_000) * 1_000
     setup_line = f'{setup}\n' if setup else ''
     return (
         '<?php\n'
