@@ -208,14 +208,17 @@ def main():
             tot['cc'] += cc
             tot['oc'] += oc
             cpu_r = oc / cc if cc else 0.0
-            if name in slow_names:
-                func_rows.append((cpu_r, name, cw, ow, cc, oc))
-            else:
-                print(f'{name:<28} {cw:9.3f} {ow:11.3f} {ow / cw:6.2f}   {cc:8.3f} {oc:10.3f} '
-                      f'{cpu_r:6.2f}', flush=True)
-        for cpu_r, name, cw, ow, cc, oc in sorted(func_rows, key=lambda r: r[0], reverse=True):
             print(f'{name:<28} {cw:9.3f} {ow:11.3f} {ow / cw:6.2f}   {cc:8.3f} {oc:10.3f} '
                   f'{cpu_r:6.2f}', flush=True)
+            if name in slow_names:
+                func_rows.append((cpu_r, name, cw, ow, cc, oc))
+        if len(func_rows) > 1:
+            print(f"\n# dynamic function ops sorted by CPU ratio (last column):")
+            print(f"{'input':<28} {'C wall s':>9} {'ours wall s':>11} {'ratio':>6}   "
+                  f"{'C cpu s':>8} {'ours cpu s':>10} {'ratio':>6}")
+            for cpu_r, name, cw, ow, cc, oc in sorted(func_rows, key=lambda r: r[0], reverse=True):
+                print(f'{name:<28} {cw:9.3f} {ow:11.3f} {ow / cw:6.2f}   {cc:8.3f} {oc:10.3f} '
+                      f'{cpu_r:6.2f}', flush=True)
     finally:
         if vdir:
             shutil.rmtree(vdir, ignore_errors=True)
