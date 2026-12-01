@@ -22,6 +22,75 @@ ROOT = os.path.abspath(os.path.join(HERE, '..', '..'))
 COMMON = ['-d', 'memory_limit=1G', '-d', 'opcache.enable_cli=0']
 DEFAULT_THRESHOLD = 1.10
 
+ORDERED_FUNCS = [
+    'intltz_create_enumeration', 'get_current_user', 'intltz_create_default', 'date_timestamp_get', 'get_cfg_var', 'mb_chr',
+    'mb_strpos', 'substr_compare', 'nl2br', 'unpack', 'stripos', 'substr_count',
+    'strncasecmp', 'intltz_get_unknown', 'unixtojd', 'timezone_name_get', 'mb_str_pad', 'is_callable',
+    'chop', 'array_all', 'strripos', 'easter_days', 'get_mangled_object_vars', 'strncmp',
+    'array_push', 'addslashes', 'strrpos', 'array_sum', 'pack', 'mb_strcut',
+    'array_product', 'get_debug_type', 'ctype_upper', 'strchr', 'basename', 'checkdate',
+    'pow', 'mb_ord', 'ctype_lower', 'date_timezone_get', 'krsort', 'ctype_cntrl',
+    'array_search', 'array_replace', 'date_default_timezone_get', 'array_pop', 'strpbrk', 'stristr',
+    'array_shift', 'get_object_vars', 'array_pad', 'intltz_get_gmt', 'ctype_space', 'date_offset_get',
+    'ctype_punct', 'array_diff', 'iptcparse', 'ctype_xdigit', 'array_filter', 'ctype_digit',
+    'ctype_alpha', 'array_column', 'date_diff', 'strrchr', 'date_get_last_errors', 'quoted_printable_decode',
+    'range', 'gettimeofday', 'array_replace_recursive', 'ip2long', 'timezone_offset_get', 'decbin',
+    'str_word_count', 'ctype_alnum', 'mb_strwidth', 'str_repeat', 'ksort', 'strrev',
+    'mb_substr_count', 'bin2hex', 'stripcslashes', 'array_map', 'is_subclass_of', 'mb_scrub',
+    'get_include_path', 'base64_encode', 'bcpow', 'json_encode', 'decoct', 'http_build_query',
+    'base64_decode', 'array_any', 'json_last_error_msg', 'array_reduce', 'preg_split', 'chunk_split',
+    'preg_last_error', 'soundex', 'mb_encoding_aliases', 'array_fill', 'ctype_graph', 'stripslashes',
+    'mb_preferred_mime_name', 'get_class_methods', 'array_slice', 'urldecode', 'mb_convert_encoding', 'strnatcmp',
+    'array_intersect_assoc', 'clone', 'array_merge_recursive', 'ctype_print', 'preg_match', 'timezone_location_get',
+    'array_splice', 'phpversion', 'hebrev', 'mb_decode_mimeheader', 'mb_strimwidth', 'mb_strrpos',
+    'array_unshift', 'gmp_random_bits', 'str_rot13', 'mb_strrchr', 'rawurldecode', 'mb_substr',
+    'easter_date', 'array_find', 'http_get_last_response_headers', 'bcdiv', 'intltz_get_tz_data_version', 'array_diff_key',
+    'mb_strstr', 'array_diff_assoc', 'filter_has_var', 'parse_str', 'mt_rand', 'ucwords',
+    'http_clear_last_response_headers', 'iconv_get_encoding', 'preg_match_all', 'get_exception_handler', 'inet_pton', 'mb_strtoupper',
+    'quotemeta', 'array_fill_keys', 'getrandmax', 'mt_getrandmax', 'mb_list_encodings', 'vsprintf',
+    'timezone_abbreviations_list', 'get_error_handler', 'urlencode', 'token_name', 'json_last_error', 'bcmul',
+    'str_ireplace', 'array_intersect_key', 'array_chunk', 'hex2bin', 'mb_convert_case', 'mb_strtolower',
+    'rawurlencode', 'floatval', 'unserialize', 'strspn', 'html_entity_decode', 'bccomp',
+    'natsort', 'asort', 'join', 'strcasecmp', 'wordwrap', 'mb_strlen',
+    'convert_uuencode', 'bcadd', 'bcsub', 'array_count_values', 'substr_replace', 'rand',
+    'array_change_key_case', 'arsort', 'array_merge', 'parse_url', 'natcasesort', 'array_multisort',
+    'implode', 'addcslashes', 'array_flip', 'htmlentities', 'date_timezone_set', 'intlcal_from_date_time',
+    'explode', 'array_values', 'bcmod', 'strip_tags', 'intltz_from_date_time_zone', 'array_find_key',
+    'jddayofweek', 'password_algos', 'mb_ucfirst', 'mb_encode_mimeheader', 'localtime', 'base_convert',
+    'serialize', 'strcmp', 'array_reverse', 'mb_stripos', 'strcspn', 'preg_replace',
+    'mb_convert_kana', 'strstr', 'is_soap_fault', 'array_combine', 'hash_hmac_algos', 'strnatcasecmp',
+    'pi', 'rsort', 'array_keys', 'hash_equals', 'intltz_create_time_zone', 'mb_strripos',
+    'getopt', 'date_date_set', 'mb_stristr', 'sort', 'getdate', 'gmp_import',
+    'fnmatch', 'preg_quote', 'str_replace', 'version_compare', 'gmmktime', 'array_last',
+    'array_unique', 'lcfirst', 'htmlspecialchars', 'frenchtojd', 'intlcal_create_instance', 'date_create_from_format',
+    'sscanf', 'str_pad', 'juliantojd', 'mb_strrichr', 'mb_parse_str', 'mb_lcfirst',
+    'date_create_immutable', 'intlcal_get_now', 'quoted_printable_encode', 'hrtime', 'date_create_immutable_from_format', 'gregoriantojd',
+    'date_isodate_set', 'ucfirst', 'sha1', 'array_first', 'array_key_last', 'bcsqrt',
+    'gmdate', 'array_intersect', 'array_key_first', 'fmod', 'mb_detect_encoding', 'jewishtojd',
+    'preg_last_error_msg', 'timezone_version_get', 'intltz_get_id_for_windows_id', 'date_time_set', 'password_get_info', 'mb_str_split',
+    'timezone_transitions_get', 'fdiv', 'md5', 'jdtojulian', 'is_numeric', 'jdtogregorian',
+    'inet_ntop', 'pathinfo', 'date_create', 'crc32', 'date_parse_from_format', 'hypot',
+    'fpow', 'atan2', 'hash_algos', 'levenshtein', 'date', 'jdtojewish',
+    'jdmonthname', 'mktime', 'mb_get_info', 'date_timestamp_set', 'jdtofrench', 'time',
+    'htmlspecialchars_decode', 'filter_var_array', 'iconv', 'str_split', 'intdiv', 'get_html_translation_table',
+    'hash', 'idate', 'iconv_strlen', 'long2ip', 'iconv_mime_decode', 'iconv_mime_encode',
+    'iconv_mime_decode_headers', 'intltz_get_region', 'date_format', 'date_parse', 'sprintf', 'intltz_count_equivalent_ids',
+    'iconv_strpos', 'gethostname', 'localeconv', 'filter_id', 'number_format', 'iconv_strrpos',
+    'microtime', 'intltz_get_iana_id', 'iconv_substr', 'similar_text', 'intltz_get_canonical_id', 'intltz_get_windows_id',
+    'intltz_get_equivalent_id', 'mb_ltrim', 'gettype', 'key_exists', 'hash_hmac', 'json_decode',
+    'date_sun_info', 'mb_trim', 'strpos', 'str_contains', 'mb_rtrim', 'boolval',
+    'ltrim', 'str_starts_with', 'rtrim', 'str_ends_with', 'sys_getloadavg', 'strtoupper',
+    'trim', 'intval', 'acosh', 'is_countable', 'sin', 'acos',
+    'is_string', 'is_infinite', 'is_finite', 'rad2deg', 'is_nan', 'is_array',
+    'is_float', 'exp', 'log', 'is_iterable', 'array_key_exists', 'asin',
+    'is_scalar', 'array_is_list', 'deg2rad', 'cosh', 'ceil', 'dechex',
+    'is_null', 'abs', 'tan', 'is_resource', 'cos', 'sqrt',
+    'is_bool', 'is_int', 'in_array', 'count_chars', 'is_object', 'floor',
+    'log10', 'expm1',
+]
+_ORDER_INDEX = {name: i for i, name in enumerate(ORDERED_FUNCS)}
+
+
 # PHP script run once under C and once under candidate.
 # Mode "discover": outputs JSON list of testable function specs
 #   [{name, setup, call, target_n}, ...]
@@ -499,7 +568,7 @@ def discover_slow_funcs(cand, ref='/usr/bin/php8.5', cores='', threshold=DEFAULT
             entry['screen_ratio'] = ratio
             slow.append(entry)
 
-    slow.sort(key=lambda s: s['screen_ratio'], reverse=True)
+    slow.sort(key=lambda s: (_ORDER_INDEX.get(s['name'], len(ORDERED_FUNCS)), -s['screen_ratio']))
     return slow, tested
 
 
