@@ -163,7 +163,7 @@ def main():
     # CPU limit), or none pinned on a small machine.
     ncpu = os.cpu_count() or 1
     default_cores = 8
-    cores = os.environ.get('CORES', default_cores)
+    cores = str(os.environ.get('CORES', default_cores))
     for b in (cand, ref):
         if not os.access(b, os.X_OK):
             print(f'timing.py: {b} is not executable', file=sys.stderr)

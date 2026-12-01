@@ -414,7 +414,7 @@ def _run_probe(binary, mode, extra_args=(), cores=''):
         tf.write(PROBE_PHP)
         probe_path = tf.name
     try:
-        cmd = (['taskset', '-c', cores] if cores else []) + [binary] + COMMON + [probe_path, mode] + list(extra_args)
+        cmd = (['taskset', '-c', str(cores)] if cores else []) + [binary] + COMMON + [probe_path, mode] + list(extra_args)
         p = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=60)
         if p.returncode != 0:
             raise RuntimeError(f'probe ({mode}) failed for {binary} (exit {p.returncode})')
