@@ -1190,8 +1190,8 @@ fn call_planned(
             }
         }
     }
-    if frame.released_direct && frame.ufn_addr() == plan.uf_addr {
-        frame.released_direct = false;
+    if frame.released_direct() && frame.ufn_addr() == plan.uf_addr {
+        frame.set_released_direct(false);
     } else {
         let uf = match typed {
             Some(uf) => uf,
@@ -2869,9 +2869,9 @@ fn fill<T>(slot: &mut Option<T>, v: Option<T>) {
 #[inline(always)]
 #[allow(clippy::inline_always)] // one test per prepared call
 fn ready_frame(frame: &mut crate::vm::Frame, uf: &Rc<UserFunction>) {
-    if frame.released_direct && (frame.ufn_addr() == Rc::as_ptr(uf) as usize) {
+    if frame.released_direct() && (frame.ufn_addr() == Rc::as_ptr(uf) as usize) {
         debug_assert!(frame.is_released_for(uf));
-        frame.released_direct = false;
+        frame.set_released_direct(false);
         return;
     }
     ready_frame_slow(frame, uf);
@@ -2883,7 +2883,7 @@ fn ready_frame_slow(frame: &mut crate::vm::Frame, uf: &Rc<UserFunction>) {
     // Released by the return of another function's call (two thirds of
     // an application's calls): only the slot sizes, the store's names and
     // the handles change.
-    if frame.released_direct && frame.ready_released_for(uf) {
+    if frame.released_direct() && frame.ready_released_for(uf) {
         return;
     }
     ready_frame_cold(frame, uf);

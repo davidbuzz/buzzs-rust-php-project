@@ -1765,7 +1765,7 @@ impl Vm {
         }
         let p = f.code().places.get(pid as usize)?;
         matches!(p.base, PlaceBase::Cv(_))
-            .then_some((self.frames.len() - 1, Rc::as_ptr(&f.vars_store)))
+            .then_some((self.frames.len() - 1, Rc::as_ptr(f.vars_store())))
     }
 
     /// The base of a read (`place_fetch`, `place_isset`) of compiled
@@ -1830,7 +1830,7 @@ impl Vm {
         if let Some(f) = self.frames.get_mut(fidx) {
             // The same frame (a fiber switch inside the access could have
             // moved the stack): otherwise the table just stays attached.
-            if std::ptr::eq(Rc::as_ptr(&f.vars_store), vars)
+            if std::ptr::eq(Rc::as_ptr(f.vars_store()), vars)
                 && matches!(
                     f.kind(),
                     crate::vm::FrameKind::Main | crate::vm::FrameKind::Function
@@ -1864,7 +1864,7 @@ impl Vm {
             || self
                 .frames
                 .first()
-                .is_some_and(|f| Rc::ptr_eq(&f.vars_store, store))
+                .is_some_and(|f| Rc::ptr_eq(f.vars_store(), store))
     }
 
     /// Drops the handles that compiled variables keep on slot `idx` of
@@ -1893,7 +1893,7 @@ impl Vm {
         }
         let running = self.frames.len().saturating_sub(1);
         for f in self.frames.iter_mut().take(running).take_while(|f| {
-            f.kind() == crate::vm::FrameKind::Main || Rc::ptr_eq(&f.vars_store, store)
+            f.kind() == crate::vm::FrameKind::Main || Rc::ptr_eq(f.vars_store(), store)
         }) {
             if f.symtab_attached() {
                 f.clear_cv_for_symtab_slot(store, idx);
@@ -1976,7 +1976,7 @@ impl Vm {
             return None;
         }
         let code = f.code().clone();
-        let vars = Rc::as_ptr(&f.vars_store);
+        let vars = Rc::as_ptr(f.vars_store());
         let slot = f.slots.cvs_mut().get_mut(cv as usize)?;
         let (r, wrapped) = match slot.get()? {
             Value::Reference(r) => (r.clone(), false),
@@ -2036,7 +2036,7 @@ impl Vm {
         let Some(f) = self
             .frames
             .get_mut(frame)
-            .filter(|f| std::ptr::eq(Rc::as_ptr(&f.vars_store), vars))
+            .filter(|f| std::ptr::eq(Rc::as_ptr(f.vars_store()), vars))
         else {
             return;
         };
@@ -2385,7 +2385,7 @@ impl Vm {
         let Some(f) = self.frames.last() else {
             return Err(v);
         };
-        let vars = Rc::as_ptr(&f.vars_store);
+        let vars = Rc::as_ptr(f.vars_store());
         let cur = match f
             .slots
             .cvs()
@@ -2414,7 +2414,7 @@ impl Vm {
         let Some(f) = self
             .frames
             .last_mut()
-            .filter(|f| std::ptr::eq(Rc::as_ptr(&f.vars_store), vars))
+            .filter(|f| std::ptr::eq(Rc::as_ptr(f.vars_store()), vars))
         else {
             return Ok(Ok(nv));
         };
@@ -2805,7 +2805,7 @@ impl Vm {
             // table's older values back into them.
             let table = Rc::clone(&self.globals);
             let f = self.frame_mut();
-            if f.symtab_attached() && Rc::ptr_eq(&f.vars_store, &table) {
+            if f.symtab_attached() && Rc::ptr_eq(f.vars_store(), &table) {
                 f.sync_cvs_to_symtab();
             }
         }
@@ -3149,7 +3149,7 @@ impl Vm {
         let held = self
             .frames
             .last()
-            .filter(|f| std::ptr::eq(Rc::as_ptr(&f.vars_store), vars))
+            .filter(|f| std::ptr::eq(Rc::as_ptr(f.vars_store()), vars))
             .and_then(|f| f.slots.cvs().get(cv as usize))
             .and_then(|slot| match slot.get() {
                 Some(Value::Reference(r)) => Some(r.clone()),
@@ -3360,7 +3360,7 @@ impl Vm {
     fn global_ref_mirrors(&self, name: &ZStr, r: &PhpRef) -> usize {
         self.frames
             .iter()
-            .filter(|f| Rc::ptr_eq(&f.vars_store, &self.globals))
+            .filter(|f| Rc::ptr_eq(f.vars_store(), &self.globals))
             .filter(|f| {
                 f.code()
                     .cv_names
