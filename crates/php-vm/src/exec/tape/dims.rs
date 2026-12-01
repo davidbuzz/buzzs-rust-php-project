@@ -893,7 +893,7 @@ unsafe fn fetch_dim_to(frame: *mut Frame, inst: &Inst) -> Br {
 #[inline(always)]
 #[allow(clippy::inline_always)] // the body of `fetch_dim_to`
 fn fetch_to_lean(f: &mut Frame, inst: &Inst) -> Option<Br> {
-    if f.symtab_attached {
+    if f.symtab_attached() {
         return None;
     }
     let kind = dim_kind(inst);
@@ -1001,7 +1001,7 @@ fn fetch_key(f: &mut Frame, inst: &Inst) -> Option<Br> {
     };
     let br = if inst.d == NO_TO {
         store_into_tmp(f, inst.p, v)?
-    } else if f.symtab_attached {
+    } else if f.symtab_attached() {
         return None;
     } else {
         store_plain_into(f, inst.d, v)?
@@ -1082,7 +1082,7 @@ fn fetch_int_wide(f: &mut Frame, inst: &Inst) -> Option<Br> {
     let v = int_elem_copy(f, inst.a, i)?;
     if inst.d == NO_TO {
         store_into_tmp(f, inst.p, v)
-    } else if f.symtab_attached {
+    } else if f.symtab_attached() {
         None
     } else {
         store_plain_into(f, inst.d, v)
@@ -1134,7 +1134,7 @@ pub(super) fn fetch_packed_two(f: &mut Frame, inst: &Inst) -> Option<Br> {
     let v = plain_copy(row.get_packed(k)?)?;
     if inst.b == NO_TO {
         store_into_tmp(f, inst.p, v)
-    } else if f.symtab_attached {
+    } else if f.symtab_attached() {
         None
     } else {
         store_plain_into(f, inst.b, v)
@@ -1258,7 +1258,7 @@ pub(super) unsafe fn fetch_dim_str(frame: *mut Frame, inst: &Inst) -> Br {
 #[inline(always)]
 #[allow(clippy::inline_always)] // the head of `fetch_dim`
 fn fetch_packed_into_cv(f: &mut Frame, inst: &Inst, i: i64) -> Option<Br> {
-    if f.symtab_attached {
+    if f.symtab_attached() {
         return None;
     }
     let v = match f.slots.cvs().get(inst.a as usize)?.get()? {
@@ -1284,7 +1284,7 @@ fn fetch_packed_into_cv(f: &mut Frame, inst: &Inst, i: i64) -> Option<Br> {
 #[inline(always)]
 #[allow(clippy::inline_always)] // the head of `fetch_dim`
 fn fetch_str_into_cv(f: &mut Frame, inst: &Inst) -> Option<Br> {
-    if f.symtab_attached {
+    if f.symtab_attached() {
         return None;
     }
     let Value::Str(k) = f.code().literals.get(inst.b as usize)? else {
@@ -1369,7 +1369,7 @@ fn plain_copy(v: &Value) -> Option<Value> {
 #[inline(always)]
 #[allow(clippy::inline_always)] // the head of `assign_dim`
 fn assign_packed(f: &mut Frame, inst: &Inst, i: Option<i64>) -> Option<()> {
-    if f.symtab_attached {
+    if f.symtab_attached() {
         return None;
     }
     // A table that is no list, and an array behind a reference, are the
@@ -1720,7 +1720,7 @@ pub(super) unsafe fn assign_dim_key(frame: *mut Frame, inst: &Inst) -> bool {
 #[inline(always)]
 #[allow(clippy::inline_always)] // the head of `assign_dim_key`
 fn assign_str_lean(f: &mut Frame, inst: &Inst) -> bool {
-    if dim_kind(inst) != KIND_TMP || f.symtab_attached {
+    if dim_kind(inst) != KIND_TMP || f.symtab_attached() {
         return false;
     }
     let (cvs, tmps) = f.slots.split_mut();
@@ -1876,7 +1876,7 @@ unsafe fn assign_dim_lit(frame: *mut Frame, inst: &Inst) -> bool {
 #[inline(always)]
 #[allow(clippy::inline_always)] // the body of `assign_dim_lit`
 fn assign_lit_lean(f: &mut Frame, inst: &Inst) -> bool {
-    if f.symtab_attached {
+    if f.symtab_attached() {
         return false;
     }
     let Some(Value::Str(key)) = f.code.literals.get(inst.b as usize) else {
@@ -1935,7 +1935,7 @@ fn assign_lit_lean(f: &mut Frame, inst: &Inst) -> bool {
 #[inline(always)]
 #[allow(clippy::inline_always)] // the body of `assign_dim_key`
 fn assign_key(f: &mut Frame, inst: &Inst) -> Option<()> {
-    if f.symtab_attached {
+    if f.symtab_attached() {
         return None;
     }
     let kind = dim_kind(inst);
@@ -1989,7 +1989,7 @@ fn write_key(arr: &mut ZArray, key: &ZStr, v: Value) -> Result<(), Value> {
 #[inline(always)]
 #[allow(clippy::inline_always)] // the body of `assign_int_any`
 fn assign_int_wide(f: &mut Frame, inst: &Inst) -> Option<()> {
-    if f.symtab_attached {
+    if f.symtab_attached() {
         return None;
     }
     let i = if dim_kind(inst) == KIND_UNUSED {
@@ -2167,7 +2167,7 @@ unsafe fn assign_op_dim_str(frame: *mut Frame, inst: &Inst) -> bool {
 fn assign_op_str(f: &mut Frame, inst: &Inst) -> bool {
     // `+=` with the key in a variable: the dispatcher's tests. (The key's
     // tag is tested below, where the key is read.)
-    if f.symtab_attached {
+    if f.symtab_attached() {
         return false;
     }
     let y = match val_kind(inst) {
@@ -2287,7 +2287,7 @@ fn assign_op_int(f: &mut Frame, inst: &Inst) -> Option<()> {
             Some((hi.first_mut()?, lo.get(b)?))
         }
     }
-    if f.symtab_attached {
+    if f.symtab_attached() {
         return None;
     }
     let y = match val_kind(inst) {
@@ -3159,7 +3159,7 @@ fn fe_step_plain(f: &mut Frame, inst: &Inst, with_key: bool) -> bool {
             other => std::mem::forget(other),
         }
     }
-    if f.symtab_attached {
+    if f.symtab_attached() {
         return false;
     }
     let (slots, iters) = f.slots_iters_mut();
@@ -3258,7 +3258,7 @@ fn fe_step_counted(f: &mut Frame, inst: &Inst, with_key: bool) -> bool {
             _ => false,
         }
     }
-    if f.symtab_attached {
+    if f.symtab_attached() {
         return false;
     }
     let (slots, iters) = f.slots_iters_mut();
@@ -3339,7 +3339,7 @@ fn fe_fetch_into(f: &mut Frame, inst: &Inst, with_key: bool) -> Br {
             Some(Value::Reference(_))
         )
     };
-    if f.symtab_attached || is_ref(f, inst.b) || (with_key && is_ref(f, inst.d)) {
+    if f.symtab_attached() || is_ref(f, inst.b) || (with_key && is_ref(f, inst.d)) {
         return Br::Decline;
     }
     let Some(Some(ForeachIter::Array { arr, pos })) = f.iters_mut().get_mut(inst.a as usize) else {
@@ -3469,7 +3469,7 @@ fn concat_cv_plain(f: &mut Frame, lits: &[Value], inst: &Inst) -> Option<()> {
     let cv = inst.a as usize;
     let vi = inst.p;
     let kind = val_kind(inst);
-    if f.symtab_attached || (kind == KIND_CV && vi == cv) {
+    if f.symtab_attached() || (kind == KIND_CV && vi == cv) {
         return None;
     }
     if !matches!(

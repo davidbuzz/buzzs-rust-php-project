@@ -1088,7 +1088,7 @@ pub(super) fn fe_reset_array_in(
         return None;
     }
     let arr = match subject {
-        Operand::Cv(cv) if !f.symtab_attached => {
+        Operand::Cv(cv) if !f.symtab_attached() => {
             match f.slots.cvs().get(cv as usize).and_then(CvSlot::get)? {
                 Value::Array(a) => a.clone(),
                 Value::Reference(r) => match &*r.try_borrow()? {
@@ -1151,7 +1151,7 @@ fn recv_literal_default_in(
     else {
         return None;
     };
-    if dn != n || dcv != cv || f.symtab_attached || (n as usize) < f.args.len() {
+    if dn != n || dcv != cv || f.symtab_attached() || (n as usize) < f.args.len() {
         return None;
     }
     let value = lits.get(lit as usize)?;
@@ -1190,7 +1190,7 @@ fn recv_literal_default_in(
 /// then this op, to `Vm::run`).
 #[inline]
 fn recv_computed_default_in(f: &mut Frame, n: u32, cv: u32, t: u32) -> bool {
-    if f.symtab_attached {
+    if f.symtab_attached() {
         return false;
     }
     let Some(value) = f.slots.tmps().get(t as usize) else {
@@ -1335,7 +1335,7 @@ pub(super) fn count_in(f: &mut Frame, lits: &[Value], a: Operand) -> Option<i64>
 pub(super) fn type_check_in(f: &mut Frame, lits: &[Value], a: Operand, mask: u8) -> Option<bool> {
     use crate::opcode::type_mask::matches;
     match a {
-        Operand::Cv(cv) if !f.symtab_attached => Some(matches(
+        Operand::Cv(cv) if !f.symtab_attached() => Some(matches(
             mask,
             f.slots.cvs().get(cv as usize).and_then(CvSlot::get)?,
         )),
@@ -1376,7 +1376,7 @@ pub(super) fn instanceof_in(
         _ => false,
     };
     let operand_is_obj = match a {
-        Operand::Cv(cv) if !f.symtab_attached => {
+        Operand::Cv(cv) if !f.symtab_attached() => {
             is_obj(f.slots.cvs().get(cv as usize).and_then(CvSlot::get)?)
         }
         Operand::Lit(i) => is_obj(lits.get(i as usize)?),
@@ -1418,7 +1418,7 @@ pub(super) fn instanceof_in(
         })
     };
     match a {
-        Operand::Cv(cv) if !f.symtab_attached => {
+        Operand::Cv(cv) if !f.symtab_attached() => {
             test(f.slots.cvs().get(cv as usize).and_then(CvSlot::get)?)
         }
         Operand::Lit(i) => test(lits.get(i as usize)?),
@@ -1450,7 +1450,7 @@ pub(super) fn instanceof_in(
 #[inline(always)]
 #[allow(clippy::inline_always)]
 fn isset_cv_in(f: &Frame, place: crate::opcode::PlaceId, empty: bool) -> Option<bool> {
-    if f.symtab_attached {
+    if f.symtab_attached() {
         return None;
     }
     let p = f.code().places.get(place as usize)?;
@@ -1579,7 +1579,7 @@ fn take_truth_other(slot: &mut Value) -> Option<bool> {
 /// without an attached symbol table (`Vm::cv_make_ref_fast`).
 #[inline]
 fn bare_cv_in(f: &Frame, place: PlaceId) -> Option<usize> {
-    if f.symtab_attached || !matches!(f.kind(), FrameKind::Main | FrameKind::Function) {
+    if f.symtab_attached() || !matches!(f.kind(), FrameKind::Main | FrameKind::Function) {
         return None;
     }
     let p = f.code().places.get(place as usize)?;
@@ -1951,7 +1951,7 @@ fn store_plain(f: &mut Frame, cv: u32, v: Value) -> bool {
         return false;
     }
     discard_unrooted(slot.replace(v));
-    if f.symtab_attached {
+    if f.symtab_attached() {
         sync_cv_cold(f, cv);
     }
     true
@@ -1979,7 +1979,7 @@ fn bin_assign_cv(
     };
     if let Some(slot) = f.slots.cvs_mut().get_mut(cv as usize).map(CvSlot::as_mut) {
         if put_num_cv(slot, n) {
-            if f.symtab_attached {
+            if f.symtab_attached() {
                 sync_cv_cold(f, cv);
             }
             return Some(true);
@@ -2005,7 +2005,7 @@ fn bin_assign_cv_other(
     if let Some(slot) = f.slots.cvs_mut().get_mut(cv as usize).map(CvSlot::as_mut) {
         if is_plain_slot(slot.as_ref()) {
             discard_unrooted(slot.replace(r));
-            if f.symtab_attached {
+            if f.symtab_attached() {
                 sync_cv_cold(f, cv);
             }
             return Some(true);
@@ -2060,7 +2060,7 @@ fn incdec_cv_num(f: &mut Frame, cv: u32, kind: IncDecKind) -> Option<(Num, Num)>
         }
         _ => return None,
     };
-    if f.symtab_attached {
+    if f.symtab_attached() {
         sync_cv_cold(f, cv);
     }
     Some(r)
@@ -2112,7 +2112,7 @@ fn assign_op_cv(
         Num::Float(v) => slot.replace(Value::Float(v)),
     };
     std::mem::forget(old);
-    if f.symtab_attached {
+    if f.symtab_attached() {
         sync_cv_cold(f, cv);
     }
     if let Some(t) = dst {
@@ -2144,7 +2144,7 @@ fn assign_op_cv_other(
     let keep = dst.map(|_| scalar_copy(&r));
     // The old value is an int or a float: nothing to release.
     discard_unrooted(slot.replace(r));
-    if f.symtab_attached {
+    if f.symtab_attached() {
         sync_cv_cold(f, cv);
     }
     if let (Some(t), Some(k)) = (dst, keep) {
@@ -2165,7 +2165,7 @@ fn assign_op_cv_other(
 #[allow(clippy::inline_always)]
 pub(super) fn assign_cv_in(f: &mut Frame, cv: u32, val: Operand, dst: Option<u32>) -> bool {
     let rooted = match f.slots.cvs().get(cv as usize).map(CvSlot::get) {
-        Some(Some(Value::Array(_) | Value::Object(_))) if !f.symtab_attached => true,
+        Some(Some(Value::Array(_) | Value::Object(_))) if !f.symtab_attached() => true,
         Some(Some(Value::Reference(_) | Value::Array(_) | Value::Object(_))) | None => {
             return false;
         }
@@ -2202,7 +2202,7 @@ pub(super) fn assign_cv_in(f: &mut Frame, cv: u32, val: Operand, dst: Option<u32
         return false;
     };
     let old = slot.replace(v);
-    if f.symtab_attached {
+    if f.symtab_attached() {
         sync_cv_cold(f, cv);
     }
     if rooted {

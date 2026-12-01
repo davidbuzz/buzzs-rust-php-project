@@ -395,7 +395,7 @@ impl Vm {
         let Some(frame) = self.frames.last_mut() else {
             return false;
         };
-        if frame.symtab_attached {
+        if frame.symtab_attached() {
             return false;
         }
         // The variable's object is borrowed, not copied: the call takes
@@ -1598,6 +1598,7 @@ impl Vm {
         if name.is_none() {
             let by_val = {
                 let frame = self.frames.last_mut().expect("active frame");
+                let symtab_attached = frame.symtab_attached();
                 let call = frame.calls.last_mut().expect("pending call");
                 let arg_idx = call.arg_count();
                 let by_val = !call.is_magic_trampoline()
@@ -1626,7 +1627,7 @@ impl Vm {
                                 return Ok(());
                             }
                             ArgSrc::Val(Operand::Cv(cv)) => {
-                                if !frame.symtab_attached {
+                                if !symtab_attached {
                                     if let Some(val) = frame
                                         .slots
                                         .cvs()
@@ -1652,7 +1653,7 @@ impl Vm {
                                         }
                                     })
                                 {
-                                    if !frame.symtab_attached {
+                                    if !symtab_attached {
                                         if let Some(val) = frame
                                             .slots
                                             .cvs()
@@ -1716,7 +1717,7 @@ impl Vm {
                                 return Ok(());
                             }
                             ArgSrc::Val(Operand::Cv(cv)) => {
-                                if !frame.symtab_attached {
+                                if !symtab_attached {
                                     if let Some(val) = frame
                                         .slots
                                         .cvs()
@@ -1741,7 +1742,7 @@ impl Vm {
                                         }
                                     })
                                 {
-                                    if !frame.symtab_attached {
+                                    if !symtab_attached {
                                         if let Some(val) = frame
                                             .slots
                                             .cvs()
@@ -2044,7 +2045,7 @@ impl Vm {
         let Some(f) = self.frames.last_mut() else {
             return false;
         };
-        if f.symtab_attached {
+        if f.symtab_attached() {
             return false;
         }
         let arr = match src {
@@ -2409,12 +2410,12 @@ impl Vm {
             set_opt(frame.scope_mut(), call.scope.take());
             set_opt(frame.called_mut(), call.called.take());
             frame.set_ret(dst.map_or(RetTarget::Discard, RetTarget::Tmp));
-            frame.caller_strict = caller_strict;
-            frame.called_from_internal = false;
+            frame.set_caller_strict(caller_strict);
+            frame.set_called_from_internal(false);
             // `new`'s constructor call (`ZEND_NEW` pushes it like any
             // other): the frame only remembers it for unwinding
             // (`zend_object_store_ctor_failed`).
-            frame.is_ctor = call.is_ctor;
+            frame.set_is_ctor(call.is_ctor);
             // The passed-argument count (`ZEND_CALL_NUM_ARGS`): every
             // argument moves into its compiled variable, and the count is
             // kept in `direct_argc` with the buffer left empty, the layout
@@ -2482,13 +2483,13 @@ impl Vm {
             // call of the same function at this depth
             // (`Frame::released_direct`), as after a prepared call, instead
             // of the full `Frame::clear_for_reuse` and a readying again.
-            frame.direct = true;
+            frame.set_direct(true);
             // A plain declaration: its return is the short one
             // (`Vm::return_plain`), as after a prepared call
             // (`exec::tape::calls::enter`).
             // (A closure's object, put in the frame below, is released by
             // `Frame::release_plain` too.)
-            frame.plain = plain_decl;
+            frame.set_plain(plain_decl);
             // What is left of the call owns nothing but its function
             // handle: `this`, `scope`, `called`, `closure`, the argument
             // buffer and the named arguments were taken above, the inline
@@ -2596,7 +2597,7 @@ impl Vm {
         let old = {
             let (caller, frame) = self.frames.both_mut(fidx)?;
             if frame.kind() != FrameKind::Function
-                || frame.symtab_attached
+                || frame.symtab_attached()
                 || frame.generator().is_some()
                 || Rc::ptr_eq(&frame.vars_store, &self.globals)
             {
@@ -2933,7 +2934,7 @@ impl Vm {
         base: usize,
         ip: usize,
     ) -> Option<Value> {
-        if self.frames.len() != base + 1 || !self.frames.last().is_some_and(|f| f.plain) {
+        if self.frames.len() != base + 1 || !self.frames.last().is_some_and(|f| f.plain()) {
             return None;
         }
         let outer = std::mem::replace(&mut self.tape_base, base + 1);
@@ -2983,7 +2984,7 @@ impl Vm {
         let (v, ret) = {
             let (caller, frame) = self.frames.both_mut(fidx)?;
             if frame.kind() != FrameKind::Function
-                || frame.symtab_attached
+                || frame.symtab_attached()
                 || frame.generator().is_some()
                 || Rc::ptr_eq(&frame.vars_store, &self.globals)
             {
@@ -3454,9 +3455,9 @@ impl Vm {
             *f.scope_mut() = scope;
             *f.called_mut() = called;
             f.set_ret(ret);
-            f.caller_strict = caller_strict;
-            f.called_from_internal = from_internal;
-            f.is_ctor = is_ctor;
+            f.set_caller_strict(caller_strict);
+            f.set_called_from_internal(from_internal);
+            f.set_is_ctor(is_ctor);
 
             f.args.clear();
             f.args.resize(passed_argc, None);
@@ -3497,9 +3498,9 @@ impl Vm {
             *f.scope_mut() = scope;
             *f.called_mut() = called;
             f.set_ret(ret);
-            f.caller_strict = caller_strict;
-            f.called_from_internal = from_internal;
-            f.is_ctor = is_ctor;
+            f.set_caller_strict(caller_strict);
+            f.set_called_from_internal(from_internal);
+            f.set_is_ctor(is_ctor);
             f.magic_name_mut().clone_from(&magic_name);
             let spare = if inline_count > 0 {
                 let n = inline_count as usize;
@@ -3763,7 +3764,7 @@ impl Vm {
             set_opt(frame.magic_name_mut(), None);
             drop(frame.set_func(Some(Func::Builtin(Rc::clone(b)))));
             set_opt(frame.builtin_name_mut(), Some(b.name.clone()));
-            frame.observer_hidden = false;
+            frame.set_observer_hidden(false);
             spare
         };
         call.inline_count = 0;
@@ -3920,7 +3921,7 @@ impl Vm {
             set_opt(frame.magic_name_mut(), None);
             drop(frame.set_func(Some(Func::Builtin(Rc::clone(b)))));
             set_opt(frame.builtin_name_mut(), Some(b.name.clone()));
-            frame.observer_hidden = false;
+            frame.set_observer_hidden(false);
         }
         if args.capacity() > 0 {
             drop(args);
@@ -4580,7 +4581,7 @@ impl Vm {
         set_opt(frame.called_mut(), call.called.clone());
         set_opt(frame.builtin_name_mut(), builtin_name);
         set_opt(frame.magic_name_mut(), magic_name);
-        frame.observer_hidden = observer_hidden;
+        frame.set_observer_hidden(observer_hidden);
         if spare_args.capacity() > 0 {
             self.put_arg_vec(spare_args);
         }
@@ -5151,7 +5152,7 @@ impl Vm {
         let uf = f.ufunc().cloned();
         let scope = f.scope().cloned();
         let called = f.called().cloned();
-        let internal = f.called_from_internal;
+        let internal = f.called_from_internal();
         let (Some(func), Some(uf)) = (func, uf) else {
             return Throw::Fatal;
         };
@@ -5264,7 +5265,7 @@ impl Vm {
             return Ok(true);
         };
         let f = self.frame();
-        let (strict, scope, called) = (f.caller_strict, f.scope().cloned(), f.called().cloned());
+        let (strict, scope, called) = (f.caller_strict(), f.scope().cloned(), f.called().cloned());
         let ctx = TypeCtx {
             scope: scope.as_ref(),
             called: called.as_ref(),
@@ -5376,7 +5377,7 @@ impl Vm {
         let func = f.func_ref().clone().expect("func");
         let scope = f.scope().cloned();
         let passed = f.num_args();
-        let internal = f.called_from_internal;
+        let internal = f.called_from_internal();
         let fname = self.func_display(&func, scope.as_ref());
         if passed > n as usize {
             // Skipped by named args.
@@ -6233,9 +6234,9 @@ impl Vm {
         frame.scope_mut().clone_from(&template.scope);
         frame.called_mut().clone_from(&template.called);
         frame.set_ret(RetTarget::Discard);
-        frame.caller_strict = template.strict;
-        frame.called_from_internal = true;
-        frame.is_ctor = false;
+        frame.set_caller_strict(template.strict);
+        frame.set_called_from_internal(true);
+        frame.set_is_ctor(false);
         frame.args.clear();
         frame.args.resize(n, None);
         for (i, v) in args.iter_mut().enumerate() {
@@ -7098,7 +7099,7 @@ pub(crate) fn init_relative_static_in(
 #[inline]
 pub(crate) fn init_method_call_in(frame: &mut Frame, obj: Operand, lit: u32, slot: usize) -> bool {
     let o = match obj {
-        Operand::Cv(cv) if !frame.symtab_attached => {
+        Operand::Cv(cv) if !frame.symtab_attached() => {
             match frame
                 .slots
                 .cvs()
@@ -7375,6 +7376,7 @@ pub(crate) fn init_fcall_in(frame: &mut Frame, name: u32) -> bool {
 #[inline(always)]
 #[allow(clippy::inline_always)] // one SEND per argument of every call
 pub(crate) fn send_in(frame: &mut Frame, src: &ArgSrc) -> bool {
+    let symtab_attached = frame.symtab_attached();
     let Some(call) = frame.calls.last_mut() else {
         return false;
     };
@@ -7426,7 +7428,7 @@ pub(crate) fn send_in(frame: &mut Frame, src: &ArgSrc) -> bool {
         ArgSrc::TempPlace(pid) => return send_place_in(frame, *pid, idx),
         _ => return false,
     };
-    if frame.symtab_attached {
+    if symtab_attached {
         return false;
     }
     let v = match frame

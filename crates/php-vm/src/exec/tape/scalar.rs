@@ -471,7 +471,7 @@ pub(super) unsafe fn instance_of(frame: *mut Frame, inst: &Inst) -> bool {
         // SAFETY: the caller's contract.
         return unsafe { instance_of_any(frame, inst) };
     };
-    if !f.symtab_attached && is_cached_class(f, cv, lit) {
+    if !f.symtab_attached() && is_cached_class(f, cv, lit) {
         hot::set_tmp_in(f, dst, Value::Bool(true));
         return true;
     }
@@ -550,7 +550,7 @@ pub(super) unsafe fn fe_reset(frame: *mut Frame, inst: &Inst) -> Br {
         // SAFETY: the caller's contract, passed on; the borrow has ended.
         return unsafe { fe_reset_any(frame, inst) };
     };
-    if f.symtab_attached {
+    if f.symtab_attached() {
         // SAFETY: as above.
         return unsafe { fe_reset_any(frame, inst) };
     }
