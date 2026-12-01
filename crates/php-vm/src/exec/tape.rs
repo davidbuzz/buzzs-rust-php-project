@@ -2572,7 +2572,7 @@ unsafe fn take_up(vm: &mut Vm) -> Option<(*const OpArray, *mut Frame, *const Ins
 fn pending_builtin(vm: &Vm) -> bool {
     vm.frames
         .last()
-        .and_then(|f| f.calls.last())
+        .and_then(|f| f.calls().last())
         .is_some_and(|c| matches!(c.func, crate::func::Func::Builtin(_)))
 }
 
@@ -2589,7 +2589,7 @@ fn frameless_pending(
 ) -> Option<crate::vm::VmResult<()>> {
     let frame = vm.frames.last_mut()?;
     if !matches!(
-        frame.calls.last().map(|c| &c.func),
+        frame.calls().last().map(|c| &c.func),
         Some(crate::func::Func::Builtin(b)) if b.flags & crate::func::flags::FRAMELESS != 0
     ) {
         return None;
@@ -3919,7 +3919,7 @@ fn user_call_miss(
         Ok(call) => Ok(call),
         Err(pending) => {
             if let Some(f) = vm.frames.last_mut() {
-                f.calls.push(pending);
+                f.calls_mut().push(pending);
             }
             Err(at + 1)
         }

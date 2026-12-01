@@ -1545,7 +1545,7 @@ impl Vm {
             return None;
         }
         let frame = self.frames.last_mut()?;
-        let call = frame.calls.last_mut()?;
+        let call = frame.calls_mut().last_mut()?;
         let Func::Builtin(b) = &call.func else {
             return None;
         };
@@ -1568,7 +1568,7 @@ impl Vm {
             for (slot, arg) in sent.iter_mut().zip(call.inline_args[..n].iter_mut()) {
                 *slot = arg.take();
             }
-            let PendingCall { args: spare, .. } = frame.calls.pop()?;
+            let PendingCall { args: spare, .. } = frame.calls_mut().pop()?;
             let refs = [sent[0].as_ref(), sent[1].as_ref(), sent[2].as_ref()];
             let Some(r) = self.frameless_two(b.name.as_bytes(), class, &refs[..n]) else {
                 unreachable!("frameless_two answers the arguments frameless_args accepts")
@@ -1629,7 +1629,7 @@ impl Vm {
             magic_name,
             pfa,
             ..
-        } = frame.calls.pop().expect("pending call");
+        } = frame.calls_mut().pop().expect("pending call");
         debug_assert!(
             this.is_none()
                 && scope.is_none()
@@ -1758,7 +1758,7 @@ impl Vm {
         }
         let live = self.frames.len();
         let (caller, frame) = self.frames.both_mut(live)?;
-        if caller.calls.len() != calls_len
+        if caller.calls().len() != calls_len
             || frame.args.len() != n
             || !frameless_args(class, &frame.args)
         {
@@ -1838,7 +1838,7 @@ impl Vm {
         {
             let caller = self.frames.pooled(live.checked_sub(1)?)?;
             let frame = self.frames.pooled(live)?;
-            if caller.calls.len() != calls_len || frame.args.len() != n {
+            if caller.calls().len() != calls_len || frame.args.len() != n {
                 return None;
             }
             let mut sent: [&Value; MAX] = [&Value::Null; MAX];
