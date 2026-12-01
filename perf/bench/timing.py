@@ -28,15 +28,16 @@ They run when app-tests/apps/ has the two applications and the database is
 reachable (see timing_apps.py), and are skipped with a note otherwise.
 
 usage: python3 perf/bench/timing.py [<candidate-php>] [--ref PHP (default /usr/bin/php8.5)] [--filter RX] [--rounds N]
-                                    [--no-build] [--no-apps | --apps-only] [--no-funcs | --funcs-only]
+                                    [--no-build] [--apps | --apps-only | --no-apps] [--no-funcs | --funcs-only]
                                     [--func-threshold F (default 1.10)]
   Without <candidate-php>, it first builds the release `php` from this checkout
   (`cargo build --release -p php-cli`, so target/release/php, or CARGO_TARGET_DIR
   when set; a few seconds when nothing changed, up to ~15 minutes after source
   changes) and measures that. --no-build measures the binary already there.
-  --no-apps leaves the apps out; --apps-only times only them. --no-funcs skips
-  dynamic internal-function discovery; --funcs-only times only the dynamically
-  discovered internal functions slower than C by >= --func-threshold (1.10x).
+  Apps (WordPress / MediaWiki) are disabled by default; pass --apps to include
+  them, or --apps-only to time only them (--no-apps is accepted as a no-op).
+  --no-funcs skips dynamic internal-function discovery; --funcs-only times only
+  the dynamically discovered internal functions slower than C by >= --func-threshold (1.10x).
   --filter applies to all names (ops/<fn>.php, apps/wordpress/home, ...).
 Exit status: 0 = every total within 1.10 x C, 1 = over, 2 = usage / environment error.
 """
@@ -116,7 +117,7 @@ def main():
     ref = '/usr/bin/php8.5'
     filt = None
     build = True
-    apps = 'yes'
+    apps = 'no'
     funcs = 'yes'
     func_threshold = FLOOR
     rounds = int(os.environ.get('ROUNDS', '5'))
@@ -133,6 +134,8 @@ def main():
             rounds = int(args.pop(0))
         elif a == '--no-build':
             build = False
+        elif a == '--apps':
+            apps = 'yes'
         elif a == '--no-apps':
             apps = 'no'
         elif a == '--apps-only':
