@@ -162,7 +162,7 @@ def main():
     # Both binaries on the same cores: the box's last three (the owner's
     # CPU limit), or none pinned on a small machine.
     ncpu = os.cpu_count() or 1
-    default_cores = f'{ncpu - 3}-{ncpu - 1}' if ncpu >= 8 else ''
+    default_cores = 8
     cores = os.environ.get('CORES', default_cores)
     for b in (cand, ref):
         if not os.access(b, os.X_OK):
@@ -177,7 +177,7 @@ def main():
             cand, ref, cores, threshold=func_threshold)
         print(f'# dynamic virtual ops: {len(slow_funcs)} of {tested} testable PHP functions '
               f'slower than C by >= {func_threshold:.2f}x', flush=True)
-        print(f'# testable_slow_funcs = {[s["name"] for s in slow_funcs]!r}\n', flush=True)
+        #print(f'# testable_slow_funcs = {[s["name"] for s in slow_funcs]!r}\n', flush=True)
         vdir = tempfile.mkdtemp(prefix='php_timing_vops_')
     try:
         if apps != 'only':
@@ -186,6 +186,8 @@ def main():
         tot = {'cw': 0.0, 'ow': 0.0, 'cc': 0.0, 'oc': 0.0}
         failed = []
         work = inputs(slow_funcs, vdir, funcs_only=(funcs == 'only')) if apps != 'only' else ()
+        slow_names = {f'ops/{s["name"]}.php' for s in slow_funcs}
+        func_rows = []
         for name, script in work:
             if filt and not filt.search(name):
                 continue
@@ -205,8 +207,15 @@ def main():
             tot['ow'] += ow
             tot['cc'] += cc
             tot['oc'] += oc
+            cpu_r = oc / cc if cc else 0.0
+            if name in slow_names:
+                func_rows.append((cpu_r, name, cw, ow, cc, oc))
+            else:
+                print(f'{name:<28} {cw:9.3f} {ow:11.3f} {ow / cw:6.2f}   {cc:8.3f} {oc:10.3f} '
+                      f'{cpu_r:6.2f}', flush=True)
+        for cpu_r, name, cw, ow, cc, oc in sorted(func_rows, key=lambda r: r[0], reverse=True):
             print(f'{name:<28} {cw:9.3f} {ow:11.3f} {ow / cw:6.2f}   {cc:8.3f} {oc:10.3f} '
-                  f'{(oc / cc if cc else 0):6.2f}', flush=True)
+                  f'{cpu_r:6.2f}', flush=True)
     finally:
         if vdir:
             shutil.rmtree(vdir, ignore_errors=True)
