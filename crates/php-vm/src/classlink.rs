@@ -665,6 +665,10 @@ impl Vm {
             return Ok(false);
         }
         self.user_constants.push(name.clone());
+        // The name joins persistent VM state: if it is an interned script
+        // literal (as `define()`'s argument is), it must outlive the
+        // request scope the script ran in.
+        php_runtime::ZStr::permanentize(&name);
         let (file, _) = self.current_location();
         self.const_files.insert(name.clone(), file);
         self.constants.insert(name, v);

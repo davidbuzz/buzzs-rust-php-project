@@ -65,7 +65,7 @@ pub use exec::{oom_pending, try_reserve_memory};
 pub use persistence::{PersistentDeclarations, PreloadInfo};
 pub use vm::{ClassLoader, Throw, Vm, VmResult};
 
-use php_runtime::{Value, ZArray, ZStr};
+use php_runtime::{InternScope, Value, ZArray, ZStr};
 use php_support::ini::{Access, IniDirective, IniRegistry, ModifyHandler};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -463,6 +463,12 @@ impl Vm {
 
     /// Runs a script and performs request shutdown; returns the exit status.
     pub fn run_script(&mut self, src: &[u8], path: &str) -> i32 {
+        // `zend_interned_strings_activate` .. `zend_interned_strings_deactivate`:
+        // the request's script literals go into the request intern table
+        // and end with it. Units that outlive the request (the ones
+        // registered in [`Vm::units`]) take their literals out of it when
+        // they register (`ZStr::permanentize_literals`).
+        let scope = InternScope::enter();
         self.request_startup();
         self.script_timer();
         let p = ZStr::from(path);
@@ -488,7 +494,14 @@ impl Vm {
                 r = self.include_file(&String::from_utf8_lossy(&append));
             }
         }
-        self.shutdown(r)
+        let status = self.shutdown(r);
+        // SAFETY: nothing reaches a request-interned string after this.
+        // Units, functions, classes and their names that do outlive the
+        // request had their strings made permanent when they registered;
+        // every other holder of an interned handle treats it by its tag,
+        // without reading the block, and drops it without dereferencing.
+        unsafe { scope.leave() };
+        status
     }
 
     /// Request shutdown: shutdown functions, destructors, output flush.

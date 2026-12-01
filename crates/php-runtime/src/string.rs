@@ -1802,6 +1802,53 @@ impl ZStr {
         with_interner(|i| i.perm.len + i.req.len)
     }
 
+    /// Opens a *literal generation*: while one is open, each string a
+    /// compilation interns into the request table (see [`InternScope`]) is
+    /// recorded under the generation's id, which this returns.
+    #[must_use]
+    pub fn begin_literal_generation() -> u32 {
+        with_interner(|i| {
+            i.gen += 1;
+            i.gens.push((i.gen, Vec::new(), false));
+            i.gen
+        })
+    }
+
+    /// Makes generation `gen`'s strings permanent, moving them out of the
+    /// request table: their memory (and every handle to it, in the unit's
+    /// pools and in the function and class tables alike) survives the
+    /// scope. Called when a compiled unit is registered with the VM, the
+    /// way `zend_compile_filename`'s op arrays are only destroyed if they
+    /// declared nothing.
+    pub fn permanentize_literals(gen: u32) {
+        with_interner(|i| i.permanentize(gen));
+    }
+
+    /// Makes one interned string permanent: its memory (and every handle
+    /// to it) outlives the [`InternScope`]. A counted or in-word string
+    /// needs nothing. Call it when the VM files an interned string into
+    /// state that outlives the request, like a user constant's name.
+    pub fn permanentize(s: &ZStr) {
+        if s.is_inline() || !s.is_interned() {
+            return;
+        }
+        with_interner(|i| {
+            let p = s.0.as_ptr();
+            // SAFETY: `p` is an interned block; the interner hands out no
+            // other address with these bytes, so nobody else frees it.
+            unsafe {
+                let f = rd32(p.add(OFF_FLAGS));
+                if f & F_PERMANENT != 0 {
+                    return;
+                }
+                wr32(p.add(OFF_FLAGS), f | F_PERMANENT);
+                let hash = rd64(p.add(OFF_HASH));
+                i.perm.insert(hash, p);
+                i.kept.push(p as usize);
+            }
+        });
+    }
+
     /// `zend_long_to_str`.
     #[inline]
     #[must_use]
@@ -2483,6 +2530,9 @@ struct Arena {
     chunks: Vec<(*mut u8, usize)>,
     cur: *mut u8,
     end: *mut u8,
+    /// Every block gets its own allocation, so an end-of-scope pass can
+    /// keep some blocks and free the rest (the request arena).
+    per_block: bool,
 }
 
 impl Arena {
@@ -2491,6 +2541,18 @@ impl Arena {
             chunks: Vec::new(),
             cur: ptr::null_mut(),
             end: ptr::null_mut(),
+            per_block: false,
+        }
+    }
+
+    /// An arena that gives every block its own allocation (the request
+    /// arena: an end-of-scope pass keeps some blocks and frees the rest).
+    const fn per_block() -> Arena {
+        Arena {
+            chunks: Vec::new(),
+            cur: ptr::null_mut(),
+            end: ptr::null_mut(),
+            per_block: true,
         }
     }
 
@@ -2504,7 +2566,7 @@ impl Arena {
         let size = 8 + exact_size(len);
         // SAFETY: the slot is `size` bytes; the header and the area lie in it.
         unsafe {
-            let slot = if size > CHUNK / 8 {
+            let slot = if self.per_block || size > CHUNK / 8 {
                 let p = raw_alloc(size);
                 self.chunks.push((p, size));
                 p
@@ -2545,6 +2607,31 @@ impl Arena {
         self.cur = ptr::null_mut();
         self.end = ptr::null_mut();
     }
+
+    /// As [`release`](Self::release), but the blocks whose address is in
+    /// sorted `keep` are handed to `dest` instead of being freed: their
+    /// contents were made permanent and every handle to them stays valid.
+    fn release_except(&mut self, keep: &[usize], dest: &mut Vec<(*mut u8, usize)>) {
+        for (p, size) in self.chunks.drain(..) {
+            // A block is handed out one byte past its slot's pad byte (see
+            // `block`), so a per-block chunk matches at its base + 1.
+            if keep.binary_search(&(p as usize)).is_ok()
+                || keep.binary_search(&(p as usize + 1)).is_ok()
+            {
+                dest.push((p, size));
+                continue;
+            }
+            // SAFETY: allocated by `raw_alloc(size)`.
+            unsafe {
+                if cfg!(debug_assertions) {
+                    ptr::write_bytes(p, 0xDD, size);
+                }
+                alloc::dealloc(p, Layout::from_size_align_unchecked(size, 8));
+            }
+        }
+        self.cur = ptr::null_mut();
+        self.end = ptr::null_mut();
+    }
 }
 
 struct Interner {
@@ -2554,6 +2641,16 @@ struct Interner {
     req_arena: Arena,
     /// Open [`InternScope`]s.
     depth: u32,
+    /// The literal generation a compilation is filling (0: none), see
+    /// [`ZStr::begin_literal_generation`].
+    gen: u32,
+    /// The entries interned per generation still open or uncollected,
+    /// and whether that generation's unit was registered (or fataled):
+    /// its leftovers go permanent with the rest at scope end.
+    gens: Vec<(u32, Vec<(u64, *mut u8)>, bool)>,
+    /// Addresses of request blocks a generation kept for good; the next
+    /// `release_request` gives them to the permanent arena.
+    kept: Vec<usize>,
 }
 
 impl Interner {
@@ -2562,8 +2659,11 @@ impl Interner {
             perm: Table::new(),
             req: Table::new(),
             perm_arena: Arena::new(),
-            req_arena: Arena::new(),
+            req_arena: Arena::per_block(),
             depth: 0,
+            gen: 0,
+            gens: Vec::new(),
+            kept: Vec::new(),
         }
     }
 
@@ -2596,6 +2696,7 @@ impl Interner {
                     self.perm.insert(hash, p);
                 } else {
                     self.req.insert(hash, p);
+                    self.note_generation(hash, p);
                 }
                 return p;
             }
@@ -2607,7 +2708,49 @@ impl Interner {
         } else {
             let p = self.req_arena.block(bytes, hash, F_INTERNED);
             self.req.insert(hash, p);
+            self.note_generation(hash, p);
             p
+        }
+    }
+
+    /// Records that the current literal generation first brought `bytes`
+    /// (at `p`) into the request table.
+    fn note_generation(&mut self, hash: u64, p: *mut u8) {
+        if self.gen == 0 {
+            return;
+        }
+        if let Some((g, v, _)) = self.gens.last_mut() {
+            if *g == self.gen {
+                v.push((hash, p));
+                return;
+            }
+        }
+        if let Some((_, v, _)) = self.gens.iter_mut().find(|(g, _, _)| *g == self.gen) {
+            v.push((hash, p));
+        } else {
+            self.gens.push((self.gen, vec![(hash, p)], false));
+        }
+    }
+
+    /// Gives the entries a generation interned to the permanent table:
+    /// their blocks (and every handle to them, wherever it is) become
+    /// permanent, and [`release_request`](Self::release_request) leaves
+    /// them allocated for the life of the thread. The generation stays
+    /// open: an op array registered with the VM keeps interning from its
+    /// literal pools as it runs, and those strings must go permanent too.
+    fn permanentize(&mut self, gen: u32) {
+        let Some((_, list, registered)) = self.gens.iter_mut().find(|(g, _, _)| *g == gen) else {
+            return;
+        };
+        *registered = true;
+        let list = std::mem::take(list);
+        for (hash, p) in list {
+            // SAFETY: `p` is a live block this interner handed out.
+            unsafe {
+                wr32(p.add(OFF_FLAGS), rd32(p.add(OFF_FLAGS)) | F_PERMANENT);
+            }
+            self.perm.insert(hash, p);
+            self.kept.push(p as usize);
         }
     }
 
@@ -2654,11 +2797,20 @@ impl Interner {
         lower_cache_clear();
     }
 
-    /// Ends the request scope: its strings are freed.
+    /// Ends the request scope: its strings are freed, except those a
+    /// compilation made permanent for a unit that outlives it.
     fn release_request(&mut self) {
         lower_cache_clear();
         self.req = Table::new();
-        self.req_arena.release();
+        if self.kept.is_empty() {
+            self.req_arena.release();
+        } else {
+            self.kept.sort_unstable();
+            self.req_arena.release_except(&self.kept, &mut self.perm_arena.chunks);
+            self.kept.clear();
+        }
+        self.gens.clear();
+        self.gen = 0;
     }
 
     /// Ends the request scope keeping its strings: they become permanent.
@@ -2672,6 +2824,9 @@ impl Interner {
         self.perm_arena.chunks.append(&mut self.req_arena.chunks);
         self.req_arena.cur = ptr::null_mut();
         self.req_arena.end = ptr::null_mut();
+        self.gens.clear();
+        self.gen = 0;
+        self.kept.clear();
     }
 
     /// Gives everything back: the thread is ending.
@@ -2682,6 +2837,9 @@ impl Interner {
         self.perm = Table::new();
         self.req = Table::new();
         self.depth = 0;
+        self.gen = 0;
+        self.gens.clear();
+        self.kept.clear();
     }
 }
 

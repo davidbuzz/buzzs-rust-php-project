@@ -378,6 +378,13 @@ impl Vm {
         if NUMBER_ON_COMPILE.with(|c| c.replace(false)) && !is_eval {
             let _ = php_runtime::Resource::take_number();
         }
+        // Each string this parse-compile interns is recorded under a
+        // generation, so its literals can be made permanent when the unit
+        // is registered with the VM (see the `Vm::units` push below and
+        // `ZStr::permanentize_literals`). The generation opens before the
+        // parse: an AST string is interned there, and the compiled pools
+        // dedupe to the same blocks, so both need recording.
+        let gen = ZStr::begin_literal_generation();
         let parsed = self.parse_source(&src, is_eval, skip_shebang);
         let program = match parsed {
             Ok(p) => p,
@@ -502,6 +509,13 @@ impl Vm {
                     self.emit_warnings_without_handler(&e.warnings, filename);
                 }
                 self.report_compile_error(&e.message, filename, e.line, e.is_parse);
+                if !is_eval {
+                    // A file's compilation registers hoisted functions,
+                    // early bindings and class aliases as it goes: those
+                    // registrations outlive the fatal error, so the
+                    // strings interned for them must not go with it.
+                    ZStr::permanentize_literals(gen);
+                }
                 return Ok(CompileOutcome::Fatal);
             }
         };
@@ -517,6 +531,10 @@ impl Vm {
         }
         let unit = Rc::new(unit);
         if declares_anything(&unit) {
+            // This unit is registered with the VM and outlives the request
+            // scope (`Vm::units`): hand the strings its compilation interned
+            // to the permanent table before anything can free them.
+            ZStr::permanentize_literals(gen);
             self.units.push(unit.clone());
         }
         if is_eval {
