@@ -297,7 +297,7 @@ fn frame(v: &mut GcVisitor<'_>, f: &Frame) {
         var_store(v, &f.vars_store);
     }
     v.values(f.slots.tmps());
-    for it in f.iters.iter().flatten() {
+    for it in f.iters().iter().flatten() {
         match it {
             ForeachIter::Array { arr, .. } => v.array(arr),
             ForeachIter::ArrayRef { r, .. } => v.reference(r),
@@ -307,7 +307,7 @@ fn frame(v: &mut GcVisitor<'_>, f: &Frame) {
             ForeachIter::Native(..) | ForeachIter::Empty => {}
         }
     }
-    for fin in &f.fins {
+    for fin in f.fins() {
         if let FinState::Exception(e) = fin {
             v.obj(e);
         }
