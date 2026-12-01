@@ -12,7 +12,7 @@ Inputs (each one process, run as it is, both binaries the same arguments):
   perf/bench/suite/*.php                   whole scripts
   perf/bench/<op>.php                      the micro-op loops at their default size
 
-Every input runs ROUNDS times (default 5) alternating C, candidate, C, ...,
+Every input runs ROUNDS times (default 3) alternating C, candidate, C, ...,
 pinned to the same cores (taskset, CORES, default 13-15). Per input and
 binary the fastest round counts (other load on the box only adds time); the
 totals are the sums. Both wall-clock and CPU time (user + system, from
@@ -120,7 +120,7 @@ def main():
     apps = 'no'
     funcs = 'yes'
     func_threshold = FLOOR
-    rounds = int(os.environ.get('ROUNDS', '5'))
+    rounds = int(os.environ.get('ROUNDS', '3'))
     while args:
         a = args.pop(0)
         if a in ('-h', '--help'):
