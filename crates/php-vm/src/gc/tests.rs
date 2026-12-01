@@ -841,3 +841,46 @@ fn destructor_work_does_not_rerun_the_collector_at_once() {
          9,807,20001\n"
     );
 }
+
+/// M2: `gc_status()['buffer_size']` grows like `zend_gc.c` (`gc_collect_white`
+/// + `gc_grow_root_buffer`): dynamic-property tables on garbage `stdClass`
+/// cycles double the 16384 buffer to 32768, declared-property cycles stay at
+/// 16384, and buffering the 16384th root with GC disabled doubles to 32768.
+#[test]
+fn root_buffer_growth_matches_zend_gc() {
+    let run_fresh = |src: &'static str| {
+        std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(move || run(src))
+            .unwrap()
+            .join()
+            .unwrap()
+    };
+
+    let std_out = run_fresh(
+        "<?php for ($i = 0; $i < 20000; $i++) { $a = new stdClass(); $a->s = $a; }\n\
+         $s = gc_status(); echo \"{$s['runs']},{$s['collected']},{$s['threshold']},{$s['buffer_size']},{$s['roots']}\";",
+    );
+    assert_eq!(std_out, "1,10000,10001,32768,9999");
+
+    let decl_out = run_fresh(
+        "<?php class C { public $s; }\n\
+         for ($i = 0; $i < 20000; $i++) { $a = new C(); $a->s = $a; }\n\
+         $s = gc_status(); echo \"{$s['runs']},{$s['collected']},{$s['threshold']},{$s['buffer_size']},{$s['roots']}\";",
+    );
+    assert_eq!(decl_out, "1,10000,10001,16384,9999");
+
+    let boundary_under = run_fresh(
+        "<?php gc_disable();\n\
+         for ($i = 0; $i < 16384; $i++) { $a = new stdClass(); $a->s = $a; }\n\
+         $s = gc_status(); echo \"{$s['buffer_size']},{$s['roots']}\";",
+    );
+    assert_eq!(boundary_under, "16384,16383");
+
+    let boundary_at = run_fresh(
+        "<?php gc_disable();\n\
+         for ($i = 0; $i < 16385; $i++) { $a = new stdClass(); $a->s = $a; }\n\
+         $s = gc_status(); echo \"{$s['buffer_size']},{$s['roots']}\";",
+    );
+    assert_eq!(boundary_at, "32768,16384");
+}

@@ -68,20 +68,13 @@ pub(crate) fn return_type(_vm: &Vm, f: &FnRef) -> Option<(TypeDecl, bool)> {
     Some((t, is_tentative(f)))
 }
 
-/// The doc comment of parameter `idx` (not tracked by the compiler).
-pub(crate) fn param_doc_comment(vm: &Vm, f: &FnRef, idx: usize) -> Option<ZStr> {
+/// The doc comment of parameter `idx` (`param->arg_info->doc_comment`).
+pub(crate) fn param_doc_comment(_vm: &Vm, f: &FnRef, idx: usize) -> Option<ZStr> {
     let Func::User(u) = &f.func else { return None };
     if u.hook_prop.is_some() && u.params.len() <= idx {
         return None;
     }
-    super::source::param_doc_comment(
-        vm,
-        u.code.filename.as_bytes(),
-        u.line_start,
-        u.line_end,
-        idx,
-    )
-    .map(ZStr::from)
+    u.params.get(idx).and_then(|p| p.doc_comment.clone())
 }
 
 /// The file declaring a user function.

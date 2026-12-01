@@ -140,6 +140,7 @@ impl Encoder<'_> {
             self.w.u32(p.promote);
             self.w.bool(p.sensitive);
             self.opt_expr(p.default_expr.as_ref())?;
+            p.doc_comment.encode(self.w)?;
             self.attributes(&p.attributes)?;
         }
         Ok(())
@@ -497,6 +498,7 @@ impl Decoder<'_, '_> {
                 promote: self.r.u32()?,
                 sensitive: self.r.bool()?,
                 default_expr: self.opt_expr()?,
+                doc_comment: Option::decode(self.r)?,
                 attributes: self.attributes()?,
             });
         }

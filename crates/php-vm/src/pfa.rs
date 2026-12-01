@@ -211,6 +211,7 @@ impl Vm {
                 promote: 0,
                 sensitive: false,
                 default_expr: None,
+                doc_comment: None,
                 attributes: Vec::new(),
             }]
         } else {

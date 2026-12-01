@@ -656,6 +656,7 @@ pub fn parse_sig_borrowed(sig: &str) -> Sig<&str> {
             promote: p.native,
             sensitive: p.sensitive,
             default_expr: None,
+            doc_comment: None,
             // The generated arginfo registers the marker as a real parameter
             // attribute (`zend_add_parameter_attribute(...,
             // ZSTR_KNOWN(ZEND_STR_SENSITIVEPARAMETER), 0)`), so Reflection

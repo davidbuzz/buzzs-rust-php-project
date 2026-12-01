@@ -205,10 +205,13 @@ fn float_to_long(f: f64) -> i64 {
     if (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&f) {
         f as i64
     } else {
-        // zend_dval_to_lval_cap is not used by zval_get_long; PHP 8 returns
-        // the modular result. Approximate with wrapping arithmetic.
-        let m = f.rem_euclid(18_446_744_073_709_551_616.0);
-        (m as u64) as i64
+        // `zend_dval_to_lval_slow`: modular reduction mod 2^64.
+        let two_pow_64 = 18_446_744_073_709_551_616.0_f64;
+        let mut dmod = f % two_pow_64;
+        if dmod < 0.0 {
+            dmod += two_pow_64;
+        }
+        (dmod as u64) as i64
     }
 }
 

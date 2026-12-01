@@ -1191,7 +1191,7 @@ pub fn note_possible_root() {
 #[inline]
 fn note_new_slot(s: &mut GcState) {
     let used = s.roots.first_unused() + s.ref_pending + 1;
-    if used > s.buf_size {
+    if used >= s.buf_size {
         grow_buffer(s);
     }
     if used >= s.threshold && s.enabled && !s.active && !s.due {

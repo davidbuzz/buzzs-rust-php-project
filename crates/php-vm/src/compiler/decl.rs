@@ -739,6 +739,7 @@ impl Compiler<'_> {
                     .iter()
                     .any(|a| a.name.eq_ignore_ascii_case(b"SensitiveParameter")),
                 default_expr,
+                doc_comment: p.doc_comment.as_deref().map(ZStr::from),
                 attributes: attrs,
             });
         }

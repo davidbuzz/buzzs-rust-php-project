@@ -1232,3 +1232,21 @@ bool(true)
 "
     );
 }
+
+#[test]
+fn reflection_parameter_doc_comment_captured_at_compile_time() {
+    // Runs from an in-memory filename that does not exist on disk: proves
+    // ReflectionParameter::getDocComment() reads compile-time ParamInfo rather
+    // than re-parsing the source file.
+    let out = run("<?php\n\
+         function demo(/** param a */ int $a, $b) {}\n\
+         class C { public function m(/** param x */ string $x) {} }\n\
+         $ps = (new ReflectionFunction('demo'))->getParameters();\n\
+         var_dump($ps[0]->getDocComment(), $ps[1]->getDocComment());\n\
+         $ms = (new ReflectionMethod(C::class, 'm'))->getParameters();\n\
+         var_dump($ms[0]->getDocComment());\n");
+    assert_eq!(
+        out,
+        "string(14) \"/** param a */\"\nbool(false)\nstring(14) \"/** param x */\"\n"
+    );
+}

@@ -1530,6 +1530,8 @@ pub struct ParamInfo {
     pub sensitive: bool,
     /// Default value expression (for Reflection).
     pub default_expr: Option<crate::class::ConstExpr>,
+    /// Doc comment captured at compile time (`arg_info->doc_comment`).
+    pub doc_comment: Option<ZStr>,
     /// Attributes.
     pub attributes: Vec<crate::class::AttributeInfo>,
 }

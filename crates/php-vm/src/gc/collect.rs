@@ -304,13 +304,28 @@ impl Vm {
         // that has none).
         let mut count: i64 = 0;
         let mut any_dtor = false;
+        // `gc_collect_roots` + `gc_collect_white` store every garbage object,
+        // garbage array, and garbage object's materialized/dynamic property
+        // table (`obj->properties`) in `GC_G(buf)`, growing `buf_size` when
+        // `first_unused` reaches `buf_size`.
+        let mut garbage_slots: usize = 0;
         for (i, node) in g.nodes.iter().enumerate() {
             if !g.live(i) {
-                count += i64::from(node.counted());
-                count += i64::try_from(g.leaves_of(i)).unwrap_or(0);
+                let counted = usize::from(node.counted());
+                let leaves = g.leaves_of(i);
+                count += i64::try_from(counted + leaves).unwrap_or(0);
+                garbage_slots += counted + leaves;
+                if let Some(d) = node.data() {
+                    if d.flags.get() & oflags::PROPS_TABLE != 0
+                        || d.dynamic.try_borrow().is_ok_and(|t| t.is_some())
+                    {
+                        garbage_slots += 1;
+                    }
+                }
                 any_dtor = any_dtor || dtor_first(&g, i, node);
             }
         }
+        with_state(|s| super::grow_buffer_to(s, super::FIRST_ROOT + garbage_slots));
         let in_d: Vec<bool> = if any_dtor {
             let mut v: Vec<bool> = g
                 .nodes

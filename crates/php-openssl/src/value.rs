@@ -86,24 +86,10 @@ impl PhpValue {
             PhpValue::Null | PhpValue::Bool(false) => Some(Vec::new()),
             PhpValue::Bool(true) => Some(b"1".to_vec()),
             PhpValue::Int(i) => Some(i.to_string().into_bytes()),
-            PhpValue::Float(f) => Some(format_float(*f).into_bytes()),
+            PhpValue::Float(f) => Some(php_runtime::float::format_double_h(*f, 14).into_bytes()),
             PhpValue::Str(s) => Some(s.clone()),
             PhpValue::Array(_) | PhpValue::Object => None,
         }
-    }
-}
-
-/// Approximation of PHP's float-to-string conversion (precision 17,
-/// shortest round-trip), used only for odd inputs such as float DN values.
-fn format_float(f: f64) -> String {
-    if f.is_nan() {
-        "NAN".into()
-    } else if f.is_infinite() {
-        if f > 0.0 { "INF" } else { "-INF" }.into()
-    } else if f.abs() < 1e15 && f.trunc().to_bits() == f.to_bits() {
-        format!("{f:.0}")
-    } else {
-        format!("{f}")
     }
 }
 
