@@ -51,7 +51,8 @@ ZEND = os.path.join(ROOT, 'modules', 'php-src', 'Zend')
 FLOOR = 1.10
 OPS = ['empty_loop', 'int_add', 'float_mul', 'is_smaller_jmp', 'concat_assign', 'dim_read',
        'dim_write', 'hash_read', 'prop_read', 'prop_write', 'strlen', 'abs', 'count',
-       'userfunc', 'userfunc_typed', 'method', 'static_method', 'closure', 'new_obj']
+       'userfunc', 'userfunc_typed', 'method', 'static_method', 'closure', 'new_obj',
+       'date', 'preg_match', 'sprintf', 'str_repeat']
 # memory_limit only so that an unbounded script cannot take the box down
 # (CLAUDE.md); opcache.enable_cli is C's CLI default, stated for clarity.
 COMMON = ['-d', 'memory_limit=1G', '-d', 'opcache.enable_cli=0']
