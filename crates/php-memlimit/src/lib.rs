@@ -43,6 +43,7 @@ mod counting;
 mod heap;
 mod huge_pages;
 mod limit;
+mod region;
 
 pub use huge_pages::{huge_pages_from_env, set_huge_pages};
 pub use mimalloc::MiMalloc;
@@ -75,6 +76,27 @@ macro_rules! install_global_allocator {
         static PHP_MEMLIMIT_GLOBAL_ALLOCATOR: &'static $crate::CountingAlloc<$crate::MiMalloc> =
             &$crate::GLOBAL;
     };
+}
+
+/// Starts a parse region on this thread (see `region.rs`); `false` when none
+/// was started (the thread does not own the allocator, or one is live).
+pub fn region_begin() -> bool {
+    GLOBAL.region_begin()
+}
+
+/// Stops allocating from the parse region (its blocks stay live).
+pub fn region_pause() {
+    GLOBAL.region_pause();
+}
+
+/// Whether the parse region served an allocation normally.
+pub fn region_overflowed() -> bool {
+    GLOBAL.region_overflowed()
+}
+
+/// Ends the parse region, freeing every block allocated in it.
+pub fn region_end() {
+    GLOBAL.region_end();
 }
 
 /// `memory_get_usage(false)` on [`GLOBAL`].
