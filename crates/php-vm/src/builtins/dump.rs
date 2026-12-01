@@ -428,6 +428,48 @@ struct DzState {
     held: Vec<usize>,
     /// Occurrence counts of `held`.
     held_count: HashMap<usize, usize>,
+    /// Handles of each value kept in a handle (`in_word_holders`), by the
+    /// value's own identity: such a value has no count to read.
+    in_word: HashMap<(usize, usize), usize>,
+}
+
+/// How many live PHP slots hold each value this VM keeps in a handle.
+///
+/// A short string stored in the word carries no refcount, and nothing
+/// shares it: what php-src would read from the block such a string lives
+/// in is the number of handles of it, and for a value that is the number
+/// of slots holding that value. So the count `debug_zval_dump()` shows is
+/// read out of the running program instead: every compiled variable of
+/// every live frame but the dumping function's own (whose slot is the
+/// argument slot the count adds itself).
+///
+/// Not counted here: the elements of an array (which php-src shares only
+/// when the very same block is stored twice, something an uncounted value
+/// cannot show), what a reference targets and what an object holds, and
+/// two separately built short strings that are equal, which php-src keeps
+/// as two blocks and this VM as one value.
+fn in_word_holders(vm: &Vm) -> HashMap<(usize, usize), usize> {
+    fn note(map: &mut HashMap<(usize, usize), usize>, v: &Value) {
+        if let Value::Str(s) = v {
+            if !s.is_interned() && !s.is_empty() && !s.is_counted() {
+                *map.entry(s.identity()).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut map = HashMap::new();
+    // The innermost frame is the dumping function's: its slots are the
+    // argument slots, and `rc()` adds the one a sent argument is in.
+    for idx in 0..vm.frames.len().saturating_sub(1) {
+        let Some(frame) = vm.frames.get(idx) else {
+            continue;
+        };
+        for slot in frame.slots.cvs() {
+            if let Some(v) = crate::vm::CvSlot::get(slot) {
+                note(&mut map, v);
+            }
+        }
+    }
+    map
 }
 
 thread_local! {
@@ -707,16 +749,28 @@ pub(crate) fn var_dump(
                 Some(z) if !s.is_interned() => {
                     // A string kept in the handle is never counted: no
                     // other handle shares it, so the count php-src would
-                    // read is the one PHP itself adds to a value as it is
-                    // dumped — the variable and the sent temporary for an
-                    // argument, one holder for anything inside a container.
+                    // read is the number of places the value is held, read
+                    // out of the running program (see `in_word_holders`),
+                    // plus the argument slot the value was sent in — a
+                    // temporary is moved there, so it holds nothing else.
                     let n = if s.is_counted() {
                         match identity(value) {
                             Some(id) => rc_of(s.refcount() as usize, z, id),
                             None => rc(s.refcount() as usize, z),
                         }
                     } else {
-                        z.extra.max(1)
+                        let holders = DZ_STATE.with(|st| {
+                            st.borrow()
+                                .as_ref()
+                                .and_then(|d| d.in_word.get(&s.identity()))
+                                .copied()
+                                .unwrap_or(0)
+                        });
+                        if z.extra >= 2 {
+                            holders + 1
+                        } else {
+                            holders.max(1)
+                        }
                     };
                     out.put(format!("\" refcount({n})\n").as_bytes());
                 }
@@ -918,6 +972,7 @@ pub(crate) fn debug_zval_dump(
             missing,
             held: Vec::new(),
             held_count: HashMap::new(),
+            in_word: in_word_holders(vm),
         };
         DZ_STATE.with(|s| *s.borrow_mut() = Some(state));
     }
