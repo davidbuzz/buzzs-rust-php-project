@@ -3602,6 +3602,13 @@ pub(super) fn leaf_now(
         b.leaf_id(),
         crate::special::leaf::ARR_POP | crate::special::leaf::ARR_PUSH
     );
+    // Leaf classes whose first parameter, and only it, is by reference:
+    // their handler works through the sent handle (`splice` returns the
+    // removed slice, the sorts mutate in place).
+    let by_ref0 = matches!(
+        b.leaf_id(),
+        crate::special::leaf::ARR_SPLICE | crate::special::leaf::SORT_REF
+    );
     let caller = vm.frames.last()?;
     // The sent values, read where they are.
     let mut sent: [&Value; LEAF_ARGS] = [&Value::Null; LEAF_ARGS];
@@ -3616,9 +3623,16 @@ pub(super) fn leaf_now(
             &Op::DoCall { dst } => break dst,
             // (A leaf function's arguments are all by value: a call that
             // reaches a by-reference parameter, `preg_match($re, $s, $m)`,
-            // is not one, whatever it sends. An array mutator's first
-            // argument is the reference it mutates.)
-            Op::Send { src } if n < LEAF_ARGS && (arr_mut || !b.sends_ref_within(n + 1)) => src,
+            // is not one, whatever it sends. An array mutator sends the
+            // reference it mutates as its first argument; the mutator
+            // classes read it like any other value, and their handler
+            // works through the handle.)
+            Op::Send { src }
+                if n < LEAF_ARGS
+                    && (arr_mut || (n == 0 && by_ref0) || !b.sends_ref_within(n + 1)) =>
+            {
+                src
+            }
             _other => return None,
         };
         sent[n] = match *src {

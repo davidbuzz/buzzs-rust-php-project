@@ -631,7 +631,8 @@ pub(crate) fn leaf_id(lc: &[u8]) -> u8 {
         | b"json_last_error"
         | b"http_get_last_response_headers"
         | b"unixtojd"
-        | b"easter_days" => leaf::NO_ARGS,
+        | b"easter_days"
+        | b"gettimeofday" => leaf::NO_ARGS,
         b"explode" => leaf::EXPLODE,
         b"implode" | b"join" => leaf::IMPLODE,
         b"class_uses" | b"class_parents" | b"class_implements" => leaf::CLASS_INFO,
@@ -650,6 +651,15 @@ pub(crate) fn leaf_id(lc: &[u8]) -> u8 {
         b"array_slice" => leaf::ARRAY_SLICE,
         b"array_pop" | b"array_shift" => leaf::ARR_POP,
         b"array_push" | b"array_unshift" => leaf::ARR_PUSH,
+        b"array_splice" => leaf::ARR_SPLICE,
+        b"sort" | b"rsort" | b"asort" | b"arsort" | b"ksort" | b"krsort" | b"shuffle" => {
+            leaf::SORT_REF
+        }
+        b"date_timestamp_get" | b"date_timezone_get" | b"date_offset_get" => leaf::DATE_OBJ1,
+        b"timezone_name_get" => leaf::DATE_TZ1,
+        b"timezone_offset_get" => leaf::DATE_TZ2,
+        b"date_diff" => leaf::DATE_DIFF,
+        b"http_build_query" => leaf::HTTP_QUERY,
         b"strcspn" | b"strspn" | b"strcmp" | b"strcasecmp" | b"strrpos" | b"stripos"
         | b"strripos" => leaf::STR2,
         b"preg_quote" => leaf::PREG_QUOTE,
@@ -667,6 +677,20 @@ pub(crate) fn leaf_id(lc: &[u8]) -> u8 {
 /// Whether `enc` names UTF-8 as the mbstring functions take it.
 fn is_utf8_name(enc: &[u8]) -> bool {
     enc.eq_ignore_ascii_case(b"utf-8") || enc.eq_ignore_ascii_case(b"utf8")
+}
+
+/// Whether `o` is one of ext-date's `DateTime`/`DateTimeImmutable`
+/// objects, by exact class.
+fn is_date_obj(o: &php_runtime::Obj) -> bool {
+    let name = o.class_name();
+    let name = name.as_bytes();
+    name == b"DateTime" || name == b"DateTimeImmutable"
+}
+
+/// Whether `o` is one of ext-date's `DateTimeZone` objects, by exact
+/// class.
+fn is_tz_obj(o: &php_runtime::Obj) -> bool {
+    o.class_name().as_bytes() == b"DateTimeZone"
 }
 
 impl Vm {
@@ -712,7 +736,33 @@ impl Vm {
             // is its TypeError, as on the framed path) and mutates in
             // place through the shared handle when it is an array.
             | (leaf::ARR_POP, [Value::Reference(_)])
-            | (leaf::ARR_PUSH, [Value::Reference(_), ..]) => true,
+            | (leaf::ARR_PUSH, [Value::Reference(_), ..])
+            | (
+                leaf::ARR_SPLICE,
+                [Value::Reference(_), Int(_)] | [Value::Reference(_), Int(_), Int(_) | Null],
+            )
+            | (leaf::SORT_REF, [Value::Reference(_)] | [Value::Reference(_), Int(_)]) => true,
+            // The date functions of our own date objects, by exact class
+            // (a subclass behaves identically but the class-name gate
+            // keeps user classes implementing the interfaces out; they
+            // are the framed call's `TypeError` or handler downcast).
+            (leaf::DATE_OBJ1, [Object(o)]) => is_date_obj(o),
+            (leaf::DATE_TZ1, [Object(o)]) => is_tz_obj(o),
+            (leaf::DATE_TZ2, [Object(tz), Object(dt)]) => is_tz_obj(tz) && is_date_obj(dt),
+            (leaf::DATE_DIFF, [Object(a), Object(b)])
+            | (leaf::DATE_DIFF, [Object(a), Object(b), Bool(_)]) => is_date_obj(a) && is_date_obj(b),
+            // `http_build_query()` of a flat array: every member already
+            // has a form the query string builder takes without a report
+            // (a nested array or object is the framed path's).
+            (leaf::HTTP_QUERY, [Array(q)]) => q
+                .values()
+                .all(|v| matches!(v, Null | Bool(_) | Int(_) | Float(_) | Str(_))),
+            // `is_callable()` of a name without `::` (a static method
+            // name looks its class up, which may autoload): the table
+            // miss is a silent `false` (`callable_check_func`).
+            (leaf::IS_CALLABLE, [Str(name)]) => {
+                crate::call::find_double_colon(name.as_bytes()).is_none()
+            }
             (leaf::EXPLODE, [Str(sep), Str(_)]) | (leaf::EXPLODE, [Str(sep), Str(_), Int(_)]) => {
                 !sep.is_empty()
             }
