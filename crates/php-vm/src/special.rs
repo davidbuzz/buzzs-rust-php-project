@@ -617,6 +617,10 @@ pub(crate) mod leaf {
 
 /// The [`leaf`] class of the builtin function named `lc` (lower case).
 pub(crate) fn leaf_id(lc: &[u8]) -> u8 {
+    // The direct functions come first: a name in both is answered there.
+    if let Some(class) = crate::direct::class_of(lc) {
+        return class;
+    }
     match lc {
         b"defined" => leaf::DEFINED,
         b"microtime" | b"hrtime" => leaf::CLOCK,
@@ -666,7 +670,7 @@ pub(crate) fn leaf_id(lc: &[u8]) -> u8 {
         b"preg_match" => leaf::PREG_MATCH,
         b"preg_replace" => leaf::PREG_REPLACE,
         b"is_callable" => leaf::IS_CALLABLE,
-        _ => crate::direct::class_of(lc).unwrap_or(leaf::NONE),
+        _ => leaf::NONE,
     }
 }
 
