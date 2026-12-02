@@ -2186,7 +2186,8 @@ impl HashTable {
 
     /// The value at position `pos` and, for a table that is no list, its
     /// key (a list's key is the position).
-    #[inline]
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // once per foreach step; left out of line otherwise
     #[must_use]
     pub fn entry_at(&self, pos: u32) -> Option<(&Value, Option<&ArrayKey>)> {
         if pos >= self.used {
