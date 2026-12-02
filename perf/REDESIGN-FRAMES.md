@@ -1260,3 +1260,25 @@ interpreter + calls ~120M, class declare/link ~50M, builtin calls ~43M, includes
 linking at startup ~6M. PHP's `realpath()` is 1,248 calls at ~3,800 each through
 `tsrm_realpath`, the same path C takes. Nothing here is a single fix; the gap is the
 per-op and per-call cost of code that runs a few times.
+
+### Where the gap to C is, profile-guided build at 9a354500 (3 Dec 2026, Laravel PHPUnit)
+
+Total 1,165.2M vs C 982.9M. **Compiling is at C's level**: inside
+`compile_source_default` 861.0M vs C's `compile_file` 846.5M (+1.7%). The gap is
+running the code: 304.2M vs C's 136.3M.
+
+C's runtime is mostly fixed costs we do not pay (dynamic linking of its shared
+extensions ~25M, allocation ~20M); its whole interpreter, `execute_ex`, costs
+~11M of its own. Ours, runtime only: `run_tape` 17.6M, `Vm::run` 16.5M (code
+without a tape), `return_plain` 7.4M, `step_ext` 7.2M, `run_call` 6.6M,
+`call_plain` 5.7M, `push_simple_ucall` 4.6M, `op_send` 3.8M, `run_steps` 3.7M:
+about 75M. About 45,000 user calls (34,108 `return_plain` + 10,661
+`return_simple`) at ~690 instructions of call-path code each. Then class
+linking ~30M (C ~7M), tape building ~12M, include paths ~14M.
+
+Line profiles of these are flat (no line above ~1M): the cost is the layering
+(`Vm::run` -> `hot::run_steps` -> `step_ext`, entries into `run_tape`, call
+plans, frame set-up and release) rather than any one step. Closing it needs
+the interpreter loop and call path restructured (one dispatch loop over one
+instruction form, frames in one stack block), not further trims; the
+`target/perfwork/buckets.py` and `rtdiff.py` scripts reproduce the split.
