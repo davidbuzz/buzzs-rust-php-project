@@ -1067,3 +1067,19 @@ the paths taken); the benchmark workloads, mostly JIT-compiled, 1.5% on
 the geomean. A handful of per-op `ops:` rows read 1-2 instructions more
 (abs 12 -> 13, userfunc 14 -> 15). PHPT gate with the PGO binary: 0 of
 12,630 changed. Acceptance passes either way.
+
+## Runtime outside compiling, by subsystem against C (2 Dec 2026)
+
+Inclusive costs outside `compile_source_default` / `compile_file`
+(Laravel PHPUnit, plain release 521934a2). C: `execute_ex` 76.5M of
+which class binding (`do_bind_class`) 7.4M, `tsrm_realpath` 9.4M,
+startup with its `dlopen`s ~56M. Ours: `run_tape` 119.8M, class
+declaration and linking ~32M of own work for 1,453 classes
+(`build_class` 17.3M: hash-map building spread over hashbrown and the
+string code, no `classlink.rs` line above 0.15M; `check_class` 8.6M;
+override and inheritance checks 4M), path resolution 10M (C 9.4M).
+The JIT changes nothing here (`BUZZS_JIT=0`: 1,294.4M vs 1,295.5M):
+this is cold code, run a few times each. Class linking is a contained
+~20M target (one subsystem, one crate); the interpreter's cold-path
+cost (tape lowering 12.9M, plan building, first-call caches) is the
+other.
