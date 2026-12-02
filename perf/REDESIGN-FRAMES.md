@@ -971,3 +971,25 @@ stack, and the depth markers (`including`, `QUIET_AT`,
   `Vm::frame_key()` (the running frame's address) instead of a depth, which
   could match a frame of another stack after a switch. Gate 0 of 12,630
   changed.
+
+## Where Laravel's PHPUnit run goes, against C (2 Dec 2026, after 3.6)
+
+Callgrind, x86, release, `appcg.sh` setup; C 8.5 with the same INI scan
+dir plus its own conf.d (opcache off in the CLI: both compile every file).
+
+| | ours | C 8.5 |
+|---|---|---|
+| total | 1,318.9M | 982.9M (ours 1.34x) |
+| startup (`-r ''`) | 21.4M | 56.3M |
+| lexer, exclusive | 243M | 247M (`lex_scan`) |
+| parser, exclusive | 313M (+ validator ~39M incl.) | 188M (`zendparse`) |
+| compiler, exclusive | 226M | (in unnamed statics; `pass_two` 23M) |
+| allocator + memcpy | 183M | ~90M (`_emalloc`/`_efree`/memcpy) |
+| executing (`run_tape` and the call ops) | ~79M | (`execute_ex` 9.6M excl.) |
+
+`compile_source` is 74% of our run. The frame work (3.4/3.5) acts on
+the ~15% that executes; the parser (+125M against C, spread thinly: no
+source line above ~6M) and allocation (+90M) are the larger gaps. The
+lexer is at parity. First cut: indentation skipped eight bytes at a time
+(`skip_spaces`, SWAR), lexing 263.9M -> 260.6M on the 1,889 files,
+token and AST hashes unchanged.
