@@ -123,8 +123,11 @@ sudo sysctl fs.inotify.max_user_watches=1048576       # add to /etc/sysctl.d/ to
 
 Verified on x86-64 Linux: the canary release v0.20261105.4 (`sh ~/blaze/site/install.sh --version
 0.20261105.4`, binary `~/.blaze/bin/blaze-0.20261105.4`) compiles and runs a crate with
-`blaze run`. The cargo-built `blaze` from `~/blaze` needs a toolchain shelf (`~/.blaze/toolchain`)
-that is only cut for AArch64 targets, so it cannot yet build on x86-64 Linux.
+`blaze run`, and its `blaze build -p php-runtime` builds this workspace's first crate. The
+cargo-built `blaze` from `~/blaze` (v2) needs a toolchain shelf (`~/.blaze/toolchain`) that
+upstream cuts only for AArch64 targets (indexable-inc/blaze#2919, fix proposed in
+indexable-inc/blaze#2958); with the shelf cut it type-checks, but it makes no x86-64 native
+image yet, so `run`/`build` stop there. Use the canary on x86-64 Linux.
 
 ```sh
 ~/.blaze/bin/blaze-0.20261105.4 run          # in any crate
