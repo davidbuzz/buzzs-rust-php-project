@@ -1246,3 +1246,5 @@ helpers must be `inline(always)` (as plain `inline` they stay calls:
 follows (no `?` unwrapping it and `Ok` re-wrapping it, two copies of
 the 72-byte `Expr`): parsing 575.42M -> 573.78M; PHPUnit 1,245.83M ->
 1,244.13M, route:list 696.57M -> 695.53M; gate 0 of 12,630 changed.
+
+Positional arguments and array items built in place (php-parser `parse_args_into` skips `parse_argument` for an argument that cannot be named, spread or `?`; `parse_array_pair` pushes its `ArrayItem` into the list instead of returning it): parsing the 1,889 Laravel files 573.78M → 571.93M; Laravel route:list 695.53M → 694.35M, PHPUnit 1,244.13M → 1,242.31M. Token/AST hash unchanged, PHPT gate unchanged.
