@@ -1160,3 +1160,15 @@ string/memory primitives 16M, builtin registration and signatures 15M
 tape lowering 11.5M, hashing 9M. Startup alone is close (empty script:
 22.8M vs 20.0M). No single item dominates: the gap is spread over the
 cold-code paths of the interpreter.
+
+ext/dom's subclass matrix (built on the first `is_subclass` question,
+which Laravel's PHPUnit run asks): each class's row is now itself plus
+its parent's and interfaces' rows, instead of ~2,400 pairwise walks with
+a linear name search per step. PHPUnit 1,286.53M -> 1,284.28M; a test
+checks every pair against the old walk.
+
+Looked at and left: include path resolution (`tsrm_realpath` 10.0M,
+C 13.2M), startup (empty script 22.8M vs C 19.9M, spread over class
+registration and dynamic linking), parser token buffer (`front_slow`
+~77 instructions per token, already field-by-field; prologue/epilogue
+~12M) and compiler Vec growth (~20M over a dozen vectors, 1-3M each).
