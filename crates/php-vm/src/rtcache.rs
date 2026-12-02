@@ -175,7 +175,7 @@ pub enum GlobalSlot {
     /// Not resolved yet.
     #[default]
     Empty,
-    /// Resolved to CV `cv` in the main frame (`self.frames[0]`, the VM's global scope).
+    /// Resolved to CV `cv` in the main frame (`root_frames()[0]`, the VM's global scope).
     GlobalCv(u32),
     /// Resolved to slot `slot` in the global symbol table (`self.globals`).
     GlobalStore(u32),

@@ -5210,11 +5210,44 @@ impl Vm {
     /// mirroring the table), and callers that wrote the table refresh it
     /// themselves. Refreshing it here let `global $x` in an included file
     /// replace the loop variable with the table's stale copy.
+    /// The frame stack the main script runs on, whose bottom frames are
+    /// the global scope (the main script's, then top-level `include`/`eval`
+    /// frames sharing the global table). Today the one stack there is;
+    /// when fibers run on stacks of their own (`perf/REDESIGN-FRAMES.md`,
+    /// stage 3.6), the outermost resumer's while a fiber runs. Every
+    /// reader of the global scope's frames goes through it (the few that
+    /// need a borrow apart from other fields read the field, marked
+    /// `ROOT (stage 3.6)`).
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a field read on the global-variable paths
+    pub(crate) fn root_frames(&self) -> &FrameStack {
+        &self.frames
+    }
+
+    /// [`Vm::root_frames`], mutably.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // as `root_frames`
+    pub(crate) fn root_frames_mut(&mut self) -> &mut FrameStack {
+        &mut self.frames
+    }
+
+    /// Whether the running frame is on [`Vm::root_frames`] (no fiber runs
+    /// on a stack of its own). Today always.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // as `root_frames`
+    pub(crate) fn root_is_current(&self) -> bool {
+        true
+    }
+
     pub(crate) fn sync_global_frames(&mut self) {
         let globals = self.globals.clone();
-        let running = self.frames.len().saturating_sub(1);
+        let running = if self.root_is_current() {
+            self.root_frames().len().saturating_sub(1)
+        } else {
+            self.root_frames().len()
+        };
         for f in self
-            .frames
+            .root_frames_mut()
             .iter_mut()
             .take(running)
             .take_while(|f| f.kind == FrameKind::Main || Rc::ptr_eq(&f.vars_store, &globals))
@@ -5254,8 +5287,9 @@ impl Vm {
     /// main frame's are older until it resumes.
     #[inline]
     pub(crate) fn main_is_global_top(&self) -> bool {
-        match self.frames.pooled(1) {
-            Some(f) if self.frames.len() > 1 => {
+        let root = self.root_frames();
+        match root.pooled(1) {
+            Some(f) if root.len() > 1 => {
                 !std::ptr::eq(Rc::as_ptr(&f.vars_store), Rc::as_ptr(&self.globals))
             }
             _ => true,
@@ -5269,17 +5303,7 @@ impl Vm {
     #[inline]
     pub(crate) fn global_scope_top(&self) -> Option<usize> {
         let globals = Rc::as_ptr(&self.globals);
-        let global = |f: &Frame| {
-            f.kind == FrameKind::Main || std::ptr::eq(Rc::as_ptr(&f.vars_store), globals)
-        };
-        // The commonest stack: a function's frame right above the main
-        // script's (two tests, where the walk below set up an iterator).
-        if let (Some(main), Some(next)) = (self.frames.get(0), self.frames.get(1)) {
-            if global(main) && !global(next) {
-                return Some(0);
-            }
-        }
-        self.frames
+        self.root_frames()
             .iter()
             .take_while(|f| global(f))
             .count()
@@ -5304,7 +5328,7 @@ impl Vm {
         let Some(top) = self.global_scope_top() else {
             return;
         };
-        if let Some(f) = self.frames.get_mut(top) {
+        if let Some(f) = self.root_frames_mut().get_mut(top) {
             if !f.symtab_attached {
                 f.attach_symbol_table();
             }
@@ -5370,9 +5394,19 @@ impl Vm {
     /// it first. `false`, nothing changed, otherwise: the generic bind
     /// runs.
     pub(crate) fn bind_global_cached(&mut self, cv: u32, lit: u32) -> bool {
-        let mut remember = None;
+        // (A `global` statement runs in a function: the global scope's
+        // frame is below it, on the root stack.)
+        if self.root_is_current() && self.frames.len() < 2 {
+            return false;
+        }
+        let Some(top) = self.global_scope_top() else {
+            return false;
+        };
         let r = {
-            let Some(cur) = self.frames.last() else {
+            // The frame the generic bind would synchronise.
+            // ROOT (stage 3.6): `root_frames()`, by the field, as a borrow
+            // apart from `global_main_cv`, written below.
+            let (Some(main), Some(cur)) = (self.frames.get(top), self.frames.last()) else {
                 return false;
             };
             let Some(lit_value @ Value::Str(name)) = cur.code.literals.get(lit as usize) else {

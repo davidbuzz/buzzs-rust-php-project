@@ -1870,7 +1870,7 @@ impl Vm {
     fn store_in_globals(&self, store: &Rc<RefCell<VarStore>>) -> bool {
         Rc::ptr_eq(store, &self.globals)
             || self
-                .frames
+                .root_frames()
                 .first()
                 .is_some_and(|f| Rc::ptr_eq(f.vars_store(), store))
     }
@@ -1892,17 +1892,26 @@ impl Vm {
     pub(crate) fn clear_cvs_for_slot(&mut self, store: &Rc<RefCell<VarStore>>, idx: usize) {
         self.frame_mut().clear_cv_for_symtab_slot(store, idx);
         if !Rc::ptr_eq(store, &self.globals) {
-            if let Some(main) = self.frames.get_mut(0) {
+            if let Some(main) = self.root_frames_mut().get_mut(0) {
                 if main.symtab_attached() {
                     main.clear_cv_for_symtab_slot(store, idx);
                 }
             }
             return;
         }
-        let running = self.frames.len().saturating_sub(1);
-        for f in self.frames.iter_mut().take(running).take_while(|f| {
-            f.kind() == crate::vm::FrameKind::Main || Rc::ptr_eq(f.vars_store(), store)
-        }) {
+        let running = if self.root_is_current() {
+            self.root_frames().len().saturating_sub(1)
+        } else {
+            self.root_frames().len()
+        };
+        for f in self
+            .root_frames_mut()
+            .iter_mut()
+            .take(running)
+            .take_while(|f| {
+                f.kind() == crate::vm::FrameKind::Main || Rc::ptr_eq(f.vars_store(), store)
+            })
+        {
             if f.symtab_attached() {
                 f.clear_cv_for_symtab_slot(store, idx);
             }
@@ -6100,11 +6109,13 @@ impl Vm {
         // so the table is not brought up to date for one read (attaching
         // and syncing copied each of that frame's variables into it).
         let main_top = self
-            .frames
+            .root_frames()
             .first()
             .is_some_and(|f| f.kind() == crate::vm::FrameKind::Main)
             && self.main_is_global_top();
-        let top = self.global_scope_top().and_then(|t| self.frames.pooled(t));
+        let top = self
+            .global_scope_top()
+            .and_then(|t| self.root_frames().pooled(t));
         if let Some(f) = top {
             if let Some(cv) = f
                 .code()

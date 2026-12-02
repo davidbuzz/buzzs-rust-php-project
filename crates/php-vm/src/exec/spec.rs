@@ -1022,7 +1022,7 @@ impl Vm {
                 if !self.main_is_global_top() {
                     return None;
                 }
-                let main = self.frames.first()?;
+                let main = self.root_frames().first()?;
                 let slot = main.slots.cvs().get(cv as usize)?;
                 Some(slot.get().map_or_else(undefined, |v| Some(v.deref())))
             }
@@ -1085,7 +1085,14 @@ impl Vm {
                 if !self.main_is_global_top() {
                     return None;
                 }
-                fetched(self.frames.pooled(0)?.slots.cvs().get(cv as usize)?.get())?
+                fetched(
+                    self.root_frames()
+                        .pooled(0)?
+                        .slots
+                        .cvs()
+                        .get(cv as usize)?
+                        .get(),
+                )?
             }
             GlobalSlot::GlobalStore(idx) => {
                 let g = self.globals.try_borrow().ok()?;
@@ -1154,7 +1161,7 @@ impl Vm {
             .ok()?
             .get(idx)
             .copied();
-        let main = self.frames.first()?;
+        let main = self.root_frames().first()?;
         let cv = match cached {
             Some(GlobalSlot::GlobalCv(cv)) => cv,
             _ => {
@@ -1225,7 +1232,7 @@ impl Vm {
                 // Resolved below, from the table.
                 GlobalSlot::GlobalCv(_) if !main_top => {}
                 GlobalSlot::GlobalCv(cv) => {
-                    let main_frame = self.frames.first()?;
+                    let main_frame = self.root_frames().first()?;
                     let slot = main_frame.slots.cvs().get(cv as usize)?;
                     return match slot.get() {
                         Some(v) => Some(v.deref()),
@@ -1275,7 +1282,7 @@ impl Vm {
 
         // Try VM's global scope first:
         let mut main_cv = false;
-        if let Some(main_frame) = self.frames.first() {
+        if let Some(main_frame) = self.root_frames().first() {
             if main_frame.kind() == FrameKind::Main {
                 let cv = main_frame
                     .code()
