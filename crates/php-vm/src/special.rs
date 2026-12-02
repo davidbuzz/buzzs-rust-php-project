@@ -739,7 +739,7 @@ impl Vm {
             // is its TypeError, as on the framed path) and mutates in
             // place through the shared handle when it is an array.
             | (leaf::ARR_POP, [Value::Reference(_)])
-            | (leaf::ARR_PUSH, [Value::Reference(_)] | [Value::Reference(_), _])
+            | (leaf::ARR_PUSH, [Value::Reference(_)])
             | (
                 leaf::ARR_SPLICE,
                 [Value::Reference(_), Int(_)] | [Value::Reference(_), Int(_), Int(_) | Null],
@@ -749,6 +749,9 @@ impl Vm {
             // (a subclass behaves identically but the class-name gate
             // keeps user classes implementing the interfaces out; they
             // are the framed call's `TypeError` or handler downcast).
+            // The pushed value may be the array itself (`array_unshift($a,
+            // $a)`): an array value is the framed call's.
+            (leaf::ARR_PUSH, [Value::Reference(_), v]) => !matches!(v, Array(_)),
             (leaf::DATE_OBJ1, [Object(o)]) => is_date_obj(o),
             (leaf::DATE_TZ1, [Object(o)]) => is_tz_obj(o),
             (leaf::DATE_TZ2, [Object(tz), Object(dt)]) => is_tz_obj(tz) && is_date_obj(dt),
