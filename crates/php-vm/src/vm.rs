@@ -4578,6 +4578,10 @@ pub struct Vm {
     /// `zend.max_allowed_stack_size` and `zend.reserved_stack_size` as set
     /// ([`Vm::stack_size_inis`]), read once.
     pub(crate) stack_size_inis: Option<(i64, i64)>,
+    /// The OS thread's stack bounds as `crate::exec::os_thread_stack`
+    /// first found them, read once: `pthread_getattr_np` re-reads
+    /// `/proc/self/maps` (~20 syscalls, ~100us) and the bounds never change.
+    pub(crate) os_thread_stack: std::cell::Cell<Option<(usize, usize)>>,
     /// Methods `Vm::call_method_by_name` found, by class and name (both
     /// held weakly: the addresses compared stay pinned, nothing is kept
     /// alive), replaced in turn.

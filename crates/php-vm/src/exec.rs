@@ -4261,6 +4261,21 @@ impl Vm {
     /// (`OnUpdateReservedStackSize`: `ZEND_ALLOCA_MAX_SIZE + 16K`).
     pub(crate) const DEFAULT_RESERVED_STACK: usize = 48 << 10;
 
+    /// The OS thread's stack bounds, cached after the first
+    /// [`os_thread_stack`] call: `pthread_getattr_np` reads
+    /// `/proc/self/maps` (~20 syscalls, ~100us) and the bounds of the
+    /// thread the VM runs on never change.
+    pub(crate) fn cached_os_thread_stack(&self) -> Option<(usize, usize)> {
+        match self.os_thread_stack.get() {
+            Some(t) => Some(t),
+            None => {
+                let t = os_thread_stack();
+                self.os_thread_stack.set(t);
+                t
+            }
+        }
+    }
+
     /// Usable call stack budget in bytes (`zend.max_allowed_stack_size -
     /// zend.reserved_stack_size`), or `None` when `zend.max_allowed_stack_size`
     /// is negative (`-1`, unlimited). Matches `Zend/zend_call_stack.c`.
@@ -4275,7 +4290,7 @@ impl Vm {
             r => usize::try_from(r).unwrap_or(usize::MAX),
         };
         let stack_size = if max == 0 {
-            os_thread_stack()
+            self.cached_os_thread_stack()
                 .map(|(_, sz)| sz)
                 .unwrap_or(self.native_stack_size.max(8 << 20))
         } else {
