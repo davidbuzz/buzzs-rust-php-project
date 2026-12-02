@@ -77,9 +77,8 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
 
 /// Parses `memory_limit` (`zend_ini_parse_quantity`); `None` = unlimited.
 fn memory_limit(vm: &Vm) -> Option<usize> {
-    let raw = vm.ini_string("memory_limit")?;
-    let s = String::from_utf8_lossy(&raw);
-    let s = s.trim();
+    let raw = vm.ini.get("memory_limit")?;
+    let s = std::str::from_utf8(raw).ok()?.trim();
     let (digits, mult) = match s.as_bytes().last()? {
         b'k' | b'K' => (&s[..s.len() - 1], 1usize << 10),
         b'm' | b'M' => (&s[..s.len() - 1], 1 << 20),

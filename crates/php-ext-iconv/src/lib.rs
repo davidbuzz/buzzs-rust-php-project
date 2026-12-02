@@ -270,10 +270,44 @@ fn iconv_set_encoding(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     Ok(Value::Bool(ok))
 }
 
+/// `Iconv::get_encoding` over the INI values read in place: the
+/// `iconv.*_encoding` entry, else the core `*_encoding`, else
+/// `default_charset`, else `UTF-8`.
+fn current_encodings(vm: &Vm, kind: &[u8]) -> Option<EncodingInfo> {
+    let pick = |ini_name: &str, core_name: &str| -> Vec<u8> {
+        [ini_name, core_name, "default_charset"]
+            .into_iter()
+            .filter_map(|n| vm.ini.get(n))
+            .find(|v| !v.is_empty())
+            .unwrap_or(&b"UTF-8"[..])
+            .to_vec()
+    };
+    let input = || pick("iconv.input_encoding", "input_encoding");
+    let output = || pick("iconv.output_encoding", "output_encoding");
+    let internal = || pick("iconv.internal_encoding", "internal_encoding");
+    if kind.eq_ignore_ascii_case(b"all") {
+        Some(EncodingInfo::All {
+            input_encoding: input(),
+            output_encoding: output(),
+            internal_encoding: internal(),
+        })
+    } else if kind.eq_ignore_ascii_case(b"input_encoding") {
+        Some(EncodingInfo::Single(input()))
+    } else if kind.eq_ignore_ascii_case(b"output_encoding") {
+        Some(EncodingInfo::Single(output()))
+    } else if kind.eq_ignore_ascii_case(b"internal_encoding") {
+        Some(EncodingInfo::Single(internal()))
+    } else {
+        None
+    }
+}
+
 fn iconv_get_encoding(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     let kind = a.str(0);
-    let st = ini::state(vm, 0);
-    let out = st.get_encoding(Some(kind.as_bytes()));
+    let out = Outcome {
+        value: current_encodings(vm, kind.as_bytes()),
+        diagnostic: None,
+    };
     finish(vm, a, 0, out, |info| match info {
         EncodingInfo::All {
             input_encoding,
