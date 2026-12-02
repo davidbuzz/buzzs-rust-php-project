@@ -3615,6 +3615,10 @@ pub(super) fn leaf_now(
         if let Some(done) = arr_mut_plain(vm, b, ops, at) {
             return Some(done | done_flag);
         }
+    } else if by_ref0 && is_by_ref0_plain(b.name.as_bytes()) {
+        if let Some(done) = by_ref0_plain(vm, b, ops, at) {
+            return Some(done | done_flag);
+        }
     }
     let caller = vm.frames.last()?;
     // The sent values, read where they are.
@@ -3930,6 +3934,134 @@ pub(super) fn arr_mut_plain(
         }
     }
     // `SAVE_OPLINE()`: the op after the `DoCall`.
+    caller.set_ip(done + 1);
+    vm.put_call_result(dst, out);
+    Some(done)
+}
+
+/// Whether [`by_ref0_plain`] answers the builtin `name`.
+pub(super) fn is_by_ref0_plain(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"sort" | b"rsort" | b"asort" | b"arsort" | b"ksort" | b"krsort" | b"array_splice"
+    )
+}
+
+/// `sort()` and its kin, `array_splice()` (no replacement) of the array a
+/// variable holds, done in place at the call site `at` like
+/// [`arr_mut_plain`]. Only an array of scalars is answered: comparing them
+/// runs no PHP code and reports nothing, so the table can be taken out of
+/// the variable while `php_stdarr` sorts it. The call's integer arguments
+/// are literals. `None`, nothing changed, for anything else.
+pub(super) fn by_ref0_plain(
+    vm: &mut Vm,
+    b: &crate::func::Builtin,
+    ops: &[Op],
+    at: usize,
+) -> Option<usize> {
+    let name = b.name.as_bytes();
+    // `(by_key, reverse, renumber)` of a sort.
+    let sort = match name {
+        b"sort" => Some((false, false, true)),
+        b"rsort" => Some((false, true, true)),
+        b"asort" => Some((false, false, false)),
+        b"arsort" => Some((false, true, false)),
+        b"ksort" => Some((true, false, false)),
+        b"krsort" => Some((true, true, false)),
+        b"array_splice" => None,
+        _ => return None,
+    };
+    let caller = vm.frames.last_mut()?;
+    if caller.symtab_attached {
+        return None;
+    }
+    let Some(Op::Send {
+        src: ArgSrc::Place(pid),
+    }) = ops.get(at + 1)
+    else {
+        return None;
+    };
+    let cv = place_cv(caller.code(), *pid)? as usize;
+    let lit = |i: usize| -> Option<&Value> {
+        match ops.get(i)? {
+            Op::Send {
+                src: ArgSrc::Val(Operand::Lit(l)),
+            } => caller.code().literals.get(*l as usize),
+            _ => None,
+        }
+    };
+    let mut done = at + 2;
+    let (mut a1, mut a2) = (None, None);
+    while !matches!(ops.get(done), Some(Op::DoCall { .. })) {
+        match lit(done)? {
+            Value::Int(n) if a1.is_none() => a1 = Some(Some(*n)),
+            Value::Int(n) if a2.is_none() && sort.is_none() => a2 = Some(Some(*n)),
+            Value::Null if a2.is_none() && a1.is_some() && sort.is_none() => a2 = Some(None),
+            _ => return None,
+        }
+        done += 1;
+    }
+    let Some(&Op::DoCall { dst }) = ops.get(done) else {
+        return None;
+    };
+    // `sort`: `[flags]`; `array_splice`: `offset[, length]`.
+    match (sort.is_some(), a1.is_some(), a2.is_some()) {
+        (true, _, false) | (false, true, _) => {}
+        _ => return None,
+    }
+    let scalar = |v: &Value| match v {
+        Value::Array(a) => a.values().all(|x| {
+            matches!(
+                x,
+                Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Str(_)
+            )
+        }),
+        _ => false,
+    };
+    let slot = caller.slots.cvs_mut().get_mut(cv)?;
+    let target = slot.as_mut().as_mut()?;
+    let handle = match &*target {
+        Value::Reference(r) => {
+            let r = r.clone();
+            if !scalar(&r.borrow()) {
+                return None;
+            }
+            Some(r)
+        }
+        v => {
+            if !scalar(v) {
+                return None;
+            }
+            None
+        }
+    };
+    let taken = match &handle {
+        Some(r) => std::mem::replace(&mut *r.borrow_mut(), Value::Null),
+        None => std::mem::replace(target, Value::Null),
+    };
+    let Value::Array(mut work) = taken else {
+        return None;
+    };
+    let out = if let Some((by_key, reverse, renumber)) = sort {
+        let kind = php_stdarr::compare::SortKind::from_flags(a1.flatten().unwrap_or(0));
+        let _ = php_stdarr::sort::sort_table(vm, work.make_mut(), by_key, reverse, kind, renumber);
+        Value::Bool(true)
+    } else {
+        let t = work.make_mut();
+        let length = a2
+            .flatten()
+            .unwrap_or_else(|| i64::try_from(t.len()).unwrap_or(i64::MAX));
+        let removed = t
+            .splice(a1.flatten().unwrap_or(0), length, None, true)
+            .unwrap_or_default();
+        Value::Array(php_runtime::ZArray::from_table(removed))
+    };
+    let caller = vm.frames.last_mut()?;
+    let back = Value::Array(work);
+    match handle {
+        Some(r) => *r.borrow_mut() = back,
+        None => *caller.slots.cvs_mut().get_mut(cv)?.as_mut() = Some(back),
+    }
     caller.set_ip(done + 1);
     vm.put_call_result(dst, out);
     Some(done)

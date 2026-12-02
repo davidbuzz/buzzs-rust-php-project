@@ -1527,6 +1527,18 @@ unsafe extern "C" fn jit_row_builtin(frame: *mut crate::vm::Frame, inst: *const 
         return !(crate::object::has_pending_destructors()
             && vm.run_pending_destructors().is_err());
     }
+    if matches!(
+        leaf,
+        crate::special::leaf::ARR_SPLICE | crate::special::leaf::SORT_REF
+    ) {
+        if !super::calls::is_by_ref0_plain(b.name.as_bytes())
+            || super::calls::by_ref0_plain(vm, &b, &code.ops, at).is_none()
+        {
+            return false;
+        }
+        return !(crate::object::has_pending_destructors()
+            && vm.run_pending_destructors().is_err());
+    }
     let table = b.accepts();
     let last_accept = table.last().copied().unwrap_or(u32::MAX);
     let mut args = vm.call_bufs.take_args();
@@ -1858,6 +1870,9 @@ fn jit_builtin_safe(b: &crate::func::Builtin, n_args: usize) -> bool {
     match b.leaf_id() {
         crate::special::leaf::ARR_POP => return n_args == 1,
         crate::special::leaf::ARR_PUSH => return n_args == 2,
+        crate::special::leaf::ARR_SPLICE | crate::special::leaf::SORT_REF => {
+            return super::calls::is_by_ref0_plain(b.name.as_bytes()) && (1..=3).contains(&n_args);
+        }
         _ => {}
     }
     if b.sends_ref_within(n_args) {
@@ -1960,6 +1975,34 @@ fn plan_builtin_row(code: &crate::opcode::OpArray, i: usize) -> Option<(JitMeta,
         })
     ) {
         return None;
+    }
+    // A sort or splice of a variable takes literal integers after it.
+    if matches!(
+        b.leaf_id(),
+        crate::special::leaf::ARR_SPLICE | crate::special::leaf::SORT_REF
+    ) {
+        if !super::calls::is_by_ref0_plain(b.name.as_bytes())
+            || !matches!(
+                code.ops.get(i + 1),
+                Some(Op::Send {
+                    src: ArgSrc::Place(_)
+                })
+            )
+        {
+            return None;
+        }
+        let mut j = i + 2;
+        while !matches!(code.ops.get(j), Some(Op::DoCall { .. })) {
+            if !matches!(
+                code.ops.get(j),
+                Some(Op::Send {
+                    src: ArgSrc::Val(Operand::Lit(_))
+                })
+            ) {
+                return None;
+            }
+            j += 1;
+        }
     }
     let mut ci = i + 1;
     let mut n_args = 0usize;
