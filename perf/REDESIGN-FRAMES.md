@@ -1048,3 +1048,22 @@ function. Raising the parser's scratch-list keep limit (64 -> 4096):
 no change. Runtime profile after the boxed errors: no single item above
 the interpreter's own (`run_tape` 16.6M); the ZStr->ZStr `get` that
 shows 8.4M is the method tables' lookup folded with it (identical code).
+
+## The profile-guided build, measured (2 Dec 2026, on 15432a1b)
+
+`scripts/pgo-build.sh` (training: Zend/bench.php, micro_bench, perf/bench/suite,
+and the php-src test folders; nothing of Laravel), against the plain release
+build of the same commit, x86 callgrind:
+
+| | plain | PGO | C 8.5 |
+|---|---|---|---|
+| Laravel route:list | 727.54M | 689.44M (-5.2%) | |
+| Laravel PHPUnit | 1,297.10M | 1,232.84M (-5.0%) | 982.9M |
+| acceptance, 82 workloads, geomean vs C | 0.353x | 0.348x | 1 |
+| acceptance, worst workload | | zend:ary2 0.98x | |
+
+The apps gain most (the front end and the cold paths are laid out for
+the paths taken); the benchmark workloads, mostly JIT-compiled, 1.5% on
+the geomean. A handful of per-op `ops:` rows read 1-2 instructions more
+(abs 12 -> 13, userfunc 14 -> 15). PHPT gate with the PGO binary: 0 of
+12,630 changed. Acceptance passes either way.
