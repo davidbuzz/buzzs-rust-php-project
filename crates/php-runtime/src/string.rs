@@ -2801,6 +2801,22 @@ impl Interner {
     /// compilation made permanent for a unit that outlives it.
     fn release_request(&mut self) {
         lower_cache_clear();
+        // A registered unit keeps interning from its literal pools while
+        // it runs, after the generation was already `permanentize`d: those
+        // later entries go permanent here too, before anything is freed.
+        for (_, list, registered) in self.gens.iter_mut() {
+            if !*registered {
+                continue;
+            }
+            for (hash, p) in list.drain(..) {
+                // SAFETY: `p` is a live block this interner handed out.
+                unsafe {
+                    wr32(p.add(OFF_FLAGS), rd32(p.add(OFF_FLAGS)) | F_PERMANENT);
+                }
+                self.perm.insert(hash, p);
+                self.kept.push(p as usize);
+            }
+        }
         self.req = Table::new();
         if self.kept.is_empty() {
             self.req_arena.release();
