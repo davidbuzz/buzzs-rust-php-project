@@ -5,7 +5,6 @@
 use super::{str_value, Entry};
 use crate::vm::Vm;
 use php_bcmath::{BcError, BcMath};
-use php_runtime::{Value, ZStr};
 use php_runtime::float::{precision_digits, zend_gcvt};
 use php_runtime::{ArrayKey, HashTable, Value, ZArray, ZStr};
 use php_stdstr::url::{self, ParseUrlResult, UrlPart};
@@ -274,6 +273,8 @@ fn bcpowmod(vm: &Vm, args: &[&Value]) -> Option<Value> {
         return None;
     }
     bc_string(bc_state(scale).bcpowmod(n, e, m, Some(scale)))
+}
+
 /// The deepest array nesting `serialize()` answers here (its handler
 /// guards the native stack).
 const SERIALIZE_DEPTH: usize = 16;
