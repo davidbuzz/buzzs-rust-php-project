@@ -218,7 +218,9 @@ the earlier goal came from. `perf/README.md` explains the instruction-count meth
 The profile-guided build is the project's standard release build: the binaries the performance
 numbers are measured on and the ones to ship. `scripts/pgo-build.sh` builds the release binaries twice. The first build is instrumented and
 runs the benchmarks above and eight php-src test folders (Zend, tests, ext/standard, spl, pcre,
-json, date, mbstring), with the JIT on and off; the second build is compiled with the record of
+json, date, mbstring), with the JIT on and off, plus Doctrine DBAL's test suite when
+`app-tests/run-all-app-tests.sh --fetch-only doctrine-dbal` has fetched it (about 1% more on
+framework code; `PGO_APPS=0` leaves it out); the second build is compiled with the record of
 how that code ran, so the compiler lays out and inlines the interpreter for the paths PHP code
 takes. The source is the same and so is the behaviour: the whole in-scope php-src suite gives
 the same results on these binaries as on the plain build.

@@ -10,7 +10,8 @@
 #   1. an instrumented release build, in target/pgo/gen (its own build directory)
 #   2. training: that build runs php-src's Zend/bench.php and Zend/micro_bench.php,
 #      perf/bench/suite, and the php-src test folders ordinary application code leans on
-#      (Zend, tests, ext/standard, spl, pcre, json, date, mbstring), with the JIT on and off
+#      (Zend, tests, ext/standard, spl, pcre, json, date, mbstring), with the JIT on and off,
+#      then Doctrine DBAL's test suite when app-tests has fetched it
 #   3. the optimised release build from the merged profile, in target/release as usual
 #
 # Usage: scripts/pgo-build.sh
@@ -19,6 +20,8 @@
 #                             binaries (serve your own application's pages with them, for
 #                             example). A long-running server must end through its own exit
 #                             path (SIGINT or SIGTERM, not SIGKILL): the profile is written then.
+#        PGO_APPS=0           leave out the app suite (Doctrine DBAL's tests, used when
+#                             app-tests/apps/doctrine-dbal has been fetched)
 #        PGO_JOBS=<n>         PHPT workers during training (default 3)
 #        PGO_KEEP=1           keep target/pgo (the instrumented build and the raw profiles)
 # Needs: the compiler's llvm-profdata (`rustup component add llvm-tools`) and the php-src
@@ -64,6 +67,18 @@ env -u LANGUAGE "${CARGO_TARGET_DIR:-$root/target}/release/phpt-runner" --php "$
     modules/php-src/ext/spl/tests modules/php-src/ext/pcre/tests modules/php-src/ext/json/tests \
     modules/php-src/ext/date/tests modules/php-src/ext/mbstring/tests > "$work/train-phpt.log" 2>&1
 echo "pgo-build: tests run for training: $(grep -c '' "$work/train-phpt.log") lines of output in $work/train-phpt.log"
+# An application test suite, for the paths of compile-heavy framework code that the benchmarks
+# and the php-src tests barely take (many files compiled once, autoloading, class linking).
+# Doctrine DBAL's suite, when app-tests has fetched it. Never Laravel: app-tests'
+# laravel-skeleton is what the app measurements run, and training on it would flatter them.
+# Measured on 2 Dec 2026 (c703ebab): Laravel route:list -1.1%, PHPUnit -1.2%; acceptance unchanged.
+dbal=$root/app-tests/apps/doctrine-dbal
+if [ "${PGO_APPS:-1}" != 0 ] && [ -x "$dbal/vendor/bin/phpunit" ]; then
+    echo "pgo-build: app suite doctrine-dbal"
+    (cd "$dbal" && "$gen/php" -d memory_limit=1G vendor/bin/phpunit --do-not-cache-result > /dev/null 2>&1)
+elif [ "${PGO_APPS:-1}" != 0 ]; then
+    echo "pgo-build: no app suite: 'app-tests/run-all-app-tests.sh --fetch-only doctrine-dbal' adds one (about -1% on framework code)"
+fi
 if [ -n "${PGO_TRAIN:-}" ]; then
     echo "pgo-build: PGO_TRAIN"
     PGO_PHP=$gen/php PGO_PHP_CGI=$gen/php-cgi PGO_PHP_FPM=$gen/php-fpm sh -c "$PGO_TRAIN"
