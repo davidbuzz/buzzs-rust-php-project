@@ -1015,7 +1015,7 @@ impl<'f> Compiler<'f> {
         let code = c.finish_fn(f)?;
         let main = Rc::new(UserFunction {
             name: ZStr::empty(),
-            params: Vec::new(),
+            params: Rc::default(),
             required: 0,
             return_type: None,
             flags: 0,

@@ -226,7 +226,7 @@ impl ImageBuilder {
         }
         let function = Rc::new(UserFunction {
             name: original.name.clone(),
-            params: self.params(&original.params),
+            params: Rc::new(self.params(&original.params)),
             required: original.required,
             return_type: original.return_type.clone(),
             flags: original.flags,

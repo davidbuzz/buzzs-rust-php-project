@@ -568,7 +568,7 @@ impl Compiler<'_> {
         }
         Ok(UserFunction {
             name: spec.name.clone(),
-            params,
+            params: Rc::new(params),
             required,
             return_type,
             flags: fl,

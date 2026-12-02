@@ -7977,7 +7977,7 @@ fn init_cvs(uf: &UserFunction, f: &mut Frame) -> usize {
     let mut skipping = true;
     let mut first_op = 0;
     let (slots, args) = f.slots_args_mut();
-    for (i, (arg, p)) in args.iter_mut().zip(&uf.params).enumerate() {
+    for (i, (arg, p)) in args.iter_mut().zip(uf.params.iter()).enumerate() {
         if p.variadic || i == ncv {
             break;
         }

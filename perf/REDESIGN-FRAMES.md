@@ -1116,3 +1116,12 @@ as in C); display names are made only for a message; the interfaces a
 method is checked against are filtered once per class. Laravel PHPUnit
 1,293.83M -> 1,292.23M (-0.12%), route:list 725.18M -> 724.13M; PHPT
 gate 0 of 12,630 changed.
+
+Trait method copies share their parameter list: `UserFunction::params`
+is an `Rc<Vec<ParamInfo>>`, so `trait_method_copy` (once per class and
+trait method) bumps a count instead of cloning every `ParamInfo` with
+its types, defaults and attributes (1.6M in PHPUnit). `Rc<[ParamInfo]>`
+was tried first: converting each compiled function's Vec into it
+copies the elements again (+1.3M at compile time), cancelling the gain.
+Laravel PHPUnit 1,292.25M -> 1,291.46M (-0.06%), route:list 724.13M ->
+723.24M; PHPT gate 0 of 12,630 changed.

@@ -2267,7 +2267,7 @@ fn new_checked(
     };
     site.params.fill(u32::MAX);
     if uf.call_shape() == CallShape::TYPED {
-        for (mask, p) in site.params.iter_mut().zip(&uf.params) {
+        for (mask, p) in site.params.iter_mut().zip(uf.params.iter()) {
             if let Some(ty) = p.ty.as_ref().filter(|ty| !ty.is_mixed()) {
                 *mask = ty.mask;
                 site.typed = true;

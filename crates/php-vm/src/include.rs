@@ -1856,15 +1856,10 @@ impl CompiledUnit {
 
 /// [`CompiledUnit::clear_runtime_caches`] of a function: its code, its
 /// static variables, its parameters' defaults and attributes and its own.
-fn clear_function(f: &crate::func::UserFunction, keep: bool) {
-    // Static variables are set only while the function runs (or through
-    // `Code::mark_used`): without a run since the last clear they are
-    // empty, and borrowing them would write to the function's page.
-    if f.code.was_used() {
-        f.statics.borrow_mut().clear();
-    }
-    f.code.clear_caches(keep);
-    for p in &f.params {
+fn clear_function(f: &crate::func::UserFunction) {
+    f.code.clear_runtime_caches();
+    f.statics.borrow_mut().clear();
+    for p in f.params.iter() {
         if let Some(e) = &p.default_expr {
             clear_expr(e, keep);
         }
