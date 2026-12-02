@@ -1215,3 +1215,18 @@ when the string was interned already): PHPUnit 1,262.78M -> 1,259.89M,
 route:list 707.60M -> 705.35M; gate 0 of 12,630 changed. The same for
 string literals in expressions (`ExprKind::String`) changed nothing
 (±0.03M) and was dropped.
+
+Lexer: `next_kind` cleared the last token's value and error by
+assignment every token, running their drop glue (~9 instructions a
+token); both are tested first (almost always empty already). Parsing
+the Laravel files 589.51M -> 585.04M (identical output); PHPUnit
+1,259.89M -> 1,255.43M, route:list 705.35M -> 702.75M; gate 0 of
+12,630 changed.
+
+Compile-side line profile (release with line tables, compiling only,
+939M): no line of our own above ~5M. The largest items are library
+lines: `?` moving 72-byte `Expr` results up the recursive descent
+(result.rs, 24M, all in the parser), drop glue (19M, half of it the
+lexer's, now fixed), the counting allocator's accounting (atomics
+11M, relaxed loads/stores). The `?` cost is the case for a smaller
+`Expr` (boxed rare kinds, 72 -> 32-40 bytes).
