@@ -582,6 +582,37 @@ pub(crate) mod leaf {
     /// (a string or an array names a function or method, which may
     /// autoload or deprecate).
     pub(crate) const IS_CALLABLE: u8 = 22;
+    /// `array_pop()`, `array_shift()` of a sent reference to an array
+    /// (their by-reference first parameter): the handler mutates the
+    /// referenced array in place, as the framed call's does, and reports
+    /// nothing (an empty array gives null).
+    pub(crate) const ARR_POP: u8 = 23;
+    /// `array_push()`, `array_unshift()` likewise, with values after the
+    /// referenced array.
+    pub(crate) const ARR_PUSH: u8 = 24;
+    /// `array_splice(array_ref, int[, int|null])`: mutates the referenced
+    /// array and returns the removed slice (a replacement array is the
+    /// framed path's; kept out of this shape by the leaf argument gate).
+    pub(crate) const ARR_SPLICE: u8 = 25;
+    /// `sort()`, `rsort()`, `asort()`, `arsort()`, `ksort()`, `krsort()`,
+    /// `shuffle()` of a referenced array: sorts in place, reports nothing
+    /// (a non-array is the handler's `TypeError`, as on the framed path).
+    pub(crate) const SORT_REF: u8 = 26;
+    /// `date_timestamp_get()`, `date_offset_get()`, `date_timezone_get()`
+    /// of a `DateTime`/`DateTimeImmutable` (any other object is the
+    /// handler's `TypeError`, kept out by the argument gate).
+    pub(crate) const DATE_OBJ1: u8 = 27;
+    /// `timezone_name_get()` of a `DateTimeZone`.
+    pub(crate) const DATE_TZ1: u8 = 28;
+    /// `timezone_offset_get(DateTimeZone, DateTimeInterface)`.
+    pub(crate) const DATE_TZ2: u8 = 29;
+    /// `date_diff(DateTimeInterface, DateTimeInterface)`: a third
+    /// (`$absolute`) argument is allowed; objects of another class are
+    /// kept out by the argument gate.
+    pub(crate) const DATE_DIFF: u8 = 30;
+    /// `http_build_query()` of a flat array of scalars and nulls (an
+    /// object value is the handler's deprecation).
+    pub(crate) const HTTP_QUERY: u8 = 31;
 }
 
 /// The [`leaf`] class of the builtin function named `lc` (lower case).
@@ -617,6 +648,8 @@ pub(crate) fn leaf_id(lc: &[u8]) -> u8 {
         b"array_reverse" => leaf::ARRAY_BOOL,
         b"array_merge" => leaf::ARRAYS,
         b"array_slice" => leaf::ARRAY_SLICE,
+        b"array_pop" | b"array_shift" => leaf::ARR_POP,
+        b"array_push" | b"array_unshift" => leaf::ARR_PUSH,
         b"strcspn" | b"strspn" | b"strcmp" | b"strcasecmp" | b"strrpos" | b"stripos"
         | b"strripos" => leaf::STR2,
         b"preg_quote" => leaf::PREG_QUOTE,
@@ -673,7 +706,13 @@ impl Vm {
             )
             | (leaf::PREG_QUOTE, [Str(_)] | [Str(_), Str(_) | Null])
             | (leaf::STR1, [Str(_)])
-            | (leaf::IS_CALLABLE, [Object(_)]) => true,
+            | (leaf::IS_CALLABLE, [Object(_)])
+            // Their by-reference first argument, as `send_ref` sends it:
+            // a reference, whose target the handler checks (a non-array
+            // is its TypeError, as on the framed path) and mutates in
+            // place through the shared handle when it is an array.
+            | (leaf::ARR_POP, [Value::Reference(_)])
+            | (leaf::ARR_PUSH, [Value::Reference(_), ..]) => true,
             (leaf::EXPLODE, [Str(sep), Str(_)]) | (leaf::EXPLODE, [Str(sep), Str(_), Int(_)]) => {
                 !sep.is_empty()
             }
@@ -1846,7 +1885,9 @@ impl Vm {
             || b.flags & (flags::DEPRECATED | flags::NODISCARD) != 0
             || self.observer.enabled
             || n > MAX
-            || b.sends_ref_within(n)
+            // An array mutator's by-reference first parameter is one of
+            // its shapes (`leaf_args`); every other class' is not.
+            || (!matches!(id, leaf::ARR_POP | leaf::ARR_PUSH) && b.sends_ref_within(n))
         {
             return None;
         }

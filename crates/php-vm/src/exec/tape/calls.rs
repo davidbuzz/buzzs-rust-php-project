@@ -3595,42 +3595,91 @@ pub(super) fn leaf_now(
     {
         return None;
     }
+    // An array mutator's first parameter is by reference: one of its
+    // leaf shapes is a sent reference to an array (`Vm::leaf_args`), so
+    // its `Send` is read like any other.
+    let arr_mut = matches!(
+        b.leaf_id(),
+        crate::special::leaf::ARR_POP | crate::special::leaf::ARR_PUSH
+    );
     let caller = vm.frames.last()?;
     // The sent values, read where they are.
     let mut sent: [&Value; LEAF_ARGS] = [&Value::Null; LEAF_ARGS];
     let mut tmps: [Option<u32>; LEAF_ARGS] = [None; LEAF_ARGS];
     let mut n = 0;
     let dst = loop {
-        let src = match ops.get(at + 1 + n)? {
+        let src = match ops.get(at + 1 + n) {
+            Some(s) => s,
+            None => return None,
+        };
+        let src = match src {
             &Op::DoCall { dst } => break dst,
             // (A leaf function's arguments are all by value: a call that
             // reaches a by-reference parameter, `preg_match($re, $s, $m)`,
-            // is not one, whatever it sends.)
-            Op::Send { src } if n < LEAF_ARGS && !b.sends_ref_within(n + 1) => src,
-            _ => return None,
+            // is not one, whatever it sends. An array mutator's first
+            // argument is the reference it mutates.)
+            Op::Send { src } if n < LEAF_ARGS && (arr_mut || !b.sends_ref_within(n + 1)) => src,
+            _other => return None,
         };
         sent[n] = match *src {
-            ArgSrc::Val(Operand::Lit(l)) => caller.code().literals.get(l as usize)?,
+            ArgSrc::Val(Operand::Lit(l)) => match caller.code().literals.get(l as usize) {
+                Some(v) => v,
+                None => return None,
+            },
             ArgSrc::Val(Operand::Tmp(t)) => {
                 tmps[n] = Some(t);
-                caller.slots.tmps().get(t as usize)?
+                match caller.slots.tmps().get(t as usize) {
+                    Some(v) => v,
+                    None => return None,
+                }
             }
             ArgSrc::Val(Operand::Cv(cv)) if !caller.symtab_attached => {
-                caller.slots.cvs().get(cv as usize)?.get()?
+                match caller.slots.cvs().get(cv as usize).and_then(|s| s.get()) {
+                    Some(v) => v,
+                    None => return None,
+                }
             }
             // `ZEND_SEND_VAR_EX` of a plain variable: by value (a leaf
             // function has no by-reference parameter). An undefined one
             // is the call's (its warning).
             ArgSrc::Place(pid) if !caller.symtab_attached => {
-                let cv = place_cv(caller.code(), pid)?;
-                caller.slots.cvs().get(cv as usize)?.get()?
+                let cv = match place_cv(caller.code(), pid) {
+                    Some(cv) => cv,
+                    None => return None,
+                };
+                match caller.slots.cvs().get(cv as usize).and_then(|s| s.get()) {
+                    Some(v) => v,
+                    None => return None,
+                }
             }
-            _ => return None,
+            ref _other => return None,
         };
         n += 1;
     };
     if !vm.leaf_args(b.leaf_id(), &sent[..n]) {
         return None;
+    }
+    // An array mutator's handler needs no `Args`: it works through the
+    // sent handle, so the call runs without the pooled record at all
+    // (`array_pop()`'s ~90 instructions of it). The one extra value of
+    // a push/unshift is copied out first: it is what the framed call's
+    // `Send` would have copied into the callee's slot anyway.
+    if arr_mut {
+        let (r, extra) = match sent[0] {
+            Value::Reference(r) => {
+                let extra = if n > 1 { Some(sent[1].clone()) } else { None };
+                (r.clone(), extra)
+            }
+            _ => unreachable!("leaf_args checked the reference"),
+        };
+        let op = match b.name.as_bytes() {
+            b"array_pop" => arr::POP,
+            b"array_shift" => arr::SHIFT,
+            b"array_push" => arr::PUSH,
+            _ => arr::UNSHIFT,
+        };
+        let done = at + 1 + n;
+        return arr_mut_now(vm, op, done, &mut tmps, dst, r, extra, done_flag, threw_flag);
     }
     // The handler's copies; a temporary is consumed (its `Send` would
     // have moved it).
@@ -3651,6 +3700,63 @@ pub(super) fn leaf_now(
     match vm.frameless_handler_run(b, args, dst) {
         Ok(()) => Some(done | done_flag),
         Err(t) => {
+            vm.tape_throw = Some(t);
+            Some(done | threw_flag)
+        }
+    }
+}
+
+/// The mutator [`arr_mut_now`] runs: the leaf class's function, by name.
+mod arr {
+    pub(super) const POP: u8 = 0;
+    pub(super) const SHIFT: u8 = 1;
+    pub(super) const PUSH: u8 = 2;
+    pub(super) const UNSHIFT: u8 = 3;
+}
+
+/// [`leaf_now`] of an array mutator ([`crate::special::leaf::ARR_POP`] /
+/// [`crate::special::leaf::ARR_PUSH`]): the mutation of `r` through the
+/// sent handle (its target holds an array, else the handler's own
+/// `TypeError`), the consumed temporaries dropped, the caller's resume
+/// point saved and the result stored, without building an [`Args`]
+/// record: php-stdarr's handler works through the handle, which is what
+/// the extension's `by_ref()` hands it, so the mutation lands in the
+/// caller's variable exactly as through the framed call.
+#[allow(clippy::too_many_arguments)] // the call site's pieces, as found
+fn arr_mut_now(
+    vm: &mut Vm,
+    op: u8,
+    done: usize,
+    tmps: &mut [Option<u32>; LEAF_ARGS],
+    dst: Option<u32>,
+    r: php_runtime::PhpRef,
+    extra: Option<Value>,
+    done_flag: usize,
+    threw_flag: usize,
+) -> Option<usize> {
+    // Consume the temporaries their `Send` would have moved.
+    let caller = vm.frames.last_mut()?;
+    for t in tmps.iter().flatten() {
+        if let Some(slot) = caller.slots.tmps_mut().get_mut(*t as usize) {
+            drop(std::mem::take(slot));
+        }
+    }
+    // `SAVE_OPLINE()`: the op after the `DoCall`.
+    caller.set_ip(done + 1);
+    let out = match op {
+        arr::POP => php_stdarr::stack::array_pop(&r).map(Value::from),
+        arr::SHIFT => php_stdarr::stack::array_shift(&r).map(Value::from),
+        // One value: the handler's single-value line (`array_push_one`).
+        arr::PUSH => php_stdarr::stack::array_push_one(&r, extra.unwrap()).map(Value::Int),
+        _ => php_stdarr::stack::array_unshift(&r, &[extra.unwrap()]).map(Value::Int),
+    };
+    match out {
+        Ok(v) => {
+            vm.put_call_result(dst, v);
+            Some(done | done_flag)
+        }
+        Err(e) => {
+            let t = vm.throw_runtime_error(e);
             vm.tape_throw = Some(t);
             Some(done | threw_flag)
         }
