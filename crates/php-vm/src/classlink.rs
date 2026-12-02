@@ -1451,10 +1451,10 @@ impl Vm {
         }
         Ok(crate::variance::Obligation {
             child: child.clone(),
-            child_name,
+            child_name: Some(child_name),
             child_scope,
             proto: proto.clone(),
-            proto_name,
+            proto_name: Some(proto_name),
             proto_scope: cls.clone(),
         })
     }

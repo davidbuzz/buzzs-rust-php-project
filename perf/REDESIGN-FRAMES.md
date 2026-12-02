@@ -1107,3 +1107,12 @@ not the class as absent until inheritance runs, and the declaration
 order gets only the names that are new. Laravel PHPUnit 1,295.43M ->
 1,293.83M (-0.12%), route:list 727.04M -> 725.18M (-0.26%); PHPT gate
 0 of 12,630 changed.
+
+Signature checks (`check_class`, 8.65M for 3,068 obligations): types
+without class-like members are compared by mask alone (no `Ty` built,
+no allocation); the child's class is looked up only when a prototype
+member needs it (a return type naming the parent's class needs none,
+as in C); display names are made only for a message; the interfaces a
+method is checked against are filtered once per class. Laravel PHPUnit
+1,293.83M -> 1,292.23M (-0.12%), route:list 725.18M -> 724.13M; PHPT
+gate 0 of 12,630 changed.
