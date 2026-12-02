@@ -18,12 +18,21 @@ pub struct Cd {
     raw: libc::iconv_t,
 }
 
-/// Converts a charset name to a C string the way C sees it (truncated at
-/// the first NUL byte).
-fn charset_cstr(name: &[u8]) -> CString {
+/// Calls `f` with `name` as a C string the way C sees it (truncated at
+/// the first NUL byte), on the stack unless the name is unusually long.
+fn with_cstr<R>(name: &[u8], f: impl FnOnce(*const libc::c_char) -> R) -> R {
     let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-    // Cannot fail: no interior NUL remains.
-    CString::new(&name[..end]).unwrap_or_default()
+    let name = &name[..end];
+    let mut buf = [0u8; 128];
+    // The last byte stays zero: the terminator.
+    if let Some(dst) = buf[..127].get_mut(..name.len()) {
+        dst.copy_from_slice(name);
+        f(buf.as_ptr().cast())
+    } else {
+        // Cannot fail: no interior NUL remains.
+        let c = CString::new(name).unwrap_or_default();
+        f(c.as_ptr())
+    }
 }
 
 thread_local! {
@@ -49,10 +58,12 @@ pub fn last_errno() -> i32 {
 impl Cd {
     /// `iconv_open(to, from)`; `Err(errno)` on failure.
     pub fn open(to: &[u8], from: &[u8]) -> Result<Self, i32> {
-        let to = charset_cstr(to);
-        let from = charset_cstr(from);
-        // SAFETY: both arguments are valid NUL-terminated strings.
-        let raw = unsafe { libc::iconv_open(to.as_ptr(), from.as_ptr()) };
+        let raw = with_cstr(to, |to| {
+            with_cstr(from, |from| {
+                // SAFETY: both arguments are valid NUL-terminated strings.
+                unsafe { libc::iconv_open(to, from) }
+            })
+        });
         if raw as isize == -1 {
             Err(errno())
         } else {
@@ -92,6 +103,67 @@ impl Cd {
         *input = &input[consumed..];
         *pos += tail.len() - out_left;
         err.map_or(Ok(r), Err)
+    }
+
+    /// [`Cd::conv`] into the next `window` bytes of `out`'s spare capacity
+    /// (at most what is reserved), without zero-filling them: the bytes
+    /// written are appended to `out`. Returns the result and the number of
+    /// bytes appended, also on `Err`, as iconv leaves partial progress.
+    pub fn conv_spare(
+        &mut self,
+        input: &mut &[u8],
+        out: &mut Vec<u8>,
+        window: usize,
+    ) -> (Result<usize, i32>, usize) {
+        let mut in_ptr = input.as_ptr().cast::<libc::c_char>().cast_mut();
+        let mut in_left = input.len();
+        let spare = out.spare_capacity_mut();
+        let window = window.min(spare.len());
+        let mut out_ptr = spare.as_mut_ptr().cast::<libc::c_char>();
+        let mut out_left = window;
+        // SAFETY: `out_ptr` addresses `window` writable bytes of spare
+        // capacity; iconv never writes through the input pointer.
+        let r = unsafe {
+            libc::iconv(
+                self.raw,
+                &raw mut in_ptr,
+                &raw mut in_left,
+                &raw mut out_ptr,
+                &raw mut out_left,
+            )
+        };
+        let err = if r == usize::MAX { Some(errno()) } else { None };
+        let consumed = input.len() - in_left;
+        *input = &input[consumed..];
+        let written = window - out_left;
+        // SAFETY: iconv initialized exactly `written` bytes of the spare
+        // capacity, within `capacity`.
+        unsafe { out.set_len(out.len() + written) };
+        (err.map_or(Ok(r), Err), written)
+    }
+
+    /// [`Cd::flush`] into the spare capacity of `out`, as
+    /// [`Cd::conv_spare`].
+    pub fn flush_spare(&mut self, out: &mut Vec<u8>, window: usize) -> (Result<usize, i32>, usize) {
+        let spare = out.spare_capacity_mut();
+        let window = window.min(spare.len());
+        let mut out_ptr = spare.as_mut_ptr().cast::<libc::c_char>();
+        let mut out_left = window;
+        // SAFETY: as in `conv_spare`; null input requests a state flush.
+        let r = unsafe {
+            libc::iconv(
+                self.raw,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &raw mut out_ptr,
+                &raw mut out_left,
+            )
+        };
+        let err = if r == usize::MAX { Some(errno()) } else { None };
+        let written = window - out_left;
+        // SAFETY: as in `conv_spare`.
+        unsafe { out.set_len(out.len() + written) };
+        (err.map_or(Ok(r), Err), written)
     }
 
     /// `iconv(cd, NULL, NULL, &out, &out_left)`: emit the shift sequence

@@ -170,6 +170,19 @@ const DEBUG_FIELDS: [(i32, &str); 23] = [
     (22, "is leap month"),
 ];
 
+/// `ucal_open` for `tz` in `locale`, or in the default locale (the INI value
+/// when set, else ICU's, which a null locale selects) without copying it.
+fn open_traditional(
+    tz: &TimeZone,
+    locale: Option<&str>,
+) -> std::result::Result<Calendar, UErrorCode> {
+    let zone = Some(tz.id_u16());
+    match locale {
+        Some(l) => Calendar::open(zone, Some(l), caltype::TRADITIONAL),
+        None => common::with_ini_default_locale(|l| Calendar::open(zone, l, caltype::TRADITIONAL)),
+    }
+}
+
 impl IntlCalendar {
     /// Wraps an ICU calendar.
     pub(crate) fn from_calendar(cal: Calendar) -> Self {
@@ -184,8 +197,7 @@ impl IntlCalendar {
     /// `IntlCalendar::createInstance($timezone, $locale)`; the time zone has
     /// been processed with [`timezone::process_timezone_argument`].
     pub fn create_instance(tz: &TimeZone, locale: Option<&str>) -> Result<Self> {
-        let locale = locale.map_or_else(common::default_locale, str::to_owned);
-        let cal = Calendar::open(Some(tz.id_u16()), Some(&locale), caltype::TRADITIONAL)
+        let cal = open_traditional(tz, locale)
             .map_err(|c| Error::global(c, "Error creating ICU Calendar object"))?;
         Ok(Self { cal })
     }
@@ -199,8 +211,7 @@ impl IntlCalendar {
                 timezone::from_php_zone(z).map_err(|e| timezone::rescope(e, Scope::Global))?
             }
         };
-        let locale = locale.map_or_else(common::default_locale, str::to_owned);
-        let mut cal = Calendar::open(Some(tz.id_u16()), Some(&locale), caltype::TRADITIONAL)
+        let mut cal = open_traditional(&tz, locale)
             .map_err(|c| Error::global(c, "error creating ICU Calendar object"))?;
         #[allow(clippy::cast_precision_loss)]
         cal.set_millis(dt.timestamp as f64 * 1000.0)
@@ -210,7 +221,7 @@ impl IntlCalendar {
 
     /// Whether PHP exposes this calendar as `IntlGregorianCalendar`.
     pub fn is_gregorian(&self) -> bool {
-        self.cal.cal_type().is_ok_and(|t| t == "gregorian")
+        self.cal.is_gregorian()
     }
 
     /// Clone (`clone $cal`).

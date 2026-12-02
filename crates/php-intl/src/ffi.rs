@@ -1131,6 +1131,18 @@ pub fn cstring(s: &str) -> std::ffi::CString {
     std::ffi::CString::new(head).unwrap_or_default()
 }
 
+/// Runs `f` with the [`cstring`] of `s`, built on the stack when it is short.
+pub fn with_cstring<R>(s: &str, f: impl FnOnce(*const std::ffi::c_char) -> R) -> R {
+    let head = s.split('\0').next().unwrap_or_default().as_bytes();
+    let mut buf = [0u8; 64];
+    if head.len() < buf.len() {
+        buf[..head.len()].copy_from_slice(head);
+        return f(buf.as_ptr().cast());
+    }
+    let c = std::ffi::CString::new(head).unwrap_or_default();
+    f(c.as_ptr())
+}
+
 /// A NUL-terminated copy of UTF-16 text.
 pub fn u16z(s: &[UChar]) -> Vec<UChar> {
     let mut v = Vec::with_capacity(s.len() + 1);

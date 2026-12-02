@@ -233,9 +233,9 @@ pub(crate) fn appendl(
             limit.check(start + growth)?;
             reserve(&mut d.buf, growth)?;
             d.allocated = true;
-            d.buf.resize(start + growth, 0);
-            let mut pos = start;
-            if let Err(e) = cd.conv(&mut inp, &mut d.buf, &mut pos) {
+            // The bytes written stay appended; an error keeps none.
+            let (r, _) = cd.conv_spare(&mut inp, &mut d.buf, growth);
+            if let Err(e) = r {
                 *errno = e;
                 match e {
                     libc::EINVAL => {
@@ -253,7 +253,6 @@ pub(crate) fn appendl(
                     }
                 }
             }
-            d.buf.truncate(pos);
             growth <<= 1;
         }
     } else {
@@ -262,13 +261,8 @@ pub(crate) fn appendl(
             limit.check(start + growth)?;
             reserve(&mut d.buf, growth)?;
             d.allocated = true;
-            d.buf.resize(start + growth, 0);
-            let mut pos = start;
-            match cd.flush(&mut d.buf, &mut pos) {
-                Ok(_) => {
-                    d.buf.truncate(pos);
-                    break;
-                }
+            match cd.flush_spare(&mut d.buf, growth).0 {
+                Ok(_) => break,
                 Err(e) => {
                     *errno = e;
                     if e != libc::E2BIG {
@@ -277,7 +271,6 @@ pub(crate) fn appendl(
                     }
                 }
             }
-            d.buf.truncate(pos);
             growth <<= 1;
         }
     }

@@ -24,19 +24,16 @@ impl Calendar {
     /// `ucal_open(zone, locale, type)`; `zone = None` uses ICU's default
     /// zone and `locale = None` ICU's default locale.
     pub fn open(zone: Option<&[u16]>, locale: Option<&str>, ty: i32) -> Result<Self, UErrorCode> {
-        let l = locale.map(ffi::cstring);
         let mut st = UErrorCode::ZERO;
         let (zp, zl) = zone.map_or((std::ptr::null(), 0), |z| (z.as_ptr(), len32(z)));
-        // SAFETY: zone pointer/length describe a live slice (or null);
-        // the locale is NUL-terminated or null.
-        let p = unsafe {
-            ffi::ucal_open(
-                zp,
-                zl,
-                l.as_ref().map_or(std::ptr::null(), |l| l.as_ptr()),
-                ty,
-                &mut st,
-            )
+        let open = |l: *const std::ffi::c_char| {
+            // SAFETY: zone pointer/length describe a live slice (or null);
+            // the locale is NUL-terminated or null.
+            unsafe { ffi::ucal_open(zp, zl, l, ty, &mut st) }
+        };
+        let p = match locale {
+            Some(l) => ffi::with_cstring(l, open),
+            None => open(std::ptr::null()),
         };
         Self::wrap(p, st)
     }
@@ -231,6 +228,17 @@ impl Calendar {
         st.check()?;
         // SAFETY: p is NUL-terminated or null.
         Ok(unsafe { ffi::cstr_to_string(p) }.unwrap_or_default())
+    }
+
+    /// Whether `ucal_getType()` is `"gregorian"` (no allocation).
+    pub fn is_gregorian(&self) -> bool {
+        let mut st = UErrorCode::ZERO;
+        // SAFETY: self.0 is live; the result is static.
+        let p = unsafe { ffi::ucal_getType(self.0, &mut st) };
+        // SAFETY: p is NUL-terminated or null.
+        st.check().is_ok()
+            && !p.is_null()
+            && unsafe { std::ffi::CStr::from_ptr(p) }.to_bytes() == b"gregorian"
     }
 
     /// `ucal_getDayOfWeekType()`.

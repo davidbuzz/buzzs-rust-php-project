@@ -5,9 +5,11 @@
 
 use std::any::Any;
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use php_intl::{Error, ErrorState, IntlError, Scope, UErrorCode};
 use php_runtime::{Obj, Value, ZStr};
+use php_vm::class::Class;
 use php_vm::ext::{Args, Throw, VmResult};
 use php_vm::object;
 use php_vm::vm::FrameKind;
@@ -65,10 +67,34 @@ pub(crate) fn in_ctor<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// The classes the factory functions instantiate, resolved once at
+/// registration (built-in classes live as long as the class table).
+const CACHED_CLASSES: [&str; 3] = ["IntlTimeZone", "IntlCalendar", "IntlGregorianCalendar"];
+
+thread_local! {
+    static CLASS_CACHE: RefCell<[Option<Rc<Class>>; 3]> = const { RefCell::new([None, None, None]) };
+}
+
+/// Resolves [`CACHED_CLASSES`].
+pub(crate) fn cache_classes(vm: &Vm) {
+    let found = CACHED_CLASSES.map(|n| vm.find_class(n.as_bytes()));
+    CLASS_CACHE.with(|c| *c.borrow_mut() = found);
+}
+
 /// Looks up an intl class and instantiates it without its constructor.
 pub(crate) fn instantiate(vm: &mut Vm, class: &str) -> VmResult<Obj> {
-    let Some(cls) = vm.find_class(class.as_bytes()) else {
-        return Err(vm.throw("Error", &format!("Class \"{class}\" not found")));
+    let cached = CACHED_CLASSES
+        .iter()
+        .position(|&n| n == class)
+        .and_then(|i| CLASS_CACHE.with(|c| c.borrow()[i].clone()));
+    let cls = match cached {
+        Some(c) => c,
+        None => {
+            let Some(c) = vm.find_class(class.as_bytes()) else {
+                return Err(vm.throw("Error", &format!("Class \"{class}\" not found")));
+            };
+            c
+        }
     };
     vm.new_object(&cls)
 }

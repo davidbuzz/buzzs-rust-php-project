@@ -38,6 +38,12 @@ pub fn default_locale() -> String {
     icu_default_locale()
 }
 
+/// Runs `f` with the `intl.default_locale` INI value (`None` when unset, i.e.
+/// ICU's default applies) without copying it.
+pub fn with_ini_default_locale<R>(f: impl FnOnce(Option<&str>) -> R) -> R {
+    DEFAULT_LOCALE.with(|d| f(d.borrow().as_deref()))
+}
+
 /// `uloc_getDefault()`.
 pub fn icu_default_locale() -> String {
     crate::sys::loc::get_default()

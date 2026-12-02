@@ -267,6 +267,68 @@ impl CtypeTable {
     }
 }
 
+/// The C-locale classes of every byte, one bit per [`CtypeClass`].
+#[allow(clippy::manual_range_contains, clippy::cast_possible_truncation)] // const context
+static C_BITS: [u16; 256] = {
+    let mut bits = [0u16; 256];
+    let mut b = 0usize;
+    while b < 0x80 {
+        let c = b as u8;
+        let mut m = 0u16;
+        if c.is_ascii_alphanumeric() {
+            m |= 1 << CtypeClass::Alnum as u16;
+        }
+        if c.is_ascii_alphabetic() {
+            m |= 1 << CtypeClass::Alpha as u16;
+        }
+        if c < 0x20 || c == 0x7f {
+            m |= 1 << CtypeClass::Cntrl as u16;
+        }
+        if c.is_ascii_digit() {
+            m |= 1 << CtypeClass::Digit as u16;
+        }
+        if c >= 0x21 && c < 0x7f {
+            m |= 1 << CtypeClass::Graph as u16;
+        }
+        if c.is_ascii_lowercase() {
+            m |= 1 << CtypeClass::Lower as u16;
+        }
+        if c >= 0x20 && c < 0x7f {
+            m |= 1 << CtypeClass::Print as u16;
+        }
+        if c.is_ascii_punctuation() {
+            m |= 1 << CtypeClass::Punct as u16;
+        }
+        if c == b' ' || (c >= 0x09 && c <= 0x0d) {
+            m |= 1 << CtypeClass::Space as u16;
+        }
+        if c.is_ascii_uppercase() {
+            m |= 1 << CtypeClass::Upper as u16;
+        }
+        if c.is_ascii_hexdigit() {
+            m |= 1 << CtypeClass::Xdigit as u16;
+        }
+        bits[b] = m;
+        b += 1;
+    }
+    bits
+};
+
+/// [`check_bytes`] under the C library's current `LC_CTYPE` locale: a
+/// table lookup per byte, asking libc only when the string holds a byte
+/// `>= 0x80` that the C table rejected.
+#[must_use]
+pub fn check_bytes_locale(class: CtypeClass, s: &[u8]) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    let mask = class.bit();
+    if s.iter().all(|&c| C_BITS[usize::from(c)] & mask != 0) {
+        return true;
+    }
+    s.iter().any(|&c| c >= 0x80) && s.iter().all(|&c| class.matches_locale(c))
+}
+
 /// Tests a string in the C locale: `true` iff it is non-empty and every
 /// byte belongs to `class`.
 #[must_use]

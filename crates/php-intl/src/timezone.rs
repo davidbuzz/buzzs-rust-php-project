@@ -9,7 +9,8 @@
 //! ICU ID and every query goes through a `UCalendar` set to that zone.
 
 use std::borrow::Cow;
-use std::sync::OnceLock;
+use std::cell::RefCell;
+use std::sync::{Arc, OnceLock};
 
 use crate::common;
 use crate::error::{Error, Result, Scope, StatusExt, UErrorCode};
@@ -120,10 +121,46 @@ pub enum TimeZoneArg<'a> {
     Str(&'a [u8]),
 }
 
+/// The UTF-16 ID of a zone: static, or shared so that copies of a zone
+/// (and cache hits) do not allocate.
+#[derive(Debug, Clone)]
+enum ZoneId {
+    Static(&'static [u16]),
+    Shared(Arc<[u16]>),
+}
+
+impl std::ops::Deref for ZoneId {
+    type Target = [u16];
+
+    fn deref(&self) -> &[u16] {
+        match self {
+            Self::Static(s) => s,
+            Self::Shared(s) => s,
+        }
+    }
+}
+
+impl PartialEq for ZoneId {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl Eq for ZoneId {}
+
+/// Zones `createTimeZone` resolved, by the UTF-8 ID it was given (ICU
+/// opens a whole calendar to resolve one). The resolution depends on
+/// nothing but the ID, so entries never go stale.
+const ZONE_CACHE_SIZE: usize = 32;
+
+thread_local! {
+    static ZONE_CACHE: RefCell<Vec<(Box<[u8]>, TimeZone)>> = const { RefCell::new(Vec::new()) };
+}
+
 /// A PHP `IntlTimeZone` object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimeZone {
-    id: Cow<'static, [u16]>,
+    id: ZoneId,
     /// ICU's `TimeZone::getUnknown()` `SimpleTimeZone` (what invalid IDs
     /// resolve to), as opposed to the `Etc/Unknown` Olson zone.
     unknown: bool,
@@ -139,27 +176,51 @@ impl TimeZone {
     pub fn create_u16(id: &[u16]) -> Self {
         match zone_calendar(id).and_then(|c| c.time_zone_id()) {
             Ok(r) if r.as_slice() == UNKNOWN_U16 && id != UNKNOWN_U16 => Self::unknown(),
-            Ok(r) => Self {
-                id: Cow::Owned(r),
-                unknown: false,
-            },
+            Ok(r) => Self::from_resolved_id(r),
             Err(_) => Self::unknown(),
         }
+    }
+
+    /// [`TimeZone::create_u16`] for a UTF-8 ID, memoized; `Err` when the ID
+    /// is not valid UTF-8.
+    pub(crate) fn create_utf8(id: &[u8]) -> std::result::Result<Self, UErrorCode> {
+        let hit = ZONE_CACHE.with(|c| {
+            c.borrow()
+                .iter()
+                .find(|(k, _)| **k == *id)
+                .map(|(_, z)| z.clone())
+        });
+        if let Some(z) = hit {
+            return Ok(z);
+        }
+        let tz = Self::create_u16(&ustr::to_u16(id)?);
+        ZONE_CACHE.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.len() >= ZONE_CACHE_SIZE {
+                c.clear();
+            }
+            c.push((id.into(), tz.clone()));
+        });
+        Ok(tz)
+    }
+
+    /// [`TimeZone::create_u16`] for a Rust string.
+    pub(crate) fn create_str(id: &str) -> Self {
+        Self::create_utf8(id.as_bytes()).unwrap_or_else(|_| Self::create_u16(&ustr::str_u16(id)))
     }
 
     /// Wraps an ID ICU has already resolved (e.g. from a calendar).
     pub(crate) fn from_resolved_id(id: Vec<u16>) -> Self {
         Self {
-            id: Cow::Owned(id),
+            id: ZoneId::Shared(id.into()),
             unknown: false,
         }
     }
 
     /// `IntlTimeZone::createTimeZone($id)`.
     pub fn create_time_zone(id: &[u8]) -> Result<Self> {
-        let u = ustr::to_u16(id)
-            .map_err(|c| Error::global(c, "could not convert time zone id to UTF-16"))?;
-        Ok(Self::create_u16(&u))
+        Self::create_utf8(id)
+            .map_err(|c| Error::global(c, "could not convert time zone id to UTF-16"))
     }
 
     /// `IntlTimeZone::createDefault()` (ICU's default, i.e. host, zone).
@@ -167,10 +228,10 @@ impl TimeZone {
         match DEFAULT_ZONE_ID.get_or_init(|| {
             let id = ucal::default_time_zone().ok()?;
             let tz = Self::create_u16(&id);
-            (!tz.unknown).then(|| tz.id.into_owned())
+            (!tz.unknown).then(|| tz.id.to_vec())
         }) {
             Some(id) => Self {
-                id: Cow::Borrowed(id.as_slice()),
+                id: ZoneId::Static(id.as_slice()),
                 unknown: false,
             },
             None => Self::unknown(),
@@ -180,7 +241,7 @@ impl TimeZone {
     /// `IntlTimeZone::getGMT()`.
     pub fn gmt() -> Self {
         Self {
-            id: Cow::Borrowed(GMT_U16),
+            id: ZoneId::Static(GMT_U16),
             unknown: false,
         }
     }
@@ -188,7 +249,7 @@ impl TimeZone {
     /// `IntlTimeZone::getUnknown()`.
     pub fn unknown() -> Self {
         Self {
-            id: Cow::Borrowed(UNKNOWN_U16),
+            id: ZoneId::Static(UNKNOWN_U16),
             unknown: true,
         }
     }
@@ -731,7 +792,7 @@ pub fn from_php_zone(zone: &PhpZone) -> Result<TimeZone> {
             format!("GMT{sign}{:02}:{minutes:02}", hours.abs())
         }
     };
-    let tz = TimeZone::create_u16(&ustr::str_u16(&id));
+    let tz = TimeZone::create_str(&id);
     if tz.is_unknown() {
         return Err(Error::intl(
             UErrorCode::ILLEGAL_ARGUMENT_ERROR,
@@ -762,12 +823,11 @@ pub fn process_timezone_argument(arg: TimeZoneArg<'_>) -> Result<TimeZone> {
         TimeZoneArg::Intl(tz) => Ok(tz.clone()),
         TimeZoneArg::DateTimeZone(z) => from_php_zone(z),
         TimeZoneArg::Str(s) => {
-            let Ok(u) = ustr::to_u16(s) else {
+            let Ok(tz) = TimeZone::create_utf8(s) else {
                 return Err(Error::IntlExceptionInFunction(
                     "Time zone identifier given is not a valid UTF-8 string".into(),
                 ));
             };
-            let tz = TimeZone::create_u16(&u);
             if tz.is_unknown() {
                 // timezone_throw_exception_with_call_location() formats the
                 // name with "%s": it ends at the first NUL byte.
