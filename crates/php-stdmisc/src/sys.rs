@@ -480,14 +480,56 @@ extern "C" {
 /// `inet_pton(af, src)`: the packed address (4 or 16 bytes).
 #[must_use]
 pub fn inet_pton_raw(af: i32, src: &[u8]) -> Option<Vec<u8>> {
-    let c = cstring(src);
+    let end = src.iter().position(|&c| c == 0).unwrap_or(src.len());
+    let src = &src[..end];
+    if af == libc::AF_INET {
+        return parse_ipv4(src).map(|a| a.to_vec());
+    }
+    // A stack copy with its NUL (an address is at most 45 bytes).
+    let mut z = [0u8; 64];
+    if src.len() >= z.len() {
+        return None;
+    }
+    z[..src.len()].copy_from_slice(src);
     let mut buf = [0u8; 16];
-    // SAFETY: `c` is NUL-terminated; `buf` has room for an in6_addr.
-    let r = unsafe { inet_pton(af, c.as_ptr(), buf.as_mut_ptr().cast()) };
+    // SAFETY: `z` is NUL-terminated; `buf` has room for an in6_addr.
+    let r = unsafe { inet_pton(af, z.as_ptr().cast(), buf.as_mut_ptr().cast()) };
     if r <= 0 {
         return None;
     }
     Some(buf[..if af == libc::AF_INET { 4 } else { 16 }].to_vec())
+}
+
+/// glibc's `inet_pton4`: four decimal octets, no leading zeros, no spaces.
+fn parse_ipv4(src: &[u8]) -> Option<[u8; 4]> {
+    let mut out = [0u8; 4];
+    let mut octet = 0usize;
+    let mut val = 0u32;
+    let mut digits = 0u32;
+    for &c in src {
+        if c.is_ascii_digit() {
+            if digits > 0 && val == 0 {
+                return None;
+            }
+            val = val * 10 + u32::from(c - b'0');
+            if val > 255 {
+                return None;
+            }
+            digits += 1;
+        } else if c == b'.' && digits > 0 && octet < 3 {
+            out[octet] = u8::try_from(val).ok()?;
+            octet += 1;
+            val = 0;
+            digits = 0;
+        } else {
+            return None;
+        }
+    }
+    if digits == 0 || octet != 3 {
+        return None;
+    }
+    out[3] = u8::try_from(val).ok()?;
+    Some(out)
 }
 
 /// `inet_ntop(af, src)`: `src` must be 4 (`AF_INET`) or 16 bytes.
@@ -1151,4 +1193,50 @@ pub fn strptime(input: &[u8], format: &[u8]) -> Option<(libc::tm, usize)> {
     let offset = unsafe { rest.cast_const().offset_from(c_input.as_ptr()) };
     let offset = usize::try_from(offset).ok()?;
     Some((tm, offset.min(c_input.as_bytes().len())))
+}
+
+#[cfg(test)]
+mod inet_tests {
+    use super::*;
+
+    fn libc_pton4(s: &[u8]) -> Option<Vec<u8>> {
+        let c = cstring(s);
+        let mut buf = [0u8; 4];
+        // SAFETY: `c` is NUL-terminated; `buf` holds an in_addr.
+        let r = unsafe { inet_pton(libc::AF_INET, c.as_ptr(), buf.as_mut_ptr().cast()) };
+        (r > 0).then(|| buf.to_vec())
+    }
+
+    #[test]
+    fn ipv4_parser_matches_libc() {
+        for s in [
+            "127.0.0.1",
+            "0.0.0.0",
+            "255.255.255.255",
+            "256.1.1.1",
+            "1.2.3",
+            "1.2.3.4.5",
+            "01.2.3.4",
+            "1.2.3.04",
+            "0.0.0.0",
+            "1..2.3",
+            ".1.2.3",
+            "1.2.3.",
+            " 1.2.3.4",
+            "1.2.3.4 ",
+            "a.b.c.d",
+            "1.2.3.-4",
+            "",
+            "0",
+            "00.0.0.0",
+            "1111.1.1.1",
+            "300.0.0.0",
+        ] {
+            assert_eq!(
+                inet_pton_raw(libc::AF_INET, s.as_bytes()),
+                libc_pton4(s.as_bytes()),
+                "{s:?}"
+            );
+        }
+    }
 }
