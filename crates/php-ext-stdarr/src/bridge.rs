@@ -60,6 +60,10 @@ impl VmCallback {
                 Ok(Err(_)) => {}
                 Err(t) => return Err(vm.runtime_error_from(t)),
             }
+        } else if let Some(call) = vm.take_checked_callable(&self.cb) {
+            // The argument check already resolved this callable.
+            self.cb = Value::Null;
+            self.state = CallbackState::Prepared(call);
         } else {
             match vm.prepare_call_value(&self.cb) {
                 Ok(Some(call)) => {

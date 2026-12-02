@@ -5989,6 +5989,18 @@ impl Vm {
         Ok(self.zend_is_callable(callable, true)?.ok())
     }
 
+    /// The resolution `coerce_builtin_arg` made for the callable argument
+    /// `callable` of the running builtin (`Z_PARAM_FUNC`'s
+    /// `zend_fcall_info_cache`), taken once: the call template
+    /// [`Vm::call_prepared`] reuses, without resolving the callable a second
+    /// time. `None` when the argument check left none for this very value
+    /// (a `"C::m"` or array callable, which resolve in the calling scope
+    /// with their deprecations, or a value of another call).
+    pub fn take_checked_callable(&mut self, callable: &Value) -> Option<PendingCall> {
+        let (v, call) = self.checked_callable.take()?;
+        same_callable(&v, callable).then_some(call)
+    }
+
     /// Calls a template from [`Vm::prepare_call_value`] (or
     /// [`Vm::resolve_callable`]) with `args`, which are moved out of the
     /// slice (left `null`) into the callee frame: `zend_call_function` with

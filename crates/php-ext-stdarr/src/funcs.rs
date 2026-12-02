@@ -608,6 +608,16 @@ fn walk(vm: &mut Vm, a: &Args, recursive: bool) -> VmResult<Value> {
 
 pub fn array_map(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     let cbv = a.at(0);
+    // The common shape, one array passed by value, is read in place.
+    if let [_, single @ Value::Array(_)] = a.values.as_slice() {
+        let r = if cbv.is_null() {
+            sa::callback::array_map::<Vm>(vm, None, std::slice::from_ref(single))
+        } else {
+            let mut cb = callback(cbv);
+            sa::callback::array_map(vm, Some(&mut cb), std::slice::from_ref(single))
+        };
+        return Ok(Value::Array(rt(vm, r)?));
+    }
     let arrays = rest(a, 1);
     if cbv.is_null() && arrays.len() > 1 {
         let longest = arrays
@@ -645,7 +655,7 @@ pub fn array_filter(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
 }
 
 pub fn array_reduce(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
-    let h = a.array(0);
+    let h = a.array_ref(0);
     let cb = a.at(1);
     let mut cb = callback(cb);
     let init = a.get(2);
@@ -656,7 +666,7 @@ pub fn array_reduce(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
 macro_rules! find_fn {
     ($name:ident, $f:path, $wrap:expr) => {
         pub fn $name(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
-            let h = a.array(0);
+            let h = a.array_ref(0);
             let cb = a.at(1);
             let mut cb = callback(cb);
             let r = $f(vm, &h, &mut cb);

@@ -4,7 +4,9 @@
 //! `array_map`, `array_filter`, `array_reduce`, `array_find`,
 //! `array_find_key`, `array_any`, `array_all`.
 
-use crate::util::{arg_value_error, copy_elem, deprecated, deref, not_array_error, Guard};
+use crate::util::{
+    arg_value_error, copy_elem, deprecated, deref, deref_owned, not_array_error, Guard,
+};
 use crate::{ArrayContext, Callback, PropertyRef};
 use crate::{ARRAY_FILTER_USE_BOTH, ARRAY_FILTER_USE_KEY, ARRAY_FILTER_USE_VALUE};
 use php_runtime::{
@@ -357,7 +359,7 @@ pub fn array_filter<C: RuntimeContext + ?Sized>(
                     ARRAY_FILTER_USE_BOTH => cb.call_slice(ctx, &mut [v.clone(), k.to_value()])?,
                     _ => cb.call_slice(ctx, &mut [v.clone()])?,
                 };
-                r.to_bool(ctx)?
+                is_true(ctx, &r)?
             }
             None => is_true(ctx, v)?,
         };
@@ -408,7 +410,7 @@ pub fn array_reduce<C: RuntimeContext + ?Sized>(
     let mut acc = initial.cloned().unwrap_or(Value::Null);
     for v in array.values() {
         let r = callback.call_slice(ctx, &mut [acc, v.clone()])?;
-        acc = deref(&r);
+        acc = deref_owned(r);
     }
     Ok(acc)
 }
@@ -427,7 +429,7 @@ pub fn php_array_find<C: RuntimeContext + ?Sized>(
 ) -> RtResult<Option<(ArrayKey, Value)>> {
     for (k, v) in array {
         let r = callback.call_slice(ctx, &mut [v.clone(), k.to_value()])?;
-        if r.to_bool(ctx)? ^ negate {
+        if is_true(ctx, &r)? ^ negate {
             return Ok(Some((k.clone(), deref(v))));
         }
     }
