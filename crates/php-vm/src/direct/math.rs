@@ -267,6 +267,59 @@ fn number_format(_vm: &Vm, args: &[&Value]) -> Option<Value> {
     )))
 }
 
+/// The float of an int or float argument (`Z_PARAM_DOUBLE` of a value that
+/// needs no coercion notice).
+#[allow(clippy::cast_precision_loss)]
+fn num_f64(v: &Value) -> Option<f64> {
+    match v {
+        Value::Float(f) => Some(*f),
+        Value::Int(i) => Some(*i as f64),
+        _ => None,
+    }
+}
+
+/// `intdiv()` of two ints; the division by zero and `PHP_INT_MIN / -1`
+/// throw, so the framed call answers them (ref: `ext/standard/math.c`
+/// PHP_FUNCTION(intdiv)).
+fn intdiv(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let [Value::Int(a), Value::Int(b)] = args else {
+        return None;
+    };
+    a.checked_div(*b).map(Value::Int)
+}
+
+/// `fdiv()`, `fmod()`, `fpow()` and `hypot()` of ints and floats (ref:
+/// `ext/standard/math.c`).
+macro_rules! of_two_floats {
+    ($name:ident, $f:expr) => {
+        fn $name(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+            let [a, b] = args else {
+                return None;
+            };
+            let f: fn(f64, f64) -> f64 = $f;
+            Some(Value::Float(f(num_f64(a)?, num_f64(b)?)))
+        }
+    };
+}
+
+of_two_floats!(fdiv, |a, b| a / b);
+of_two_floats!(fmod, math::fmod);
+of_two_floats!(fpow, math::fpow);
+of_two_floats!(hypot, math::hypot);
+
+/// `is_numeric()` (ref: `ext/standard/type.c` PHP_FUNCTION(is_numeric)).
+fn is_numeric(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let [v] = args else {
+        return None;
+    };
+    Some(Value::Bool(match v {
+        Value::Int(_) | Value::Float(_) => true,
+        Value::Str(s) => php_runtime::numeric::is_numeric(s.as_bytes()),
+        Value::Null | Value::Bool(_) | Value::Array(_) => false,
+        _ => return None,
+    }))
+}
+
 pub(super) const ENTRIES: &[Entry] = &[
     (b"pi", pi),
     (b"pow", pow),
@@ -284,4 +337,10 @@ pub(super) const ENTRIES: &[Entry] = &[
     (b"hash", hash),
     (b"hash_hmac", hash_hmac),
     (b"number_format", number_format),
+    (b"intdiv", intdiv),
+    (b"fdiv", fdiv),
+    (b"fmod", fmod),
+    (b"fpow", fpow),
+    (b"hypot", hypot),
+    (b"is_numeric", is_numeric),
 ];
