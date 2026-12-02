@@ -1248,3 +1248,15 @@ the 72-byte `Expr`): parsing 575.42M -> 573.78M; PHPUnit 1,245.83M ->
 1,244.13M, route:list 696.57M -> 695.53M; gate 0 of 12,630 changed.
 
 Positional arguments and array items built in place (php-parser `parse_args_into` skips `parse_argument` for an argument that cannot be named, spread or `?`; `parse_array_pair` pushes its `ArrayItem` into the list instead of returning it): parsing the 1,889 Laravel files 573.78M → 571.93M; Laravel route:list 695.53M → 694.35M, PHPUnit 1,244.13M → 1,242.31M. Token/AST hash unchanged, PHPT gate unchanged.
+
+### Runtime profile after c703ebab (2 Dec 2026, profiling build, Laravel PHPUnit)
+
+Full run 1,376.0M, inside `compile_source_default` 1,025.1M, outside 351.3M (C: 136M).
+Self costs outside compiling: no function above 9.3M (`run_tape`), `memcpy` 9.0M from
+hundreds of callers (none above 0.9M), then a long tail of 1–4M items. Inclusive:
+interpreter + calls ~120M, class declare/link ~50M, builtin calls ~43M, includes 39M
+(path resolution 10M, at or below C's), tape building 12.9M (`lower_op` 32,802 ops at
+~245 each; hottest line 1.4M), SPL iterator method calls ~15M, DOM methods ~6M, dynamic
+linking at startup ~6M. PHP's `realpath()` is 1,248 calls at ~3,800 each through
+`tsrm_realpath`, the same path C takes. Nothing here is a single fix; the gap is the
+per-op and per-call cost of code that runs a few times.
