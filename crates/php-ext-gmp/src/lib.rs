@@ -125,6 +125,11 @@ const MPZ_MAX_BITS: u128 = 0x7fff_ffff * 64;
 /// allocate memory"). We end such requests with PHP's out-of-memory fatal
 /// error instead, so `gmp_pow(2, 2**40)` does not take the VM down.
 pub(crate) fn check_bits(vm: &mut Vm, bits: u128) -> VmResult<()> {
+    // Under 128 KiB no address-space limit a process can run with is hit,
+    // so skip the getrlimit call.
+    if bits < 1 << 20 {
+        return Ok(());
+    }
     let limit = address_space_limit().map_or(MPZ_MAX_BITS / 8, |l| l.min(MPZ_MAX_BITS / 8));
     let bytes = bits / 8 + 32;
     if bytes > limit {
