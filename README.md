@@ -95,15 +95,30 @@ git clone https://github.com/indexable-inc/blaze ~/blaze && cd ~/blaze
 CARGO_BUILD_JOBS=3 cargo build --release -p blaze-cli     # ~10 min -> ~/blaze/target/release/blaze
 ```
 
-blaze **needs a filesystem with reflinks** (XFS with `reflink=1`, btrfs, APFS) under
-`~/.cache/blaze`; on ext4 it stops with "cannot share blocks ... blaze does not copy instead".
-On an ext4 box, use an XFS loop image (re-mount it after a reboot):
+**Optional: an XFS loopback for the blaze cache.** The canary blaze needs a filesystem with
+reflinks (XFS with `reflink=1`, btrfs, APFS) under `~/.cache/blaze`; on ext4 (the default on
+Ubuntu and Debian) and tmpfs it stops with "cannot share blocks ... blaze does not copy
+instead". If your home is already on XFS or btrfs, skip this. Otherwise make a loopback XFS image
+and mount it over the cache directory:
 
 ```sh
-sudo apt-get install -y xfsprogs
-mkdir -p ~/blaze-fs ~/.cache/blaze && truncate -s 24G ~/blaze-fs/cache.img
+sudo apt-get install -y xfsprogs                      # mkfs.xfs
+mkdir -p ~/blaze-fs ~/.cache/blaze
+truncate -s 24G ~/blaze-fs/cache.img                  # sparse: uses disk only as it fills
 mkfs.xfs -m reflink=1 ~/blaze-fs/cache.img
-sudo mount -o loop ~/blaze-fs/cache.img ~/.cache/blaze && sudo chown "$USER": ~/.cache/blaze
+sudo mount -o loop ~/blaze-fs/cache.img ~/.cache/blaze
+sudo chown "$USER": ~/.cache/blaze
+# optional, to mount it at every boot:
+echo "$HOME/blaze-fs/cache.img $HOME/.cache/blaze xfs loop,nofail 0 0" | sudo tee -a /etc/fstab
+```
+
+Stop any running blaze daemon (a `blaze … serve` process) before mounting, since it keeps the old
+directory open. Release it with `sudo umount ~/.cache/blaze`. To build a large workspace
+such as this one, blaze also watches every file with inotify; raise the limit if it fails with
+"No space left on device" (`ENOSPC`):
+
+```sh
+sudo sysctl fs.inotify.max_user_watches=1048576       # add to /etc/sysctl.d/ to keep it
 ```
 
 Verified on x86-64 Linux: the canary release v0.20261105.4 (`sh ~/blaze/site/install.sh --version
