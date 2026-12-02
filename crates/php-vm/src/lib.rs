@@ -311,6 +311,7 @@ impl Vm {
             prop_ctx: crate::ext::PropCtx::Read,
             ini_stage: crate::ext::IniStage::Runtime,
             magic_call_name: None,
+            closure_cls: None,
             startup_diagnostics: Vec::new(),
             module_diagnostics: Vec::new(),
             log_hook: None,

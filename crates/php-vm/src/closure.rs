@@ -79,10 +79,15 @@ impl Vm {
     /// The `Closure` class (`zend_ce_closure`), looked up by its
     /// lowercase name without building a key.
     fn closure_class(&self) -> Option<Rc<Class>> {
-        self.classes.get(&b"closure"[..]).cloned()
+        self.closure_cls
+            .clone()
+            .or_else(|| self.classes.get(&b"closure"[..]).cloned())
     }
 
     fn new_closure_object(&mut self, data: ClosureData) -> Obj {
+        if self.closure_cls.is_none() {
+            self.closure_cls = self.classes.get(&b"closure"[..]).cloned();
+        }
         let cls = self.closure_class().expect("Closure class");
         let o = object::new_object(cls, Vec::new());
         object::set_internal(&o, data);

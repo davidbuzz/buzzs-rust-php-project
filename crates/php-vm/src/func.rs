@@ -1127,16 +1127,21 @@ impl Builtin {
     /// of the class's shapes, reports nothing, throws nothing and runs
     /// no PHP code, so the tape calls it without a frame. Worked out
     /// once, from the name.
-    #[inline]
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a load and a test, many callers per call
     pub(crate) fn leaf_id(&self) -> u8 {
         match self.leaf.get() {
-            0 => {
-                let id = crate::special::leaf_id(self.name.as_bytes());
-                self.leaf.set(id + 1);
-                id
-            }
+            0 => self.leaf_id_slow(),
             f => f - 1,
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn leaf_id_slow(&self) -> u8 {
+        let id = crate::special::leaf_id(self.name.as_bytes());
+        self.leaf.set(id.wrapping_add(1));
+        id
     }
 
     /// The worked-out [`Builtin::plain`] code. Not recursive (the slow path
