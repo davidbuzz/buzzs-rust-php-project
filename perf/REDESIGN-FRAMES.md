@@ -1039,3 +1039,12 @@ registers, so each `Ok(())` and `?` went through memory. Parse of the
 1,889 files 615.6M -> 610.6M (hashes unchanged); Laravel route:list
 732.81M -> 727.54M, PHPUnit 1,306.24M -> 1,297.10M (-0.70%). Gate 0 of
 12,630 changed.
+
+Tried and dropped (2 Dec 2026): the lexer's `next_kind` inlined into the
+parser's token fetch (`front_slow`), to save the call's register spills
+(~13 instructions a token at its entry and exit): parse 610.6M -> 632.3M
+(+3.5%), the scanner's register allocation is worse inside the bigger
+function. Raising the parser's scratch-list keep limit (64 -> 4096):
+no change. Runtime profile after the boxed errors: no single item above
+the interpreter's own (`run_tape` 16.6M); the ZStr->ZStr `get` that
+shows 8.4M is the method tables' lookup folded with it (identical code).
