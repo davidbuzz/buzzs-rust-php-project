@@ -635,7 +635,7 @@ impl TimezoneSpec {
     /// `DateTimeZone::getOffset($datetime)`.
     pub fn offset_at(&self, t: &Time) -> i64 {
         match self {
-            Self::Id(tz) => i64::from(tz.time_zone_info(t.sse).offset),
+            Self::Id(tz) => i64::from(tz.offset_dst_at(t.sse).map_or(0, |(o, _)| o)),
             Self::Offset(o) => *o,
             Self::Abbr {
                 utc_offset, dst, ..
@@ -1241,7 +1241,7 @@ pub fn offset(t: &Time) -> i64 {
         ZoneType::Id => t
             .tz_info
             .as_ref()
-            .map_or(0, |tz| i64::from(tz.time_zone_info(t.sse).offset)),
+            .map_or(0, |tz| i64::from(tz.offset_dst_at(t.sse).map_or(0, |(o, _)| o))),
         ZoneType::Offset => t.z,
         ZoneType::Abbr => t.z + 3600 * t.dst,
         ZoneType::None => 0,

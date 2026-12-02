@@ -1718,6 +1718,30 @@ impl HashTable {
         }
         let next_free = self.next_free;
         let mut items: Vec<Item> = Vec::with_capacity(n);
+        // A table whose entries stay where they are: the order only ever
+        // moves values between positions, never keys, so when no key is
+        // added or renumbered (`sort()` of a list, every by-key sort) the
+        // values can be permuted in place. zend's sort works the same way.
+        if n > 1
+            && n <= 64
+            && self.is_without_holes()
+            && ((renumber && self.keys_are_sequential())
+                || (!renumber && !self.is_packed()))
+        {
+            // A renumbering sort over sequential keys, and a sort of a
+            // list, leave the keys where they are, so only the values
+            // move between positions. A by-key sort of a hash table
+            // moves each key with its value, so whole buckets swap.
+            let sorted = if renumber || self.is_packed() {
+                self.sort_values_in_place(&mut cmp)
+            } else {
+                self.sort_buckets_in_place(&mut cmp)
+            };
+            if sorted {
+                self.pos = 0;
+                return;
+            }
+        }
         for (key, val) in self.take_contents() {
             let pos = items.len() as u32;
             items.push(Item { key, val, pos });
@@ -1756,6 +1780,194 @@ impl HashTable {
         self.flags |= iters;
         // The internal pointer is reset, whatever it was.
         self.pos = 0;
+    }
+
+    /// Whether the keys are 0, 1, ... `used - 1` in place: a map already
+    /// in list shape, which a renumbering sort leaves as it is.
+    fn keys_are_sequential(&self) -> bool {
+        if self.is_packed() {
+            return true;
+        }
+        for i in 0..self.used {
+            let b = self.bucket(i);
+            // SAFETY: a live bucket.
+            let ok = unsafe {
+                *b_kw(b) & 0xff == K_INT && *b_bits(b) as i64 == i as i64
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Permute the values between the positions of a hole-free table with
+    /// `cmp`, leaving keys, buckets and the map alone (`zend_array_sort`:
+    /// the buckets are moved, but moving only the values between positions
+    /// is the same when the keys stay in place). Returns false if `cmp`
+    /// needs keys the packed form does not store and cannot synthesise.
+    fn sort_values_in_place(
+        &mut self,
+        cmp: &mut impl FnMut(&ArrayKey, &Value, &ArrayKey, &Value) -> i32,
+    ) -> bool {
+        let packed = self.is_packed();
+        let mut idx: Vec<u32> = (0..self.used).collect();
+        crate::sort::zend_sort(&mut idx, &mut |a: &u32, b: &u32| {
+            let ka = if packed {
+                ArrayKey::Int(i64::from(*a))
+            } else {
+                ArrayKey::Int(0)
+            };
+            let kb = if packed {
+                ArrayKey::Int(i64::from(*b))
+            } else {
+                ArrayKey::Int(0)
+            };
+            let ea = self.entry_at(*a);
+            let eb = self.entry_at(*b);
+            let (va, oa) = match ea {
+                Some(x) => x,
+                None => return 0,
+            };
+            let (vb, ob) = match eb {
+                Some(x) => x,
+                None => return 0,
+            };
+            // (`unwrap_or`'s argument would be eager: the synthesised
+            // keys are named only when the table is packed.)
+            let ra = match oa {
+                Some(k) => k,
+                None if packed => &ka,
+                None => return 0,
+            };
+            let rb = match ob {
+                Some(k) => k,
+                None if packed => &kb,
+                None => return 0,
+            };
+            let r = cmp(ra, va, rb, vb);
+            if r != 0 {
+                r
+            } else if a > b {
+                1
+            } else {
+                -1
+            }
+        });
+        // Rotate each cycle through a temporary: the value belonging at
+        // a position moves in from where it stands, the hole it leaves
+        // walks on, and the cycle's first value closes the last hole.
+        let mut pos = 0usize;
+        while pos < idx.len() {
+            if idx[pos] as usize == pos {
+                pos += 1;
+                continue;
+            }
+            // SAFETY: below the hole-free `used`; `value_at` is the
+            // value slot of a position, whatever the table's layout.
+            // The read leaves one hole at a time, and every path out of
+            // the loop fills a hole again, so no value is lost or held
+            // twice.
+            unsafe {
+                let tmp = std::ptr::read(self.value_at(pos as u32));
+                let mut cur = pos;
+                loop {
+                    let src = idx[cur] as usize;
+                    // Mark the position done: the walk's own cycle must
+                    // not be found again by the positions after it.
+                    idx[cur] = cur as u32;
+                    if src == pos {
+                        break;
+                    }
+                    std::ptr::copy_nonoverlapping(
+                        self.value_at(src as u32),
+                        self.value_at(cur as u32),
+                        1,
+                    );
+                    cur = src;
+                }
+                std::ptr::write(self.value_at(cur as u32), tmp);
+            }
+            pos += 1;
+        }
+        true
+    }
+
+    /// Permute whole buckets (key and value together) between the
+    /// positions of a hole-free hash table with `cmp`, leaving the map
+    /// alone until the chains are built again: each key keeps its value,
+    /// which is what a by-key sort (`asort()`, `ksort()`) of a table that
+    /// stays in place needs.
+    fn sort_buckets_in_place(
+        &mut self,
+        cmp: &mut impl FnMut(&ArrayKey, &Value, &ArrayKey, &Value) -> i32,
+    ) -> bool {
+        let mut idx: Vec<u32> = (0..self.used).collect();
+        // Raw buckets for the comparator: the sort moves nothing.
+        let buckets = self.bucket(0);
+        crate::sort::zend_sort(&mut idx, &mut |a: &u32, b: &u32| {
+            // SAFETY: below `used` of a hole-free table, so live `Some`
+            // buckets, borrowed only for the comparison.
+            let (ka, va) = unsafe {
+                let ba = &*buckets.add(*a as usize);
+                (&ba.key, ba.val.as_ref().unwrap_unchecked())
+            };
+            let (kb, vb) = unsafe {
+                let bb = &*buckets.add(*b as usize);
+                (&bb.key, bb.val.as_ref().unwrap_unchecked())
+            };
+            let r = cmp(ka, va, kb, vb);
+            if r != 0 {
+                r
+            } else if a > b {
+                1
+            } else {
+                -1
+            }
+        });
+        // Rotate each cycle of buckets through a temporary: key, hash
+        // bits, chain link and value all move together.
+        let mut pos = 0usize;
+        while pos < idx.len() {
+            if idx[pos] as usize == pos {
+                pos += 1;
+                continue;
+            }
+            // SAFETY: below the hole-free `used`; a bucket moves as the
+            // bytes it is, never dropped or held twice: the read leaves
+            // one hole at a time and every path out of the loop fills a
+            // hole again.
+            unsafe {
+                let tmp = std::ptr::read(self.bucket(pos as u32));
+                let mut cur = pos;
+                loop {
+                    let src = idx[cur] as usize;
+                    // Mark the position done: the walk's own cycle must
+                    // not be found again by the positions after it.
+                    idx[cur] = cur as u32;
+                    if src == pos {
+                        break;
+                    }
+                    std::ptr::copy_nonoverlapping(
+                        self.bucket(src as u32),
+                        self.bucket(cur as u32),
+                        1,
+                    );
+                    cur = src;
+                }
+                std::ptr::write(self.bucket(cur as u32), tmp);
+            }
+            pos += 1;
+        }
+        // The chains linked the old positions: empty the heads and link
+        // every bucket at its new one.
+        unsafe {
+            for h in 0..self.cap {
+                *self.head(h) = INVALID;
+            }
+            self.rechain();
+        }
+        true
     }
 
     /// `zend_proptable_to_symtable`: integer-like string keys become

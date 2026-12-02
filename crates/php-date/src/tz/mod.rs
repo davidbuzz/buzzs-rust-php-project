@@ -622,6 +622,23 @@ impl TzInfo {
         Some((t.offset, tt, t.isdst))
     }
 
+    /// The abbreviation in force at `ts` (borrowed, no `String`), as
+    /// [`time_zone_info`] reports it.
+    pub fn abbr_at_ts(&self, ts: i64) -> &str {
+        match self.fetch_offset(ts).and_then(|(i, _)| self.types.get(i)) {
+            Some(t) => self.abbr_at(t.abbr_idx),
+            None => self.abbr_at(0),
+        }
+    }
+
+    /// `timelib_get_current_offset`'s pair: the offset and DST flag at
+    /// `ts`, without the abbreviation string [`time_zone_info`] builds.
+    pub fn offset_dst_at(&self, ts: i64) -> Option<(i32, bool)> {
+        let (i, _) = self.fetch_offset(ts)?;
+        let t = self.types.get(i)?;
+        Some((t.offset, t.isdst))
+    }
+
     /// `timelib_timestamp_is_in_dst`: 1, 0, or -1 if unknown.
     pub fn is_dst(&self, ts: i64) -> i32 {
         match self.offset_info(ts) {

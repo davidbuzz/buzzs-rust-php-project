@@ -3711,6 +3711,20 @@ pub(super) fn leaf_now(
     }
     // `SAVE_OPLINE()`: the op after the `DoCall`.
     caller.set_ip(done + 1);
+    // `is_callable()` of a plain name: the leaf gate has already ruled
+    // out a `Class::method` name, so the answer is whether the name is a
+    // function or a class with a constructor (a bare class name is its
+    // constructor's callable, `callable_check_class` with strict), and
+    // no error description (the framed path's `callable_check_func`
+    // builds one for every miss) is ever read.
+    if b.leaf_id() == crate::special::leaf::IS_CALLABLE && args.values.len() == 1 {
+        if let Some(hit) = callable_name_fast(vm, &args.values[0]) {
+            args.release_in_place();
+            vm.call_bufs.put_args(args);
+            vm.put_call_result(dst, Value::Bool(hit));
+            return Some(done | done_flag);
+        }
+    }
     match vm.frameless_handler_run(b, args, dst) {
         Ok(()) => Some(done | done_flag),
         Err(t) => {
@@ -3718,6 +3732,34 @@ pub(super) fn leaf_now(
             Some(done | threw_flag)
         }
     }
+}
+
+/// `is_callable()` of one string argument, for [`leaf_now`]: the name
+/// has no `::` (its gate), so the answer is `callable_check_func`'s:
+/// callable exactly when the name names a function. A bare class name
+/// is not callable as of PHP 8.x (`callable_check_class` rejects it,
+/// constructor or not), so a function-name miss is the whole answer.
+/// `None` (which the leaf's framed fallback answers) for a name the
+/// fast shape does not cover: an embedded NUL, or `self` / `parent`,
+/// whose answer depends on an active class scope.
+fn callable_name_fast(vm: &mut Vm, v: &Value) -> Option<bool> {
+    let Value::Str(name) = v else {
+        return None;
+    };
+    let bytes = name.as_bytes();
+    if bytes.contains(&0) {
+        return None;
+    }
+    if matches!(bytes, b"self" | b"Self" | b"parent" | b"Parent") {
+        return None;
+    }
+    let hit = if bytes.iter().any(u8::is_ascii_uppercase) {
+        let lc = name.to_ascii_lowercase();
+        vm.functions.get(lc.as_bytes()).is_some()
+    } else {
+        vm.functions.get(bytes).is_some()
+    };
+    Some(hit)
 }
 
 /// The mutator [`arr_mut_now`] runs: the leaf class's function, by name.

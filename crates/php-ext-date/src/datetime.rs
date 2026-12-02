@@ -463,8 +463,10 @@ fn format(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
 
 fn get_timezone(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     let (o, _) = subject(a);
-    let t = require_time(vm, &o)?;
-    match api::timezone_of(&t) {
+    // The spec, built from a borrow: `Time` is a big struct, and the
+    // spec itself is an `Arc` bump (or a short string) at most.
+    let z = with_time(vm, &o, |t| api::timezone_of(t))?;
+    match z {
         Some(z) => Ok(Value::Object(new_tz(vm, z)?)),
         None => Ok(Value::Bool(false)),
     }

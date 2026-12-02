@@ -349,18 +349,22 @@ impl Time {
                 self.dst = dst;
             }
             ZoneType::Id => {
-                let Some(tz) = self.tz_info.clone() else {
+                let z = self.tz_info.as_ref().and_then(|tz| tz.offset_dst_at(ts));
+                let Some((o, dst)) = z else {
                     self.is_localtime = false;
                     self.have_zone = 0;
                     return;
                 };
-                let off = tz.time_zone_info(ts);
-                self.unixtime2gmt(ts.wrapping_add(i64::from(off.offset)));
+                let (off, dst) = (i64::from(o), i64::from(dst));
+                self.unixtime2gmt(ts.wrapping_add(off));
                 self.sse = ts;
-                self.dst = i64::from(off.is_dst);
-                self.z = i64::from(off.offset);
-                self.tz_info = Some(tz);
-                self.tz_abbr = Some(off.abbr.to_ascii_uppercase());
+                self.dst = dst;
+                self.z = off;
+                let abbr = self
+                    .tz_info
+                    .as_ref()
+                    .map(|tz| tz.abbr_at_ts(ts).to_ascii_uppercase());
+                self.tz_abbr = abbr;
             }
             ZoneType::None => {
                 self.is_localtime = false;

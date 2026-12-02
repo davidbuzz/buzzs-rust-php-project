@@ -108,11 +108,17 @@ impl Vm {
             }
             Value::Str(s) => {
                 let name = s.as_bytes().strip_prefix(b"\\").unwrap_or(s.as_bytes());
-                if let Some(f) = self
-                    .functions
-                    .get(name.to_ascii_lowercase().as_slice())
-                    .cloned()
-                {
+                // A name that is already lowercase ASCII needs no copy to
+                // look up (`NameMap` keys a borrowed slice); only one with
+                // an uppercase letter allocates its lowercase form.
+                let f = if name.iter().any(u8::is_ascii_uppercase) {
+                    self.functions
+                        .get(name.to_ascii_lowercase().as_slice())
+                        .cloned()
+                } else {
+                    self.functions.get(name).cloned()
+                };
+                if let Some(f) = f {
                     return Ok(Ok(PendingCall::new(f)));
                 }
                 let mut fcc = Fcc::default();

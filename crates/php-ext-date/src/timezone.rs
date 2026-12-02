@@ -15,9 +15,10 @@ use crate::datetime::{
     add_common_properties, clone_hook, invalid_serialization, null_byte_check, obj_arg,
     restore_custom, wakeup_deprecation,
 };
+use crate::objects::with_time;
 use crate::functions::{timezone_abbreviations_list, timezone_identifiers_list};
 use crate::objects::{
-    class, instantiate, require_time, require_tz, set_tz, std_props, tz_name, tz_of, TzObj,
+    class, instantiate, require_tz, set_tz, std_props, tz_name, tz_of, TzObj,
 };
 
 /// `timezone_initialize()`.
@@ -140,8 +141,9 @@ fn get_offset(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
         return Ok(Value::Null);
     };
     let z = require_tz(vm, &o)?;
-    let t = require_time(vm, &d)?;
-    Ok(Value::Int(z.offset_at(&t)))
+    // Borrowed: `Time` is a big struct and the lookup reads one field.
+    let off = with_time(vm, &d, |t| z.offset_at(t))?;
+    Ok(Value::Int(off))
 }
 
 fn get_transitions(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
