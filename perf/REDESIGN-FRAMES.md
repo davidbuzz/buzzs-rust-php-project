@@ -1007,3 +1007,16 @@ method's context records constructor/destructor as a flag instead of a
 lower-cased copy of its name (one allocation per method), and literal
 leaves are answered before `expr_full`'s large prologue (its entry and
 exit were the validator's two costliest lines).
+
+Class-linking trims (Laravel PHPUnit, the 1,453 classes it links):
+`variance::check_class` 10.95M -> 8.68M. `interface_method_protos` walked
+every method of `method_order`, inherited ones included, with a name
+lookup each, to find methods taken from interfaces; a walk over the
+table's values now finds that most classes have none. The hook check
+skips a parent's unhooked properties before looking them up, and
+`#[\Override]` validation walks the methods by name only when one is
+marked (its constant and property checks still run: a first version
+returned early and failed 26 override tests, caught by the gate).
+Totals with the lexer and validator cuts, against 3.6's d598f9b9 base
+build: route:list 740.08M -> 733.35M (-0.91%), PHPUnit 1,318.99M ->
+1,307.76M (-0.85%). Gate 0 of 12,630 changed.
