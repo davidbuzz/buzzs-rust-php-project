@@ -2574,16 +2574,20 @@ impl Table {
         slots[i] = e;
     }
 
+    /// Grows fourfold: an application's compile interns tens of thousands of
+    /// names, and each growth rehashes every entry (doubling took four
+    /// growths on Laravel's test run, fourfold two, to the same final size).
     #[cold]
     fn grow(&mut self) {
-        let cap = (self.slots.len() * 2).max(8192);
-        let mut slots = vec![
-            Entry {
-                hash: 0,
-                block: ptr::null_mut()
-            };
-            cap
-        ];
+        let cap = (self.slots.len() * 4).max(8192);
+        let mut slots: Vec<Entry> = Vec::with_capacity(cap);
+        // SAFETY: an all-zero `Entry` (hash 0, null block) is the empty
+        // slot, and `cap` entries were just reserved; one memset instead of
+        // a store per slot.
+        unsafe {
+            ptr::write_bytes(slots.as_mut_ptr(), 0, cap);
+            slots.set_len(cap);
+        }
         for e in &self.slots {
             if !e.block.is_null() {
                 Self::place(&mut slots, *e);
