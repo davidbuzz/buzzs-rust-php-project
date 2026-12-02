@@ -77,6 +77,37 @@ Versions:
 The extension crates also link system C libraries (libxml2, ICU, libgd, OpenSSL and others);
 the package list CI installs on Ubuntu 24.04 is `.github/actions/apt-x64/action.yml`.
 
+## Installing blaze (from source)
+
+[blaze](https://github.com/indexable-inc/blaze) (indexable-inc; "incremental Rust builds up to
+92x faster than cargo/rustc") is the intended replacement for `cargo` in this project. Type
+`blaze` where you would type `cargo`: it answers `build`, `check`, `run`, `test` and `clean`
+(`fmt`, `clippy` and the other cargo commands stay on `cargo` for now). It brings its own
+pinned nightly toolchain under `~/.blaze`, so it builds regardless of rustup. Requirements:
+Linux x86-64/ARM64 with glibc 2.34+, `gcc`/`cc` for linking, and user namespaces or Landlock.
+
+This project installs blaze **from source**, from a checkout in `~/blaze`. Building blaze needs
+a stage-0 `blaze` that has a `build` command and a binary for x86-64 Linux. The release pinned
+in `.github/blaze-cli-version` (v0.20261127.1) ships only AArch64 and macOS builds, and
+v0.20261122.0 only has `run`/`check`/`test`, so on x86-64 Linux the stage-0 is the cargo-style
+bootstrap canary v0.20261105.4 (check https://github.com/indexable-inc/blaze/releases for newer):
+
+```sh
+git clone https://github.com/indexable-inc/blaze ~/blaze && cd ~/blaze
+sh site/install.sh --version 0.20261105.4   # stage-0 into ~/.blaze/bin
+export PATH="$HOME/.blaze/bin:$PATH"
+blaze build --release -p blaze-cli          # builds blaze itself, into ~/blaze/target
+```
+
+To update, `git pull` in `~/blaze` and rebuild. Then use it in this repository:
+
+```sh
+blaze build -p php-cli -p phpt-runner           # same outputs as the cargo command below
+```
+
+blaze is young: keep `cargo check` and CI as the final word, and report any difference from
+cargo upstream (https://github.com/indexable-inc/blaze/issues).
+
 ## Building and running
 
 ```sh
