@@ -6,6 +6,9 @@ use super::{str_value, Entry};
 use crate::vm::Vm;
 use php_bcmath::{BcError, BcMath};
 use php_runtime::{Value, ZStr};
+use php_runtime::float::{precision_digits, zend_gcvt};
+use php_runtime::{ArrayKey, HashTable, Value, ZArray, ZStr};
+use php_stdstr::url::{self, ParseUrlResult, UrlPart};
 
 /// `checkdate(int $month, int $day, int $year)`
 /// (ref: `ext/date/php_date.c` `PHP_FUNCTION(checkdate)`).
@@ -271,6 +274,157 @@ fn bcpowmod(vm: &Vm, args: &[&Value]) -> Option<Value> {
         return None;
     }
     bc_string(bc_state(scale).bcpowmod(n, e, m, Some(scale)))
+/// The deepest array nesting `serialize()` answers here (its handler
+/// guards the native stack).
+const SERIALIZE_DEPTH: usize = 16;
+
+/// The longest result `serialize()` builds here.
+const SERIALIZE_MAX: usize = 1 << 16;
+
+/// Appends `prefix`, the decimal digits of `n` and `suffix`.
+fn put_num(buf: &mut Vec<u8>, prefix: &[u8], n: i64, suffix: &[u8]) {
+    let mut digits = [0u8; 20];
+    let mut at = digits.len();
+    let mut u = n.unsigned_abs();
+    loop {
+        at -= 1;
+        #[allow(clippy::cast_possible_truncation)]
+        let d = (u % 10) as u8;
+        digits[at] = b'0' + d;
+        u /= 10;
+        if u == 0 {
+            break;
+        }
+    }
+    buf.extend_from_slice(prefix);
+    if n < 0 {
+        buf.push(b'-');
+    }
+    buf.extend_from_slice(&digits[at..]);
+    buf.extend_from_slice(suffix);
+}
+
+fn put_len(buf: &mut Vec<u8>, prefix: &[u8], n: usize, suffix: &[u8]) {
+    put_num(buf, prefix, i64::try_from(n).unwrap_or(i64::MAX), suffix);
+}
+
+fn put_string(buf: &mut Vec<u8>, s: &[u8]) {
+    put_len(buf, b"s:", s.len(), b":\"");
+    buf.extend_from_slice(s);
+    buf.extend_from_slice(b"\";");
+}
+
+/// One value of `serialize()`'s output: null, booleans, integers, floats,
+/// strings and arrays of them (`None` for any other, a reference too).
+fn serialize_value(vm: &Vm, buf: &mut Vec<u8>, v: &Value, depth: usize) -> Option<()> {
+    if buf.len() > SERIALIZE_MAX {
+        return None;
+    }
+    match v {
+        Value::Null => buf.extend_from_slice(b"N;"),
+        Value::Bool(false) => buf.extend_from_slice(b"b:0;"),
+        Value::Bool(true) => buf.extend_from_slice(b"b:1;"),
+        Value::Int(i) => put_num(buf, b"i:", *i, b";"),
+        Value::Float(f) => {
+            let p = precision_digits(vm.ini_long("serialize_precision"));
+            buf.extend_from_slice(b"d:");
+            buf.extend_from_slice(zend_gcvt(*f, p, b'.', b'E').as_bytes());
+            buf.push(b';');
+        }
+        Value::Str(s) => put_string(buf, s.as_bytes()),
+        Value::Array(a) => {
+            if depth >= SERIALIZE_DEPTH {
+                return None;
+            }
+            put_len(buf, b"a:", a.len(), b":{");
+            for (k, e) in a.iter() {
+                match k {
+                    ArrayKey::Int(i) => put_num(buf, b"i:", *i, b";"),
+                    ArrayKey::Str(s) => put_string(buf, s.as_bytes()),
+                }
+                serialize_value(vm, buf, e, depth + 1)?;
+            }
+            buf.push(b'}');
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+/// `serialize(mixed $value)` of scalars and arrays of them
+/// (ref: `ext/standard/var.c` `php_var_serialize_intern()`); no object or
+/// reference is met, so no back-reference table is needed.
+fn serialize(vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let [v] = args else {
+        return None;
+    };
+    let mut buf = Vec::new();
+    serialize_value(vm, &mut buf, v, 0)?;
+    Some(str_value(buf))
+}
+
+/// The longest URL `parse_url()` answers here.
+const PARSE_URL_MAX: usize = 2048;
+
+fn url_part(p: UrlPart) -> Value {
+    match p {
+        UrlPart::Str(s) => str_value(s),
+        UrlPart::Port(p) => Value::Int(i64::from(p)),
+    }
+}
+
+/// `parse_url(string $url, int $component = -1)`
+/// (ref: `ext/standard/url.c` `PHP_FUNCTION(parse_url)`); an unknown
+/// component is the framed call's `ValueError`.
+fn parse_url(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let (u, component) = match args {
+        [Value::Str(u)] => (u, -1),
+        [Value::Str(u), Value::Int(c)] => (u, *c),
+        _ => return None,
+    };
+    if u.len() > PARSE_URL_MAX {
+        return None;
+    }
+    Some(match url::parse_url(u.as_bytes(), component).ok()? {
+        ParseUrlResult::Failed => Value::Bool(false),
+        ParseUrlResult::All(parsed) => {
+            let mut t = HashTable::new();
+            for (k, v) in parsed.entries() {
+                t.insert(ArrayKey::from(k), url_part(v));
+            }
+            Value::Array(ZArray::from_table(t))
+        }
+        ParseUrlResult::Component(c) => c.map_or(Value::Null, url_part),
+    })
+}
+
+/// `is_a()` / `is_subclass_of()` of an object (a class name is looked up,
+/// and autoloaded, by the framed call)
+/// (ref: `Zend/zend_builtin_functions.c` `is_a_impl()`).
+fn is_a_object(vm: &Vm, args: &[&Value], subclass_only: bool) -> Option<Value> {
+    let (Value::Object(o), Value::Str(target)) = (args.first().copied()?, args.get(1).copied()?)
+    else {
+        return None;
+    };
+    if args.len() > 3 || args.get(2).is_some_and(|a| !matches!(a, Value::Bool(_))) {
+        return None;
+    }
+    let cls = crate::object::class_of(o);
+    let Some(t) = vm.find_class(target.as_bytes()) else {
+        return Some(Value::Bool(false));
+    };
+    if subclass_only && std::ptr::eq(std::rc::Rc::as_ptr(cls), std::rc::Rc::as_ptr(&t)) {
+        return Some(Value::Bool(false));
+    }
+    Some(Value::Bool(cls.is_subclass_of(&t)))
+}
+
+fn is_a(vm: &Vm, args: &[&Value]) -> Option<Value> {
+    is_a_object(vm, args, false)
+}
+
+fn is_subclass_of(vm: &Vm, args: &[&Value]) -> Option<Value> {
+    is_a_object(vm, args, true)
 }
 
 pub(super) const ENTRIES: &[Entry] = &[
@@ -291,4 +445,8 @@ pub(super) const ENTRIES: &[Entry] = &[
     (b"bcsqrt", bcsqrt),
     (b"bccomp", bccomp),
     (b"bcpowmod", bcpowmod),
+    (b"serialize", serialize),
+    (b"parse_url", parse_url),
+    (b"is_a", is_a),
+    (b"is_subclass_of", is_subclass_of),
 ];

@@ -287,6 +287,34 @@ fn array_replace(_vm: &Vm, args: &[&Value]) -> Option<Value> {
         .map(Value::Array)
 }
 
+/// The deepest nesting `array_replace_recursive()` answers here (its
+/// handler guards the native stack against a deeper one).
+const REPLACE_DEPTH: usize = 8;
+
+/// Whether `v` holds no reference, within `depth` levels of arrays (a
+/// reference may make the recursion cyclic or be broken by it).
+fn plain(v: &Value, depth: usize) -> bool {
+    match v {
+        Value::Reference(_) => false,
+        Value::Array(a) => depth > 0 && a.values().all(|e| plain(e, depth - 1)),
+        _ => true,
+    }
+}
+
+fn array_replace_recursive(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    if args.is_empty() {
+        return None;
+    }
+    let owned = owned_arrays(args)?;
+    let owned = &owned[..args.len()];
+    if !owned.iter().all(|v| plain(v, REPLACE_DEPTH)) {
+        return None;
+    }
+    sa::merge::array_replace_recursive(owned)
+        .ok()
+        .map(Value::Array)
+}
+
 // ---------------------------------------------------------------------
 // set operations
 // ---------------------------------------------------------------------
@@ -472,6 +500,23 @@ fn array_product(_vm: &Vm, args: &[&Value]) -> Option<Value> {
     })
 }
 
+/// `array_unique()` of integers and strings, by the default string
+/// comparison.
+fn array_unique(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let [Value::Array(a)] = args else {
+        return None;
+    };
+    if !a
+        .values()
+        .all(|e| matches!(e, Value::Int(_) | Value::Str(_)))
+    {
+        return None;
+    }
+    let mut ctx = CollectingContext::new();
+    let r = sa::setops::array_unique(&mut ctx, a, sa::SORT_STRING).ok()?;
+    ctx.diagnostics.is_empty().then_some(Value::Array(r))
+}
+
 pub(super) const ENTRIES: &[Entry] = &[
     (b"array_values", array_values),
     (b"array_keys", array_keys),
@@ -502,4 +547,6 @@ pub(super) const ENTRIES: &[Entry] = &[
     (b"array_search", array_search),
     (b"array_sum", array_sum),
     (b"array_product", array_product),
+    (b"array_unique", array_unique),
+    (b"array_replace_recursive", array_replace_recursive),
 ];
