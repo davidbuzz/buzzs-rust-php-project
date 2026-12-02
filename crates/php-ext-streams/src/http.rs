@@ -45,15 +45,11 @@ fn header_list(headers: &[Vec<u8>]) -> Value {
 /// nearest PHP frame — always in a scope with a symbol table (main
 /// script, include, eval), in a function only when it uses the variable.
 fn set_local_var(vm: &mut Vm, name: &[u8], value: Value) {
-    let Some(idx) = vm
-        .frames
-        .iter()
-        .rposition(|f| !matches!(f.kind(), FrameKind::Builtin | FrameKind::ConstExpr))
-    else {
+    let Some(idx) = vm.nearest_code_frame() else {
         return;
     };
-    let is_function = vm.frames[idx].kind() == FrameKind::Function;
-    let Some(table) = vm.rebuild_symbol_table(idx) else {
+    let is_function = vm.chain_frame(idx).kind() == FrameKind::Function;
+    let Some(table) = vm.rebuild_chain_symbol_table(idx) else {
         return;
     };
     let old = {

@@ -5192,6 +5192,27 @@ impl Vm {
     /// `$http_response_header`, `zend_set_local_var()`): attaches the
     /// frame's symbol table and copies its compiled variables into it.
     /// After writing, call [`Vm::sync_symbol_table_writes`].
+    /// [`Vm::rebuild_symbol_table`] of frame `idx` of the chain
+    /// ([`Vm::chain_len`]): for a frame found by a search down the chain
+    /// (the nearest user frame), which may be below a fiber's stack.
+    pub fn rebuild_chain_symbol_table(&mut self, idx: usize) -> Option<Rc<RefCell<VarStore>>> {
+        let f = self.chain_frame_mut(idx)?;
+        f.attach_symbol_table();
+        f.sync_cvs_to_symtab();
+        Some(f.vars().clone())
+    }
+
+    /// The nearest frame running PHP code (neither a builtin's nor a
+    /// constant expression's), as a chain index ([`Vm::chain_len`]).
+    pub fn nearest_code_frame(&self) -> Option<usize> {
+        (0..self.chain_len()).rev().find(|&i| {
+            !matches!(
+                self.chain_frame(i).kind(),
+                FrameKind::Builtin | FrameKind::ConstExpr
+            )
+        })
+    }
+
     pub fn rebuild_symbol_table(&mut self, idx: usize) -> Option<Rc<RefCell<VarStore>>> {
         let f = self.frames.get_mut(idx)?;
         f.attach_symbol_table();
@@ -5243,8 +5264,15 @@ impl Vm {
     /// stack is numbered before the stack it resumed, the current stack
     /// last. Today the one stack.
     #[inline]
-    pub(crate) fn chain_len(&self) -> usize {
+    pub fn chain_len(&self) -> usize {
         self.frames.len()
+    }
+
+    /// Frame `i` of the chain ([`Vm::chain_len`]), mutably; `None` when
+    /// out of range.
+    #[inline]
+    pub fn chain_frame_mut(&mut self, i: usize) -> Option<&mut Frame> {
+        self.frames.get_mut(i)
     }
 
     /// The chain index ([`Vm::chain_len`]) of the current stack's bottom
@@ -5258,7 +5286,7 @@ impl Vm {
     /// Frame `i` of the chain ([`Vm::chain_len`]). Panics when out of
     /// range, as indexing `frames` did.
     #[inline]
-    pub(crate) fn chain_frame(&self, i: usize) -> &Frame {
+    pub fn chain_frame(&self, i: usize) -> &Frame {
         &self.frames[i]
     }
 
