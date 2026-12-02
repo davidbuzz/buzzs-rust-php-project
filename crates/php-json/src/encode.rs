@@ -28,9 +28,20 @@ const CHARMAP: [u32; 8] = [
     0xffff_ffff,
 ];
 
-#[inline]
+/// [`CHARMAP`] expanded to one entry per byte.
+static NEEDS_ESCAPE: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut i = 0;
+    while i < 256 {
+        t[i] = CHARMAP[i >> 5] & (1 << (i & 31)) != 0;
+        i += 1;
+    }
+    t
+};
+
+#[inline(always)]
 fn needs_escape(b: u8) -> bool {
-    CHARMAP[usize::from(b >> 5)] & (1 << (b & 31)) != 0
+    NEEDS_ESCAPE[usize::from(b)]
 }
 
 /// Port of `php_next_utf8_char` (`get_next_char_utf8` in
@@ -312,7 +323,15 @@ impl<'h> Encoder<'h> {
             ),
             _ => unreachable!("encode_array on a scalar"),
         };
-        if !self.host.json_protect(guard) {
+        // An array holding only scalars can neither reach itself nor run
+        // code while it is written, so its recursion guard is never seen.
+        let guarded = match val {
+            Value::Array(a) => a
+                .values()
+                .any(|v| matches!(v, Value::Array(_) | Value::Object(_) | Value::Reference(_))),
+            _ => true,
+        };
+        if guarded && !self.host.json_protect(guard) {
             self.error = ErrorCode::Recursion;
             self.append_output(buf, b"null")?;
             return Ok(false);
@@ -332,7 +351,9 @@ impl<'h> Encoder<'h> {
         self.nesting += 1;
         let result = self.encode_table(buf, table.as_ref(), options, encode_as_object, is_object);
         self.nesting -= 1;
-        self.host.json_unprotect(guard);
+        if guarded {
+            self.host.json_unprotect(guard);
+        }
         let empty = match result {
             Ok(Some(empty)) => empty,
             Ok(None) => return Ok(false),
@@ -370,6 +391,22 @@ impl<'h> Encoder<'h> {
         let Some(table) = table.filter(|t| !t.is_empty()) else {
             return Ok(Some(true));
         };
+        if !encode_as_object {
+            for data in table.values() {
+                self.pretty_char(buf, options, b'\n')?;
+                self.pretty_indent(buf, options)?;
+                if !self.encode_zval(buf, data, options)? && !partial {
+                    return Ok(None);
+                }
+                self.push_output(buf, b',')?;
+            }
+            let empty = buf.last() != Some(&b',');
+            if !empty {
+                // Drop the trailing comma.
+                buf.pop();
+            }
+            return Ok(Some(empty));
+        }
         for (key, data) in table.iter() {
             if encode_as_object {
                 match key {
@@ -445,8 +482,17 @@ impl<'h> Encoder<'h> {
         }
         let checkpoint = buf.len();
         self.reserve_output(buf, s.len().saturating_add(2))?;
+        let first = s.iter().position(|&b| needs_escape(b));
+        if first.is_none() {
+            // Nothing to escape: one reservation, three appends.
+            buf.push(b'"');
+            buf.extend_from_slice(s);
+            buf.push(b'"');
+            return Ok(true);
+        }
         self.push_output(buf, b'"')?;
-        let mut pos = 0;
+        let mut pos = first.unwrap_or(0);
+        self.append_output(buf, &s[..pos])?;
         while pos < s.len() {
             // Copy the run of bytes that need no escaping.
             let run = s[pos..]

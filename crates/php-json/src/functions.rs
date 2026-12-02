@@ -58,7 +58,7 @@ pub fn json_encode(
             "json_encode(): Argument #3 ($depth) must be between {INT_MIN} and {INT_MAX}"
         )));
     }
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(initial_capacity(value));
     let mut encoder = Encoder::new(host, depth);
     let result = encoder.encode_zval(&mut buf, value, flags);
     let code = encoder.error;
@@ -78,6 +78,17 @@ pub fn json_encode(
         return Err(host.json_exception(code.message(), code.code()));
     }
     Ok(Value::Str(ZStr::from(trimmed(buf))))
+}
+
+/// A first allocation for the output that spares the doubling from one
+/// byte up (each step a reallocation and a `memory_limit` check).
+#[inline]
+fn initial_capacity(value: &Value) -> usize {
+    match value {
+        Value::Array(_) | Value::Object(_) => 128,
+        Value::Str(s) if s.len() <= 4096 => s.len() + 16,
+        _ => 32,
+    }
 }
 
 /// `smart_str_extract` trims the buffer to its length

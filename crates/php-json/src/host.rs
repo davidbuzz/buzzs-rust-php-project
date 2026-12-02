@@ -14,6 +14,7 @@ use php_runtime::{
 };
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::hash::{BuildHasherDefault, Hasher};
 
 /// Default nesting limit used by [`JsonHost::json_stack_limit_reached`]: the
 /// encoder recurses once per nested array/object, so very deep values are
@@ -55,8 +56,46 @@ impl GuardKey {
     }
 }
 
+/// A multiplicative hasher for the guard keys, which are addresses: the
+/// default SipHash costs more than the encoding of a small array.
+#[derive(Default)]
+struct GuardHasher(u64);
+
+impl GuardHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline]
+    fn add(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for GuardHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.add(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_usize(&mut self, n: usize) {
+        self.add(n as u64);
+    }
+
+    #[inline]
+    fn write_isize(&mut self, n: isize) {
+        self.add(n.unsigned_abs() as u64);
+    }
+}
+
 thread_local! {
-    static GUARDS: RefCell<HashSet<GuardKey>> = RefCell::new(HashSet::new());
+    static GUARDS: RefCell<HashSet<GuardKey, BuildHasherDefault<GuardHasher>>> =
+        RefCell::new(HashSet::default());
 }
 
 /// Default [`JsonHost::json_protect`]: a thread-local set, so that nested
