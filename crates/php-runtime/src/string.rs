@@ -2576,7 +2576,7 @@ impl Table {
 
     #[cold]
     fn grow(&mut self) {
-        let cap = (self.slots.len() * 2).max(1024);
+        let cap = (self.slots.len() * 2).max(8192);
         let mut slots = vec![
             Entry {
                 hash: 0,

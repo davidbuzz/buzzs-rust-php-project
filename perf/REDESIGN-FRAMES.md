@@ -1201,3 +1201,10 @@ dropped: one `plain_lexing` flag for the two tests before each scan
 Also dropped: `memchr` for phar's include-time filename probe
 (`has_marker_in_filename`, `util::find`): PHPUnit +0.05M, the paths are
 too short for it to pay.
+
+Interned-string table: first size 8,192 slots (was 1,024), skipping
+three early rehashes (the table grew 7 times compiling Laravel's
+PHPUnit run, 2.9M): PHPUnit 1,263.10M -> 1,262.78M, route:list
+707.81M -> 707.60M, empty script +3.8K. Measured and dropped: a tape
+built after twice as many untaped ops as the function has (PHPUnit
+-0.5M, route:list 0; 4x: +0.3M/+0.7M), so the threshold stays.
