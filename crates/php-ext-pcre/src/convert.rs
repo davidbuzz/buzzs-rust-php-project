@@ -3,7 +3,8 @@
 //! Conversion of `php-pcre`'s [`MatchArray`] results into PHP arrays.
 
 use php_pcre::{
-    Key, MatchArray, MatchRef, Value as PValue, PREG_OFFSET_CAPTURE, PREG_UNMATCHED_AS_NULL,
+    Key, MatchArray, MatchRef, MatchSpans, Value as PValue, PREG_OFFSET_CAPTURE,
+    PREG_UNMATCHED_AS_NULL,
 };
 use php_runtime::{ArrayKey, HashTable, Value, ZArray, ZStr};
 
@@ -24,27 +25,36 @@ pub(crate) fn to_zarray(m: MatchArray, utf: bool) -> ZArray {
     ZArray::from(out)
 }
 
-/// [`to_zarray`] of `preg_split()`'s list; `whole_tail` is the subject
-/// when the last entry is the whole subject as the tail
-/// ([`php_pcre::split_with_tail`]), which becomes that string itself, as
-/// `php_pcre_split_impl` adds it (`ZVAL_STR_COPY(&tmp, subject_str)`).
-pub(crate) fn split_to_zarray(m: MatchArray, utf: bool, whole_tail: Option<&ZStr>) -> ZArray {
-    let Some(subject) = whole_tail else {
-        return to_zarray(m, utf);
-    };
-    let n = m.len();
-    let mut out = HashTable::with_capacity(n);
-    for (i, (k, v)) in m.into_iter().enumerate() {
-        let key = match k {
-            Key::Index(i) => ArrayKey::Int(i),
-            Key::Name(n) => ArrayKey::Str(str_utf(&n, utf)),
-        };
-        let val = if i + 1 == n {
+/// `preg_split()`'s list built straight from the `(start, end)` ranges of
+/// [`php_pcre::split_spans`] over `subject`: the same table
+/// [`to_zarray`] makes from the intermediate [`MatchArray`], with each
+/// string made once, from the subject bytes. `whole_tail`: the last range
+/// is the whole subject as the tail ([`php_pcre::split_with_tail`]), which
+/// becomes that string itself, as `php_pcre_split_impl` adds it
+/// (`ZVAL_STR_COPY(&tmp, subject_str)`); `utf`: see [`to_zarray`].
+pub(crate) fn split_spans_to_zarray(
+    spans: &[(usize, usize)],
+    subject: &ZStr,
+    utf: bool,
+    offset_capture: bool,
+    whole_tail: bool,
+) -> ZArray {
+    let bytes = subject.as_bytes();
+    let mut out = HashTable::with_capacity_packed(spans.len());
+    for (i, &(start, end)) in spans.iter().enumerate() {
+        let unset = start == php_pcre::UNSET_SPAN;
+        let val = if whole_tail && i + 1 == spans.len() {
             Value::Str(subject.clone())
+        } else if unset {
+            Value::Str(ZStr::empty())
         } else {
-            to_value(v, utf)
+            Value::Str(str_utf(bytes.get(start..end).unwrap_or_default(), utf))
         };
-        out.insert(key, val);
+        let _ = out.push(if offset_capture {
+            offset_pair(val, if unset { -1 } else { php_offset(start) })
+        } else {
+            val
+        });
     }
     ZArray::from(out)
 }
@@ -165,6 +175,62 @@ pub(crate) fn unnamed_subpats(
     ZArray::from(out)
 }
 
+/// The `$matches` of `preg_match_all()` for a pattern without named
+/// groups whose matches carry no `(*MARK)`, built straight from the
+/// recorded offsets of `spans`: the table [`to_zarray`] builds from
+/// [`php_pcre::MatchSpans::into_outcome`]'s intermediate arrays, without
+/// making them. `flags` and `utf`: see [`unnamed_subpats`].
+pub(crate) fn match_all_plain(
+    spans: &MatchSpans<'_>,
+    subject: &[u8],
+    num_subpats: usize,
+    flags: i64,
+    utf: bool,
+) -> ZArray {
+    let n = spans.match_count();
+    if spans.is_set_order() {
+        let mut out = HashTable::with_capacity_packed(n);
+        for m in spans.matches() {
+            let _ = out.push(Value::Array(unnamed_subpats(m, num_subpats, flags, utf)));
+        }
+        return ZArray::from(out);
+    }
+    let offset_capture = flags & PREG_OFFSET_CAPTURE != 0;
+    let unmatched_as_null = flags & PREG_UNMATCHED_AS_NULL != 0;
+    let mut sets: Vec<HashTable> = (0..num_subpats)
+        .map(|_| HashTable::with_capacity_packed(n))
+        .collect();
+    for m in spans.matches() {
+        for (i, set) in sets.iter_mut().enumerate() {
+            let val = if let Some((start, end)) = m.span(i) {
+                let s = Value::Str(str_utf(subject.get(start..end).unwrap_or_default(), utf));
+                if offset_capture {
+                    offset_pair(s, php_offset(start))
+                } else {
+                    s
+                }
+            } else {
+                let unset = if unmatched_as_null {
+                    Value::Null
+                } else {
+                    Value::Str(ZStr::empty())
+                };
+                if offset_capture {
+                    offset_pair(unset, -1)
+                } else {
+                    unset
+                }
+            };
+            let _ = set.push(val);
+        }
+    }
+    let mut out = HashTable::with_capacity_packed(num_subpats);
+    for set in sets {
+        let _ = out.push(Value::Array(ZArray::from(set)));
+    }
+    ZArray::from(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,6 +290,62 @@ mod tests {
                 );
                 assert_eq!(direct.table_size(), general.table_size());
             }
+        }
+    }
+
+    /// `match_all_plain` must agree with the general `MatchArray` path for
+    /// both orders and every flag combination.
+    #[test]
+    fn match_all_plain_matches_general_path() {
+        let re = php_pcre::Regex::compile(b"/(a)(x)?(b)?/").unwrap();
+        let cfg = php_pcre::MatchConfig::default();
+        let num = re.capture_count() + 1;
+        for order in [0, php_pcre::PREG_SET_ORDER] {
+            for extra in [
+                0,
+                PREG_OFFSET_CAPTURE,
+                PREG_UNMATCHED_AS_NULL,
+                PREG_OFFSET_CAPTURE | PREG_UNMATCHED_AS_NULL,
+            ] {
+                for subject in [&b"zab a axb"[..], &b"zzq"[..]] {
+                    let flags = order | extra;
+                    let spans = php_pcre::match_all_spans(&re, &cfg, subject, true, flags, 0);
+                    assert!(spans.is_recorded() && !spans.has_marks());
+                    let direct = match_all_plain(&spans, subject, num, flags, false);
+                    let general = to_zarray(spans.into_outcome().matches.unwrap(), false);
+                    assert_eq!(
+                        format!("{direct:?}"),
+                        format!("{general:?}"),
+                        "flags {flags}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// `split_spans_to_zarray` must agree with the `MatchArray` path of
+    /// `split_with_tail`.
+    #[test]
+    fn split_spans_match_general_path() {
+        let re = php_pcre::Regex::compile(b"/(,)|(;)/").unwrap();
+        let cfg = php_pcre::MatchConfig::default();
+        let subject = ZStr::from("a,b;;c,");
+        for flags in 0..8 {
+            let (parts, whole) =
+                php_pcre::split_with_tail(&re, &cfg, subject.as_bytes(), -1, flags).unwrap();
+            let mut spans = Vec::new();
+            let whole2 =
+                php_pcre::split_spans(&re, &cfg, subject.as_bytes(), -1, flags, &mut spans)
+                    .unwrap();
+            assert_eq!(whole, whole2);
+            let oc = flags & php_pcre::PREG_SPLIT_OFFSET_CAPTURE != 0;
+            let direct = split_spans_to_zarray(&spans, &subject, false, oc, whole2);
+            let general = to_zarray(parts, false);
+            assert_eq!(
+                format!("{direct:?}"),
+                format!("{general:?}"),
+                "flags {flags}"
+            );
         }
     }
 

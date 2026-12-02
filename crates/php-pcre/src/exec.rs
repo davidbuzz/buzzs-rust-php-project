@@ -37,9 +37,7 @@ impl Drop for Exec<'_> {
                 std::mem::ManuallyDrop::take(&mut self.ctx),
             )
         };
-        md.recycle();
-        let (m, d, j) = self.limits;
-        ctx.recycle(m, d, j);
+        ffi::release(md, ctx, self.limits);
     }
 }
 
@@ -49,12 +47,8 @@ impl<'a> Exec<'a> {
     /// allocation failure (PHP reports `PREG_INTERNAL_ERROR`).
     pub(crate) fn new(re: &'a Regex, cfg: &MatchConfig, subject: &'a [u8]) -> Option<Self> {
         let pairs = re.capture_count() + 1;
-        let md = MatchData::pooled(re.code(), pairs)?;
         let limits = (cfg.backtrack_limit, cfg.recursion_limit, cfg.jit);
-        let Some(ctx) = MatchContext::pooled(limits.0, limits.1, limits.2) else {
-            md.recycle();
-            return None;
-        };
+        let (md, ctx) = ffi::acquire(re.code(), pairs, limits)?;
         Some(Self {
             re,
             subject,

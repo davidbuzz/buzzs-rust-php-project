@@ -369,49 +369,70 @@ fn nonempty_ptr(bytes: &[u8]) -> *const u8 {
     }
 }
 
-thread_local! {
-    /// The match context of the last match that finished, with its limits
-    /// and JIT flag: php-src keeps one (`PCRE_G(mctx)`) instead of making
-    /// one per call.
-    static CONTEXT_POOL: RefCell<Option<(u32, u32, bool, MatchContext)>> =
-        const { RefCell::new(None) };
-    /// The match data of the last match that finished (php-src's
-    /// `PCRE_G(mdata)`), reused by a pattern with as many groups or fewer.
-    static DATA_POOL: RefCell<Option<MatchData>> = const { RefCell::new(None) };
+/// The match context and match data of the last match that finished
+/// (php-src's `PCRE_G(mctx)` and `PCRE_G(mdata)`), kept together so that
+/// taking and returning them is one thread-local access each.
+struct Pool {
+    /// With its limits and JIT flag.
+    ctx: Option<(u32, u32, bool, MatchContext)>,
+    /// Reused by a pattern with as many groups or fewer.
+    md: Option<MatchData>,
 }
 
-impl MatchContext {
-    /// [`MatchContext::new`], reusing the pooled context when its limits
-    /// and JIT flag are these: a match no longer allocates and frees one.
-    /// A match started while another one runs (from a callback) makes its
-    /// own.
-    pub(crate) fn pooled(match_limit: u32, depth_limit: u32, jit: bool) -> Option<Self> {
-        let hit = CONTEXT_POOL.with(|p| {
-            let mut p = p.try_borrow_mut().ok()?;
-            match p.take() {
-                Some((m, d, j, ctx)) if m == match_limit && d == depth_limit && j == jit => {
-                    Some(ctx)
-                }
-                other => {
-                    *p = other;
-                    None
-                }
-            }
-        });
-        hit.or_else(|| Self::new(match_limit, depth_limit, jit))
-    }
+thread_local! {
+    static POOL: RefCell<Pool> = const { RefCell::new(Pool { ctx: None, md: None }) };
+}
 
-    /// Hands a context made by [`MatchContext::pooled`] back to the pool
-    /// (it is freed when the pool already holds one).
-    pub(crate) fn recycle(self, match_limit: u32, depth_limit: u32, jit: bool) {
-        CONTEXT_POOL.with(|p| {
-            if let Ok(mut p) = p.try_borrow_mut() {
-                if p.is_none() {
-                    *p = Some((match_limit, depth_limit, jit, self));
-                }
+/// Match data for a pattern of `pairs` pairs and a match context with
+/// `limits` (match limit, depth limit, JIT flag), from the pool when it
+/// holds fitting ones, made otherwise; hand them back with [`release`].
+/// A match started while another one runs (from a callback) makes its own.
+/// `None` on allocation failure.
+pub(crate) fn acquire(
+    code: &Code,
+    pairs: usize,
+    limits: (u32, u32, bool),
+) -> Option<(MatchData, MatchContext)> {
+    let (md, ctx) = POOL
+        .with(|p| {
+            let mut p = p.try_borrow_mut().ok()?;
+            let md = p.md.take_if(|md| md.capacity >= pairs).map(|mut md| {
+                md.pairs = pairs;
+                md
+            });
+            let ctx = p
+                .ctx
+                .take_if(|c| (c.0, c.1, c.2) == limits)
+                .map(|(_, _, _, ctx)| ctx);
+            Some((md, ctx))
+        })
+        .unwrap_or((None, None));
+    // (On an allocation failure what was taken is simply freed.)
+    let md = match md {
+        Some(md) => md,
+        None => MatchData::for_code(code)?,
+    };
+    let ctx = match ctx {
+        Some(ctx) => ctx,
+        None => MatchContext::new(limits.0, limits.1, limits.2)?,
+    };
+    Some((md, ctx))
+}
+
+/// Hands what [`acquire`] returned back to the pool: the larger match
+/// data block is kept, and the context when the pool holds none (the rest
+/// are freed).
+pub(crate) fn release(md: MatchData, ctx: MatchContext, limits: (u32, u32, bool)) {
+    POOL.with(|p| {
+        if let Ok(mut p) = p.try_borrow_mut() {
+            if p.md.as_ref().is_none_or(|old| old.capacity < md.capacity) {
+                p.md = Some(md);
             }
-        });
-    }
+            if p.ctx.is_none() {
+                p.ctx = Some((limits.0, limits.1, limits.2, ctx));
+            }
+        }
+    });
 }
 
 /// Match data (ovector + mark) for one pattern: `pairs` pairs of offsets
@@ -438,39 +459,6 @@ impl MatchData {
             pairs,
             capacity: pairs,
         })
-    }
-
-    /// [`MatchData::for_code`] for a pattern with `pairs` pairs (its
-    /// capture count plus one), reusing the pooled block when it has room
-    /// for them: `pcre2_match()` fills as many pairs as the pattern has and
-    /// only those are read.
-    pub(crate) fn pooled(code: &Code, pairs: usize) -> Option<Self> {
-        let hit = DATA_POOL.with(|p| {
-            let mut p = p.try_borrow_mut().ok()?;
-            match p.take() {
-                Some(mut md) if md.capacity >= pairs => {
-                    md.pairs = pairs;
-                    Some(md)
-                }
-                other => {
-                    *p = other;
-                    None
-                }
-            }
-        });
-        hit.or_else(|| Self::for_code(code))
-    }
-
-    /// Hands match data back to the pool, keeping the larger block when
-    /// the pool already holds one.
-    pub(crate) fn recycle(self) {
-        DATA_POOL.with(|p| {
-            if let Ok(mut p) = p.try_borrow_mut() {
-                if p.as_ref().is_none_or(|old| old.capacity < self.capacity) {
-                    *p = Some(self);
-                }
-            }
-        });
     }
 
     /// Runs `pcre2_match()` (which itself dispatches to JIT code when the

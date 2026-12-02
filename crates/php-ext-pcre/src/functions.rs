@@ -8,7 +8,7 @@ use php_vm::ext::{Args, ModuleBuilder, Throw, VmResult};
 use php_vm::vm::PendingCall;
 use php_vm::Vm;
 
-use crate::convert::{split_to_zarray, to_zarray, unnamed_subpats};
+use crate::convert::{match_all_plain, split_spans_to_zarray, to_zarray, unnamed_subpats};
 use crate::memory;
 use crate::state;
 
@@ -91,6 +91,54 @@ fn do_match(vm: &mut Vm, a: &Args, global: bool) -> VmResult<Value> {
     if global && capture {
         memory::precheck_match_all(vm, &re, &cfg, subject.as_bytes())?;
     }
+    if !global && flags == 0 && offset == 0 && (!capture || re.name_count() == 0) {
+        // The common `preg_match()`: its one match is read straight from
+        // the PCRE2 ovector, with no recorded copy of it.
+        let num_subpats = re.capture_count() + 1;
+        let utf = re.is_utf();
+        let mut thrown = None;
+        let found =
+            php_pcre::match_first(
+                &re,
+                &cfg,
+                subject.as_bytes(),
+                capture,
+                |m| match memory::check(vm, memory::match_size(&m, &re, 0)) {
+                    Ok(()) => Some(unnamed_subpats(m, num_subpats, 0, utf)),
+                    Err(t) => {
+                        thrown = Some(t);
+                        None
+                    }
+                },
+            );
+        if let Some(found) = found {
+            if let Some(t) = thrown {
+                return Err(t);
+            }
+            let matches = if capture {
+                Some(match found.visited.flatten() {
+                    Some(m) => m,
+                    None => {
+                        memory::check(vm, 0)?;
+                        ZArray::from(HashTable::new())
+                    }
+                })
+            } else {
+                None
+            };
+            if found.subject_valid_utf8 {
+                state::remember_valid_utf8(&subject);
+            }
+            state::set_last_error(found.last_error);
+            if let Some(m) = matches {
+                a.set_ref(2, Value::Array(m));
+            }
+            return match found.result {
+                Ok(n) => Ok(Value::Int(i64::try_from(n).unwrap_or(i64::MAX))),
+                Err(_) => Ok(Value::Bool(false)),
+            };
+        }
+    }
     let spans = if global {
         php_pcre::match_all_spans(&re, &cfg, subject.as_bytes(), capture, flags, offset)
     } else {
@@ -114,6 +162,25 @@ fn do_match(vm: &mut Vm, a: &Args, global: bool) -> VmResult<Value> {
             });
             (
                 result,
+                spans.last_error(),
+                spans.warning(),
+                spans.subject_valid_utf8(),
+                matches,
+            )
+        } else if !capture || (spans.is_recorded() && re.name_count() == 0 && !spans.has_marks()) {
+            // No `$matches`, or a plain list of matches (no named groups
+            // or marks): read the recorded offsets in place.
+            let matches = capture.then(|| {
+                match_all_plain(
+                    &spans,
+                    subject.as_bytes(),
+                    re.capture_count() + 1,
+                    flags,
+                    re.is_utf(),
+                )
+            });
+            (
+                spans.result(),
                 spans.last_error(),
                 spans.warning(),
                 spans.subject_valid_utf8(),
@@ -609,12 +676,19 @@ fn preg_split(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     let cfg = state::config_for(&subject);
     let no_empty = flags & php_pcre::PREG_SPLIT_NO_EMPTY != 0;
     memory::precheck_split(vm, &re, &cfg, subject.as_bytes(), no_empty)?;
-    match php_pcre::split_with_tail(&re, &cfg, subject.as_bytes(), limit, flags) {
-        Ok((parts, whole_tail)) => {
+    let mut spans = Vec::new();
+    match php_pcre::split_spans(&re, &cfg, subject.as_bytes(), limit, flags, &mut spans) {
+        Ok(whole_tail) => {
             state::set_last_error(PregError::NoError);
-            memory::check(vm, memory::array_size(&parts))?;
-            let tail = whole_tail.then_some(&subject);
-            Ok(Value::Array(split_to_zarray(parts, re.is_utf(), tail)))
+            let offset_capture = flags & php_pcre::PREG_SPLIT_OFFSET_CAPTURE != 0;
+            memory::check(vm, memory::split_spans_size(&spans, offset_capture))?;
+            Ok(Value::Array(split_spans_to_zarray(
+                &spans,
+                &subject,
+                re.is_utf(),
+                offset_capture,
+                whole_tail,
+            )))
         }
         Err(e) => {
             state::set_last_error(e);
@@ -638,22 +712,28 @@ fn grep_impl(vm: &mut Vm, re: &Regex, input: &ZArray, invert: bool) -> VmResult<
     let cfg = config();
     state::set_last_error(PregError::NoError);
     let mut out = HashTable::new();
-    // Entries are copied as they are, so references stay references.
-    let raw: Vec<(ArrayKey, Value)> = input.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     let mut pending = Pending::default();
-    for (key, entry) in raw {
-        let Some(s) = pending.absorb(vm.value_to_string(&entry.deref()))? else {
-            continue;
-        };
-        if pending.is_set() {
-            continue;
-        }
-        match php_pcre::grep(re, &cfg, [s.as_bytes()], invert) {
-            Ok(kept) => {
-                if !kept.is_empty() {
-                    out.insert(key, entry);
-                }
+    // Entries are copied as they are, so references stay references.
+    for (key, entry) in input.iter() {
+        let kept = if let Value::Str(s) = entry {
+            if pending.is_set() {
+                continue;
             }
+            php_pcre::grep_one(re, &cfg, s.as_bytes(), invert)
+        } else {
+            let Some(s) = pending.absorb(vm.value_to_string(&entry.deref()))? else {
+                continue;
+            };
+            if pending.is_set() {
+                continue;
+            }
+            php_pcre::grep_one(re, &cfg, s.as_bytes(), invert)
+        };
+        match kept {
+            Ok(true) => {
+                out.insert(key.clone(), entry.clone());
+            }
+            Ok(false) => {}
             Err(e) => {
                 state::set_last_error(e);
                 return Ok(Value::Bool(false));
@@ -675,9 +755,10 @@ fn preg_quote(_vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     if s.is_empty() {
         return Ok(Value::Str(ZStr::empty()));
     }
+    let delim = delim.as_ref().map(ZStr::as_bytes);
     Ok(Value::Str(
-        match php_pcre::quote_if_needed(s.as_bytes(), delim.as_ref().map(ZStr::as_bytes)) {
-            Some(out) => ZStr::from(out),
+        match php_pcre::quoted_len(s.as_bytes(), delim) {
+            Some(len) => ZStr::build(len, |out| php_pcre::quote_into(s.as_bytes(), delim, out)),
             None => s,
         },
     ))

@@ -4,6 +4,7 @@
 //! `preg_replace_callback_array()` (`php_pcre_replace_impl`,
 //! `php_pcre_replace_func_impl`, `php_pcre_replace_array`).
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::cache::{MatchConfig, Pcre};
@@ -15,9 +16,10 @@ use crate::value::MatchArray;
 
 /// One piece of a parsed replacement string.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReplacementPiece {
-    /// Bytes copied verbatim.
-    Literal(Vec<u8>),
+pub enum ReplacementPiece<'a> {
+    /// Bytes copied verbatim (borrowed from the replacement string when
+    /// it has no `\` or `$`).
+    Literal(Cow<'a, [u8]>),
     /// A back-reference (`\n`, `$n`, `${n}`, 0 ≤ n ≤ 99).
     Group(usize),
 }
@@ -31,9 +33,18 @@ pub enum ReplacementPiece {
 ///   backslash (so `\\` → `\` and `\$1` → `$1`);
 /// * everything else is literal.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Replacement {
-    pieces: Vec<ReplacementPiece>,
+pub struct Replacement<'a> {
+    pieces: Pieces<'a>,
     simple: bool,
+}
+
+/// The pieces of a [`Replacement`]: the usual replacement (no `\` or `$`)
+/// is at most one literal, kept without a vector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Pieces<'a> {
+    Empty,
+    One(ReplacementPiece<'a>),
+    Many(Vec<ReplacementPiece<'a>>),
 }
 
 /// `preg_get_backref`: `at(i)` yields 0 past the end, like the C string's NUL.
@@ -68,16 +79,15 @@ fn get_backref(s: &[u8], pos: usize) -> Option<(usize, usize)> {
     Some((backref, walk))
 }
 
-impl Replacement {
+impl<'a> Replacement<'a> {
     /// Parses a replacement string.
-    pub fn parse(replacement: &[u8]) -> Self {
-        // The usual replacement has no `\` or `$`: one literal, made in one
-        // allocation instead of grown byte by byte.
+    pub fn parse(replacement: &'a [u8]) -> Self {
+        // The usual replacement has no `\` or `$`: one literal, borrowed.
         if !replacement.iter().any(|&c| c == b'\\' || c == b'$') {
             let pieces = if replacement.is_empty() {
-                Vec::new()
+                Pieces::Empty
             } else {
-                vec![ReplacementPiece::Literal(replacement.to_vec())]
+                Pieces::One(ReplacementPiece::Literal(Cow::Borrowed(replacement)))
             };
             return Self {
                 pieces,
@@ -104,7 +114,9 @@ impl Replacement {
                 }
                 if let Some((n, next)) = get_backref(replacement, walk) {
                     if !lit.is_empty() {
-                        pieces.push(ReplacementPiece::Literal(std::mem::take(&mut lit)));
+                        pieces.push(ReplacementPiece::Literal(Cow::Owned(std::mem::take(
+                            &mut lit,
+                        ))));
                     }
                     pieces.push(ReplacementPiece::Group(n));
                     walk = next;
@@ -116,14 +128,21 @@ impl Replacement {
             walk_last = c;
         }
         if !lit.is_empty() {
-            pieces.push(ReplacementPiece::Literal(lit));
+            pieces.push(ReplacementPiece::Literal(Cow::Owned(lit)));
         }
-        Self { pieces, simple }
+        Self {
+            pieces: Pieces::Many(pieces),
+            simple,
+        }
     }
 
     /// The parsed pieces.
-    pub fn pieces(&self) -> &[ReplacementPiece] {
-        &self.pieces
+    pub fn pieces(&self) -> &[ReplacementPiece<'a>] {
+        match &self.pieces {
+            Pieces::Empty => &[],
+            Pieces::One(piece) => std::slice::from_ref(piece),
+            Pieces::Many(pieces) => pieces,
+        }
     }
 
     /// True when the string contains no `\` or `$` at all.
@@ -133,7 +152,7 @@ impl Replacement {
 
     /// The length of [`Replacement::expand`]'s output for one match.
     pub(crate) fn expanded_len(&self, ov: &[usize], count: usize) -> usize {
-        self.pieces
+        self.pieces()
             .iter()
             .map(|piece| match piece {
                 ReplacementPiece::Literal(l) => l.len(),
@@ -151,7 +170,7 @@ impl Replacement {
     /// Appends the substitution for one match: `count` is PCRE2's return
     /// (references to groups `>= count` or unset expand to nothing).
     pub(crate) fn expand(&self, out: &mut Vec<u8>, subject: &[u8], ov: &[usize], count: usize) {
-        for piece in &self.pieces {
+        for piece in self.pieces() {
             match piece {
                 ReplacementPiece::Literal(l) => out.extend_from_slice(l),
                 ReplacementPiece::Group(n) => {
@@ -260,7 +279,7 @@ trait Substitute {
     }
 }
 
-struct Static<'r>(&'r Replacement);
+struct Static<'r>(&'r Replacement<'r>);
 
 impl Substitute for Static<'_> {
     fn substitute(&mut self, ex: &Exec<'_>, count: usize, out: &mut Vec<u8>) -> bool {
@@ -530,8 +549,8 @@ mod tests {
     use super::*;
     use ReplacementPiece::{Group, Literal};
 
-    fn lit(s: &str) -> ReplacementPiece {
-        Literal(s.as_bytes().to_vec())
+    fn lit(s: &str) -> ReplacementPiece<'_> {
+        Literal(Cow::Borrowed(s.as_bytes()))
     }
 
     /// A replacement without `\` or `$` is one literal (none when

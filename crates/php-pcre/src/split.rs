@@ -43,7 +43,6 @@ pub fn split(
 /// `PREG_SPLIT_OFFSET_CAPTURE`): `php_pcre_split_impl` adds that one as
 /// the subject string itself (`ZVAL_STR_COPY(&tmp, subject_str)` when
 /// `start_offset == 0`), every other piece as a new string.
-#[allow(clippy::too_many_lines)]
 pub fn split_with_tail(
     re: &Regex,
     cfg: &MatchConfig,
@@ -51,12 +50,46 @@ pub fn split_with_tail(
     limit: i64,
     flags: i64,
 ) -> Result<(MatchArray, bool), PregError> {
+    let offset_capture = flags & PREG_SPLIT_OFFSET_CAPTURE != 0;
+    let mut spans = Vec::new();
+    let whole_tail = split_spans(re, cfg, subject, limit, flags, &mut spans)?;
+    let mut out = MatchArray::with_capacity(spans.len());
+    for (start, end) in spans {
+        out.push(if start == ffi::PCRE2_UNSET {
+            // An unset delimiter group.
+            if offset_capture {
+                Value::pair(Value::Str(Vec::new()), -1)
+            } else {
+                Value::Str(Vec::new())
+            }
+        } else {
+            piece(subject, start, end, offset_capture)
+        });
+    }
+    Ok((out, whole_tail))
+}
+
+/// The pieces of `preg_split()` as `(start, end)` byte ranges of
+/// `subject` appended to `out`, in order: an inverted or out-of-range
+/// range (PCRE2 offsets around `\K`) is an empty piece, and a range whose
+/// start is [`UNSET_SPAN`] is the empty piece of an unset delimiter group
+/// (its offset is -1 under `PREG_SPLIT_OFFSET_CAPTURE`). Returns whether
+/// the last piece is the whole subject as the tail (see
+/// [`split_with_tail`]).
+#[allow(clippy::too_many_lines)]
+pub fn split_spans(
+    re: &Regex,
+    cfg: &MatchConfig,
+    subject: &[u8],
+    limit: i64,
+    flags: i64,
+    out: &mut Vec<(usize, usize)>,
+) -> Result<bool, PregError> {
     let no_empty = flags & PREG_SPLIT_NO_EMPTY != 0;
     let delim_capture = flags & PREG_SPLIT_DELIM_CAPTURE != 0;
     let offset_capture = flags & PREG_SPLIT_OFFSET_CAPTURE != 0;
     let len = subject.len();
     let num_subpats = re.capture_count() + 1;
-    let mut out = MatchArray::new();
     let mut last_match = 0usize;
 
     let mut limit_val = limit;
@@ -82,7 +115,7 @@ pub fn split_with_tail(
                         return Err(PregError::Internal);
                     }
                     if !no_empty || s != last_match {
-                        out.push(piece(subject, last_match, s, offset_capture));
+                        out.push((last_match, s));
                         if limit_val != -1 {
                             limit_val -= 1;
                         }
@@ -92,16 +125,7 @@ pub fn split_with_tail(
                         for i in 1..n {
                             let (gs, ge) = (ov[2 * i], ov[2 * i + 1]);
                             if !no_empty || gs != ge {
-                                // An unset group has both offsets PCRE2_UNSET.
-                                if gs == ffi::PCRE2_UNSET {
-                                    out.push(if offset_capture {
-                                        Value::pair(Value::Str(Vec::new()), -1)
-                                    } else {
-                                        Value::Str(Vec::new())
-                                    });
-                                } else {
-                                    out.push(piece(subject, gs, ge, offset_capture));
-                                }
+                                out.push((gs, ge));
                             }
                         }
                     }
@@ -143,10 +167,34 @@ pub fn split_with_tail(
     let start = last_match;
     let mut whole_tail = false;
     if !no_empty || start < len {
-        out.push(piece(subject, start, len, offset_capture));
+        out.push((start, len));
         whole_tail = start == 0 && !offset_capture;
     }
-    Ok((out, whole_tail))
+    Ok(whole_tail)
+}
+
+/// The start of a [`split_spans`] range standing for an unset group.
+pub const UNSET_SPAN: usize = ffi::PCRE2_UNSET;
+
+/// Whether `re` matches `subject` (`php_pcre_grep_impl()` for one entry,
+/// where `invert` keeps the entries that do not match).
+pub fn grep_one(
+    re: &Regex,
+    cfg: &MatchConfig,
+    subject: &[u8],
+    invert: bool,
+) -> Result<bool, PregError> {
+    // The UTF-8 validity hint describes one subject, not a whole array.
+    let cfg = cfg.with_known_valid_utf8(false);
+    let mut ex = Exec::new(re, &cfg, subject).ok_or(PregError::Internal)?;
+    let count = ex.run(0, ex.first_options(0));
+    if count >= 0 {
+        Ok(!invert)
+    } else if count == ffi::PCRE2_ERROR_NOMATCH {
+        Ok(invert)
+    } else {
+        Err(PregError::from_pcre2(count))
+    }
 }
 
 /// `preg_grep($pattern, $array, $flags)`: returns the positions (into
@@ -224,27 +272,42 @@ pub fn quote(input: &[u8], delimiter: Option<&[u8]>) -> Vec<u8> {
 /// counting pass found `extra_len == 0`). The result is allocated at its
 /// exact length, as `zend_string_safe_alloc(1, len, extra_len, 0)`.
 pub fn quote_if_needed(input: &[u8], delimiter: Option<&[u8]>) -> Option<Vec<u8>> {
+    let len = quoted_len(input, delimiter)?;
+    let mut out = vec![0; len];
+    quote_into(input, delimiter, &mut out);
+    Some(out)
+}
+
+/// The length of `preg_quote()`'s result, or `None` when nothing in
+/// `input` is escaped (the counting pass of `php_pcre`'s `preg_quote()`).
+pub fn quoted_len(input: &[u8], delimiter: Option<&[u8]>) -> Option<usize> {
     let delim = delimiter.map_or(0, |d| d.first().copied().unwrap_or(0));
     let extra: usize = input
         .iter()
         .filter(|&&c| quoted(c, delim))
         .map(|&c| if c == 0 { 3 } else { 1 })
         .sum();
-    if extra == 0 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(input.len() + extra);
+    (extra != 0).then(|| input.len() + extra)
+}
+
+/// Writes `preg_quote()`'s result into `out`, which is [`quoted_len`]
+/// bytes long.
+pub fn quote_into(input: &[u8], delimiter: Option<&[u8]>, out: &mut [u8]) {
+    let delim = delimiter.map_or(0, |d| d.first().copied().unwrap_or(0));
+    let mut at = 0;
     for &c in input {
         if c == 0 {
-            out.extend_from_slice(b"\\000");
+            out[at..at + 4].copy_from_slice(b"\\000");
+            at += 4;
         } else {
             if quoted(c, delim) {
-                out.push(b'\\');
+                out[at] = b'\\';
+                at += 1;
             }
-            out.push(c);
+            out[at] = c;
+            at += 1;
         }
     }
-    Some(out)
 }
 
 #[cfg(test)]

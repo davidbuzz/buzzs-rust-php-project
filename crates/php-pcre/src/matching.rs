@@ -116,6 +116,11 @@ pub struct MatchRef<'a> {
 }
 
 impl<'a> MatchRef<'a> {
+    /// A match of `subject` with PCRE2's `ov` (`count` pairs) and `mark`.
+    pub(crate) fn new(subject: &'a [u8], ov: &'a [usize], mark: Option<&'a [u8]>) -> Self {
+        Self { subject, ov, mark }
+    }
+
     /// Number of groups PCRE2 reported (highest matched group + 1); later
     /// groups are unmatched.
     pub fn count(&self) -> usize {
@@ -134,7 +139,7 @@ impl<'a> MatchRef<'a> {
 
     /// The bytes of group `i`, or `None` when unmatched.
     pub fn group(&self, i: usize) -> Option<&'a [u8]> {
-        self.span(i).map(|(s, e)| &self.subject[s..e])
+        self.span(i).and_then(|(s, e)| self.subject.get(s..e))
     }
 
     /// The `(*MARK)` name, if any.
@@ -162,6 +167,26 @@ impl MatchSpans<'_> {
     /// See [`MatchOutcome::subject_valid_utf8`].
     pub fn subject_valid_utf8(&self) -> bool {
         self.subject_valid_utf8
+    }
+
+    /// Whether the offsets of every match are recorded for a
+    /// `preg_match_all()` that asked for `$matches` and ran to completion
+    /// (not an invalid-flags or invalid-offset call, nor the "Get
+    /// subpatterns list failed" abort): the shape
+    /// [`MatchSpans::into_outcome`] builds its arrays from, which a caller
+    /// may then build its own arrays from.
+    pub fn is_recorded(&self) -> bool {
+        self.early == Early::No && self.capture && self.warning.is_none()
+    }
+
+    /// Whether `PREG_SET_ORDER` was asked for (`preg_match_all()`).
+    pub fn is_set_order(&self) -> bool {
+        self.order == PREG_SET_ORDER
+    }
+
+    /// Whether some recorded match has a `(*MARK)` name.
+    pub fn has_marks(&self) -> bool {
+        self.matches().any(|m| m.mark().is_some())
     }
 
     /// The recorded matches (empty unless `capture` was requested), in order.
@@ -328,6 +353,75 @@ pub fn match_all(
     offset: i64,
 ) -> MatchOutcome {
     match_all_spans(re, cfg, subject, capture, flags, offset).into_outcome()
+}
+
+/// What [`match_first`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirstMatch<R> {
+    /// What `preg_match()` returns (`Ok(n)` → `int(n)`).
+    pub result: Result<usize, MatchFailure>,
+    /// The value to store into `preg_last_error()`.
+    pub last_error: PregError,
+    /// See [`MatchOutcome::subject_valid_utf8`].
+    pub subject_valid_utf8: bool,
+    /// What `visit` returned; `None` when there was no match to visit.
+    pub visited: Option<R>,
+}
+
+/// `preg_match()` with no flags and no offset, run without recording its
+/// match: when `capture` is set, `visit` is given the match (with its
+/// ovector still in the match data) instead of [`MatchSpans`] being made
+/// and then read back. The result is that of [`match_one_spans`] for
+/// `(capture, 0, 0)`.
+///
+/// `None` means the call was not handled (no match data could be made, or
+/// PCRE2 reported a match that ends before it starts): run
+/// [`match_one_spans`], which reports those in full.
+pub fn match_first<R>(
+    re: &Regex,
+    cfg: &MatchConfig,
+    subject: &[u8],
+    capture: bool,
+    visit: impl FnOnce(MatchRef<'_>) -> R,
+) -> Option<FirstMatch<R>> {
+    let mut ex = Exec::new(re, cfg, subject)?;
+    let count = ex.run(0, ex.first_options(0));
+    let mut matched = 0usize;
+    let mut error = PregError::NoError;
+    let mut visited = None;
+    if count >= 0 {
+        matched = 1;
+        let (s, e) = ex.span();
+        if capture {
+            if e < s {
+                return None;
+            }
+            let n = pairs(count, re.capture_count() + 1);
+            let mark = ex.mark();
+            let m = MatchRef::new(subject, &ex.ov()[..2 * n], mark.as_deref());
+            visited = Some(visit(m));
+        } else if s == e {
+            // Without `$matches` php-src still looks for a non-empty match
+            // at this position, and reports a PCRE2 error from that.
+            let retry = ex.retry_not_empty(e);
+            if retry < 0 && retry != ffi::PCRE2_ERROR_NOMATCH {
+                error = PregError::from_pcre2(retry);
+            }
+        }
+    } else if count != ffi::PCRE2_ERROR_NOMATCH {
+        error = PregError::from_pcre2(count);
+    }
+    let ok = error == PregError::NoError;
+    Some(FirstMatch {
+        result: if ok {
+            Ok(matched)
+        } else {
+            Err(MatchFailure::Failed)
+        },
+        last_error: error,
+        subject_valid_utf8: ok && re.is_utf(),
+        visited,
+    })
 }
 
 /// The matching phase of [`match_one`]: offsets only.

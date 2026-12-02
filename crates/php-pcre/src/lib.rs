@@ -49,15 +49,18 @@ mod value;
 pub use cache::{pattern_hash, MatchConfig, Pcre, RegexCache, PCRE_CACHE_SIZE};
 pub use error::{CompileError, PregError};
 pub use matching::{
-    match_all, match_all_spans, match_one, match_one_spans, MatchFailure, MatchOutcome, MatchRef,
-    MatchSpans,
+    match_all, match_all_spans, match_first, match_one, match_one_spans, FirstMatch, MatchFailure,
+    MatchOutcome, MatchRef, MatchSpans,
 };
 pub use regex::{parse_pattern, ParsedPattern, Regex};
 pub use replace::{
     limit_from_php, replace, replace_array, replace_callback, replace_callback_split,
     replace_split, ReplaceOutcome, ReplaceSplit, Replacement, ReplacementPiece, Replacements,
 };
-pub use split::{grep, quote, quote_if_needed, split, split_with_tail};
+pub use split::{
+    grep, grep_one, quote, quote_if_needed, quote_into, quoted_len, split, split_spans,
+    split_with_tail, UNSET_SPAN,
+};
 pub use value::{Key, MatchArray, Value};
 
 /// `PREG_PATTERN_ORDER`

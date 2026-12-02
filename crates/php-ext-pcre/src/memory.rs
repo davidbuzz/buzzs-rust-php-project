@@ -54,6 +54,29 @@ fn value_size(v: &PValue) -> u64 {
     }
 }
 
+/// [`array_size`] of the list [`php_pcre::split_spans`] describes: one
+/// string per range, each in a `[string, offset]` pair under
+/// `PREG_SPLIT_OFFSET_CAPTURE`.
+pub(crate) fn split_spans_size(spans: &[(usize, usize)], offset_capture: bool) -> u64 {
+    let n = spans.len() as u64;
+    let pair = if offset_capture {
+        ARRAY_HEADER + 2 * 16
+    } else {
+        0
+    };
+    let strings: u64 = spans
+        .iter()
+        .map(|&(s, e)| {
+            if s == php_pcre::UNSET_SPAN {
+                0
+            } else {
+                string_size(e.saturating_sub(s))
+            }
+        })
+        .sum();
+    ARRAY_HEADER + n * 16 + n * pair + strings
+}
+
 /// Reserves `bytes` against `memory_limit`, raising PHP's out-of-memory
 /// fatal error when they do not fit.
 pub(crate) fn check(vm: &mut Vm, bytes: u64) -> VmResult<()> {
@@ -161,56 +184,71 @@ fn table_size(entries: u64, hashed: bool) -> u64 {
 /// [`MatchSpans::into_outcome`] is about to build (computed from the
 /// offsets alone, before any capture is copied; mirrors [`array_size`]).
 pub(crate) fn spans_size(spans: &MatchSpans<'_>, re: &Regex, global: bool, flags: i64) -> u64 {
-    let offset_capture = flags & PREG_OFFSET_CAPTURE != 0;
-    let unmatched_as_null = flags & PREG_UNMATCHED_AS_NULL != 0;
     let order = match flags & 0xff {
         0 if global => PREG_PATTERN_ORDER,
         o => o,
     };
     let groups = re.capture_count() as u64 + 1;
     let names = re.name_count() as u64;
-    // A matched value: its string, plus the `[string, offset]` pair array.
-    let value = |span: Option<(usize, usize)>| -> u64 {
-        let s = span.map_or(0, |(s, e)| string_size(e - s));
-        if offset_capture && span.is_some() {
-            ARRAY_HEADER + table_size(2, false) + s
-        } else {
-            s
-        }
-    };
-    let set = |m: &MatchRef<'_>| -> u64 {
-        let n = if unmatched_as_null {
-            groups
-        } else {
-            m.count() as u64
-        };
-        let hashed = names > 0 || m.mark().is_some();
-        let keys = n + if hashed {
-            names + u64::from(m.mark().is_some())
-        } else {
-            0
-        };
-        let values: u64 = (0..m.count()).map(|i| value(m.span(i))).sum();
-        ARRAY_HEADER
-            + table_size(keys, hashed)
-            + values
-            + m.mark().map_or(0, |k| string_size(k.len()))
-    };
     let n = spans.match_count() as u64;
     if !global {
-        spans.matches().next().map_or(0, |m| set(&m))
+        spans
+            .matches()
+            .next()
+            .map_or(0, |m| match_size(&m, re, flags))
     } else if order == PREG_SET_ORDER {
-        ARRAY_HEADER + table_size(n, false) + spans.matches().map(|m| set(&m)).sum::<u64>()
+        ARRAY_HEADER
+            + table_size(n, false)
+            + spans
+                .matches()
+                .map(|m| match_size(&m, re, flags))
+                .sum::<u64>()
     } else {
         let values: u64 = spans
             .matches()
-            .map(|m| (0..m.count()).map(|i| value(m.span(i))).sum::<u64>())
+            .map(|m| {
+                (0..m.count())
+                    .map(|i| span_value_size(m.span(i), flags))
+                    .sum::<u64>()
+            })
             .sum();
         ARRAY_HEADER
             + table_size(groups + names, names > 0)
             + groups * (ARRAY_HEADER + table_size(n, false))
             + values
     }
+}
+
+/// A matched value of `$matches`: its string, plus the `[string, offset]`
+/// pair array under `PREG_OFFSET_CAPTURE`.
+fn span_value_size(span: Option<(usize, usize)>, flags: i64) -> u64 {
+    let s = span.map_or(0, |(s, e)| string_size(e - s));
+    if flags & PREG_OFFSET_CAPTURE != 0 && span.is_some() {
+        ARRAY_HEADER + table_size(2, false) + s
+    } else {
+        s
+    }
+}
+
+/// Bytes of the one match array `populate_subpat_array()` builds for `m`.
+pub(crate) fn match_size(m: &MatchRef<'_>, re: &Regex, flags: i64) -> u64 {
+    let groups = re.capture_count() as u64 + 1;
+    let names = re.name_count() as u64;
+    let n = if flags & PREG_UNMATCHED_AS_NULL != 0 {
+        groups
+    } else {
+        m.count() as u64
+    };
+    let hashed = names > 0 || m.mark().is_some();
+    let keys = n + if hashed {
+        names + u64::from(m.mark().is_some())
+    } else {
+        0
+    };
+    let values: u64 = (0..m.count())
+        .map(|i| span_value_size(m.span(i), flags))
+        .sum();
+    ARRAY_HEADER + table_size(keys, hashed) + values + m.mark().map_or(0, |k| string_size(k.len()))
 }
 
 /// Whether `bytes` more would stay within `memory_limit`.
