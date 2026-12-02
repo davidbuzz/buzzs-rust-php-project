@@ -187,7 +187,15 @@ pub(crate) fn timezone_identifiers_list(vm: &mut Vm, a: &mut Args) -> VmResult<V
 /// `timezone_abbreviations_list()` / `DateTimeZone::listAbbreviations()`.
 #[allow(clippy::unnecessary_wraps)]
 pub(crate) fn timezone_abbreviations_list(_vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
-    Ok(to_php(&api::timezone_abbreviations_list()))
+    thread_local! {
+        // The timezone database is fixed, so the array is built once; a
+        // script that changes its copy separates from this one.
+        static ABBREVIATIONS: std::cell::OnceCell<Value> = const { std::cell::OnceCell::new() };
+    }
+    Ok(ABBREVIATIONS.with(|c| {
+        c.get_or_init(|| to_php(&api::timezone_abbreviations_list()))
+            .clone()
+    }))
 }
 
 #[allow(clippy::unnecessary_wraps)]

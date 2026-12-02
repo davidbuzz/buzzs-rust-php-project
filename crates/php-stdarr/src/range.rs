@@ -340,6 +340,7 @@ pub fn range<C: RuntimeContext + ?Sized>(
                 return Err(boundary_error());
             }
             let size = double_size(sd, ed, step_double)?;
+            out = HashTable::with_capacity_packed(size as usize);
             let mut i = 0u32;
             let mut element = sd;
             while i < size && element >= ed {
@@ -355,6 +356,7 @@ pub fn range<C: RuntimeContext + ?Sized>(
                 return Err(boundary_error());
             }
             let size = double_size(ed, sd, step_double)?;
+            out = HashTable::with_capacity_packed(size as usize);
             let mut i = 0u32;
             let mut element = sd;
             while i < size && element <= ed {
@@ -373,6 +375,7 @@ pub fn range<C: RuntimeContext + ?Sized>(
                 return Err(boundary_error());
             }
             let size = long_size(sl, el, ustep)?;
+            out = HashTable::with_capacity_packed(size as usize);
             for i in 0..u64::from(size) {
                 let _ = out.push(Value::Int(
                     (sl as u64).wrapping_sub(i.wrapping_mul(ustep)) as i64
@@ -386,6 +389,7 @@ pub fn range<C: RuntimeContext + ?Sized>(
                 return Err(boundary_error());
             }
             let size = long_size(el, sl, ustep)?;
+            out = HashTable::with_capacity_packed(size as usize);
             for i in 0..u64::from(size) {
                 let _ = out.push(Value::Int(
                     (sl as u64).wrapping_add(i.wrapping_mul(ustep)) as i64
