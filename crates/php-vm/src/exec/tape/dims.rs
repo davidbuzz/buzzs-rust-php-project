@@ -1419,9 +1419,12 @@ fn write_plain(f: &mut Frame, cv: u32, i: Option<i64>, v: Value) -> Result<(), V
     else {
         return Err(v);
     };
-    let Some(tbl) = arr.get_mut_unshared() else {
+    if arr.is_untouched() {
         return Err(v);
-    };
+    }
+    // A shared table (a literal's) is separated here, as `SEPARATE_ARRAY`
+    // does, rather than after the fall-through of every step.
+    let tbl = arr.make_mut();
     let Some(i) = i else {
         return tbl.try_push(v);
     };
