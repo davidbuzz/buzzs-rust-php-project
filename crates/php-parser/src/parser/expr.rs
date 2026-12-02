@@ -276,16 +276,21 @@ impl Parser<'_> {
 
     /// Parses an expression, absorbing binary operators of precedence
     /// level `min` or higher.
+    #[allow(clippy::question_mark)] // `?` would unwrap and re-wrap the result (measured: +1.6M)
     pub(crate) fn parse_expr_bp(&mut self, min: u8) -> PResult<Expr> {
-        let lhs = self.parse_unary()?;
+        let r = self.parse_unary();
         // Most operands end their expression (`;`, `,`, `)` follows): the
         // loop, which would stop at once, is not called (a call that
-        // moves the expression in and out).
+        // moves the expression in and out), and the result is returned as
+        // it came (not taken out of its `Ok` and put back).
+        if r.is_err() {
+            return r;
+        }
         let k = self.peek();
         if !matches!(k, T::Question | T::Instanceof | T::PipeOp) && binary_info(k).is_none() {
-            return Ok(lhs);
+            return r;
         }
-        self.parse_binary_loop(lhs, min)
+        self.parse_binary_loop(r?, min)
     }
 
     /// Continues an expression whose first operand has been parsed.

@@ -1241,3 +1241,8 @@ operand goes to `parse_binary_loop` only when an operator, `?`,
 route:list 702.75M -> 696.57M; gate 0 of 12,630 changed. The two
 helpers must be `inline(always)` (as plain `inline` they stay calls:
 +6.6M). `#[inline]` on `parse_unary` changed nothing.
+
+`parse_expr_bp` returns the operand's result as it came when nothing
+follows (no `?` unwrapping it and `Ok` re-wrapping it, two copies of
+the 72-byte `Expr`): parsing 575.42M -> 573.78M; PHPUnit 1,245.83M ->
+1,244.13M, route:list 696.57M -> 695.53M; gate 0 of 12,630 changed.
