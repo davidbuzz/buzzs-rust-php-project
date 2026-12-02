@@ -333,15 +333,24 @@ fn constant_fn(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     }
 }
 
+/// The frames below the running builtin's, newest first, past the
+/// internal frames without a scope that php-src's scope lookups pass over
+/// (`zend_get_executed_scope`, `zend_get_called_scope`: a fiber's bottom
+/// `zend_fiber_function` frame, an unscoped internal caller) and past our
+/// invisible constant-expression frames. `None` when nothing is left.
+fn scoped_caller(vm: &Vm) -> Option<&crate::vm::Frame> {
+    vm.frames.iter().rev().skip(1).find(|f| match f.kind() {
+        FrameKind::ConstExpr => false,
+        FrameKind::Builtin => f.scope().is_some() || f.this().is_some() || f.called().is_some(),
+        _ => true,
+    })
+}
+
 fn get_class(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     match a.get(0) {
         Some(Value::Object(o)) => Ok(Value::Str(object::class_of(&o).name.clone())),
         Some(_) => Ok(Value::Bool(false)),
-        None => match vm
-            .frames
-            .get(vm.frames.len().wrapping_sub(2))
-            .and_then(|f| f.scope().cloned())
-        {
+        None => match scoped_caller(vm).and_then(|f| f.scope().cloned()) {
             Some(c) => {
                 vm.deprecated("Calling get_class() without arguments is deprecated")?;
                 Ok(Value::Str(c.name.clone()))
@@ -379,9 +388,7 @@ fn get_parent_class(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
         }
         None => {
             vm.deprecated("Calling get_parent_class() without arguments is deprecated")?;
-            vm.frames
-                .get(vm.frames.len().wrapping_sub(2))
-                .and_then(|f| f.scope().cloned())
+            scoped_caller(vm).and_then(|f| f.scope().cloned())
         }
     };
     Ok(match cls.and_then(|c| c.parent.clone()) {
@@ -391,10 +398,11 @@ fn get_parent_class(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
 }
 
 fn get_called_class(vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
-    let c = vm
-        .frames
-        .get(vm.frames.len().wrapping_sub(2))
-        .and_then(|f| f.called().cloned());
+    let c = scoped_caller(vm).and_then(|f| {
+        f.called()
+            .cloned()
+            .or_else(|| f.this().map(|o| Rc::clone(object::class_of(o))))
+    });
     match c {
         Some(c) => Ok(Value::Str(c.name.clone())),
         None => Err(vm.make_throw(

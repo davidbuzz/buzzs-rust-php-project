@@ -106,7 +106,8 @@ fn show_init_backtrace(vm: &mut Vm) {
                     }
                 }
             }
-            (FrameKind::ConstExpr, _) => {}
+            // A fiber's nameless bottom frame (its marker follows).
+            (FrameKind::ConstExpr | FrameKind::Builtin, _) => {}
             _ => {
                 let _ = writeln!(s, "{pad}{{main}} {}", fr.code().filename.to_string_lossy());
             }

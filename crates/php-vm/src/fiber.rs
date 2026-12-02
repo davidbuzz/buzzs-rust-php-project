@@ -614,19 +614,24 @@ fn fiber_body(vm: &mut Vm, s: Suspender, call: PendingCall) {
     };
     // `zend_test_fiber_execute` starts its VM stack with a zeroed frame
     // without `prev_execute_data`: backtraces end inside the fiber.
-    let bottom = (kind == FiberKind::Test).then(|| {
-        vm.frames.push(Frame::with_vars(
-            vm.empty_code.clone(),
-            FrameKind::Main,
-            vm.empty_vars.clone(),
-            None,
-        ));
-        vm.frames.len()
-    });
+    // Any other fiber's stack starts with `zend_fiber_function`'s frame: an
+    // internal frame without a name, which backtraces pass over and which
+    // is the caller of the fiber's callable (its strict types, its scope:
+    // none). (`perf/REDESIGN-FRAMES.md`, stage 3.6: the frame a fiber stack
+    // of its own will start with.)
+    vm.frames.push(Frame::with_vars(
+        vm.empty_code.clone(),
+        if kind == FiberKind::Test {
+            FrameKind::Main
+        } else {
+            FrameKind::Builtin
+        },
+        vm.empty_vars.clone(),
+        None,
+    ));
+    let bottom = vm.frames.len();
     let r = vm.call_pending(call);
-    if let Some(n) = bottom {
-        vm.frames.truncate(n - 1);
-    }
+    vm.frames.truncate(bottom - 1);
     let Some(fiber) = vm.fibers.last().cloned() else {
         return;
     };
