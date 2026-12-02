@@ -1172,3 +1172,14 @@ C 13.2M), startup (empty script 22.8M vs C 19.9M, spread over class
 registration and dynamic linking), parser token buffer (`front_slow`
 ~77 instructions per token, already field-by-field; prologue/epilogue
 ~12M) and compiler Vec growth (~20M over a dozen vectors, 1-3M each).
+
+Parser token handoff (`front_slow`, 77 instructions a token, 67M in
+PHPUnit): a token scanned into the empty buffer is noted as the front
+token straight away (its kind known, no doc comment possible) instead
+of being re-read from the ring; it is written to the head slot without
+the room check and ring arithmetic; the lexer's value is taken only
+when there is one (`Lexer::has_value`), not copied out on every token.
+Parsing the 1,889 Laravel files: 610.68M -> 597.33M; tokens and ASTs
+identical (`parse_files check`). Laravel PHPUnit 1,284.28M ->
+1,270.85M (-1.05%), route:list 719.92M -> 712.23M; gate 0 of 12,630
+changed. Left: function entry/exit 14 a token, lexer state tests ~9.
