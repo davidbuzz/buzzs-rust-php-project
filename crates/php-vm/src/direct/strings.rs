@@ -5,7 +5,54 @@
 
 use super::{str_value, Entry};
 use crate::vm::Vm;
-use php_runtime::{Value, ZStr};
+use php_runtime::string::{long_str_len, ZStrBuilder};
+use php_runtime::{Value, ZArray, ZStr};
+use php_stdstr::analysis::{self, WordCount};
+use php_stdstr::error::Notices;
+use php_stdstr::transform::{self, ReplaceArg, TrimMode};
+use php_stdstr::{html, search};
+use std::cell::RefCell;
+
+thread_local! {
+    /// The charset hint of a call without `$encoding`, and the INI
+    /// generation it was worked out for (as `php-ext-stdstr` keeps it).
+    static DEFAULT_HINT: RefCell<(u64, Option<Vec<u8>>)> = const { RefCell::new((u64::MAX, None)) };
+}
+
+/// Whether the memory limit allows `bytes` more: the handlers reserve
+/// their result up front and raise the fatal error if it is over, so a
+/// call that would not fit is left to them.
+fn fits(bytes: usize) -> bool {
+    php_memlimit::would_fit(bytes)
+}
+
+/// The allocation size of a `zend_string` of `len` bytes.
+const fn zstr_size(len: usize) -> usize {
+    len.saturating_add(32) & !7
+}
+
+/// The size of a packed array element holding an empty string.
+const ELEM_EMPTY: usize = 16 + zstr_size(0);
+
+/// Runs `f` with the charset hint of the INI settings (`get_default_charset()`).
+fn with_default_charset<R>(vm: &Vm, f: impl FnOnce(Option<&[u8]>) -> R) -> R {
+    let generation = vm.ini.generation();
+    DEFAULT_HINT.with(|cell| {
+        let mut c = cell.borrow_mut();
+        if c.0 != generation {
+            let hint = html::effective_charset_hint(
+                None,
+                vm.ini.get("internal_encoding"),
+                vm.ini.get("default_charset"),
+            )
+            .map(<[u8]>::to_vec);
+            php_memlimit::persistent(|| {
+                *c = (generation, hint);
+            });
+        }
+        f(c.1.as_deref())
+    })
+}
 
 /// A function of one string whose handler cannot report.
 macro_rules! of_string {
@@ -59,6 +106,397 @@ of_string!(stripslashes, |s| {
     }
 });
 
+of_string!(quoted_printable_decode, |s| str_value(
+    php_stdstr::quoted_printable::quoted_printable_decode(s.as_bytes())
+));
+of_string!(stripcslashes, |s| str_value(
+    php_stdstr::slashes::stripcslashes(s.as_bytes())
+));
+of_string!(quotemeta, |s| str_value(php_stdstr::slashes::quotemeta(
+    s.as_bytes()
+)));
+of_string!(soundex, |s| str_value(analysis::soundex(s.as_bytes())));
+
+/// `nl2br()` (ref: `ext/standard/string.c`).
+fn nl2br(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let (s, xhtml) = match args {
+        [Value::Str(s)] => (s, true),
+        [Value::Str(s), Value::Bool(b)] => (s, *b),
+        _ => return None,
+    };
+    let b = s.as_bytes();
+    let Some(first) = search::find_any_byte2(b, b'\n', b'\r') else {
+        return Some(Value::Str(s.clone()));
+    };
+    let breaks = b[first..]
+        .iter()
+        .filter(|&&c| c == b'\n' || c == b'\r')
+        .count();
+    let tag = if xhtml { 6 } else { 4 };
+    if !fits(zstr_size(b.len().saturating_add(breaks.saturating_mul(tag)))) {
+        return None;
+    }
+    Some(str_value(transform::nl2br(b, xhtml)))
+}
+
+/// `chop()`, the alias of `rtrim()` (ref: `ext/standard/string.c`
+/// `php_trim_int`).
+fn chop(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let (s, what) = match args {
+        [Value::Str(s)] => (s, None),
+        [Value::Str(s), Value::Str(w)] => (s, Some(w)),
+        _ => return None,
+    };
+    let r = if let Some(w) = what {
+        let mut n = Notices::new();
+        let r = transform::trim(s.as_bytes(), Some(w.as_bytes()), TrimMode::Right, &mut n);
+        if !n.is_empty() {
+            return None;
+        }
+        r
+    } else {
+        transform::trim_default(s.as_bytes(), TrimMode::Right)
+    };
+    Some(Value::Str(if r.len() == s.len() {
+        s.clone()
+    } else if r.is_empty() {
+        ZStr::empty()
+    } else {
+        ZStr::from(r)
+    }))
+}
+
+/// `basename()` (ref: `ext/standard/string.c` `php_basename`).
+fn basename(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let (p, suffix) = match args {
+        [Value::Str(p)] => (p, &[][..]),
+        [Value::Str(p), Value::Str(suf)] => (p, suf.as_bytes()),
+        _ => return None,
+    };
+    Some(str_value(transform::basename(p.as_bytes(), suffix)))
+}
+
+/// `str_word_count()` of format 0 or 1 without a character list (ref:
+/// `ext/standard/string.c`).
+fn str_word_count(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let (s, format) = match args {
+        [Value::Str(s)] => (s, 0),
+        [Value::Str(s), Value::Int(f)] if matches!(*f, 0 | 1) => (s, *f),
+        _ => return None,
+    };
+    if format == 1 {
+        // Most words there can be, as the handler's reservation bounds them.
+        let words = s.len().div_ceil(2);
+        if !fits(words.saturating_mul(ELEM_EMPTY).saturating_add(s.len())) {
+            return None;
+        }
+    }
+    let mut n = Notices::new();
+    let r = analysis::str_word_count(s.as_bytes(), format, None, &mut n);
+    if !n.is_empty() {
+        return None;
+    }
+    match r {
+        Ok(WordCount::Count(c)) => Some(Value::Int(c)),
+        Ok(WordCount::Words(w)) => Some(Value::Array(ZArray::from_values(
+            w.into_iter().map(str_value),
+        ))),
+        _ => None,
+    }
+}
+
+/// `base64_decode()` (ref: `ext/standard/base64.c`).
+fn base64_decode(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let (s, strict) = match args {
+        [Value::Str(s)] => (s, false),
+        [Value::Str(s), Value::Bool(b)] => (s, *b),
+        _ => return None,
+    };
+    Some(match php_stdstr::base64::base64_decode(s.as_bytes(), strict) {
+        Some(v) => str_value(v),
+        None => Value::Bool(false),
+    })
+}
+
+/// `chunk_split()` with a positive length (ref: `ext/standard/string.c`).
+fn chunk_split(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    const CRLF: &[u8] = b"\r\n";
+    let (s, len, end) = match args {
+        [Value::Str(s)] => (s, 76, CRLF),
+        [Value::Str(s), Value::Int(l)] => (s, *l, CRLF),
+        [Value::Str(s), Value::Int(l), Value::Str(e)] => (s, *l, e.as_bytes()),
+        _ => return None,
+    };
+    if len <= 0 {
+        return None;
+    }
+    let chunks = s.len() / usize::try_from(len).unwrap_or(usize::MAX) + 1;
+    let alloc = s.len().saturating_add(chunks.saturating_mul(end.len()));
+    if !fits(zstr_size(alloc)) {
+        return None;
+    }
+    transform::chunk_split(s.as_bytes(), len, end)
+        .ok()
+        .map(str_value)
+}
+
+/// `ucwords()` (ref: `ext/standard/string.c`).
+fn ucwords(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let (s, delims) = match args {
+        [Value::Str(s)] => (s, transform::UCWORDS_DEFAULT_DELIMITERS),
+        [Value::Str(s), Value::Str(d)] => (s, d.as_bytes()),
+        _ => return None,
+    };
+    let mut n = Notices::new();
+    let r = transform::ucwords(s.as_bytes(), delims, &mut n);
+    n.is_empty().then(|| str_value(r))
+}
+
+/// `hex2bin()` of a valid hexadecimal string (ref: `ext/standard/string.c`).
+fn hex2bin(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let [Value::Str(s)] = args else {
+        return None;
+    };
+    let mut n = Notices::new();
+    let r = transform::hex2bin(s.as_bytes(), &mut n)?;
+    n.is_empty().then(|| str_value(r))
+}
+
+/// `str_ireplace()` of three strings, without a count (ref:
+/// `ext/standard/string.c` `php_str_replace_in_subject`).
+fn str_ireplace(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let [Value::Str(needle), Value::Str(replace), Value::Str(subject)] = args else {
+        return None;
+    };
+    let (sb, rb, hay) = (needle.as_bytes(), replace.as_bytes(), subject.as_bytes());
+    if hay.is_empty() {
+        return Some(Value::Str(subject.clone()));
+    }
+    if sb.is_empty() {
+        return None;
+    }
+    if rb.len() > sb.len() {
+        // The most the result can be, as the handler's reservation bounds it.
+        let grown = hay
+            .len()
+            .saturating_add((hay.len() / sb.len()).saturating_mul(rb.len() - sb.len()));
+        if !fits(zstr_size(grown)) {
+            return None;
+        }
+    }
+    match transform::str_replace(
+        hay,
+        ReplaceArg::One::<&[u8]>(sb),
+        ReplaceArg::One::<&[u8]>(rb),
+        true,
+    ) {
+        Ok((_, 0)) => Some(Value::Str(subject.clone())),
+        Ok((out, _)) => Some(str_value(out)),
+        Err(_) => None,
+    }
+}
+
+/// `html_entity_decode()` without an encoding (ref: `ext/standard/html.c`).
+fn html_entity_decode(vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let (s, flags) = match args {
+        [Value::Str(s)] => (s, html::DEFAULT_FLAGS),
+        [Value::Str(s), Value::Int(f)] => (s, *f),
+        _ => return None,
+    };
+    if search::find_byte(s.as_bytes(), b'&').is_none() {
+        return Some(Value::Str(s.clone()));
+    }
+    let mut n = Notices::new();
+    let r = with_default_charset(vm, |cs| {
+        html::html_entity_decode(s.as_bytes(), flags, cs, &mut n)
+    });
+    n.is_empty().then(|| str_value(r))
+}
+
+/// `htmlentities()` without an encoding (ref: `ext/standard/html.c`).
+fn htmlentities(vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let (s, flags) = match args {
+        [Value::Str(s)] => (s, html::DEFAULT_FLAGS),
+        [Value::Str(s), Value::Int(f)] => (s, *f),
+        _ => return None,
+    };
+    let mut n = Notices::new();
+    let r = with_default_charset(vm, |cs| {
+        html::htmlentities(s.as_bytes(), flags, cs, true, &mut n)
+    });
+    n.is_empty().then(|| str_value(r))
+}
+
+/// `wordwrap()` (ref: `ext/standard/string.c`).
+fn wordwrap(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    const NL: &[u8] = b"\n";
+    let (text, width, brk, cut) = match args {
+        [Value::Str(t)] => (t, 75, NL, false),
+        [Value::Str(t), Value::Int(w)] => (t, *w, NL, false),
+        [Value::Str(t), Value::Int(w), Value::Str(b)] => (t, *w, b.as_bytes(), false),
+        [Value::Str(t), Value::Int(w), Value::Str(b), Value::Bool(c)] => {
+            (t, *w, b.as_bytes(), *c)
+        }
+        _ => return None,
+    };
+    if text.is_empty() {
+        return Some(Value::Str(text.clone()));
+    }
+    if brk.is_empty() || (width == 0 && cut) {
+        return None;
+    }
+    // The buffer `php_wordwrap()` allocates up front.
+    let tl = text.len();
+    let alloc = if brk.len() == 1 && !cut {
+        tl
+    } else if width > 0 {
+        let chk = tl / usize::try_from(width).unwrap_or(usize::MAX) + 1;
+        tl.saturating_add(chk.saturating_mul(brk.len()))
+    } else {
+        tl.saturating_mul(brk.len() + 1)
+    };
+    if !fits(zstr_size(alloc)) {
+        return None;
+    }
+    transform::wordwrap(text.as_bytes(), width, brk, cut)
+        .ok()
+        .map(str_value)
+}
+
+/// `substr_replace()` of a string by a string (ref: `ext/standard/string.c`).
+fn substr_replace(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let (s, r, from, len) = match args {
+        [Value::Str(s), Value::Str(r), Value::Int(f)] => (s, r, *f, None),
+        [Value::Str(s), Value::Str(r), Value::Int(f), Value::Int(l)] => (s, r, *f, Some(*l)),
+        _ => return None,
+    };
+    Some(str_value(search::substr_replace(
+        s.as_bytes(),
+        r.as_bytes(),
+        from,
+        len,
+    )))
+}
+
+/// `implode()` and `join()` of an array of strings and integers (ref:
+/// `ext/standard/string.c` `php_implode`).
+fn implode(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let empty = ZStr::empty();
+    let (glue, pieces) = match args {
+        [Value::Array(p)] => (&empty, p),
+        [Value::Str(g), Value::Array(p)] => (g, p),
+        _ => return None,
+    };
+    let count = pieces.len();
+    if count == 0 {
+        return Some(Value::Str(ZStr::empty()));
+    }
+    let mut known = 0usize;
+    let mut all_str = true;
+    let mut valid = count == 1 || glue.is_valid_utf8();
+    for v in pieces.values() {
+        match v {
+            Value::Str(s) => {
+                if count == 1 {
+                    return Some(Value::Str(s.clone()));
+                }
+                known = known.saturating_add(s.len());
+                valid &= s.is_valid_utf8();
+            }
+            Value::Int(n) => {
+                all_str = false;
+                known = known.saturating_add(long_str_len(*n));
+            }
+            _ => return None,
+        }
+    }
+    let total = known.saturating_add(glue.len().saturating_mul(count - 1));
+    if !fits(zstr_size(total)) {
+        return None;
+    }
+    if all_str {
+        let strs = pieces.values().map(|v| match v {
+            Value::Str(s) => s.as_bytes(),
+            _ => &[],
+        });
+        return Some(Value::Str(ZStr::join_exact(
+            glue.as_bytes(),
+            total,
+            valid,
+            strs,
+        )));
+    }
+    let mut out = ZStrBuilder::with_capacity(total);
+    for (i, v) in pieces.values().enumerate() {
+        if i > 0 {
+            out.push_bytes(glue.as_bytes());
+        }
+        match v {
+            Value::Str(s) => out.push_bytes(s.as_bytes()),
+            Value::Int(n) => out.push_long(*n),
+            _ => {}
+        }
+    }
+    let out = out.finish();
+    if valid && !out.is_valid_utf8() {
+        out.mark_valid_utf8();
+    }
+    Some(Value::Str(out))
+}
+
+/// The non-overlapping occurrences of the non-empty `needle` in `hay`.
+fn occurrences(hay: &[u8], needle: &[u8]) -> usize {
+    if needle.len() > hay.len() {
+        return 0;
+    }
+    if let [b] = needle {
+        #[allow(clippy::naive_bytecount)]
+        return hay.iter().filter(|&&c| c == *b).count();
+    }
+    let mut count = 0;
+    let mut p = 0;
+    while let Some(r) = search::memnstr(&hay[p..], needle) {
+        count += 1;
+        p += r + needle.len();
+    }
+    count
+}
+
+/// `explode()` with a non-empty separator (ref: `ext/standard/string.c`
+/// `php_explode`).
+fn explode(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let (sep, s, limit) = match args {
+        [Value::Str(sep), Value::Str(s)] => (sep, s, i64::MAX),
+        [Value::Str(sep), Value::Str(s), Value::Int(l)] => (sep, s, *l),
+        _ => return None,
+    };
+    if sep.is_empty() {
+        return None;
+    }
+    let (sb, hay) = (sep.as_bytes(), s.as_bytes());
+    let pieces = occurrences(hay, sb) + 1;
+    if !fits(pieces.saturating_mul(ELEM_EMPTY).saturating_add(hay.len())) {
+        return None;
+    }
+    // Every piece kept: the list built to size, with no vector of the pieces.
+    if pieces > 1 && i64::try_from(pieces).is_ok_and(|p| limit >= p) {
+        return Some(Value::Array(ZArray::from_list_sized(
+            pieces,
+            search::split_all(sb, hay).map(|p| Value::Str(ZStr::init_fast(p))),
+        )));
+    }
+    let parts = search::explode_slices(sb, hay, limit).ok()?;
+    Some(Value::Array(ZArray::from_values(parts.into_iter().map(
+        |p| {
+            Value::Str(if p.len() == hay.len() {
+                s.clone()
+            } else {
+                ZStr::init_fast(p)
+            })
+        },
+    ))))
+}
+
 /// `mt_getrandmax()`, `getrandmax()`.
 fn getrandmax(_vm: &Vm, args: &[&Value]) -> Option<Value> {
     args.is_empty().then_some(Value::Int(2_147_483_647))
@@ -77,4 +515,24 @@ pub(super) const ENTRIES: &[Entry] = &[
     (b"stripslashes", stripslashes),
     (b"mt_getrandmax", getrandmax),
     (b"getrandmax", getrandmax),
+    (b"nl2br", nl2br),
+    (b"chop", chop),
+    (b"basename", basename),
+    (b"quoted_printable_decode", quoted_printable_decode),
+    (b"str_word_count", str_word_count),
+    (b"stripcslashes", stripcslashes),
+    (b"base64_decode", base64_decode),
+    (b"chunk_split", chunk_split),
+    (b"soundex", soundex),
+    (b"ucwords", ucwords),
+    (b"quotemeta", quotemeta),
+    (b"hex2bin", hex2bin),
+    (b"str_ireplace", str_ireplace),
+    (b"html_entity_decode", html_entity_decode),
+    (b"htmlentities", htmlentities),
+    (b"wordwrap", wordwrap),
+    (b"substr_replace", substr_replace),
+    (b"implode", implode),
+    (b"join", implode),
+    (b"explode", explode),
 ];
