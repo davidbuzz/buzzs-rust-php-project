@@ -358,12 +358,16 @@ pub(crate) struct Parser<'a> {
 
 /// A scratch list from `pool` for a list being parsed, to be finished by
 /// [`exact`].
+///
+/// A parser's pools start empty, so a new list starts with room for 16
+/// elements rather than growing from 4 by copying.
 pub(crate) fn scratch<T>(pool: &mut Vec<Vec<T>>) -> Vec<T> {
-    pool.pop().unwrap_or_default()
+    pool.pop().unwrap_or_else(|| Vec::with_capacity(16))
 }
 
 /// The list in `buf` moved into one allocation of exactly its length,
-/// `buf` back to `pool` (unless it grew large). The AST of a large file is
+/// `buf` back to `pool` (unless it grew very large: a large array literal
+/// keeps its room for the next one, which then does not regrow). The AST of a large file is
 /// held whole while it compiles, so its lists keep no spare room; parsed
 /// into a `Vec` and shrunk, each list was allocated twice (a `Vec`'s first
 /// allocation holds four elements, `shrink_to_fit` reallocated it).
@@ -371,7 +375,7 @@ pub(crate) fn exact<T>(pool: &mut Vec<Vec<T>>, mut buf: Vec<T>) -> Vec<T> {
     // Collected, not taken: the new list is allocated at its length.
     #[allow(clippy::drain_collect)]
     let out: Vec<T> = buf.drain(..).collect();
-    if buf.capacity() <= 64 {
+    if buf.capacity() <= 1024 {
         pool.push(buf);
     }
     out
