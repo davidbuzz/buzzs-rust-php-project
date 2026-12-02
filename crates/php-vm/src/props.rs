@@ -1918,7 +1918,7 @@ impl Vm {
         }
         let lazy_target = self.lazy_object_for_write(o, name)?;
         let o = &lazy_target;
-        if crate::place::take_nonvar_ref(self.frames.len()) {
+        if crate::place::take_nonvar_ref(self.frame_key()) {
             return self.assign_property_nonvar_ref(o, name, r.deref());
         }
         if let Some(r) = self.assign_uninit_typed_prop_ref(o, name, &r)? {

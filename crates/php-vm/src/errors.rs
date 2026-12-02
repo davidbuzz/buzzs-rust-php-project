@@ -187,7 +187,7 @@ impl Vm {
             return Ok(());
         }
         if let Some((depth, kind, name)) = &self.including {
-            if *depth == self.frames.len() {
+            if *depth == self.frame_key() {
                 let (kind, name) = (*kind, name.clone());
                 let origin = self.include_error_origin(kind, name.as_bytes());
                 if self.ini.get_bool("html_errors") {

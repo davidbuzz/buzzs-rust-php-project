@@ -1233,7 +1233,7 @@ impl Vm {
         if let Some(opener) = self.include_opener {
             // A docref error raised while the opener reads (a user filter's
             // leftover buckets) is the include's: `include(): ...`.
-            let depth = self.frames.len();
+            let depth = self.frame_key();
             let prev = self.including.replace((depth, kind_name, s.clone()));
             let opened = opener(self, name, kind_name);
             self.including = prev;

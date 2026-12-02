@@ -1399,13 +1399,13 @@ thread_local! {
     /// and the increment still happens; `Vm::place_incdec` throws it after
     /// writing the result (see `Vm::rw_dynamic_threw`).
     static RW_THROW: std::cell::Cell<Option<Throw>> = const { std::cell::Cell::new(None) };
-    /// The frame depth of the silent write-back walk of `++`/`--` (after
+    /// The frame ([`Vm::frame_key`]) of the silent write-back walk of `++`/`--` (after
     /// `FETCH_DIM_RW` has reported the offsets): the container walks it
     /// reaches through objects drop their diagnostics too.
     static QUIET_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-/// Whether the property reference assignment at frame depth `depth` is the
+/// Whether the property reference assignment in frame `depth` ([`Vm::frame_key`]) is the
 /// `ZEND_RETURNS_FUNCTION` case of [`Vm::place_assign_ref`] (a call result
 /// that is not a reference); clears the mark.
 pub(crate) fn take_nonvar_ref(depth: usize) -> bool {
@@ -3222,7 +3222,7 @@ impl Vm {
     ) -> VmResult<Value> {
         let mut w = wop;
         // The write-back walk of `++`/`--` (see `QUIET_AT`).
-        let quiet = QUIET_AT.with(std::cell::Cell::get) == Some(self.frames.len());
+        let quiet = QUIET_AT.with(std::cell::Cell::get) == Some(self.frame_key());
         let (s, diags) = if !quiet && self.live_walk(segs, &w) {
             match self.run_live(segs, &mut w, &mut walk) {
                 Live::Walked(s, d) => (s, d),
@@ -5135,8 +5135,7 @@ impl Vm {
             // offsets (and reported them) once already, also those of the
             // containers reached through properties (`QUIET_AT`).
             let through_props = segs.iter().any(|s| matches!(s, RSeg::Prop(_)));
-            let quiet =
-                through_props.then(|| QUIET_AT.with(|q| q.replace(Some(self.frames.len()))));
+            let quiet = through_props.then(|| QUIET_AT.with(|q| q.replace(Some(self.frame_key()))));
             let r = if let Some((obj, idx)) = self.cached_container_of(pid, &segs) {
                 drop(base2);
                 self.write_cached_container(&obj, idx, &segs, WOp::Assign(nv))
@@ -5235,7 +5234,7 @@ impl Vm {
     #[inline(never)]
     fn place_assign_ref_nonvar_prop(&mut self, pid: PlaceId, v: Value) -> VmResult<Value> {
         let (base, segs) = self.resolve_place(pid, true)?;
-        let depth = self.frames.len();
+        let depth = self.frame_key();
         let saved = PENDING_NONVAR_REF.with(|c| c.replace(Some(depth)));
         let r = self.write_place(
             base,

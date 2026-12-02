@@ -5118,7 +5118,7 @@ pub struct Vm {
     pub output_handler_hooks: HashMap<ZStr, crate::ext::OutputHandlerHookFn>,
     /// `include` opener hook.
     pub include_opener: Option<crate::ext::IncludeOpenerFn>,
-    /// The include the opener hook is running (frame depth, kind, name):
+    /// The include the opener hook is running ([`Vm::frame_key`], kind, name):
     /// `php_verror` names `kind()` while the opline is on
     /// `ZEND_INCLUDE_OR_EVAL` and no function runs above it.
     pub(crate) including: Option<(usize, &'static str, ZStr)>,
@@ -5377,6 +5377,17 @@ impl Vm {
         }
     }
 
+    /// The identity of the running frame (its address: frames never move
+    /// while they live), for marks that must match only in the frame that
+    /// set them. A depth would also match a frame of another fiber's stack
+    /// at the same height after a switch.
+    #[inline]
+    pub(crate) fn frame_key(&self) -> usize {
+        self.frames
+            .last()
+            .map_or(0, |f| std::ptr::from_ref(f) as usize)
+    }
+
     /// Whether the running frame is on [`Vm::root_frames`] (no fiber runs).
     #[inline(always)]
     #[allow(clippy::inline_always)] // as `root_frames`
@@ -5447,10 +5458,17 @@ impl Vm {
     /// [`Vm::sync_global_frames`]). `None` when there is none.
     #[inline]
     pub(crate) fn global_scope_top(&self) -> Option<usize> {
-        let globals = Rc::as_ptr(&self.globals);
-        self.root_frames()
-            .iter()
-            .take_while(|f| global(f))
+        Self::scope_top_in(self.root_frames(), Rc::as_ptr(&self.globals))
+    }
+
+    /// [`Vm::global_scope_top`] of `root`, the root stack.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // the `global` statement's fast path
+    fn scope_top_in(root: &FrameStack, globals: *const RefCell<VarStore>) -> Option<usize> {
+        root.iter()
+            .take_while(|f| {
+                f.kind == FrameKind::Main || std::ptr::eq(Rc::as_ptr(&f.vars_store), globals)
+            })
             .count()
             .checked_sub(1)
     }
@@ -5541,17 +5559,17 @@ impl Vm {
     pub(crate) fn bind_global_cached(&mut self, cv: u32, lit: u32) -> bool {
         // (A `global` statement runs in a function: the global scope's
         // frame is below it, on the root stack.)
-        if self.root_is_current() && self.frames.len() < 2 {
+        if self.resumers.is_empty() && self.frames.len() < 2 {
             return false;
         }
-        let Some(top) = self.global_scope_top() else {
-            return false;
-        };
         let r = {
             // The frame the generic bind would synchronise.
             // `root_frames()`, by the fields, as a borrow apart from
             // `global_main_cv`, written below.
             let root = self.resumers.first().unwrap_or(&self.frames);
+            let Some(top) = Self::scope_top_in(root, Rc::as_ptr(&self.globals)) else {
+                return false;
+            };
             let (Some(main), Some(cur)) = (root.get(top), self.frames.last()) else {
                 return false;
             };
