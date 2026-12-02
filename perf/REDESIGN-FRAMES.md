@@ -1282,3 +1282,27 @@ plans, frame set-up and release) rather than any one step. Closing it needs
 the interpreter loop and call path restructured (one dispatch loop over one
 instruction form, frames in one stack block), not further trims; the
 `target/perfwork/buckets.py` and `rtdiff.py` scripts reproduce the split.
+
+#### Op counts (temporary counters, not committed; Laravel PHPUnit, 3 Dec 2026)
+
+About 380,000 dispatches: 98,000 iterations of `Vm::run`'s op loop and 281,000
+tape instructions (the same with the JIT off). At ~75M of interpreter and call
+path self cost that is ~200 instructions per dispatch; C's `execute_ex` runs
+the same code in ~11M.
+
+The tape hands control back ~79,000 times: `TOp::Exit` 51,800 (an op it has no
+instruction for), `Ext` 19,600, `VmOp` 7,900, each a round trip through
+`run_tape`'s exit, `Vm::run`'s checks and a later re-entry. Ops in the general
+loop: `FramelessICall` 13,977, `Nop` 13,833, `Send` 8,549, `ArrayAdd` 8,318,
+`Bin` 7,622, `DoCall` 6,644, `Return` 5,199, `InitStaticCall` 3,179, `AssignCv`
+2,683, `InitMethodCall` 2,663, `FetchObjProp` 2,553, `AssignObjProp` 2,349,
+`InitFCall` 2,204, `Free` 2,024, `Include` 1,998, `DeclareClass` 1,809. Tape:
+`CallInit` 36,548, `JmpZT` 22,153, `Jmp` 14,621, `FeFetchV` 13,696, `FramelessQ`
+13,293, `AssignT` 8,767, `FetchObjProp` 8,557, `StaticProp` 7,747.
+
+Plan, in measurable steps: (1) tape rows for the general-loop ops above
+(builtin calls not yet taken, `ArrayAdd`, `Send`, `Bin`, `AssignCv`), so a
+function's ops stay on the tape instead of exiting; (2) `Nop`s skipped when the
+tape is built (and by the general loop's jump targets); (3) then the call path
+on the tape (`DoCall`/`Return` rows that make the frame switch in place), and
+only after that the frame layout.
