@@ -993,3 +993,17 @@ source line above ~6M) and allocation (+90M) are the larger gaps. The
 lexer is at parity. First cut: indentation skipped eight bytes at a time
 (`skip_spaces`, SWAR), lexing 263.9M -> 260.6M on the 1,889 files,
 token and AST hashes unchanged.
+
+Outside compiling, the same run (callgrind `--toggle-collect` on
+`compile_source_default` / `compile_file`): ours 342M, C 136M (startup
+included: 21M vs 56M). Executing and calling is ~141M of ours; class
+linking ~29M, name hashing ~25M, allocation ~22M, tape lowering ~12M,
+path resolution ~11M, a long tail after. So the frame work (3.4/3.5)
+does have a ~100M target in the apps; the parser has a similar one.
+
+Validator trims (parse of the 1,889 files, with the lexer cut above:
+622.9M -> 615.6M, hashes unchanged, gate 0 of 12,630 changed): a
+method's context records constructor/destructor as a flag instead of a
+lower-cased copy of its name (one allocation per method), and literal
+leaves are answered before `expr_full`'s large prologue (its entry and
+exit were the validator's two costliest lines).
