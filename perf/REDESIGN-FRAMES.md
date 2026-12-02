@@ -1230,3 +1230,14 @@ lines: `?` moving 72-byte `Expr` results up the recursive descent
 lexer's, now fixed), the counting allocator's accounting (atomics
 11M, relaxed loads/stores). The `?` cost is the case for a smaller
 `Expr` (boxed rare kinds, 72 -> 32-40 bytes).
+
+Parser: skip the calls that would do nothing. A primary is passed to
+`parse_postfix` only when it is parenthesized or a postfix token
+follows, and to `finish_variable` only when it is a variable; an
+operand goes to `parse_binary_loop` only when an operator, `?`,
+`instanceof` or `|>` follows. Each skipped call moved the 72-byte
+`Expr` in and out. Parsing the Laravel files 585.04M -> 575.42M
+(identical output); PHPUnit 1,255.43M -> 1,245.83M (-0.77%),
+route:list 702.75M -> 696.57M; gate 0 of 12,630 changed. The two
+helpers must be `inline(always)` (as plain `inline` they stay calls:
++6.6M). `#[inline]` on `parse_unary` changed nothing.
