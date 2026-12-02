@@ -1125,3 +1125,13 @@ was tried first: converting each compiled function's Vec into it
 copies the elements again (+1.3M at compile time), cancelling the gain.
 Laravel PHPUnit 1,292.25M -> 1,291.46M (-0.06%), route:list 724.13M ->
 723.24M; PHPT gate 0 of 12,630 changed.
+
+Link-time checks that walked the whole method table: the abstract-method
+check probes it per name only when a walk over its values finds an
+abstract method (−1.85M); `check_override` looks for `#[\Override]` in the
+declaration's and the used traits' methods, not the inherited ones;
+`check_interface_methods` makes display names only for an error; own
+property declarations are borrowed (`Cow`), not cloned, in `build_class`
+(together −2.66M). Laravel PHPUnit 1,291.46M -> 1,286.96M (−0.35%),
+route:list 723.24M -> 720.27M; PHPT gate 0 of 12,630 changed (all but
+the `Cow` change; that one: 2,372 class/trait/property/reflection tests).
