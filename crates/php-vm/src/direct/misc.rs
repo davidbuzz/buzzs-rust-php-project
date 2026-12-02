@@ -4,6 +4,7 @@
 
 use super::{str_value, Entry};
 use crate::vm::Vm;
+use php_bcmath::{BcError, BcMath};
 use php_runtime::{Value, ZStr};
 
 /// `checkdate(int $month, int $day, int $year)`
@@ -142,6 +143,136 @@ fn str_repeat(_vm: &Vm, args: &[&Value]) -> Option<Value> {
     Some(Value::Str(out))
 }
 
+/// The longest operand and the largest scale the `bc*()` functions answer
+/// here (a larger one is the handler's, which checks the memory limit).
+const BC_MAX_LEN: usize = 256;
+const BC_MAX_SCALE: i64 = 1000;
+/// `bcpow()`: the longest base and exponent answered (the result has at
+/// most `32 * 99` digits).
+const BC_POW_BASE_LEN: usize = 32;
+const BC_POW_EXPO_LEN: usize = 2;
+
+/// An operand's bytes: a string (an int would be a `TypeError` under
+/// `strict_types`).
+fn bc_operand(v: &Value) -> Option<&[u8]> {
+    match v {
+        Value::Str(s) => Some(s.as_bytes()).filter(|b| b.len() <= BC_MAX_LEN),
+        _ => None,
+    }
+}
+
+/// The `$scale` argument: absent or `null` is `bcmath.scale`.
+fn bc_scale(vm: &Vm, arg: Option<&&Value>) -> Option<i64> {
+    match arg {
+        Some(Value::Int(s)) => Some(*s),
+        None | Some(Value::Null) => Some(vm.ini_long("bcmath.scale")),
+        _ => None,
+    }
+    .filter(|s| (0..=BC_MAX_SCALE).contains(s))
+}
+
+fn bc_state(scale: i64) -> BcMath {
+    let mut bc = BcMath::new();
+    bc.set_ini_scale(scale);
+    bc
+}
+
+fn bc_string(r: Result<String, BcError>) -> Option<Value> {
+    r.ok().map(|s| str_value(s.into_bytes()))
+}
+
+type BcBinary = fn(&BcMath, &[u8], &[u8], Option<i64>) -> Result<String, BcError>;
+
+/// Shared body of `bcadd()` and the like: two operands and a scale.
+fn bc_binary(vm: &Vm, args: &[&Value], f: BcBinary, max_len: usize) -> Option<Value> {
+    if !(2..=3).contains(&args.len()) {
+        return None;
+    }
+    let scale = bc_scale(vm, args.get(2))?;
+    let a = bc_operand(args[0])?;
+    let b = bc_operand(args[1])?;
+    if a.len() > max_len || b.len() > max_len {
+        return None;
+    }
+    bc_string(f(&bc_state(scale), a, b, Some(scale)))
+}
+
+/// `bcadd(string $num1, string $num2, ?int $scale = null)`
+/// (ref: `ext/bcmath/bcmath.c` `PHP_FUNCTION(bcadd)`).
+fn bcadd(vm: &Vm, args: &[&Value]) -> Option<Value> {
+    bc_binary(vm, args, BcMath::bcadd, BC_MAX_LEN)
+}
+
+/// `bcsub(string $num1, string $num2, ?int $scale = null)`.
+fn bcsub(vm: &Vm, args: &[&Value]) -> Option<Value> {
+    bc_binary(vm, args, BcMath::bcsub, BC_MAX_LEN)
+}
+
+/// `bcmul(string $num1, string $num2, ?int $scale = null)`.
+fn bcmul(vm: &Vm, args: &[&Value]) -> Option<Value> {
+    bc_binary(vm, args, BcMath::bcmul, BC_MAX_LEN)
+}
+
+/// `bcdiv(string $num1, string $num2, ?int $scale = null)`.
+fn bcdiv(vm: &Vm, args: &[&Value]) -> Option<Value> {
+    bc_binary(vm, args, BcMath::bcdiv, BC_MAX_LEN)
+}
+
+/// `bcmod(string $num1, string $num2, ?int $scale = null)`.
+fn bcmod(vm: &Vm, args: &[&Value]) -> Option<Value> {
+    bc_binary(vm, args, BcMath::bcmod, BC_MAX_LEN)
+}
+
+/// `bcpow(string $num, string $exponent, ?int $scale = null)` of a small
+/// result.
+fn bcpow(vm: &Vm, args: &[&Value]) -> Option<Value> {
+    if args
+        .get(1)
+        .is_none_or(|e| bc_operand(e).is_none_or(|e| e.len() > BC_POW_EXPO_LEN))
+    {
+        return None;
+    }
+    bc_binary(vm, args, BcMath::bcpow, BC_POW_BASE_LEN)
+}
+
+/// `bcsqrt(string $num, ?int $scale = null)`.
+fn bcsqrt(vm: &Vm, args: &[&Value]) -> Option<Value> {
+    if !(1..=2).contains(&args.len()) {
+        return None;
+    }
+    let scale = bc_scale(vm, args.get(1))?;
+    let n = bc_operand(args[0])?;
+    bc_string(bc_state(scale).bcsqrt(n, Some(scale)))
+}
+
+/// `bccomp(string $num1, string $num2, ?int $scale = null)`.
+fn bccomp(vm: &Vm, args: &[&Value]) -> Option<Value> {
+    if !(2..=3).contains(&args.len()) {
+        return None;
+    }
+    let scale = bc_scale(vm, args.get(2))?;
+    let a = bc_operand(args[0])?;
+    let b = bc_operand(args[1])?;
+    let r = bc_state(scale).bccomp(a, b, Some(scale)).ok()?;
+    Some(Value::Int(r))
+}
+
+/// `bcpowmod(string $num, string $exponent, string $modulus, ?int $scale = null)`
+/// of small operands.
+fn bcpowmod(vm: &Vm, args: &[&Value]) -> Option<Value> {
+    if !(3..=4).contains(&args.len()) {
+        return None;
+    }
+    let scale = bc_scale(vm, args.get(3))?;
+    let n = bc_operand(args[0])?;
+    let e = bc_operand(args[1])?;
+    let m = bc_operand(args[2])?;
+    if n.len() > 64 || e.len() > 64 || m.len() > 64 {
+        return None;
+    }
+    bc_string(bc_state(scale).bcpowmod(n, e, m, Some(scale)))
+}
+
 pub(super) const ENTRIES: &[Entry] = &[
     (b"checkdate", checkdate),
     (b"hash_equals", hash_equals),
@@ -151,4 +282,13 @@ pub(super) const ENTRIES: &[Entry] = &[
     (b"get_exception_handler", get_exception_handler),
     (b"get_include_path", get_include_path),
     (b"str_repeat", str_repeat),
+    (b"bcadd", bcadd),
+    (b"bcsub", bcsub),
+    (b"bcmul", bcmul),
+    (b"bcdiv", bcdiv),
+    (b"bcmod", bcmod),
+    (b"bcpow", bcpow),
+    (b"bcsqrt", bcsqrt),
+    (b"bccomp", bccomp),
+    (b"bcpowmod", bcpowmod),
 ];
