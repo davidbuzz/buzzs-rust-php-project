@@ -691,6 +691,14 @@ const J_ASSIGN_OPS: u16 = 50;
 /// temporary holding a value): run by the tape's own handler for the row,
 /// which looks a string key up ([`jit_row_dim_keyed`]).
 const C_DIMKEY: u16 = 51;
+/// `a op b` into a temporary ([`J_ARITH_TMP`]'s rows, `+`, `-` and `*`)
+/// with an operand the plan knows may be a float: decided by the
+/// operands' tags where it runs ([`Emitter::emit_arith_s`]); the result
+/// is an int or a float ([`TmpKind::Scalar`]).
+const J_ARITH_TMPS: u16 = 52;
+/// `$cv = a op b` ([`J_ARITH_CV`]'s rows) likewise, the variable fully
+/// stored (tag and payload) after its tag is checked to be a scalar.
+const J_ARITH_CVS: u16 = 53;
 
 /// Whether rows of class `c` may jump (their target is the row's `c`
 /// field, as for every tape instruction that jumps).
@@ -723,7 +731,13 @@ const NO_DST: u32 = u32::MAX;
 /// The number of tape instructions one whitelisted class consumes
 /// (fused rows cover the ops they merge).
 pub(crate) fn c_step(c: u16) -> usize {
-    if c == J_CMP || c == J_CMPS || c == J_ARITH_CV || c == J_NUMBIN_D || c == C_ABS || c == C_ROWBR
+    if c == J_CMP
+        || c == J_CMPS
+        || c == J_ARITH_CV
+        || c == J_ARITH_CVS
+        || c == J_NUMBIN_D
+        || c == C_ABS
+        || c == C_ROWBR
     {
         2
     } else if c == J_INCCMP {
@@ -818,6 +832,11 @@ pub(crate) struct JitMeta {
     /// row takes an array as well as a scalar (its truth is its element
     /// count; a copy of it is one more handle on it).
     pub(crate) arr: bool,
+    /// [`J_ARITH_TMPS`]/[`J_ARITH_CVS`]: the `KL` operand `a` is a float
+    /// literal, `lit_a` its bits.
+    pub(crate) fa: bool,
+    /// The same for operand `b`.
+    pub(crate) fb: bool,
 }
 
 /// The arithmetic ids `C_PROPOPA` accepts in `arith`: `jit_arith_id!`
@@ -890,6 +909,8 @@ impl Default for JitMeta {
             ca: false,
             cb: false,
             arr: false,
+            fa: false,
+            fb: false,
         }
     }
 }
@@ -1323,11 +1344,33 @@ fn classify(st: &St, inst: &Inst) -> Option<(u16, JitMeta)> {
     } else {
         KC
     };
+    // `+`, `-` and `*` also take a float literal: the row is then decided
+    // by its operands' tags (a float row, whatever the other operand is).
+    let float_ok = matches!(m.class, J_ARITH_TMP | J_ARITH_CV) && m.arith <= 2;
+    let lit = |off: u32, float: &mut bool| match resolved_lit(st, off) {
+        Some(v) => Some(v),
+        None if float_ok => {
+            *float = true;
+            resolved_float_lit(st, off)
+        }
+        None => None,
+    };
     if m.ka == KL {
-        m.lit_a = resolved_lit(st, inst.a)?;
+        let mut f = false;
+        m.lit_a = lit(inst.a, &mut f)?;
+        m.fa = f;
     }
     if m.kb == KL {
-        m.lit_b = resolved_lit(st, inst.b)?;
+        let mut f = false;
+        m.lit_b = lit(inst.b, &mut f)?;
+        m.fb = f;
+    }
+    if m.fa || m.fb {
+        m.class = if m.class == J_ARITH_TMP {
+            J_ARITH_TMPS
+        } else {
+            J_ARITH_CVS
+        };
     }
     Some((m.class, m))
 }
@@ -1846,6 +1889,22 @@ fn resolved_lit(st: &St, off: u32) -> Option<i64> {
     }
 }
 
+/// The bits of a float literal at byte offset `off` of the op array's
+/// literal table, as [`resolved_lit`] reads an int's.
+fn resolved_float_lit(st: &St, off: u32) -> Option<i64> {
+    // SAFETY: as `resolved_lit`.
+    unsafe {
+        let p = st.lits.add(off as usize);
+        if *p == TAG_FLOAT {
+            Some(std::ptr::read_unaligned(
+                p.add(PAYLOAD as usize).cast::<i64>(),
+            ))
+        } else {
+            None
+        }
+    }
+}
+
 /// The JIT's arithmetic id for a `NUM_OPS` index (`inst.e` of the generic
 /// numeric rows; `scalar.rs`'s table: 0 `/`, 1 `%`, 2 `<<`, 3 `>>`, 4 `|`,
 /// 5 `&`, 6 `^`, then the comparisons). `+`/`-`/`*` never reach this (the
@@ -2068,6 +2127,21 @@ fn add_class_guards(
                 kind != KT || !matches!(ts.kind(off), TmpKind::Bool | TmpKind::Null | TmpKind::Val)
             };
             number(m.ka, inst.a) && number(m.kb, inst.b)
+        }
+        // Arithmetic decided by its operands' tags: nothing to guard on
+        // the operands (as `J_CMPS`). A temporary destination is fully
+        // stored (the weak guard, as `J_ARITH_TMP`'s); a variable one has
+        // its tag checked by the row (a scalar, nothing to release) and
+        // is then fully stored.
+        J_ARITH_TMPS | J_ARITH_CVS => {
+            m.ca = false;
+            m.cb = false;
+            let number = |kind: u8, off: u32| {
+                kind != KT || !matches!(ts.kind(off), TmpKind::Bool | TmpKind::Null | TmpKind::Val)
+            };
+            number(m.ka, inst.a)
+                && number(m.kb, inst.b)
+                && (class == J_ARITH_CVS || fresh_dst(inst.c, guards))
         }
         // `abs(x)`: the operand is read as an int; a result temporary is
         // fully stored.
@@ -3874,6 +3948,22 @@ fn plan(
                     // `$cv op= v` of a float, as the comparison.
                     m.class = J_ASSIGN_OPS;
                     J_ASSIGN_OPS
+                } else if matches!(c, J_ARITH_TMP | J_ARITH_CV)
+                    && m.arith <= 2
+                    && (cv_holds_float(st, m.ka, tape[i].a)
+                        || cv_holds_float(st, m.kb, tape[i].b)
+                        || (c == J_ARITH_CV && cv_holds_float(st, KC, tape[i].c)))
+                {
+                    // `a op b` with a variable that holds a float now
+                    // (an operand, or the destination the int row would
+                    // keep `Int`), as the comparison.
+                    let s = if c == J_ARITH_TMP {
+                        J_ARITH_TMPS
+                    } else {
+                        J_ARITH_CVS
+                    };
+                    m.class = s;
+                    s
                 } else {
                     c
                 };
@@ -4122,6 +4212,28 @@ fn plan(
                 meta[j].class = J_ASSIGN_OPS;
             }
         }
+        // `a op b` likewise: an operand (or, for `$cv = a op b`, the
+        // destination) that may be a float as far as the plan knows.
+        if matches!(class[j], J_ARITH_TMP | J_ARITH_CV) && meta[j].arith <= 2 {
+            let inst = &tape[head + j];
+            let scalar = |kind: u8, off: u32| match kind {
+                KT => ts.kind(off) == TmpKind::Scalar,
+                KC => cvbools.contains(&off),
+                _ => false,
+            };
+            if scalar(meta[j].ka, inst.a)
+                || scalar(meta[j].kb, inst.b)
+                || (class[j] == J_ARITH_CV && cvbools.contains(&inst.c))
+            {
+                let s = if class[j] == J_ARITH_TMP {
+                    J_ARITH_TMPS
+                } else {
+                    J_ARITH_CVS
+                };
+                class[j] = s;
+                meta[j].class = s;
+            }
+        }
         if matches!(class[j], C_DIMR | C_DIMW | C_DIMOP) {
             let non_int = |kind: u8, off: u32| match kind {
                 KT => matches!(ts.kind(off), TmpKind::Bool | TmpKind::Null),
@@ -4267,6 +4379,19 @@ fn plan(
                     }
                 }
                 ts.set(inst.c, TmpKind::Int);
+            }
+            // An int or a float, fully stored; the operands are left as
+            // they were.
+            J_ARITH_TMPS => ts.set(tape[head + j].c, TmpKind::Scalar),
+            // The variable may be a float from here on (and from the
+            // second iteration on, wherever it is read).
+            J_ARITH_CVS => {
+                let c = tape[head + j].c;
+                for list in [&mut cvbools, &mut ever_nonint] {
+                    if !list.contains(&c) {
+                        list.push(c);
+                    }
+                }
             }
             C_ABS => {
                 let c = tape[head + j].c;
@@ -6158,6 +6283,8 @@ impl Emitter {
             }
             J_CMPS => self.emit_cmps(m, &inst, i, j),
             J_ASSIGN_OPS => self.emit_assign_ops(m, &inst, i),
+            J_ARITH_TMPS => self.emit_arith_s(m, &inst, i, KT),
+            J_ARITH_CVS => self.emit_arith_s(m, &inst, i, KC),
             J_INCCMP => {
                 // `b` is read *before* the increment (it may be the
                 // same slot as `a`).
@@ -7594,6 +7721,138 @@ impl Emitter {
         // movsd [variable's payload], xmm0 (`F2 0F 11 /r`).
         self.put(&[0xF2, 0x0F, 0x11, Self::rm3(KC, 0)]);
         self.put(&inst.a.wrapping_add(PAYLOAD).to_le_bytes());
+        self.set_label(done);
+    }
+
+    /// One operand of a float row as a double in `xmm<x>`: a float
+    /// literal's bits (`float_lit`), an int literal converted, a slot's
+    /// float, or its int converted; any other slot leaves through `side`.
+    fn num_to_xmm(&mut self, x: u8, kind: u8, off: u32, lit: i64, float_lit: bool, side: Target) {
+        if float_lit {
+            self.movabs_rax(lit);
+            // movq xmm<x>, rax (`66 REX.W 0F 6E /r`).
+            self.put(&[0x66, REX_W, 0x0F, 0x6E, 0xC0 | (x << 3)]);
+        } else if kind == KC || kind == KT {
+            let (int, done) = (self.synth_label(), self.synth_label());
+            self.cmpb(kind, off, TAG_FLOAT);
+            self.jcc(0x85, Target::Label(int)); // jne
+            self.movsd_slot(x, kind, off);
+            self.jmp(Target::Label(done));
+            self.set_label(int);
+            self.cmpb(kind, off, TAG_INT);
+            self.jcc(0x85, side); // jne
+            self.cvtsi2sd_slot(x, kind, off);
+            self.set_label(done);
+        } else {
+            self.to_rax(kind, off, lit);
+            self.cvtsi2sd_rax(x);
+        }
+    }
+
+    /// Emit `a op b` (`+`, `-`, `*`) into `inst.c` (a temporary for
+    /// [`J_ARITH_TMPS`], a variable for [`J_ARITH_CVS`]) for operands the
+    /// plan does not know to be ints: by their tags, two ints as the int
+    /// row computes them (an overflow, which makes a float, leaves before
+    /// any store); a float with a float or an int (in either order) as
+    /// doubles (`ZEND_ADD`'s `(double) lval op dval`). Any other operand,
+    /// and a variable destination that holds no scalar (a value to
+    /// release, a reference, nothing), leave the row to the interpreter.
+    /// The destination is fully stored, payload then tag.
+    fn emit_arith_s(&mut self, m: JitMeta, inst: &Inst, i: usize, dk: u8) {
+        let side = Target::Side(i);
+        let slot = |k: u8| k == KC || k == KT;
+        let dst = inst.c;
+        // A variable destination: a null, a bool, an int or a float,
+        // which the store replaces with nothing to release. (Unsigned:
+        // `TAG_NULL` is 0, and every tag above `TAG_FLOAT` leaves.)
+        if dk == KC {
+            self.cmpb(KC, dst, TAG_FLOAT);
+            self.jcc(0x87, side); // ja
+        }
+        if m.fa || m.fb {
+            // A float literal: a float whatever the other operand is.
+            self.num_to_xmm(0, m.ka, inst.a, m.lit_a, m.fa, side);
+            self.num_to_xmm(1, m.kb, inst.b, m.lit_b, m.fb, side);
+            self.put(&[
+                0xF2,
+                0x0F,
+                [0x58, 0x5C, 0x59][usize::from(m.arith.min(2))],
+                0xC1,
+            ]);
+            self.put(&[0xF2, 0x0F, 0x11, Self::rm3(dk, 0)]);
+            self.put(&dst.wrapping_add(PAYLOAD).to_le_bytes());
+            self.store_tag_base(dk, dst, TAG_FLOAT);
+            return;
+        }
+        let (a_other, b_other) = (self.synth_label(), self.synth_label());
+        let (floats, done) = (self.synth_label(), self.synth_label());
+        // Two ints.
+        if slot(m.ka) {
+            self.cmpb(m.ka, inst.a, TAG_INT);
+            self.jcc(0x85, Target::Label(a_other)); // jne
+        }
+        if slot(m.kb) {
+            self.cmpb(m.kb, inst.b, TAG_INT);
+            self.jcc(0x85, Target::Label(b_other)); // jne
+        }
+        self.to_rax(m.ka, inst.a, m.lit_a);
+        self.to_r9(m.kb, inst.b, m.lit_b);
+        match m.arith {
+            0 => self.put(&[REX_W | REX_R, 0x01, 0xC8]), // add rax, r9
+            1 => self.put(&[REX_W | REX_R, 0x29, 0xC8]), // sub rax, r9
+            _ => self.put(&[REX_W | REX_B, 0x0F, 0xAF, 0xC1]), // imul rax, r9
+        }
+        self.jcc(0x80, side); // jo: overflow, before the store
+        self.store_int(dk, dst);
+        self.store_tag_base(dk, dst, TAG_INT);
+        self.jmp(Target::Label(done));
+        // An int and no int: a float, or the interpreter's.
+        if slot(m.kb) {
+            self.set_label(b_other);
+            self.cmpb(m.kb, inst.b, TAG_FLOAT);
+            self.jcc(0x85, side); // jne
+            if slot(m.ka) {
+                self.cvtsi2sd_slot(0, m.ka, inst.a);
+            } else {
+                self.to_rax(m.ka, inst.a, m.lit_a);
+                self.cvtsi2sd_rax(0);
+            }
+            self.movsd_slot(1, m.kb, inst.b);
+            self.jmp(Target::Label(floats));
+        }
+        // No int and anything: a float with a float or an int.
+        if slot(m.ka) {
+            self.set_label(a_other);
+            self.cmpb(m.ka, inst.a, TAG_FLOAT);
+            self.jcc(0x85, side); // jne
+            self.movsd_slot(0, m.ka, inst.a);
+            if slot(m.kb) {
+                let b_int = self.synth_label();
+                self.cmpb(m.kb, inst.b, TAG_FLOAT);
+                self.jcc(0x85, Target::Label(b_int)); // jne
+                self.movsd_slot(1, m.kb, inst.b);
+                self.jmp(Target::Label(floats));
+                self.set_label(b_int);
+                self.cmpb(m.kb, inst.b, TAG_INT);
+                self.jcc(0x85, side); // jne
+                self.cvtsi2sd_slot(1, m.kb, inst.b);
+            } else {
+                self.to_rax(m.kb, inst.b, m.lit_b);
+                self.cvtsi2sd_rax(1);
+            }
+        }
+        self.set_label(floats);
+        // addsd / subsd / mulsd xmm0, xmm1 (`F2 0F 58 / 5C / 59 /r`).
+        self.put(&[
+            0xF2,
+            0x0F,
+            [0x58, 0x5C, 0x59][usize::from(m.arith.min(2))],
+            0xC1,
+        ]);
+        // movsd [destination's payload], xmm0 (`F2 0F 11 /r`).
+        self.put(&[0xF2, 0x0F, 0x11, Self::rm3(dk, 0)]);
+        self.put(&dst.wrapping_add(PAYLOAD).to_le_bytes());
+        self.store_tag_base(dk, dst, TAG_FLOAT);
         self.set_label(done);
     }
 
