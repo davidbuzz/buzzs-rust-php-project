@@ -3713,12 +3713,17 @@ pub(super) fn leaf_now(
     caller.set_ip(done + 1);
     // `is_callable()` of a plain name: the leaf gate has already ruled
     // out a `Class::method` name, so the answer is whether the name is a
-    // function or a class with a constructor (a bare class name is its
-    // constructor's callable, `callable_check_class` with strict), and
-    // no error description (the framed path's `callable_check_func`
-    // builds one for every miss) is ever read.
+    // function (a bare class name is not callable, PHP 8.x), and no
+    // error description (the framed path's `callable_check_func`
+    // builds one for every miss) is ever read. A non-string, non-object
+    // argument is not callable in one test (`zend_is_callable`'s switch
+    // default), answered without even a name lookup.
     if b.leaf_id() == crate::special::leaf::IS_CALLABLE && args.values.len() == 1 {
-        if let Some(hit) = callable_name_fast(vm, &args.values[0]) {
+        let hit = match &args.values[0] {
+            Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Null => Some(false),
+            v => callable_name_fast(vm, v),
+        };
+        if let Some(hit) = hit {
             args.release_in_place();
             vm.call_bufs.put_args(args);
             vm.put_call_result(dst, Value::Bool(hit));

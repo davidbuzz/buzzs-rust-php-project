@@ -730,7 +730,7 @@ impl Vm {
             )
             | (leaf::PREG_QUOTE, [Str(_)] | [Str(_), Str(_) | Null])
             | (leaf::STR1, [Str(_)])
-            | (leaf::IS_CALLABLE, [Object(_)])
+            | (leaf::IS_CALLABLE, [Object(_) | Int(_) | Float(_) | Bool(_) | Null])
             // Their by-reference first argument, as `send_ref` sends it:
             // a reference, whose target the handler checks (a non-array
             // is its TypeError, as on the framed path) and mutates in
