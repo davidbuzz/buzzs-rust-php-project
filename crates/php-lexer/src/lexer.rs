@@ -329,7 +329,9 @@ impl<'a> Lexer<'a> {
             state,
             state_stack: Vec::new(),
             heredoc_stack: Vec::new(),
-            nesting: Vec::new(),
+            // Room for a class, a method, its blocks and brackets: most files
+            // nest deeper than the four a first push would allot.
+            nesting: Vec::with_capacity(16),
             opts,
             value: None,
             error: None,
