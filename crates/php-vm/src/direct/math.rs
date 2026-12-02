@@ -12,6 +12,7 @@ use php_runtime::numeric::str_to_f64;
 use php_runtime::Value;
 use php_stdstr::error::Notices;
 use php_stdstr::math;
+use php_support::fmt::{number_format as number_format_bytes, Number as PfmtNumber};
 
 /// `pi()` (ref: `ext/standard/math.c` PHP_FUNCTION(pi)).
 fn pi(_vm: &Vm, args: &[&Value]) -> Option<Value> {
@@ -158,6 +159,114 @@ fn base_convert(_vm: &Vm, args: &[&Value]) -> Option<Value> {
     Some(str_value(r))
 }
 
+/// The `$binary` argument of the digest functions: `true` for the raw
+/// bytes, `false` (or absent) for the hex form.
+fn digest(raw: &[u8], binary: Option<&&Value>) -> Option<Value> {
+    match binary {
+        None | Some(Value::Bool(false)) => Some(str_value(php_hash::bin2hex(raw).into_bytes())),
+        Some(Value::Bool(true)) => Some(str_value(raw.to_vec())),
+        Some(_) => None,
+    }
+}
+
+/// `md5()` of a string (ref: `ext/standard/md5.c` PHP_FUNCTION(md5)).
+fn md5(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let (Value::Str(s), rest @ ([] | [_])) = (*args.first()?, args.get(1..)?) else {
+        return None;
+    };
+    digest(&php_hash::md5(s.as_bytes()), rest.first())
+}
+
+/// `sha1()` of a string (ref: `ext/standard/sha1.c` PHP_FUNCTION(sha1)).
+fn sha1(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let (Value::Str(s), rest @ ([] | [_])) = (*args.first()?, args.get(1..)?) else {
+        return None;
+    };
+    digest(&php_hash::sha1(s.as_bytes()), rest.first())
+}
+
+/// `crc32()` of a string (ref: `ext/standard/crc32.c` PHP_FUNCTION(crc32)).
+fn crc32(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let [Value::Str(s)] = args else {
+        return None;
+    };
+    Some(Value::Int(i64::from(php_hash::crc32(s.as_bytes()))))
+}
+
+/// `hash()` of two strings, with no options (ref: `ext/hash/hash.c`
+/// PHP_FUNCTION(hash)): an unknown algorithm throws and an algorithm
+/// that reports a diagnostic is left to the framed call.
+fn hash(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let (Value::Str(algo), Value::Str(data), rest @ ([] | [_])) =
+        (*args.first()?, *args.get(1)?, args.get(2..)?)
+    else {
+        return None;
+    };
+    let d = php_hash::hash(
+        algo.as_bytes(),
+        data.as_bytes(),
+        &php_hash::HashOptions::default(),
+    )
+    .ok()?;
+    if !d.diagnostics.is_empty() {
+        return None;
+    }
+    digest(&d.bytes, rest.first())
+}
+
+/// `hash_hmac()` of three strings (ref: `ext/hash/hash.c`
+/// PHP_FUNCTION(hash_hmac)): an algorithm that is not a cryptographic
+/// hash throws, which the framed call reports.
+fn hash_hmac(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let (Value::Str(algo), Value::Str(data), Value::Str(key), rest @ ([] | [_])) =
+        (*args.first()?, *args.get(1)?, *args.get(2)?, args.get(3..)?)
+    else {
+        return None;
+    };
+    let mac = php_hash::hash_hmac(algo.as_bytes(), data.as_bytes(), key.as_bytes()).ok()?;
+    digest(&mac, rest.first())
+}
+
+/// The most decimals, and the longest separator, `number_format()` is
+/// answered for here (the rest allocates unboundedly: the handler path
+/// checks the memory limit).
+const NUMBER_FORMAT_DECIMALS: i64 = 100;
+const NUMBER_FORMAT_SEP: usize = 16;
+
+/// A separator argument: absent or `null` is the default.
+fn separator<'a>(arg: Option<&&'a Value>, default: &'a [u8]) -> Option<&'a [u8]> {
+    match arg {
+        None | Some(Value::Null) => Some(default),
+        Some(Value::Str(s)) if s.len() <= NUMBER_FORMAT_SEP => Some(s.as_bytes()),
+        Some(_) => None,
+    }
+}
+
+/// `number_format()` of an int or float (ref: `ext/standard/math.c`
+/// PHP_FUNCTION(number_format)); a `null` separator is the default.
+fn number_format(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    if !(1..=4).contains(&args.len()) {
+        return None;
+    }
+    let num = match args[0] {
+        Value::Int(i) => PfmtNumber::Int(*i),
+        Value::Float(f) => PfmtNumber::Float(*f),
+        _ => return None,
+    };
+    let dec = match args.get(1) {
+        None => 0,
+        Some(Value::Int(d)) if (-NUMBER_FORMAT_DECIMALS..=NUMBER_FORMAT_DECIMALS).contains(d) => {
+            i32::try_from(*d).ok()?
+        }
+        Some(_) => return None,
+    };
+    let dec_point = separator(args.get(2), b".")?;
+    let thousands = separator(args.get(3), b",")?;
+    Some(str_value(number_format_bytes(
+        num, dec, dec_point, thousands,
+    )))
+}
+
 pub(super) const ENTRIES: &[Entry] = &[
     (b"pi", pi),
     (b"pow", pow),
@@ -169,4 +278,10 @@ pub(super) const ENTRIES: &[Entry] = &[
     (b"hexdec", hexdec),
     (b"octdec", octdec),
     (b"base_convert", base_convert),
+    (b"md5", md5),
+    (b"sha1", sha1),
+    (b"crc32", crc32),
+    (b"hash", hash),
+    (b"hash_hmac", hash_hmac),
+    (b"number_format", number_format),
 ];
