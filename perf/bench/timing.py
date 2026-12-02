@@ -39,22 +39,15 @@ and Caddy. Its verdict: php-server's peak requests per second >= the best
 other server stack's / 1.10, and it copes with as many users.
 
 usage: python3 perf/bench/timing.py [<candidate-php>] [--ref PHP (default /usr/bin/php8.5)] [--filter RX] [--rounds N]
-                                    [--no-build] [--apps | --apps-only | --no-apps] [--no-funcs | --funcs-only]
-                                    [--webservers | --webservers-only] [--func-threshold F (default 1.10)]
-  Without <candidate-php>, it first builds the release `php` from this checkout
-  (`cargo build --release -p php-cli`, so target/release/php, or CARGO_TARGET_DIR
-  when set; a few seconds when nothing changed, up to ~15 minutes after source
-  changes) and measures that. --no-build measures the binary already there.
-  Apps (WordPress / MediaWiki) are disabled by default; pass --apps to include
-  them, or --apps-only to time only them (--no-apps is accepted as a no-op).
-  After the apps table, perf/bench/callstats.sh runs on the same pages (GET
-  pages without a login) and prints what BUZZS_CALL_STATS counts.
-  --no-funcs skips dynamic internal-function discovery; --funcs-only times only
-  the dynamically discovered internal functions slower than C by >= --func-threshold (1.10x).
-  --webservers adds the web-server table after the rest; --webservers-only times
-  only it (see timing_webservers.py for its environment: cores, seconds per level,
-  the most users, the coping limits). --rounds does not apply to it.
-  --filter applies to all names (ops/<fn>.php, apps/wordpress/home, web/wp/home, ...).
+                                    [--no-build | --plain-build] [--no-apps | --apps-only]
+  Without <candidate-php>, it first builds the profile-guided release `php` from this
+  checkout (scripts/pgo-build.sh, the project's standard release build, so
+  target/release/php, or CARGO_TARGET_DIR when set; about 35 minutes) and measures
+  that. --plain-build builds with plain `cargo build --release -p php-cli` instead
+  (seconds when nothing changed, up to ~15 minutes after source changes), for quick
+  loops. --no-build measures the binary already there.
+  --no-apps leaves the apps out; --apps-only times only them. --filter applies to
+  their names too (apps/wordpress/home, apps/mediawiki/article, ...).
 Exit status: 0 = every total within 1.10 x C, 1 = over, 2 = usage / environment error.
 """
 import os
@@ -118,10 +111,14 @@ def release_php():
     return os.path.join(os.path.abspath(target), 'release', 'php')
 
 
-def build_release():
-    """Builds the release `php` of this checkout; its path, or None."""
-    print(f'# building {release_php()} (cargo build --release -p php-cli)', flush=True)
-    r = subprocess.run(['cargo', 'build', '--release', '-p', 'php-cli'], cwd=ROOT)
+def build_release(plain=False):
+    """Builds the release `php` of this checkout (profile-guided unless `plain`); its path, or None."""
+    if plain:
+        cmd = ['cargo', 'build', '--release', '-p', 'php-cli']
+    else:
+        cmd = [os.path.join(ROOT, 'scripts', 'pgo-build.sh')]
+    print(f'# building {release_php()} ({" ".join(cmd)})', flush=True)
+    r = subprocess.run(cmd, cwd=ROOT)
     if r.returncode != 0:
         print('timing.py: the release build failed', file=sys.stderr)
         return None
@@ -152,8 +149,8 @@ def main():
             rounds = int(args.pop(0))
         elif a == '--no-build':
             build = False
-        elif a == '--apps':
-            apps = 'yes'
+        elif a == '--plain-build':
+            build = 'plain'
         elif a == '--no-apps':
             apps = 'no'
         elif a == '--apps-only':
@@ -176,7 +173,7 @@ def main():
             return 2
     if cand is None:
         if build:
-            cand = build_release()
+            cand = build_release(plain=build == 'plain')
             if cand is None:
                 return 2
         else:

@@ -58,7 +58,7 @@ for jit in 1 0; do
 done
 # The tests are run for the code they exercise, not for their verdicts (the profiling
 # runtime may write to a test's output).
-env -u LANGUAGE target/release/phpt-runner --php "$gen/php" -j "$jobs" -q --no-artifacts \
+env -u LANGUAGE "${CARGO_TARGET_DIR:-$root/target}/release/phpt-runner" --php "$gen/php" -j "$jobs" -q --no-artifacts \
     --env "LLVM_PROFILE_FILE=$raw/%m.profraw" \
     modules/php-src/Zend/tests modules/php-src/tests modules/php-src/ext/standard/tests \
     modules/php-src/ext/spl/tests modules/php-src/ext/pcre/tests modules/php-src/ext/json/tests \
