@@ -1135,3 +1135,15 @@ property declarations are borrowed (`Cow`), not cloned, in `build_class`
 (together −2.66M). Laravel PHPUnit 1,291.46M -> 1,286.96M (−0.35%),
 route:list 723.24M -> 720.27M; PHPT gate 0 of 12,630 changed (all but
 the `Cow` change; that one: 2,372 class/trait/property/reflection tests).
+
+Property tables: the parent's property map is cloned whole when it has
+no private entry, and each declaration looks up the property and static
+maps once (it probed them up to six times). PHPUnit 1,286.96M ->
+1,286.53M, route:list 720.27M -> 719.91M; gate 0 of 12,630 changed.
+
+Where the rest is (PHPUnit, 2 Dec 2026): C spends 847M in `compile_file`
+(zendparse 523M of it, lex_scan 292M inclusive) and 136M on everything
+else. Ours: compiling 967M (parsing 608M, +85M; lowering 346M, +22M),
+everything else 320M (+184M). Our lexer (`next_kind` 167M +
+`scan_label` 40M) is below C's `lex_scan`: the front-end gap is in the
+parser and the AST, and the largest single gap is now outside compiling.
