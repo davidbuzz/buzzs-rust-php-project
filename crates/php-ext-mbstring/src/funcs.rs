@@ -4,6 +4,8 @@
 //! (`ext/mbstring/mbstring.c` `PHP_FUNCTION`s), excluding the array walkers
 //! (see [`crate::arrays`]) and the regex functions (see [`crate::regex`]).
 
+use std::borrow::Cow;
+
 use php_mbstring::info::InfoValue;
 use php_mbstring::strings::StrstrVariant;
 use php_mbstring::{EncodingList, HttpInput, SubstituteArg, SubstituteChar};
@@ -222,24 +224,38 @@ fn is_utf8_arg(enc: Option<&ZStr>) -> bool {
     }
 }
 
-fn mb_strpos(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
-    let (h, n, off, enc) = (a.str(0), a.str(1), a.int(2), opt_str(a, 3));
-    if is_utf8_arg(enc.as_ref()) {
-        return match php_mbstring::strings::find_strpos_utf8(
-            h.as_bytes(),
-            n.as_bytes(),
-            off,
-            false,
-        ) {
-            Ok(pos) => Ok(Value::Int(i64::try_from(pos).unwrap_or(i64::MAX))),
-            Err(php_mbstring::strings::StrposError::NotFound) => Ok(Value::Bool(false)),
-            Err(php_mbstring::strings::StrposError::Offset) => {
-                Err(a.value_error(vm, 3, "must be contained in argument #1 ($haystack)"))
-            }
-        };
+/// `mb_strpos` / `mb_strrpos` on UTF-8 strings.
+fn strpos_utf8(vm: &mut Vm, a: &Args, reverse: bool) -> VmResult<Value> {
+    let (h, n, off) = (a.str(0), a.str(1), a.int(2));
+    match php_mbstring::strings::find_strpos_utf8(h.as_bytes(), n.as_bytes(), off, reverse) {
+        Ok(pos) => Ok(Value::Int(i64::try_from(pos).unwrap_or(i64::MAX))),
+        Err(php_mbstring::strings::StrposError::NotFound) => Ok(Value::Bool(false)),
+        Err(php_mbstring::strings::StrposError::Offset) => {
+            Err(a.value_error(vm, 3, "must be contained in argument #1 ($haystack)"))
+        }
     }
+}
+
+fn mb_strpos(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
+    let enc = opt_str(a, 3);
+    if is_utf8_arg(enc.as_ref()) {
+        return strpos_utf8(vm, a, false);
+    }
+    let (h, n, off) = (a.str(0), a.str(1), a.int(2));
     call(vm, a, |st| {
         st.mb_strpos(h.as_bytes(), n.as_bytes(), off, opt_bytes(enc.as_ref()))
+    })
+    .map(int_or_false)
+}
+
+fn mb_strrpos(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
+    let enc = opt_str(a, 3);
+    if is_utf8_arg(enc.as_ref()) {
+        return strpos_utf8(vm, a, true);
+    }
+    let (h, n, off) = (a.str(0), a.str(1), a.int(2));
+    call(vm, a, |st| {
+        st.mb_strrpos(h.as_bytes(), n.as_bytes(), off, opt_bytes(enc.as_ref()))
     })
     .map(int_or_false)
 }
@@ -257,13 +273,41 @@ macro_rules! strpos_fn {
 }
 
 strpos_fn! {
-    mb_strrpos => mb_strrpos,
     mb_stripos => mb_stripos,
     mb_strripos => mb_strripos,
 }
 
+/// The part of `s` that `bytes[lo..hi]` is (`s` itself when that is all of
+/// it), known to be valid UTF-8 when `s` is.
+fn utf8_part(s: ZStr, lo: usize, hi: usize) -> Value {
+    if lo == 0 && hi == s.as_bytes().len() {
+        return Value::Str(s);
+    }
+    let part = ZStr::from(&s.as_bytes()[lo..hi]);
+    part.mark_valid_utf8();
+    Value::Str(part)
+}
+
 fn strstr_common(vm: &mut Vm, a: &Args, variant: StrstrVariant) -> VmResult<Value> {
     let (h, n, before, enc) = (a.str(0), a.str(1), a.bool(2), opt_str(a, 3));
+    if matches!(variant, StrstrVariant::Strstr | StrstrVariant::Strrchr)
+        && !n.as_bytes().is_empty()
+        && is_utf8_arg(enc.as_ref())
+        && h.check_valid_utf8()
+        && n.check_valid_utf8()
+    {
+        let reverse = matches!(variant, StrstrVariant::Strrchr);
+        let hb = h.as_bytes();
+        let Some(p) = php_mbstring::strings::find_byte_offset_valid_utf8(hb, n.as_bytes(), reverse)
+        else {
+            return Ok(Value::Bool(false));
+        };
+        return Ok(if before {
+            utf8_part(h, 0, p)
+        } else {
+            utf8_part(h, p, hb.len())
+        });
+    }
     call(vm, a, |st| {
         st.mb_strstr_variant(
             variant,
@@ -316,6 +360,18 @@ fn mb_substr_count(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
             )?;
         }
     }
+    if !n.as_bytes().is_empty()
+        && is_utf8_arg(enc.as_ref())
+        && h.check_valid_utf8()
+        && n.check_valid_utf8()
+    {
+        let count = if h.as_bytes().len() < n.as_bytes().len() {
+            0
+        } else {
+            php_mbstring::strings::count_matches_valid_utf8(h.as_bytes(), n.as_bytes())
+        };
+        return Ok(Value::Int(i64::try_from(count).unwrap_or(i64::MAX)));
+    }
     call(vm, a, |st| {
         st.mb_substr_count(h.as_bytes(), n.as_bytes(), opt_bytes(enc.as_ref()))
     })
@@ -331,6 +387,14 @@ fn opt_int(a: &Args, n: usize) -> Option<i64> {
 
 fn mb_substr(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     let (s, start, len, enc) = (a.str(0), a.int(1), opt_int(a, 2), opt_str(a, 3));
+    if start != i64::MIN && len != Some(i64::MIN) && is_utf8_arg(enc.as_ref()) {
+        let ascii = s.as_bytes().is_ascii();
+        if ascii || s.check_valid_utf8() {
+            let (lo, hi) =
+                php_mbstring::strings::substr_range_valid_utf8(s.as_bytes(), ascii, start, len);
+            return Ok(utf8_part(s, lo, hi));
+        }
+    }
     call(vm, a, |st| {
         st.mb_substr(s.as_bytes(), start, len, opt_bytes(enc.as_ref()))
     })
@@ -395,6 +459,22 @@ fn mb_strwidth(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
 
 fn mb_strimwidth(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     let (s, start, width, marker, enc) = (a.str(0), a.int(1), a.int(2), a.str(3), opt_str(a, 4));
+    if s.as_bytes().is_ascii() && marker.as_bytes().is_ascii() && is_utf8_arg(enc.as_ref()) {
+        use php_mbstring::strings::{strimwidth_ascii, TrimWidth};
+        let (sb, mb) = (s.as_bytes(), marker.as_bytes());
+        if let Some(trim) = strimwidth_ascii(sb.len(), mb.len(), start, width) {
+            let out = match trim {
+                TrimWidth::Slice(lo, hi) => return Ok(utf8_part(s, lo, hi)),
+                TrimWidth::Marker => marker,
+                TrimWidth::SliceMarker(lo, hi) => ZStr::build(hi - lo + mb.len(), |b| {
+                    b[..hi - lo].copy_from_slice(&sb[lo..hi]);
+                    b[hi - lo..].copy_from_slice(mb);
+                }),
+            };
+            out.mark_valid_utf8();
+            return Ok(Value::Str(out));
+        }
+    }
     let v = call(vm, a, |st| {
         st.mb_strimwidth(
             s.as_bytes(),
@@ -412,8 +492,26 @@ fn mb_strimwidth(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     )
 }
 
+/// `s` (ASCII) with `mode` applied; `s` itself when nothing changes.
+fn ascii_case(s: ZStr, mode: php_mbstring::unicode::CaseMode) -> Value {
+    let out = ZStr::from_slice_mapped(s.as_bytes(), |b| {
+        php_mbstring::unicode::convert_case_ascii(mode, b);
+    });
+    out.mark_valid_utf8();
+    Value::Str(if out.as_bytes() == s.as_bytes() {
+        s
+    } else {
+        out
+    })
+}
+
 fn mb_convert_case(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     let (s, mode, enc) = (a.str(0), a.int(1), opt_str(a, 2));
+    if s.as_bytes().is_ascii() && is_utf8_arg(enc.as_ref()) {
+        if let Some(m) = php_mbstring::unicode::CaseMode::from_i64(mode) {
+            return Ok(ascii_case(s, m));
+        }
+    }
     let v = call(vm, a, |st| {
         st.mb_convert_case(s.as_bytes(), mode, opt_bytes(enc.as_ref()))
     })
@@ -431,7 +529,22 @@ macro_rules! str_enc_fn {
     )*};
 }
 
-str_enc_fn!(mb_strtoupper, mb_strtolower, mb_ucfirst, mb_lcfirst);
+str_enc_fn!(mb_ucfirst, mb_lcfirst);
+
+macro_rules! case_fn {
+    ($($name:ident => $mode:ident),* $(,)?) => {$(
+        fn $name(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
+            let (s, enc) = (a.str(0), opt_str(a, 1));
+            if s.as_bytes().is_ascii() && is_utf8_arg(enc.as_ref()) {
+                return Ok(ascii_case(s, php_mbstring::unicode::CaseMode::$mode));
+            }
+            let v = call(vm, a, |st| st.$name(s.as_bytes(), opt_bytes(enc.as_ref()))).map(bytes)?;
+            mem::result(vm, mem::zstr(s.as_bytes().len()), v)
+        }
+    )*};
+}
+
+case_fn!(mb_strtoupper => Upper, mb_strtolower => Lower);
 
 /// `mb_scrub()`: a valid UTF-8 string is not changed by scrubbing it as
 /// UTF-8, so one known to be valid (`ZSTR_IS_VALID_UTF8`) is returned
@@ -439,6 +552,9 @@ str_enc_fn!(mb_strtoupper, mb_strtolower, mb_ucfirst, mb_lcfirst);
 /// the encoding.
 fn mb_scrub(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     let (s, enc) = (a.str(0), opt_str(a, 1));
+    if is_utf8_arg(enc.as_ref()) && s.check_valid_utf8() {
+        return Ok(Value::Str(s));
+    }
     let encoding = call(vm, a, |st| {
         st.get_encoding(opt_bytes(enc.as_ref()), 2, "encoding")
     })?;
@@ -497,15 +613,18 @@ fn mb_encode_mimeheader(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
         mem::check(vm, 0, s.as_bytes().len().saturating_mul(4))?;
     }
     let v = call(vm, a, |st| {
-        st.mb_encode_mimeheader(
+        st.mb_encode_mimeheader_cow(
             s.as_bytes(),
             opt_bytes(charset.as_ref()),
             opt_bytes(te.as_ref()),
             nl.as_bytes(),
             indent,
         )
-    })
-    .map(bytes)?;
+        .map(|out| match out {
+            Cow::Borrowed(_) => Value::Str(s.clone()),
+            Cow::Owned(v) => bytes(v),
+        })
+    })?;
     mem::result(vm, mem::zstr(s.as_bytes().len()), v)
 }
 
@@ -515,7 +634,12 @@ fn mb_decode_mimeheader(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
         // The decoder's output device is sized for the input.
         mem::check(vm, 0, s.as_bytes().len())?;
     }
-    let v = call(vm, a, |st| Ok(st.mb_decode_mimeheader(s.as_bytes()))).map(bytes)?;
+    let v = call(vm, a, |st| {
+        Ok(match st.mb_decode_mimeheader_cow(s.as_bytes()) {
+            Cow::Borrowed(_) => Value::Str(s.clone()),
+            Cow::Owned(v) => bytes(v),
+        })
+    })?;
     mem::result(vm, 2 * mem::zstr(s.as_bytes().len()), v)
 }
 
@@ -564,6 +688,11 @@ fn mb_decode_numericentity(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
 
 fn mb_ord(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     let (s, enc) = (a.str(0), opt_str(a, 1));
+    if is_utf8_arg(enc.as_ref()) {
+        if let Some(cp) = php_mbstring::strings::first_codepoint_utf8(s.as_bytes()) {
+            return Ok(Value::Int(i64::from(cp)));
+        }
+    }
     call(vm, a, |st| st.mb_ord(s.as_bytes(), opt_bytes(enc.as_ref()))).map(int_or_false)
 }
 
@@ -661,8 +790,8 @@ fn mb_str_pad(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
             return Ok(Value::Str(s));
         }
         let pb = pad.as_bytes();
-        if pb.len() == 1
-            && pb[0] < 0x80
+        if !pb.is_empty()
+            && pb.is_ascii()
             && (php_mbstring::strings::STR_PAD_LEFT..=php_mbstring::strings::STR_PAD_BOTH)
                 .contains(&ty)
         {
@@ -679,15 +808,17 @@ fn mb_str_pad(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
             else {
                 return Err(vm.throw("Error", "String size overflow"));
             };
-            let mut out = Vec::with_capacity(total);
-            if left > 0 {
-                out.resize(left, pb[0]);
-            }
-            out.extend_from_slice(sb);
-            if right > 0 {
-                out.resize(total, pb[0]);
-            }
-            let z = ZStr::new(out);
+            let z = ZStr::build(total, |out| {
+                let (head, rest) = out.split_at_mut(left);
+                let (mid, tail) = rest.split_at_mut(sb.len());
+                for (i, o) in head.iter_mut().enumerate() {
+                    *o = pb[i % pb.len()];
+                }
+                mid.copy_from_slice(sb);
+                for (i, o) in tail.iter_mut().enumerate() {
+                    *o = pb[i % pb.len()];
+                }
+            });
             if s.is_valid_utf8() {
                 z.mark_valid_utf8();
             }

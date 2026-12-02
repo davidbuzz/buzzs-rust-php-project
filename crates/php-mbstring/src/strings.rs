@@ -156,6 +156,12 @@ pub fn get_substr(
 /// The `len` codepoints of valid UTF-8 `s` from codepoint `from` on (as
 /// many as there are).
 fn utf8_slice(s: &[u8], from: usize, len: usize) -> &[u8] {
+    let (start, stop) = utf8_slice_range(s, from, len);
+    &s[start..stop]
+}
+
+/// The byte range [`utf8_slice`] covers.
+fn utf8_slice_range(s: &[u8], from: usize, len: usize) -> (usize, usize) {
     // The byte offset of each codepoint: the bytes that are no
     // continuation byte (`10xxxxxx`).
     let mut starts = s
@@ -164,13 +170,127 @@ fn utf8_slice(s: &[u8], from: usize, len: usize) -> &[u8] {
         .filter(|(_, &b)| b & 0xC0 != 0x80)
         .map(|(i, _)| i);
     let Some(start) = starts.nth(from) else {
-        return &[];
+        return (0, 0);
     };
     let stop = match len.checked_sub(1) {
         Some(more) => starts.nth(more).unwrap_or(s.len()),
         None => start,
     };
-    &s[start..stop]
+    (start, stop)
+}
+
+/// The byte range `mb_substr($s, $from, $len)` selects of valid UTF-8 `s`
+/// (`ascii`: whether `s` is all ASCII), after the argument range checks.
+pub fn substr_range_valid_utf8(
+    s: &[u8],
+    ascii: bool,
+    from: i64,
+    len: Option<i64>,
+) -> (usize, usize) {
+    let mblen = if from < 0 || len.is_some_and(|l| l < 0) {
+        if ascii {
+            s.len()
+        } else {
+            fast_strlen_utf8(s)
+        }
+    } else {
+        0
+    };
+    let real_from = if from >= 0 {
+        usize_from_i64(from)
+    } else if from.unsigned_abs() < mblen as u64 {
+        mblen - usize::try_from(from.unsigned_abs()).unwrap_or(0)
+    } else {
+        0
+    };
+    let real_len = match len {
+        None => SUBSTR_UNTIL_END,
+        Some(l) if l >= 0 => usize_from_i64(l),
+        Some(l) => {
+            if real_from < mblen && u128::from(l.unsigned_abs()) < (mblen - real_from) as u128 {
+                (mblen - real_from) - usize::try_from(l.unsigned_abs()).unwrap_or(0)
+            } else {
+                0
+            }
+        }
+    };
+    if real_len == 0 || real_from >= s.len() {
+        return (0, 0);
+    }
+    if ascii {
+        return (real_from, real_from + real_len.min(s.len() - real_from));
+    }
+    utf8_slice_range(s, real_from, real_len)
+}
+
+/// The byte offset of the first (or, with `reverse`, last) match of `n` in
+/// `h`, both valid UTF-8 (a match then starts on a character boundary).
+pub fn find_byte_offset_valid_utf8(h: &[u8], n: &[u8], reverse: bool) -> Option<usize> {
+    if h.len() < n.len() {
+        None
+    } else if reverse {
+        memnrstr(h, n)
+    } else {
+        memnstr(h, n)
+    }
+}
+
+/// `mb_substr_count` of a non-empty `n` in `h`, both valid UTF-8.
+pub fn count_matches_valid_utf8(h: &[u8], n: &[u8]) -> usize {
+    let mut count = 0;
+    let mut p = 0;
+    while let Some(i) = memnstr(&h[p..], n) {
+        p += i + n.len();
+        count += 1;
+    }
+    count
+}
+
+/// What `mb_strimwidth` returns for ASCII input and marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrimWidth {
+    /// `s[from..to]`.
+    Slice(usize, usize),
+    /// The marker alone.
+    Marker,
+    /// `s[from..to]` followed by the marker.
+    SliceMarker(usize, usize),
+}
+
+/// `mb_strimwidth` for an ASCII string of `len` bytes and an ASCII marker of
+/// `marker_len` (each byte one column wide); `None` when the arguments call
+/// for the general path (a negative width, an out-of-range start).
+pub fn strimwidth_ascii(len: usize, marker_len: usize, from: i64, width: i64) -> Option<TrimWidth> {
+    let width = usize::try_from(width).ok()?;
+    let mut from = from;
+    if from != 0 {
+        if from < 0 {
+            from += to_i64(len);
+        }
+        if from < 0 || from > to_i64(len) {
+            return None;
+        }
+    }
+    let from = usize::try_from(from).ok()?;
+    if len - from <= width {
+        Some(TrimWidth::Slice(from, len))
+    } else if width <= marker_len {
+        Some(TrimWidth::Marker)
+    } else {
+        Some(TrimWidth::SliceMarker(from, from + (width - marker_len)))
+    }
+}
+
+/// The code point `mb_ord` gives for a string starting with a valid UTF-8
+/// character (`None`: use the general path).
+pub fn first_codepoint_utf8(s: &[u8]) -> Option<u32> {
+    let &lead = s.first()?;
+    if lead < 0x80 {
+        return Some(u32::from(lead));
+    }
+    let n = usize::from(crate::codecs::utf8::MBLEN_TABLE_UTF8[usize::from(lead)]);
+    let head = std::str::from_utf8(s.get(..n)?).ok()?;
+    head.chars().next().map(u32::from)
 }
 
 /// Word-at-a-time `memchr` (8 bytes per step).
@@ -225,6 +345,9 @@ fn memnrstr(hay: &[u8], needle: &[u8]) -> Option<usize> {
     }
     if needle.len() > hay.len() {
         return None;
+    }
+    if let [b] = *needle {
+        return hay.iter().rposition(|&c| c == b);
     }
     hay.windows(needle.len()).rposition(|w| w == needle)
 }
@@ -1248,5 +1371,65 @@ mod substr_tests {
                 }
             }
         }
+    }
+
+    /// The range fast path selects what `mb_substr` returns.
+    #[test]
+    fn substr_range_matches_mb_substr() {
+        use super::substr_range_valid_utf8;
+        let mut st = crate::state::MbState::default();
+        for s in ["", "hello", "aé€\u{1D11E}z", "日本語"] {
+            let b = s.as_bytes();
+            for from in [-9, -3, -2, -1, 0, 1, 2, 3, 4, 10] {
+                for len in [
+                    None,
+                    Some(-10),
+                    Some(-1),
+                    Some(0),
+                    Some(1),
+                    Some(2),
+                    Some(99),
+                ] {
+                    let (lo, hi) = substr_range_valid_utf8(b, b.is_ascii(), from, len);
+                    assert_eq!(
+                        &b[lo..hi],
+                        st.mb_substr(b, from, len, None).unwrap().as_slice(),
+                        "{s:?} {from} {len:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn strimwidth_ascii_and_search_helpers() {
+        use super::{
+            count_matches_valid_utf8, find_byte_offset_valid_utf8, first_codepoint_utf8,
+            strimwidth_ascii, TrimWidth,
+        };
+        assert_eq!(
+            strimwidth_ascii(11, 3, 0, 8),
+            Some(TrimWidth::SliceMarker(0, 5))
+        );
+        assert_eq!(
+            strimwidth_ascii(11, 3, 3, 5),
+            Some(TrimWidth::SliceMarker(3, 5))
+        );
+        assert_eq!(strimwidth_ascii(5, 3, 1, 2), Some(TrimWidth::Marker));
+        assert_eq!(strimwidth_ascii(5, 0, -2, 2), Some(TrimWidth::Slice(3, 5)));
+        assert_eq!(strimwidth_ascii(5, 0, 6, 2), None);
+        assert_eq!(strimwidth_ascii(5, 0, 0, -1), None);
+        assert_eq!(find_byte_offset_valid_utf8(b"a/b/c", b"/", true), Some(3));
+        assert_eq!(find_byte_offset_valid_utf8(b"a/b/c", b"/", false), Some(1));
+        assert_eq!(find_byte_offset_valid_utf8(b"a", b"ab", false), None);
+        assert_eq!(count_matches_valid_utf8(b"aaaa", b"aa"), 2);
+        assert_eq!(
+            count_matches_valid_utf8("héhé".as_bytes(), "é".as_bytes()),
+            2
+        );
+        assert_eq!(first_codepoint_utf8("€x".as_bytes()), Some(8364));
+        assert_eq!(first_codepoint_utf8("\u{1D11E}".as_bytes()), Some(119_070));
+        assert_eq!(first_codepoint_utf8(b"\xE2\x82"), None);
+        assert_eq!(first_codepoint_utf8(b""), None);
     }
 }

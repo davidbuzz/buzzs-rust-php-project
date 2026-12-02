@@ -358,29 +358,27 @@ fn sigma_is_final(
     }
 }
 
-/// [`convert_case`] for UTF-8 text that is all ASCII: every mapping is 1:1 and
-/// no sigma or encoding-specific rule applies.
-fn convert_case_ascii(mode: CaseMode, src: &[u8]) -> Vec<u8> {
+/// [`convert_case`] in place for ASCII `s` in UTF-8: no code point of ASCII
+/// has a special or locale-dependent mapping.
+pub fn convert_case_ascii(mode: CaseMode, s: &mut [u8]) {
     match mode {
-        CaseMode::Upper | CaseMode::UpperSimple => src.to_ascii_uppercase(),
+        CaseMode::Upper | CaseMode::UpperSimple => s.make_ascii_uppercase(),
         CaseMode::Lower | CaseMode::LowerSimple | CaseMode::Fold | CaseMode::FoldSimple => {
-            src.to_ascii_lowercase()
+            s.make_ascii_lowercase();
         }
         CaseMode::Title | CaseMode::TitleSimple => {
-            let mut out = Vec::with_capacity(src.len());
             let mut title_mode = false;
-            for &c in src {
-                out.push(if title_mode {
-                    c.to_ascii_lowercase()
+            for b in s {
+                let w = u32::from(*b);
+                if title_mode {
+                    b.make_ascii_lowercase();
                 } else {
-                    c.to_ascii_uppercase()
-                });
-                let w = u32::from(c);
+                    b.make_ascii_uppercase();
+                }
                 if !is_case_ignorable(w) {
                     title_mode = is_cased(w);
                 }
             }
-            out
         }
     }
 }
@@ -397,7 +395,9 @@ pub fn convert_case(
     illegal_substchar: u32,
 ) -> Vec<u8> {
     if src_enc.no == EncodingNo::Utf8 && dst_enc.no == EncodingNo::Utf8 && src.is_ascii() {
-        return convert_case_ascii(mode, src);
+        let mut out = src.to_vec();
+        convert_case_ascii(mode, &mut out);
+        return out;
     }
     let mut wchar_buf = [0u32; 64];
     let mut converted = [0u32; 192];
@@ -582,5 +582,25 @@ mod tests {
         assert_eq!(character_width(u32::from('a')), 1);
         assert_eq!(character_width(u32::from('日')), 2);
         assert_eq!(character_width(crate::BAD_INPUT), 1);
+    }
+
+    #[test]
+    fn ascii_case_matches_the_general_path() {
+        for mode in [
+            CaseMode::Upper,
+            CaseMode::Lower,
+            CaseMode::Title,
+            CaseMode::Fold,
+            CaseMode::UpperSimple,
+            CaseMode::LowerSimple,
+            CaseMode::TitleSimple,
+            CaseMode::FoldSimple,
+        ] {
+            for s in ["", "hELLO wORLD it's 3rd-x", "A_b1c\0D"] {
+                let mut b = s.as_bytes().to_vec();
+                convert_case_ascii(mode, &mut b);
+                assert_eq!(String::from_utf8(b).unwrap(), cc(mode, s), "{mode:?} {s:?}");
+            }
+        }
     }
 }

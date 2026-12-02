@@ -243,6 +243,22 @@ impl MbState {
         Ok((to_enc, from_list))
     }
 
+    /// The target and source encodings of `mb_convert_encoding($string,
+    /// $to, $from)` when `$from` is absent or one plain encoding name;
+    /// `Ok(None)` leaves everything else (lists, `auto`, unknown names) to
+    /// [`Self::convert_encoding_args`].
+    pub fn convert_encoding_pair(
+        &mut self,
+        to: &[u8],
+        from: Option<&[u8]>,
+    ) -> MbResult<Option<(&'static Encoding, &'static Encoding)>> {
+        let to_enc = self.get_encoding(Some(to), 2, "to_encoding")?;
+        match from {
+            None => Ok(Some((to_enc, self.internal_encoding()))),
+            Some(name) => Ok(crate::encoding::by_name(name).map(|from_enc| (to_enc, from_enc))),
+        }
+    }
+
     /// `php_mb_convert_encoding`: convert one string, detecting the source
     /// encoding when several are given. `None` means detection failed (a
     /// warning was emitted; PHP returns `false` / skips the array entry).

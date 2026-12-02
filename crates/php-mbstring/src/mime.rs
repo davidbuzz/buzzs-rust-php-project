@@ -11,6 +11,8 @@
 //! Ref: `ext/mbstring/mbstring.c` (`mb_mime_header_encode`,
 //! `mb_mime_header_decode`).
 
+use std::borrow::Cow;
+
 use crate::convert::{ConvertBuf, ErrorMode, MIN_WCHAR_BUFSIZE};
 use crate::encoding::{self, Encoding, EncodingNo};
 use crate::error::{MbError, MbResult};
@@ -490,6 +492,20 @@ impl MbState {
         newline: &[u8],
         indent: i64,
     ) -> MbResult<Vec<u8>> {
+        self.mb_encode_mimeheader_cow(s, charset, transfer_encoding, newline, indent)
+            .map(Cow::into_owned)
+    }
+
+    /// [`Self::mb_encode_mimeheader`] borrowing `s` when it is returned
+    /// unchanged.
+    pub fn mb_encode_mimeheader_cow<'a>(
+        &mut self,
+        s: &'a [u8],
+        charset: Option<&[u8]>,
+        transfer_encoding: Option<&[u8]>,
+        newline: &[u8],
+        indent: i64,
+    ) -> MbResult<Cow<'a, [u8]>> {
         let mut base64 = true;
         let charset_enc = if let Some(name) = charset {
             let enc = self.get_encoding(Some(name), 2, "charset")?;
@@ -517,20 +533,48 @@ impl MbState {
                 base64 = false;
             }
         }
-        Ok(mime_header_encode(
+        let incode = self.internal_encoding();
+        if incode.is_utf8() && passes_through_utf8(s) {
+            return Ok(Cow::Borrowed(s));
+        }
+        Ok(Cow::Owned(mime_header_encode(
             s,
-            self.internal_encoding(),
+            incode,
             charset_enc,
             base64,
             newline,
             indent,
-        ))
+        )))
     }
 
     /// `mb_decode_mimeheader($string)`.
     pub fn mb_decode_mimeheader(&mut self, s: &[u8]) -> Vec<u8> {
-        mime_header_decode(s, self.internal_encoding())
+        self.mb_decode_mimeheader_cow(s).into_owned()
     }
+
+    /// [`Self::mb_decode_mimeheader`] borrowing `s` when it is returned
+    /// unchanged.
+    pub fn mb_decode_mimeheader_cow<'a>(&mut self, s: &'a [u8]) -> Cow<'a, [u8]> {
+        let outcode = self.internal_encoding();
+        // Plain ASCII without an encoded word or a line break decodes to
+        // itself.
+        if outcode.is_utf8()
+            && s.iter()
+                .all(|&b| b < 0x80 && b != b'=' && b != b'\r' && b != b'\n')
+        {
+            return Cow::Borrowed(s);
+        }
+        Cow::Owned(mime_header_decode(s, outcode))
+    }
+}
+
+/// The pass-through check of [`mime_header_encode`] for UTF-8 input: after
+/// leading spaces, only printable ASCII other than `=`, `?` and `_`.
+fn passes_through_utf8(input: &[u8]) -> bool {
+    input
+        .iter()
+        .skip_while(|&&b| b == b' ')
+        .all(|&b| (0x21..=0x7E).contains(&b) && b != b'=' && b != b'?' && b != b'_')
 }
 
 #[cfg(test)]

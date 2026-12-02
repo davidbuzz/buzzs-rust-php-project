@@ -310,6 +310,43 @@ pub fn kana_mode_from_option(optstr: Option<&[u8]>) -> MbResult<u32> {
     Ok(opt)
 }
 
+/// The converted code points of one 64-code-point chunk: at most two per
+/// input code point, so no heap buffer is needed.
+struct Converted {
+    buf: [u32; 130],
+    len: usize,
+}
+
+impl Default for Converted {
+    fn default() -> Self {
+        Self {
+            buf: [0; 130],
+            len: 0,
+        }
+    }
+}
+
+impl Converted {
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    fn push(&mut self, cp: u32) {
+        if let Some(slot) = self.buf.get_mut(self.len) {
+            *slot = cp;
+            self.len += 1;
+        }
+    }
+}
+
+impl std::ops::Deref for Converted {
+    type Target = [u32];
+
+    fn deref(&self) -> &[u32] {
+        &self.buf[..self.len]
+    }
+}
+
 /// `jp_kana_convert` (`mbstring.c`): decode `input` from `encoding`, apply
 /// [`convert_kana_codepoint`] with `mode` to each code point (merging and
 /// splitting as it directs, in 64-code-point chunks exactly like PHP), and
@@ -323,7 +360,7 @@ pub fn jp_kana_convert(
     error_mode: ErrorMode,
 ) -> Vec<u8> {
     let mut wchar_buf = [0u32; 64];
-    let mut converted: Vec<u32> = Vec::with_capacity(128);
+    let mut converted = Converted::default();
     let mut buf_offset = 0usize;
     let mut state = 0u32;
     let mut rest = input;

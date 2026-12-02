@@ -9,6 +9,8 @@
 //! multipart parser's multibyte callbacks (`php_mb_rfc1867_*` in
 //! `mbstring.c`).
 
+use std::borrow::Cow;
+
 use php_mbstring::convert::{effective_pair, fast_convert};
 use php_mbstring::encoding::{ENCTYPE_WCS2, ENCTYPE_WCS4};
 use php_mbstring::{encoding, ConvertBuf, Encoding, EncodingNo, ErrorMode};
@@ -22,6 +24,15 @@ use crate::state;
 /// `E_WARNING`.
 const E_WARNING: i64 = 2;
 
+/// `php_url_decode()`, borrowing `s` when there is nothing to decode.
+fn decode(s: &[u8]) -> Cow<'_, [u8]> {
+    if s.iter().any(|&c| c == b'%' || c == b'+') {
+        Cow::Owned(url_decode(s, false))
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
 /// `php_strtok_r` over a separator set: the non-empty tokens.
 fn tokens<'a>(s: &'a [u8], seps: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
     s.split(move |c| seps.contains(c)).filter(|t| !t.is_empty())
@@ -34,8 +45,7 @@ fn mb_parse_str(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
         .as_bytes()
         .split(|&b| b == 0)
         .next()
-        .unwrap_or_default()
-        .to_vec();
+        .unwrap_or_default();
     let seps = vm
         .ini_string("arg_separator.input")
         .unwrap_or_else(|| b"&".to_vec());
@@ -49,7 +59,7 @@ fn mb_parse_str(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
             cookie: false,
             prefix: "mb_parse_str(): ",
         };
-        encoding_handler(vm, &h, &res, &mut track)?
+        encoding_handler(vm, &h, res, &mut track)?
     };
     state::with(|s| s.http_input_identify = detected);
     a.set_ref(1, Value::Array(track));
@@ -91,14 +101,14 @@ fn encoding_handler(
     let seps_count = res.iter().filter(|b| h.separators.contains(b)).count();
     crate::mem::check(vm, crate::mem::zstr(res.len()), (seps_count + 1) * 2 * 16)?;
     // Split and url-decode into (name, value) pairs.
-    let mut list: Vec<Vec<u8>> = Vec::new();
+    let mut list: Vec<Cow<'_, [u8]>> = Vec::with_capacity((seps_count + 1) * 2);
     for var in tokens(res, h.separators) {
         if let Some(i) = var.iter().position(|&b| b == b'=') {
-            list.push(url_decode(&var[..i], false));
-            list.push(url_decode(&var[i + 1..], false));
+            list.push(decode(&var[..i]));
+            list.push(decode(&var[i + 1..]));
         } else {
-            list.push(url_decode(var, false));
-            list.push(Vec::new());
+            list.push(decode(var));
+            list.push(Cow::Borrowed(&[]));
         }
     }
     if i64::try_from(list.len()).unwrap_or(i64::MAX) > max_vars.saturating_mul(2) {
@@ -170,7 +180,7 @@ fn treat_data(
 fn register_all(
     vm: &mut Vm,
     h: &Handler<'_>,
-    list: &[Vec<u8>],
+    list: &[Cow<'_, [u8]>],
     track: &mut ZArray,
     nesting: i64,
 ) -> VmResult<Option<&'static Encoding>> {
@@ -188,7 +198,7 @@ fn register_all(
         0 => pass,
         1 => from[0],
         _ => {
-            let strs: Vec<&[u8]> = list.iter().map(Vec::as_slice).collect();
+            let strs: Vec<&[u8]> = list.iter().map(|c| &**c).collect();
             if let Some(e) =
                 php_mbstring::detect::guess_encoding_for_strings(&strs, &from, strict, false)
             {
@@ -208,16 +218,23 @@ fn register_all(
         warning_prefix: h.prefix,
     };
     let convert = from_enc.no != EncodingNo::Pass && to.no != EncodingNo::Pass;
+    // Valid UTF-8 stays as it is when converted from and to UTF-8.
+    let utf8_both = from_enc.is_utf8() && to.is_utf8();
     for pair in list.chunks(2) {
-        let (name, val) = if convert {
+        let (name, val): (Cow<'_, [u8]>, Cow<'_, [u8]>) = if utf8_both
+            && std::str::from_utf8(&pair[0]).is_ok()
+            && std::str::from_utf8(&pair[1]).is_ok()
+        {
+            (Cow::Borrowed(&pair[0]), Cow::Borrowed(&pair[1]))
+        } else if convert {
             let (n, e1) = fast_convert(&pair[0], from_enc, to, sub, mode);
             let (v, e2) = fast_convert(&pair[1], from_enc, to, sub, mode);
             state::with(|s| s.illegalchars += u64::from(e1) + u64::from(e2));
-            (n, v)
+            (Cow::Owned(n), Cow::Owned(v))
         } else {
-            (pair[0].clone(), pair[1].clone())
+            (Cow::Borrowed(&pair[0]), Cow::Borrowed(&pair[1]))
         };
-        register_variable_ex(&name, Value::Str(ZStr::new(val)), track, &opts, vm)
+        register_variable_ex(&name, Value::Str(ZStr::from(&*val)), track, &opts, vm)
             .map_err(|e| state::rt_throw(vm, e))?;
         if crate::mem::pending() {
             return Ok(None);

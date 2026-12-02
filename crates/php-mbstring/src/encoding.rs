@@ -9,6 +9,7 @@ use crate::codecs;
 use crate::convert::{CheckFn, CutFn, FromWcharFn, ToWcharFn};
 use crate::legacy::Vtbl;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::OnceLock;
 
 /// Single-byte encoding (`MBFL_ENCTYPE_SBCS`).
@@ -257,13 +258,38 @@ pub static ENCODINGS: [&Encoding; 79] = [
 /// Longest name, MIME name or alias (bytes); longer inputs cannot match.
 const MAX_NAME_LEN: usize = 32;
 
+/// FNV-1a: the names are short and fixed, so a keyed hash would only add cost.
+#[derive(Default, Clone, Copy)]
+struct NameHasher(u64);
+
+impl Hasher for NameHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = if self.0 == 0 {
+            0xcbf2_9ce4_8422_2325
+        } else {
+            self.0
+        };
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        self.0 = h;
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type NameMap = HashMap<Vec<u8>, &'static Encoding, BuildHasherDefault<NameHasher>>;
+
 /// Lowercased name / MIME name / alias -> encoding, built once. Names take
 /// precedence over MIME names, which take precedence over aliases (the
 /// search order of `mbfl_name2encoding_ex`).
-fn name_map() -> &'static HashMap<Vec<u8>, &'static Encoding> {
-    static MAP: OnceLock<HashMap<Vec<u8>, &'static Encoding>> = OnceLock::new();
+fn name_map() -> &'static NameMap {
+    static MAP: OnceLock<NameMap> = OnceLock::new();
     MAP.get_or_init(|| {
-        let mut map = HashMap::new();
+        let mut map = NameMap::default();
         for e in ENCODINGS {
             map.entry(e.name.to_ascii_lowercase().into_bytes())
                 .or_insert(e);
@@ -286,6 +312,9 @@ fn name_map() -> &'static HashMap<Vec<u8>, &'static Encoding> {
 /// then alias, ASCII case-insensitively. `"pass"` and `"wchar"` are not
 /// found (they are not in the public list).
 pub fn by_name(name: &[u8]) -> Option<&'static Encoding> {
+    if name.eq_ignore_ascii_case(b"utf-8") {
+        return Some(utf8());
+    }
     if name.len() > MAX_NAME_LEN {
         return None;
     }

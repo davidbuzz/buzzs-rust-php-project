@@ -5,6 +5,7 @@
 //! `mb_check_encoding` on arrays (`php_mb_check_encoding_recursive`) and
 //! `mb_convert_variables` (`mb_recursive_*`).
 
+use php_mbstring::encoding::EncodingNo;
 use php_mbstring::strings::check_str_encoding;
 use php_mbstring::{Encoding, MbState};
 use php_runtime::{ArrayKey, HashTable, Value, ZArray, ZStr};
@@ -157,9 +158,51 @@ impl Converter<'_> {
     }
 }
 
+/// Whether ASCII text is the same bytes in `enc`.
+fn ascii_transparent(enc: &Encoding) -> bool {
+    matches!(
+        enc.no,
+        EncodingNo::Utf8 | EncodingNo::Ascii | EncodingNo::Iso8859_1
+    )
+}
+
+/// `mb_convert_encoding()` of a string to and from single, plain encoding
+/// names (the common call): no list parsing, and the input itself when
+/// the conversion cannot change it. `None` leaves the call to the general
+/// path, which then reports anything unusual.
+fn convert_str_fast(vm: &mut Vm, a: &Args, s: &ZStr, to: &ZStr) -> VmResult<Option<Value>> {
+    let from = match a.opt(2) {
+        None => None,
+        Some(Value::Str(f)) => Some(f),
+        Some(_) => return Ok(None),
+    };
+    let pair = call(vm, a, |st| {
+        st.convert_encoding_pair(to.as_bytes(), from.as_ref().map(ZStr::as_bytes))
+    })?;
+    let Some((to_enc, from_enc)) = pair else {
+        return Ok(None);
+    };
+    let unchanged = if to_enc.is_utf8() && from_enc.is_utf8() {
+        s.check_valid_utf8()
+    } else {
+        ascii_transparent(to_enc) && ascii_transparent(from_enc) && s.as_bytes().is_ascii()
+    };
+    if unchanged {
+        return Ok(Some(Value::Str(s.clone())));
+    }
+    let out = state::with(|st| st.convert_ex(s.as_bytes(), to_enc, from_enc));
+    state::flush_diagnostics(vm)?;
+    Ok(Some(bytes(out)))
+}
+
 fn mb_convert_encoding(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     let input = a.at(0);
     let to = a.str(1);
+    if let Value::Str(s) = &input {
+        if let Some(v) = convert_str_fast(vm, a, s, &to)? {
+            return Ok(v);
+        }
+    }
     let from = match a.opt(2) {
         Some(v) => {
             // PHP_FUNCTION(mb_convert_encoding) looks up $to_encoding before
