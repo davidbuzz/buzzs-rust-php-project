@@ -1099,3 +1099,11 @@ refcounted) instead of re-inserting each inherited member, which needs
 the own-before-inherited override logic and the trait binder to tell
 inherited entries apart (today they rely on the table holding only own
 and trait members while they run).
+
+Class linking, inherited tables copied: a child's method table and its
+constant list/map start as a clone of the parent's (when the parent has
+no private constants); the trait binder treats an entry whose scope is
+not the class as absent until inheritance runs, and the declaration
+order gets only the names that are new. Laravel PHPUnit 1,295.43M ->
+1,293.83M (-0.12%), route:list 727.04M -> 725.18M (-0.26%); PHPT gate
+0 of 12,630 changed.

@@ -2456,6 +2456,11 @@ struct TraitMethodBinder<'a> {
     /// Methods copied from a trait whose scope has not been fixed up to
     /// the class yet: lowercase name -> trait index.
     unfixed: NameMap<usize>,
+    /// Whether the parent's methods count as present yet. The table starts
+    /// as a copy of the parent's (see `build_class`), but php-src binds the
+    /// non-abstract trait methods before inheriting: until then an entry
+    /// whose scope is not the class is treated as absent.
+    see_inherited: bool,
     checks: &'a mut Vec<TraitAbstractCheck>,
     warnings: &'a mut Vec<String>,
     err: &'a mut Option<String>,
@@ -2541,7 +2546,13 @@ impl TraitMethodBinder<'_> {
 
     /// `zend_add_trait_method`.
     fn add(&mut self, name: &ZStr, key: ZStr, tm: &Rc<Method>, fl: u32, ti: usize) {
-        if let Some(existing) = self.methods.get(&key) {
+        let see_inherited = self.see_inherited;
+        let weak = self.weak;
+        if let Some(existing) = self
+            .methods
+            .get(&key)
+            .filter(|e| see_inherited || Weak::ptr_eq(&e.scope, weak))
+        {
             let ex_trait = self.unfixed.get(&key).copied();
             if ex_trait.is_some()
                 && same_code(&existing.func, &tm.func)
@@ -2585,7 +2596,8 @@ impl TraitMethodBinder<'_> {
             scope: self.weak.clone(),
             proto_scope: proto,
         });
-        if self.methods.insert(key.clone(), m).is_none() {
+        let prev = self.methods.insert(key.clone(), m);
+        if prev.is_none_or(|p| !self.see_inherited && !Weak::ptr_eq(&p.scope, self.weak)) {
             self.order.push(key.clone());
         }
         self.unfixed.insert(key, ti);
@@ -3146,9 +3158,19 @@ fn build_class(
             }
         };
     if let Some(p) = &parent {
-        for c in &p.consts {
-            if c.flags & flags::PRIVATE == 0 {
-                add_const(c.clone(), &mut consts, &mut const_map);
+        if p.consts.iter().all(|c| c.flags & flags::PRIVATE == 0)
+            && p.const_map.len() == p.consts.len()
+        {
+            // Every constant is inherited, at the parent's index: its list
+            // and map copied whole rather than re-inserted one by one.
+            consts.extend(p.consts.iter().cloned());
+            const_map.clone_from(&p.const_map);
+            const_map.reserve(nconsts.saturating_sub(const_map.len()));
+        } else {
+            for c in &p.consts {
+                if c.flags & flags::PRIVATE == 0 {
+                    add_const(c.clone(), &mut consts, &mut const_map);
+                }
             }
         }
     }
@@ -3693,7 +3715,23 @@ fn build_class(
         + decl.trait_rules.len()
         + parent.as_ref().map_or(0, |p| p.method_order.len())
         + niface_methods;
-    let mut methods: NameMap<Rc<Method>> = name_map_with_capacity(nmethods);
+    // The parent's table copied whole (its entries refcounted, nothing
+    // rehashed), where each inherited method was inserted one by one;
+    // until inheritance proper, an entry whose scope is not this class
+    // stands for "not there yet" (`TraitMethodBinder::see_inherited`).
+    let mut methods: NameMap<Rc<Method>> = match &parent {
+        Some(p) => {
+            let mut m = p.methods.clone();
+            debug_assert_eq!(
+                m.len(),
+                p.method_order.len(),
+                "a table entry outside the order"
+            );
+            m.reserve(nmethods.saturating_sub(m.len()));
+            m
+        }
+        None => name_map_with_capacity(nmethods),
+    };
     let mut method_order: Vec<ZStr> = Vec::with_capacity(nmethods);
     // Own methods first (for get_class_methods order), then trait methods,
     // then inherited ones.
@@ -3707,7 +3745,10 @@ fn build_class(
             scope: weak.clone(),
             proto_scope: proto,
         });
-        if methods.insert(lc.clone(), m).is_none() {
+        if methods
+            .insert(lc.clone(), m)
+            .is_none_or(|p| !Weak::ptr_eq(&p.scope, weak))
+        {
             method_order.push(lc);
         }
     }
@@ -3752,6 +3793,7 @@ fn build_class(
         methods: &mut methods,
         order: &mut method_order,
         unfixed: name_map_with_capacity(ntrait_methods),
+        see_inherited: false,
         checks: &mut link_out.trait_checks,
         warnings: &mut link_out.warnings,
         err,
@@ -3760,19 +3802,19 @@ fn build_class(
     // `zend_fixup_trait_method`: the copies now belong to the class.
     binder.unfixed.clear();
     if let Some(p) = &parent {
-        // (One probe of the class's table per name: `entry`, where
-        // `contains_key` and then `insert` hashed the name twice.)
+        // Already in the table (copied): only the order is extended, by
+        // the inherited methods nothing of the class's own replaced.
         for lc in &p.method_order {
-            if let std::collections::hash_map::Entry::Vacant(slot) =
-                binder.methods.entry(lc.clone())
+            if binder
+                .methods
+                .get(lc)
+                .is_some_and(|m| !Weak::ptr_eq(&m.scope, weak))
             {
-                if let Some(m) = p.methods.get(lc) {
-                    binder.order.push(lc.clone());
-                    slot.insert(m.clone());
-                }
+                binder.order.push(lc.clone());
             }
         }
     }
+    binder.see_inherited = true;
     binder.bind(decl, true);
     // `zend_do_implement_interfaces`: the interfaces the declaration names
     // come before the ones they extend, so a method an interface overrides
