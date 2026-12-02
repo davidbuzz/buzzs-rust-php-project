@@ -86,27 +86,37 @@ the package list CI installs on Ubuntu 24.04 is `.github/actions/apt-x64/action.
 pinned nightly toolchain under `~/.blaze`, so it builds regardless of rustup. Requirements:
 Linux x86-64/ARM64 with glibc 2.34+, `gcc`/`cc` for linking, and user namespaces or Landlock.
 
-This project installs blaze **from source**, from a checkout in `~/blaze`. Building blaze needs
-a stage-0 `blaze` that has a `build` command and a binary for x86-64 Linux. The release pinned
-in `.github/blaze-cli-version` (v0.20261127.1) ships only AArch64 and macOS builds, and
-v0.20261122.0 only has `run`/`check`/`test`, so on x86-64 Linux the stage-0 is the cargo-style
-bootstrap canary v0.20261105.4 (check https://github.com/indexable-inc/blaze/releases for newer):
+This project installs blaze **from source**, from a checkout in `~/blaze`:
 
 ```sh
 git clone https://github.com/indexable-inc/blaze ~/blaze && cd ~/blaze
-sh site/install.sh --version 0.20261105.4   # stage-0 into ~/.blaze/bin
-export PATH="$HOME/.blaze/bin:$PATH"
-blaze build --release -p blaze-cli          # builds blaze itself, into ~/blaze/target
+# blaze's own pinned nightly (nightly-2026-10-27) builds it; the release stage-0 binaries are
+# not published for x86-64 Linux, so bootstrap with cargo once:
+CARGO_BUILD_JOBS=3 cargo build --release -p blaze-cli     # ~10 min -> ~/blaze/target/release/blaze
 ```
 
-To update, `git pull` in `~/blaze` and rebuild. Then use it in this repository:
+blaze **needs a filesystem with reflinks** (XFS with `reflink=1`, btrfs, APFS) under
+`~/.cache/blaze`; on ext4 it stops with "cannot share blocks ... blaze does not copy instead".
+On an ext4 box, use an XFS loop image (re-mount it after a reboot):
 
 ```sh
-blaze build -p php-cli -p phpt-runner           # same outputs as the cargo command below
+sudo apt-get install -y xfsprogs
+mkdir -p ~/blaze-fs ~/.cache/blaze && truncate -s 24G ~/blaze-fs/cache.img
+mkfs.xfs -m reflink=1 ~/blaze-fs/cache.img
+sudo mount -o loop ~/blaze-fs/cache.img ~/.cache/blaze && sudo chown "$USER": ~/.cache/blaze
 ```
 
-blaze is young: keep `cargo check` and CI as the final word, and report any difference from
-cargo upstream (https://github.com/indexable-inc/blaze/issues).
+Verified on x86-64 Linux: the canary release v0.20261105.4 (`sh ~/blaze/site/install.sh --version
+0.20261105.4`, binary `~/.blaze/bin/blaze-0.20261105.4`) compiles and runs a crate with
+`blaze run`. The cargo-built `blaze` from `~/blaze` needs a toolchain shelf (`~/.blaze/toolchain`)
+that is only cut for AArch64 targets, so it cannot yet build on x86-64 Linux.
+
+```sh
+~/.blaze/bin/blaze-0.20261105.4 run          # in any crate
+```
+
+blaze is young: keep `cargo` (and CI) as the final word, and report any difference from cargo
+upstream (https://github.com/indexable-inc/blaze/issues).
 
 ## Building and running
 
