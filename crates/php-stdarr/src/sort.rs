@@ -7,8 +7,10 @@
 //! All PHP 8 sorts are stable: ties keep the original order
 //! (`stable_sort_fallback`), which [`HashTable::sort_by`] provides.
 
-use crate::compare::{compare_data_by, compare_keys_by, SortKind, UserCompare};
-use crate::util::{arg_type_error, arg_value_error, not_array_error, ErrSlot};
+use crate::compare::{
+    compare_data_by, compare_keys_by, fast_data_compare, fast_key_compare, SortKind, UserCompare,
+};
+use crate::util::{arg_type_error, arg_value_error, clone_val, not_array_error, ErrSlot};
 use crate::{ArrayContext, Callback, SORT_ASC, SORT_DESC, SORT_FLAG_CASE};
 use crate::{SORT_LOCALE_STRING, SORT_NATURAL, SORT_NUMERIC, SORT_REGULAR, SORT_STRING};
 use php_runtime::sort::zend_sort;
@@ -39,13 +41,17 @@ pub fn sort_table<C: ArrayContext + ?Sized>(
     }
     ht.sort_by(
         |ka, va, kb, vb| {
-            // `zend_compare`'s `TYPE_PAIR(IS_LONG, IS_LONG)` case inline:
-            // what `compare_data_by` returns for two ints, without its
-            // calls (no comparison runs once one has failed).
-            if regular_values && !slot.failed() {
-                if let (Value::Int(x), Value::Int(y)) = (va, vb) {
-                    let r = i32::from(x > y) - i32::from(x < y);
-                    return if reverse { r.wrapping_neg() } else { r };
+            // The pairs of ints, floats and strings (and the keys) compared
+            // in place, without the context or the error slot (no
+            // comparison runs once one has failed).
+            if !slot.failed() {
+                let fast = if by_key {
+                    fast_key_compare(kind, reverse, ka, kb)
+                } else {
+                    fast_data_compare(kind, reverse, va, vb)
+                };
+                if let Some(r) = fast {
+                    return r;
                 }
             }
             slot.run(|| {
@@ -71,9 +77,9 @@ fn php_sort<C: ArrayContext + ?Sized>(
     renumber: bool,
 ) -> RtResult<()> {
     let kind = SortKind::from_flags(flags);
-    let live = match array.get() {
-        Value::Array(a) => !by_key && can_observe_sort(&a),
-        other => return Err(not_array_error(func, 1, Some("array"), &other)),
+    let live = match &*array.borrow() {
+        Value::Array(a) => !by_key && can_observe_sort(a),
+        other => return Err(not_array_error(func, 1, Some("array"), other)),
     };
     if live {
         return sort_live(ctx, array, kind, reverse, renumber);
@@ -421,16 +427,14 @@ pub fn array_multisort<C: ArrayContext + ?Sized>(ctx: &mut C, args: &[Value]) ->
     }
 
     // rows[k][i] = (key, value) of the k-th element of array i.
-    let columns: Vec<Vec<(ArrayKey, Value)>> = tables
-        .iter()
-        .map(|t| t.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-        .collect();
+    let columns: Vec<Vec<(&ArrayKey, &Value)>> =
+        tables.iter().map(|t| t.iter().collect()).collect();
     let mut order: Vec<usize> = (0..size).collect();
     let mut slot = ErrSlot::default();
     zend_sort(&mut order, &mut |&a: &usize, &b: &usize| {
         slot.run(|| {
             for (i, &(kind, reverse)) in funcs.iter().enumerate() {
-                let r = compare_data_by(ctx, kind, reverse, &columns[i][a].1, &columns[i][b].1)?;
+                let r = compare_data_by(ctx, kind, reverse, columns[i][a].1, columns[i][b].1)?;
                 if r != 0 {
                     return Ok(if r > 0 { 1 } else { -1 });
                 }
@@ -443,21 +447,28 @@ pub fn array_multisort<C: ArrayContext + ?Sized>(ctx: &mut C, args: &[Value]) ->
     }
     for (i, &argi) in arrays.iter().enumerate() {
         let packed = tables[i].is_packed();
-        let mut out = HashTable::with_capacity(size);
-        let mut n: i64 = 0;
-        for &k in &order {
-            let (key, val) = &columns[i][k];
-            match key {
-                ArrayKey::Str(s) if !packed => {
-                    out.insert(ArrayKey::Str(s.clone()), val.clone());
-                }
-                _ => {
-                    out.insert(ArrayKey::Int(n), val.clone());
-                    n += 1;
+        let out = if packed {
+            // A list: the values in their new order, built to size.
+            let col = &columns[i];
+            ZArray::from_list_sized(size, order.iter().map(|&k| clone_val(col[k].1)))
+        } else {
+            let mut out = HashTable::with_capacity(size);
+            let mut n: i64 = 0;
+            for &k in &order {
+                let (key, val) = columns[i][k];
+                match key {
+                    ArrayKey::Str(s) => {
+                        out.insert(ArrayKey::Str(s.clone()), val.clone());
+                    }
+                    ArrayKey::Int(_) => {
+                        out.insert(ArrayKey::Int(n), val.clone());
+                        n += 1;
+                    }
                 }
             }
-        }
-        out.set_next_free_element(i64::try_from(size).unwrap_or(i64::MAX));
+            out.set_next_free_element(i64::try_from(size).unwrap_or(i64::MAX));
+            ZArray::from_table(out)
+        };
         if let Value::Reference(r) = &args[argi] {
             // PHP restructures the original tables in place; when user code
             // (an object comparison) replaced the variable meanwhile, the
@@ -466,7 +477,7 @@ pub fn array_multisort<C: ArrayContext + ?Sized>(ctx: &mut C, args: &[Value]) ->
                 .try_borrow()
                 .is_some_and(|v| matches!(&*v, Value::Array(a) if ZArray::ptr_eq(a, &tables[i])));
             if unchanged {
-                r.set(Value::Array(ZArray::from_table(out)));
+                r.set(Value::Array(out));
             }
         }
     }

@@ -22,7 +22,7 @@ use crate::util::{deprecated, threeway_f};
 use crate::{ArrayContext, Callback, SORT_FLAG_CASE, SORT_LOCALE_STRING, SORT_NATURAL};
 use crate::{SORT_NUMERIC, SORT_STRING};
 use php_runtime::numeric::strtod;
-use php_runtime::string::{binary_strcasecmp, binary_strcmp};
+use php_runtime::string::{binary_strcasecmp, binary_strcmp, format_long, LONG_MAX_LEN};
 use php_runtime::{ops, ArrayKey, RtResult, RuntimeContext, Value, ZStr};
 use std::cell::RefCell;
 
@@ -241,11 +241,96 @@ pub fn strcoll(a: &[u8], b: &[u8]) -> i32 {
 // Key comparisons
 // ---------------------------------------------------------------------------
 
-fn key_bytes(k: &ArrayKey) -> std::borrow::Cow<'_, [u8]> {
-    match k {
-        ArrayKey::Int(i) => std::borrow::Cow::Owned(i.to_string().into_bytes()),
-        ArrayKey::Str(s) => std::borrow::Cow::Borrowed(s.as_bytes()),
+/// Runs `f` on the bytes of two keys, an integer key in decimal: written
+/// to the stack, not to a string made for each comparison.
+#[inline]
+fn with_key_bytes<R>(a: &ArrayKey, b: &ArrayKey, f: impl FnOnce(&[u8], &[u8]) -> R) -> R {
+    let (mut buf_a, mut buf_b) = ([0u8; LONG_MAX_LEN], [0u8; LONG_MAX_LEN]);
+    let x = match a {
+        ArrayKey::Int(i) => format_long(*i, &mut buf_a),
+        ArrayKey::Str(s) => s.as_bytes(),
+    };
+    let y = match b {
+        ArrayKey::Int(i) => format_long(*i, &mut buf_b),
+        ArrayKey::Str(s) => s.as_bytes(),
+    };
+    f(x, y)
+}
+
+/// The text of an integer or a string value (`zval_get_string` for those
+/// two types), the integer written into `buf`.
+#[inline]
+fn scalar_bytes<'a>(v: &'a Value, buf: &'a mut [u8; LONG_MAX_LEN]) -> Option<&'a [u8]> {
+    match v {
+        Value::Str(s) => Some(s.as_bytes()),
+        Value::Int(i) => Some(format_long(*i, buf)),
+        _ => None,
     }
+}
+
+/// [`compare_data_by`] for the pairs of types that need no context (no
+/// conversion that can warn or throw): `None` for any other pair, which
+/// takes the general path.
+#[inline]
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn fast_data_compare(kind: SortKind, reverse: bool, a: &Value, b: &Value) -> Option<i32> {
+    let r = match (kind, a, b) {
+        (SortKind::Regular, Value::Int(x), Value::Int(y)) => i32::from(x > y) - i32::from(x < y),
+        (SortKind::Regular, Value::Float(x), Value::Float(y))
+        | (SortKind::Numeric, Value::Float(x), Value::Float(y)) => threeway_f(*x, *y),
+        (SortKind::Regular, Value::Str(x), Value::Str(y)) => {
+            if ZStr::ptr_eq(x, y) {
+                0
+            } else {
+                ops::smart_strcmp(x.as_bytes(), y.as_bytes())
+            }
+        }
+        (SortKind::Numeric, Value::Int(x), Value::Int(y)) => threeway_f(*x as f64, *y as f64),
+        (SortKind::Regular | SortKind::Numeric | SortKind::LocaleString, _, _) => return None,
+        _ => {
+            let (mut buf_a, mut buf_b) = ([0u8; LONG_MAX_LEN], [0u8; LONG_MAX_LEN]);
+            let x = scalar_bytes(a, &mut buf_a)?;
+            let y = scalar_bytes(b, &mut buf_b)?;
+            match kind {
+                SortKind::String => binary_strcmp(x, y),
+                SortKind::StringCase => binary_strcasecmp(x, y),
+                SortKind::Natural => strnatcmp_ex(x, y, false),
+                SortKind::NaturalCase => strnatcmp_ex(x, y, true),
+                _ => return None,
+            }
+        }
+    };
+    Some(if reverse { r.wrapping_neg() } else { r })
+}
+
+/// [`compare_keys_by`] for the pairs of keys that need no context: `None`
+/// for the rest (an integer key against a string key under
+/// `SORT_REGULAR` and `SORT_NUMERIC`, and the locale comparison).
+#[inline]
+#[must_use]
+pub fn fast_key_compare(kind: SortKind, reverse: bool, a: &ArrayKey, b: &ArrayKey) -> Option<i32> {
+    let r = match (kind, a, b) {
+        (SortKind::Regular | SortKind::Numeric, ArrayKey::Int(x), ArrayKey::Int(y)) => {
+            if x > y {
+                1
+            } else {
+                -1
+            }
+        }
+        (SortKind::Regular, ArrayKey::Str(x), ArrayKey::Str(y)) => {
+            ops::smart_strcmp(x.as_bytes(), y.as_bytes())
+        }
+        (SortKind::Regular | SortKind::Numeric | SortKind::LocaleString, _, _) => return None,
+        (SortKind::String, _, _) => with_key_bytes(a, b, binary_strcmp),
+        (SortKind::StringCase, _, _) => with_key_bytes(a, b, binary_strcasecmp),
+        (SortKind::Natural | SortKind::NaturalCase, _, _) => {
+            let fold = kind == SortKind::NaturalCase;
+            let (a, b) = if reverse { (b, a) } else { (a, b) };
+            return Some(with_key_bytes(a, b, |x, y| strnatcmp_ex(x, y, fold)));
+        }
+    };
+    Some(if reverse { r.wrapping_neg() } else { r })
 }
 
 /// `php_array_key_compare_unstable_i` (`SORT_REGULAR` on keys).
@@ -274,25 +359,25 @@ pub fn key_compare_numeric(a: &ArrayKey, b: &ArrayKey) -> i32 {
 /// `php_array_key_compare_string_unstable_i` (`SORT_STRING` on keys).
 #[must_use]
 pub fn key_compare_string(a: &ArrayKey, b: &ArrayKey) -> i32 {
-    binary_strcmp(&key_bytes(a), &key_bytes(b))
+    with_key_bytes(a, b, binary_strcmp)
 }
 
 /// `php_array_key_compare_string_case_unstable_i`.
 #[must_use]
 pub fn key_compare_string_case(a: &ArrayKey, b: &ArrayKey) -> i32 {
-    binary_strcasecmp(&key_bytes(a), &key_bytes(b))
+    with_key_bytes(a, b, binary_strcasecmp)
 }
 
 /// `php_array_key_compare_string_natural_general`.
 #[must_use]
 pub fn key_compare_natural(a: &ArrayKey, b: &ArrayKey, fold_case: bool) -> i32 {
-    strnatcmp_ex(&key_bytes(a), &key_bytes(b), fold_case)
+    with_key_bytes(a, b, |x, y| strnatcmp_ex(x, y, fold_case))
 }
 
 /// `php_array_key_compare_string_locale_unstable_i`.
 #[must_use]
 pub fn key_compare_locale(a: &ArrayKey, b: &ArrayKey) -> i32 {
-    strcoll(&key_bytes(a), &key_bytes(b))
+    with_key_bytes(a, b, strcoll)
 }
 
 /// Compares two keys with the comparison selected by `kind`. With
@@ -305,6 +390,9 @@ pub fn compare_keys_by<C: RuntimeContext + ?Sized>(
     a: &ArrayKey,
     b: &ArrayKey,
 ) -> RtResult<i32> {
+    if let Some(r) = fast_key_compare(kind, reverse, a, b) {
+        return Ok(r);
+    }
     let r = match kind {
         SortKind::Regular => key_compare(ctx, a, b)?,
         SortKind::Numeric => key_compare_numeric(a, b),
@@ -429,6 +517,9 @@ pub fn compare_data_by<C: ArrayContext + ?Sized>(
     a: &Value,
     b: &Value,
 ) -> RtResult<i32> {
+    if let Some(r) = fast_data_compare(kind, reverse, a, b) {
+        return Ok(r);
+    }
     let r = match kind {
         SortKind::Regular => data_compare(ctx, a, b)?,
         SortKind::Numeric => data_compare_numeric(ctx, a, b)?,

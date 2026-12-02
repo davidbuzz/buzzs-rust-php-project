@@ -9,8 +9,8 @@
 //! `array_sum`, `array_product`.
 
 use crate::util::{
-    arg_type_error, arg_value_error, cannot_add_element, copy_elem, deref, not_array_error, warn,
-    Guard,
+    arg_type_error, arg_value_error, cannot_add_element, clone_val, copy_elem, deref,
+    not_array_error, warn, Guard,
 };
 use crate::{ArrayContext, CASE_LOWER, CASE_UPPER, COUNT_NORMAL, COUNT_RECURSIVE, HT_MAX_SIZE};
 use php_runtime::convert::dval_to_lval_silent;
@@ -345,27 +345,38 @@ fn search_pos<C: RuntimeContext + ?Sized>(
         let Some((v, _)) = haystack.entry_at(pos) else {
             continue;
         };
-        let found = match (needle, v) {
-            (Value::Int(a), Value::Int(b)) => a == b,
-            // `ops::is_identical`/`ops::is_equal` look through references.
-            (_, Value::Reference(_)) => {
-                if strict {
-                    ops::is_identical(needle, v)?
-                } else {
-                    ops::is_equal(needle, v, ctx)?
-                }
-            }
-            (Value::Str(a), Value::Str(b)) if strict => a == b,
-            (Value::Str(a), Value::Str(b)) => fast_equal_strings(a, b),
-            (Value::Int(_) | Value::Str(_), _) if strict => false,
-            _ if strict => ops::is_identical(needle, v)?,
-            _ => ops::is_equal(needle, v, ctx)?,
-        };
-        if found {
+        if value_matches(ctx, needle, v, strict)? {
             return Ok(Some(pos));
         }
     }
     Ok(None)
+}
+
+/// One step of [`search_pos`]: whether `v` equals (`==`, or `===` with
+/// `strict`) `needle`.
+#[inline]
+fn value_matches<C: RuntimeContext + ?Sized>(
+    ctx: &mut C,
+    needle: &Value,
+    v: &Value,
+    strict: bool,
+) -> RtResult<bool> {
+    Ok(match (needle, v) {
+        (Value::Int(a), Value::Int(b)) => a == b,
+        // `ops::is_identical`/`ops::is_equal` look through references.
+        (_, Value::Reference(_)) => {
+            if strict {
+                ops::is_identical(needle, v)?
+            } else {
+                ops::is_equal(needle, v, ctx)?
+            }
+        }
+        (Value::Str(a), Value::Str(b)) if strict => a == b,
+        (Value::Str(a), Value::Str(b)) => fast_equal_strings(a, b),
+        (Value::Int(_) | Value::Str(_), _) if strict => false,
+        _ if strict => ops::is_identical(needle, v)?,
+        _ => ops::is_equal(needle, v, ctx)?,
+    })
 }
 
 /// `zend_fast_equal_strings()`: the same string, or, when either starts
@@ -428,12 +439,7 @@ pub fn array_keys<C: RuntimeContext + ?Sized>(
     };
     let mut out = HashTable::new();
     for (k, v) in array {
-        let keep = if strict {
-            ops::is_identical(filter, &deref(v))?
-        } else {
-            ops::is_equal(filter, v, ctx)?
-        };
-        if keep {
+        if value_matches(ctx, filter, v, strict)? {
             let _ = out.push(k.to_value());
         }
     }
@@ -485,21 +491,29 @@ pub fn array_count_values<C: RuntimeContext + ?Sized>(
 pub fn array_flip<C: RuntimeContext + ?Sized>(ctx: &mut C, array: &HashTable) -> RtResult<ZArray> {
     let mut out = HashTable::with_capacity(array.len());
     for (k, v) in array {
-        let key = match deref(v) {
-            Value::Int(i) => ArrayKey::Int(i),
-            Value::Str(s) => ArrayKey::from_zstr(&s),
-            _ => {
-                warn(
-                    ctx,
-                    "array_flip",
-                    "Can only flip string and integer values, entry skipped",
-                )?;
-                continue;
-            }
+        let Some(key) = flip_key(v) else {
+            warn(
+                ctx,
+                "array_flip",
+                "Can only flip string and integer values, entry skipped",
+            )?;
+            continue;
         };
         out.insert(key, k.to_value());
     }
     Ok(ZArray::from_table(out))
+}
+
+/// The key `array_flip()` makes of a value, `None` for a type that cannot
+/// be one.
+#[inline]
+fn flip_key(v: &Value) -> Option<ArrayKey> {
+    match v {
+        Value::Int(i) => Some(ArrayKey::Int(*i)),
+        Value::Str(s) => Some(ArrayKey::from_zstr(s)),
+        Value::Reference(r) => flip_key(&r.get()),
+        _ => None,
+    }
 }
 
 /// `array_change_key_case(array $array, int $case = CASE_LOWER): array`.
@@ -637,13 +651,14 @@ pub fn array_fill(start: i64, num: i64, value: &Value) -> RtResult<ZArray> {
             if start == 0 {
                 return Ok(ZArray::from_list_sized(
                     size,
-                    std::iter::repeat_with(|| value.clone()).take(size),
+                    std::iter::repeat_with(|| copy_elem(value)).take(size),
                 ));
             }
             let mut out = HashTable::with_capacity(size);
-            out.insert(start, value.clone());
+            out.insert(start, copy_elem(value));
             for _ in 1..n {
-                out.push(value.clone()).map_err(|_| cannot_add_element())?;
+                out.push(copy_elem(value))
+                    .map_err(|_| cannot_add_element())?;
             }
             Ok(ZArray::from_table(out))
         }
@@ -658,11 +673,15 @@ pub fn array_fill_keys<C: RuntimeContext + ?Sized>(
 ) -> RtResult<ZArray> {
     let mut out = HashTable::with_capacity(keys.len());
     for k in keys.values() {
-        let key = match deref(k) {
-            Value::Int(i) => ArrayKey::Int(i),
-            other => ArrayKey::from_zstr(&other.to_zstr(ctx)?),
+        let key = match k {
+            Value::Int(i) => ArrayKey::Int(*i),
+            Value::Str(s) => ArrayKey::from_zstr(s),
+            other => match deref(other) {
+                Value::Int(i) => ArrayKey::Int(i),
+                other => ArrayKey::from_zstr(&other.to_zstr(ctx)?),
+            },
         };
-        let _ = out.add(key, value.clone());
+        let _ = out.add(key, copy_elem(value));
     }
     Ok(ZArray::from_table(out))
 }
@@ -688,8 +707,8 @@ pub fn array_pad(array: &ZArray, length: i64, value: &Value) -> RtResult<ZArray>
     // A list padded at either end is a list, filled to size.
     if array.is_packed() {
         let pads = usize::try_from(pads).unwrap_or(0);
-        let pad = move || std::iter::repeat_with(move || value.clone()).take(pads);
-        let elems = array.values().cloned();
+        let pad = move || std::iter::repeat_with(move || clone_val(value)).take(pads);
+        let elems = array.values().map(clone_val);
         return Ok(if length < 0 {
             ZArray::from_list_sized(size, pad().chain(elems))
         } else {
@@ -699,7 +718,7 @@ pub fn array_pad(array: &ZArray, length: i64, value: &Value) -> RtResult<ZArray>
     let mut out = HashTable::with_capacity(size);
     let pad = |out: &mut HashTable| {
         for _ in 0..pads {
-            let _ = out.push(value.clone());
+            let _ = out.push(clone_val(value));
         }
     };
     if length < 0 {
@@ -828,15 +847,27 @@ pub fn array_chunk(array: &HashTable, length: i64, preserve_keys: bool) -> RtRes
     let size = usize::try_from(length)
         .unwrap_or(usize::MAX)
         .min(array.len());
+    // Chunks that are lists: each built to size from the values.
+    if !preserve_keys {
+        let chunks = array.len().div_ceil(size);
+        let mut values = array.values();
+        let mut left = array.len();
+        return Ok(ZArray::from_list_sized(
+            chunks,
+            (0..chunks).map(|_| {
+                let n = left.min(size);
+                left -= n;
+                Value::Array(ZArray::from_list_sized(
+                    n,
+                    values.by_ref().take(n).map(copy_elem),
+                ))
+            }),
+        ));
+    }
     let mut out = HashTable::with_capacity(array.len().div_ceil(size));
     let mut chunk = HashTable::with_capacity(size);
     for (k, v) in array {
-        let v = copy_elem(v);
-        if preserve_keys {
-            let _ = chunk.add(k.clone(), v);
-        } else {
-            let _ = chunk.push(v);
-        }
+        let _ = chunk.add(k.clone(), copy_elem(v));
         if chunk.len() == size {
             let full = std::mem::replace(&mut chunk, HashTable::with_capacity(size));
             let _ = out.push(Value::Array(ZArray::from_table(full)));
@@ -869,6 +900,7 @@ pub fn array_combine<C: RuntimeContext + ?Sized>(
     for (k, v) in keys.values().zip(values.values()) {
         let key = match k {
             Value::Int(i) => ArrayKey::Int(*i),
+            Value::Str(s) => ArrayKey::from_zstr(s),
             other => ArrayKey::from_zstr(&other.to_zstr(ctx)?),
         };
         out.insert(key, copy_elem(v));

@@ -298,7 +298,13 @@ fn replace_wrapper(func: &str, args: &[Value], recursive: bool) -> RtResult<ZArr
         if recursive {
             php_array_replace_recursive(&mut dest, a)?;
         } else {
-            dest.merge(a, true);
+            // `zend_hash_merge(dest, src, zval_add_ref, 1)`.
+            for (k, v) in a.iter() {
+                match k {
+                    ArrayKey::Int(i) => drop(dest.insert_int(*i, copy_elem(v))),
+                    ArrayKey::Str(s) => drop(dest.insert_str_raw(s.clone(), copy_elem(v))),
+                }
+            }
         }
     }
     Ok(ZArray::from_table(dest))

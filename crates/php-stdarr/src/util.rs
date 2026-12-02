@@ -21,6 +21,17 @@ pub fn copy_elem(v: &Value) -> Value {
     }
 }
 
+/// A copy of `v` as it stands (`Z_TRY_ADDREF`): a reference stays a
+/// reference. A number is copied without the out-of-line `Value::clone`.
+#[must_use]
+#[inline]
+pub fn clone_val(v: &Value) -> Value {
+    match v {
+        Value::Int(i) => Value::Int(*i),
+        other => other.clone(),
+    }
+}
+
 /// `ZVAL_DEREF` + copy.
 #[must_use]
 pub fn deref(v: &Value) -> Value {

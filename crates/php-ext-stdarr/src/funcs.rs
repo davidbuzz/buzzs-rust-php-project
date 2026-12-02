@@ -81,7 +81,7 @@ pub fn array_keys(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
 }
 
 pub fn array_values(_vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
-    Ok(Value::Array(sa::basic::array_values(&a.array(0))))
+    Ok(Value::Array(sa::basic::array_values(&a.array_ref(0))))
 }
 
 pub fn array_count_values(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
@@ -91,13 +91,13 @@ pub fn array_count_values(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
 }
 
 pub fn array_flip(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
-    let h = a.array(0);
+    let h = a.array_ref(0);
     let r = sa::basic::array_flip(vm, &h);
     Ok(Value::Array(rt(vm, r)?))
 }
 
 pub fn array_change_key_case(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
-    let h = a.array(0);
+    let h = a.array_ref(0);
     let r = sa::basic::array_change_key_case(&h, int_or(a, 1, sa::CASE_LOWER));
     Ok(Value::Array(rt(vm, r)?))
 }
@@ -123,8 +123,7 @@ pub fn array_is_list(_vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
 }
 
 pub fn array_key_exists(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
-    let key = a.at(0);
-    let h = a.array(1);
+    let (key, h) = (a.at_ref(0), a.array_ref(1));
     // (A call by its global name with two positional arguments is compiled
     // to the ZEND_ARRAY_KEY_EXISTS opcode, whose error for an illegal key
     // differs; every call that reaches the function, namespaced, named,
@@ -155,29 +154,29 @@ pub fn array_fill(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
             }
         }
     }
-    let r = sa::basic::array_fill(start, num, &a.at(2));
+    let r = sa::basic::array_fill(start, num, &a.at_ref(2));
     Ok(Value::Array(rt(vm, r)?))
 }
 
 pub fn array_fill_keys(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
-    let (k, v) = (a.array(0), a.at(1));
+    let (k, v) = (a.array_ref(0), a.at_ref(1));
     let r = sa::basic::array_fill_keys(vm, &k, &v);
     Ok(Value::Array(rt(vm, r)?))
 }
 
 pub fn array_pad(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
-    let (h, len) = (a.array(0), a.int(1));
+    let (h, len) = (a.array_ref(0), a.int(1));
     let n = len.unsigned_abs();
     if n > h.len() as u64 && n <= memory::HT_MAX_SIZE && !memory::reserve(memory::packed_data(n)) {
         return Ok(Value::Null);
     }
-    let r = sa::basic::array_pad(&h, len, &a.at(2));
+    let r = sa::basic::array_pad(&h, len, &a.at_ref(2));
     Ok(Value::Array(rt(vm, r)?))
 }
 
 pub fn array_reverse(_vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     Ok(Value::Array(sa::basic::array_reverse(
-        &a.array(0),
+        &a.array_ref(0),
         a.bool(1),
     )))
 }
@@ -195,7 +194,7 @@ pub fn array_slice(_vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
 }
 
 pub fn array_chunk(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
-    let (h, size) = (a.array(0), a.int(1));
+    let (h, size) = (a.array_ref(0), a.int(1));
     if size >= 1 && !h.is_empty() {
         let (len, size) = (h.len() as u64, size.unsigned_abs());
         if !memory::reserve_nested(len.div_ceil(size), size.min(len)) {
@@ -207,7 +206,7 @@ pub fn array_chunk(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
 }
 
 pub fn array_combine(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
-    let (k, v) = (a.array(0), a.array(1));
+    let (k, v) = (a.array_ref(0), a.array_ref(1));
     let r = sa::basic::array_combine(vm, &k, &v);
     Ok(Value::Array(rt(vm, r)?))
 }
@@ -221,7 +220,7 @@ fn column_key(v: Option<Value>) -> Option<sa::basic::ColumnKey> {
 }
 
 pub fn array_column(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
-    let h = a.array(0);
+    let h = a.array_ref(0);
     let c = column_key(a.opt(1));
     let idx = column_key(a.opt(2));
     let r = sa::basic::array_column(vm, &h, c.as_ref(), idx.as_ref());
@@ -363,8 +362,7 @@ usort_fn!(uasort, sa::sort::uasort);
 usort_fn!(uksort, sa::sort::uksort);
 
 pub fn array_multisort(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
-    let vals = a.values.clone();
-    let r = sa::sort::array_multisort(vm, &vals);
+    let r = sa::sort::array_multisort(vm, &a.values);
     rt(vm, r)?;
     Ok(Value::Bool(true))
 }

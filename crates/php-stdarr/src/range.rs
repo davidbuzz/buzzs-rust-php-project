@@ -126,6 +126,11 @@ fn process_input<C: RuntimeContext + ?Sized>(
     }
 }
 
+/// The elements of a range of bytes `span` apart in steps of `step`.
+fn char_count(span: i64, step: i64) -> usize {
+    usize::try_from(span.checked_div(step).unwrap_or(0) + 1).unwrap_or(1)
+}
+
 fn boundary_error() -> RuntimeError {
     arg_value_error(
         "range",
@@ -300,7 +305,7 @@ pub fn range<C: RuntimeContext + ?Sized>(
         } else {
             let mut low = i64::from(first_byte(start));
             let high = i64::from(first_byte(end));
-            let mut out = HashTable::new();
+            let mut out: HashTable;
             let push = |out: &mut HashTable, c: i64| {
                 let b = u8::try_from(c).unwrap_or(0);
                 let _ = out.push(Value::Str(ZStr::from_byte(b)));
@@ -309,6 +314,7 @@ pub fn range<C: RuntimeContext + ?Sized>(
                 if low - high < step_long {
                     return Err(boundary_error());
                 }
+                out = HashTable::with_capacity_packed(char_count(low - high, step_long));
                 while low >= high {
                     push(&mut out, low);
                     low -= step_long;
@@ -320,11 +326,13 @@ pub fn range<C: RuntimeContext + ?Sized>(
                 if high - low < step_long {
                     return Err(boundary_error());
                 }
+                out = HashTable::with_capacity_packed(char_count(high - low, step_long));
                 while low <= high {
                     push(&mut out, low);
                     low += step_long;
                 }
             } else {
+                out = HashTable::with_capacity_packed(1);
                 push(&mut out, low);
             }
             return Ok(ZArray::from_table(out));

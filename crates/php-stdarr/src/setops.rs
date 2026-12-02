@@ -152,19 +152,23 @@ fn key_based<C: RuntimeContext + ?Sized>(
     intersect: bool,
 ) -> RtResult<ZArray> {
     let tables = check_arrays(func, args)?;
-    let mut out = HashTable::new();
-    for (k, val) in tables[0].iter() {
-        let val = copy_elem(val);
+    let mut out = HashTable::with_capacity(tables[0].len());
+    for (k, raw) in tables[0].iter() {
         let mut ok = true;
         for other in &tables[1..] {
             let matched = match other.get(k) {
                 None => false,
                 Some(d) => match &mut data {
                     DataCmp::None => true,
-                    DataCmp::Internal => data_compare_string(ctx, &val, d)? == 0,
+                    // Two strings or two integers: equal as strings iff equal.
+                    DataCmp::Internal => match (raw, d) {
+                        (Value::Str(a), Value::Str(b)) => a == b,
+                        (Value::Int(a), Value::Int(b)) => a == b,
+                        _ => data_compare_string(ctx, &copy_elem(raw), d)? == 0,
+                    },
                     DataCmp::User(cb) => {
                         let mut uc = UserCompare::new(func, &mut **cb);
-                        uc.compare_plain(ctx, &val, d)? == 0
+                        uc.compare_plain(ctx, &copy_elem(raw), d)? == 0
                     }
                 },
             };
@@ -178,7 +182,7 @@ fn key_based<C: RuntimeContext + ?Sized>(
             }
         }
         if ok {
-            let _ = out.add(k.clone(), val);
+            let _ = out.add(k.clone(), copy_elem(raw));
         }
     }
     Ok(ZArray::from_table(out))
