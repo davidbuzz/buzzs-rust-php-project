@@ -16,6 +16,7 @@
 //! * [`format`](mod@format) — `date()`/`DateTime::format()` and `DateInterval::format()`.
 //! * [`astro`] — sunrise/sunset/twilight (`date_sun_info()`).
 //! * [`api`] — PHP-function-shaped helpers built on the above.
+//! * [`state`] — the request's default timezone and the clock.
 //!
 //! # Example
 //!
@@ -65,6 +66,7 @@ pub mod dow;
 pub mod format;
 pub mod interval;
 pub mod parse;
+pub mod state;
 pub mod time;
 pub mod tz;
 

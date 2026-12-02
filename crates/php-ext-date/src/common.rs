@@ -5,7 +5,6 @@
 
 use std::cell::RefCell;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use php_date::api;
 use php_date::parse::Errors;
@@ -20,21 +19,19 @@ pub(crate) const E_WARNING: i64 = 2;
 pub(crate) const E_DEPRECATED: i64 = 8192;
 
 thread_local! {
-    /// `DATEG(timezone)`: the zone set with `date_default_timezone_set()`.
-    static TZ_OVERRIDE: RefCell<Option<String>> = const { RefCell::new(None) };
     /// `DATEG(last_errors)`.
     static LAST_ERRORS: RefCell<Option<Errors>> = const { RefCell::new(None) };
 }
 
 /// Clears the per-request state (`RSHUTDOWN`).
 pub(crate) fn reset_request_state() {
-    TZ_OVERRIDE.with(|t| *t.borrow_mut() = None);
+    php_date::state::reset();
     LAST_ERRORS.with(|e| *e.borrow_mut() = None);
 }
 
 /// Sets `DATEG(timezone)`.
 pub(crate) fn set_tz_override(name: &str) {
-    TZ_OVERRIDE.with(|t| *t.borrow_mut() = Some(name.to_string()));
+    php_date::state::set_override(name);
 }
 
 /// `update_errors_warnings()`: remembers the parse messages for
@@ -57,7 +54,7 @@ pub(crate) fn last_errors() -> Option<Errors> {
 
 /// `guess_timezone()`: the override, else a valid `date.timezone`, else UTC.
 pub(crate) fn default_tz_name(vm: &Vm) -> String {
-    if let Some(n) = TZ_OVERRIDE.with(|t| t.borrow().clone()) {
+    if let Some(n) = php_date::state::override_name() {
         if !n.is_empty() {
             return n;
         }
@@ -74,8 +71,7 @@ pub(crate) fn default_tz_name(vm: &Vm) -> String {
 
 /// `get_timezone_info()`.
 pub(crate) fn default_tz(vm: &mut Vm) -> VmResult<Arc<TzInfo>> {
-    let name = default_tz_name(vm);
-    match tz::get(&name).or_else(|| tz::get("UTC")) {
+    match php_date::state::default_tz(vm.ini.get("date.timezone")) {
         Some(t) => Ok(t),
         None => Err(vm.throw(
             "DateError",
@@ -84,30 +80,11 @@ pub(crate) fn default_tz(vm: &mut Vm) -> VmResult<Arc<TzInfo>> {
     }
 }
 
-/// The current time as seconds and microseconds (`gettimeofday`).
-pub(crate) fn now() -> (i64, i64) {
-    match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(d) => (
-            i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
-            i64::from(d.subsec_micros()),
-        ),
-        Err(e) => {
-            // Before 1970: express as a negative timestamp.
-            let d = e.duration();
-            let secs = i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
-            let us = i64::from(d.subsec_micros());
-            if us == 0 {
-                (-secs, 0)
-            } else {
-                (-secs - 1, 1_000_000 - us)
-            }
-        }
-    }
-}
+pub(crate) use php_date::state::now;
 
 /// `php_time()`.
 pub(crate) fn php_time() -> i64 {
-    now().0
+    php_date::state::php_time()
 }
 
 /// Converts a `php-date` result tree into a PHP value.

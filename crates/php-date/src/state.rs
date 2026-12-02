@@ -1,0 +1,152 @@
+// Derived from php-src ext/date/php_date.c. Similarity metric to original: 5%
+//   Copyright © The PHP Group and Contributors. Authors: Derick Rethans <derick@derickrethans.nl>
+// Rust port: Copyright (c) 2025-2026 David Buzz <davidbuzz@gmail.com>
+// SPDX-License-Identifier: BSD-3-Clause
+//! The request state of the default timezone (`DATEG(timezone)` and
+//! `guess_timezone()`), shared by the `php-ext-date` binding and the VM's
+//! direct calls, and the clock the procedural functions read.
+
+use std::cell::RefCell;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::tz::{self, TzInfo};
+
+/// A resolved default timezone and what it was resolved from.
+struct Cached {
+    from_override: bool,
+    key: Vec<u8>,
+    tz: Arc<TzInfo>,
+}
+
+#[derive(Default)]
+struct State {
+    /// `DATEG(timezone)`: the zone set with `date_default_timezone_set()`.
+    override_name: Option<String>,
+    cache: Option<Cached>,
+}
+
+thread_local! {
+    static STATE: RefCell<State> = RefCell::new(State::default());
+}
+
+/// Clears the request state (`RSHUTDOWN`).
+pub fn reset() {
+    STATE.with(|s| *s.borrow_mut() = State::default());
+}
+
+/// Sets `DATEG(timezone)`.
+pub fn set_override(name: &str) {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.override_name = Some(name.to_string());
+        s.cache = None;
+    });
+}
+
+/// `DATEG(timezone)`, when one was set.
+#[must_use]
+pub fn override_name() -> Option<String> {
+    STATE.with(|s| s.borrow().override_name.clone())
+}
+
+/// `get_timezone_info()`: the zone `guess_timezone()` picks, given the
+/// current `date.timezone` setting (`ini`): the override, else a valid
+/// `date.timezone`, else UTC. `None` only when the database lacks UTC.
+#[must_use]
+pub fn default_tz(ini: Option<&[u8]>) -> Option<Arc<TzInfo>> {
+    STATE.with(|s| {
+        let mut guard = s.borrow_mut();
+        let st = &mut *guard;
+        let (from_override, key) = match &st.override_name {
+            Some(n) if !n.is_empty() => (true, n.as_bytes()),
+            _ => (false, ini.unwrap_or_default()),
+        };
+        if let Some(c) = &st.cache {
+            if c.from_override == from_override && c.key == key {
+                return Some(Arc::clone(&c.tz));
+            }
+        }
+        let name = if from_override {
+            key
+        } else {
+            match std::str::from_utf8(key) {
+                Ok(s) if !s.is_empty() && tz::is_valid_id(s) => key,
+                _ => b"UTC",
+            }
+        };
+        let tz = std::str::from_utf8(name)
+            .ok()
+            .and_then(tz::get)
+            .or_else(|| tz::get("UTC"))?;
+        st.cache = Some(Cached {
+            from_override,
+            key: key.to_vec(),
+            tz: Arc::clone(&tz),
+        });
+        Some(tz)
+    })
+}
+
+/// The current time as seconds and microseconds (`gettimeofday`).
+#[must_use]
+pub fn now() -> (i64, i64) {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => (
+            i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+            i64::from(d.subsec_micros()),
+        ),
+        Err(e) => {
+            // Before 1970: express as a negative timestamp.
+            let d = e.duration();
+            let secs = i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
+            let us = i64::from(d.subsec_micros());
+            if us == 0 {
+                (-secs, 0)
+            } else {
+                (-secs - 1, 1_000_000 - us)
+            }
+        }
+    }
+}
+
+/// `php_time()`.
+#[must_use]
+pub fn php_time() -> i64 {
+    now().0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_follows_override_then_ini() {
+        reset();
+        assert_eq!(
+            default_tz(None).map(|t| t.name.clone()).as_deref(),
+            Some("UTC")
+        );
+        assert_eq!(
+            default_tz(Some(b"Europe/Amsterdam"))
+                .map(|t| t.name.clone())
+                .as_deref(),
+            Some("Europe/Amsterdam")
+        );
+        assert_eq!(
+            default_tz(Some(b"Mars/Olympus"))
+                .map(|t| t.name.clone())
+                .as_deref(),
+            Some("UTC")
+        );
+        set_override("Asia/Tokyo");
+        assert_eq!(
+            default_tz(Some(b"Europe/Amsterdam"))
+                .map(|t| t.name.clone())
+                .as_deref(),
+            Some("Asia/Tokyo")
+        );
+        reset();
+        assert!(override_name().is_none());
+    }
+}

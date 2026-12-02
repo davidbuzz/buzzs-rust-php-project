@@ -5,9 +5,11 @@
 use super::{str_value, Entry};
 use crate::vm::Vm;
 use php_bcmath::{BcError, BcMath};
+use php_date::{api, state as date_state, tz::TzInfo};
 use php_runtime::float::{precision_digits, zend_gcvt};
 use php_runtime::{ArrayKey, HashTable, Value, ZArray, ZStr};
 use php_stdstr::url::{self, ParseUrlResult, UrlPart};
+use std::sync::Arc;
 
 /// `checkdate(int $month, int $day, int $year)`
 /// (ref: `ext/date/php_date.c` `PHP_FUNCTION(checkdate)`).
@@ -428,6 +430,173 @@ fn is_subclass_of(vm: &Vm, args: &[&Value]) -> Option<Value> {
     is_a_object(vm, args, true)
 }
 
+// ---------------------------------------------------------------------------
+// ext/date: the procedural functions of the default timezone
+// ---------------------------------------------------------------------------
+
+/// The longest format the date functions answer: the handler's result is
+/// at most a few dozen bytes per format character.
+const DATE_FORMAT_MAX: usize = 256;
+
+/// The default timezone (`get_timezone_info()`).
+fn default_tz(vm: &Vm) -> Option<Arc<TzInfo>> {
+    date_state::default_tz(vm.ini.get("date.timezone"))
+}
+
+/// The optional `?int $timestamp` argument `n`: the sent integer, now
+/// when it is omitted or null, `None` for any other value.
+fn date_ts(args: &[&Value], n: usize) -> Option<i64> {
+    match args.get(n) {
+        None | Some(Value::Null) => Some(date_state::php_time()),
+        Some(Value::Int(i)) => Some(*i),
+        Some(_) => None,
+    }
+}
+
+/// A `php-date` result tree as a PHP value.
+fn date_value(v: &api::Value) -> Value {
+    match v {
+        api::Value::Null => Value::Null,
+        api::Value::Bool(b) => Value::Bool(*b),
+        api::Value::Int(i) => Value::Int(*i),
+        api::Value::Float(f) => Value::Float(*f),
+        api::Value::Str(s) => Value::Str(ZStr::from(s.as_str())),
+        api::Value::Array(items) => {
+            let mut a = ZArray::new();
+            let t = a.make_mut();
+            for (k, v) in items {
+                let key = match k {
+                    api::Key::Int(i) => ArrayKey::Int(*i),
+                    api::Key::Str(s) => ArrayKey::Str(ZStr::from(s.as_str())),
+                };
+                t.insert(key, date_value(v));
+            }
+            Value::Array(a)
+        }
+    }
+}
+
+/// The format argument of `date()`, `gmdate()` and `idate()`.
+fn date_format<'a>(args: &[&'a Value]) -> Option<&'a ZStr> {
+    match args.first() {
+        Some(Value::Str(f)) if f.len() <= DATE_FORMAT_MAX => Some(f),
+        _ => None,
+    }
+}
+
+/// `date_default_timezone_get()`
+/// (ref: `ext/date/php_date.c` `PHP_FUNCTION(date_default_timezone_get)`).
+fn date_default_timezone_get(vm: &Vm, args: &[&Value]) -> Option<Value> {
+    if !args.is_empty() {
+        return None;
+    }
+    let tz = default_tz(vm)?;
+    Some(Value::Str(ZStr::from(tz.name.as_str())))
+}
+
+/// `date(string $format, ?int $timestamp = null)`
+/// (ref: `ext/date/php_date.c` `PHP_FUNCTION(date)`).
+fn date(vm: &Vm, args: &[&Value]) -> Option<Value> {
+    if args.len() > 2 {
+        return None;
+    }
+    let format = date_format(args)?;
+    let ts = date_ts(args, 1)?;
+    let tz = default_tz(vm)?;
+    Some(str_value(api::date(format.as_bytes(), ts, &tz)))
+}
+
+/// `gmdate(string $format, ?int $timestamp = null)`
+/// (ref: `ext/date/php_date.c` `PHP_FUNCTION(gmdate)`).
+fn gmdate(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    if args.len() > 2 {
+        return None;
+    }
+    let format = date_format(args)?;
+    let ts = date_ts(args, 1)?;
+    Some(str_value(api::gmdate(format.as_bytes(), ts)))
+}
+
+/// `idate(string $format, ?int $timestamp = null)` of a recognized format
+/// (ref: `ext/date/php_date.c` `PHP_FUNCTION(idate)`).
+fn idate(vm: &Vm, args: &[&Value]) -> Option<Value> {
+    if args.len() > 2 {
+        return None;
+    }
+    let format = date_format(args)?;
+    let ts = date_ts(args, 1)?;
+    let tz = default_tz(vm)?;
+    api::idate(format.as_bytes(), ts, &tz).ok().map(Value::Int)
+}
+
+/// `mktime()` / `gmmktime()` of integer (or null) arguments
+/// (ref: `ext/date/php_date.c` `php_mktime()`).
+fn mktime_of(vm: &Vm, args: &[&Value], gmt: bool) -> Option<Value> {
+    let [Value::Int(hour), rest @ ..] = args else {
+        return None;
+    };
+    if rest.len() > 5 {
+        return None;
+    }
+    let mut parts = [None; 5];
+    for (slot, v) in parts.iter_mut().zip(rest) {
+        *slot = match v {
+            Value::Int(i) => Some(*i),
+            Value::Null => None,
+            _ => return None,
+        };
+    }
+    let tz = if gmt { None } else { Some(default_tz(vm)?) };
+    let [min, sec, mon, day, year] = parts;
+    Some(Value::Int(api::mktime(
+        *hour,
+        min,
+        sec,
+        mon,
+        day,
+        year,
+        date_state::php_time(),
+        tz.as_ref(),
+    )))
+}
+
+/// `mktime()` (ref: `ext/date/php_date.c` `PHP_FUNCTION(mktime)`).
+fn mktime(vm: &Vm, args: &[&Value]) -> Option<Value> {
+    mktime_of(vm, args, false)
+}
+
+/// `gmmktime()` (ref: `ext/date/php_date.c` `PHP_FUNCTION(gmmktime)`).
+fn gmmktime(vm: &Vm, args: &[&Value]) -> Option<Value> {
+    mktime_of(vm, args, true)
+}
+
+/// `localtime(?int $timestamp = null, bool $associative = false)`
+/// (ref: `ext/date/php_date.c` `PHP_FUNCTION(localtime)`).
+fn localtime(vm: &Vm, args: &[&Value]) -> Option<Value> {
+    if args.len() > 2 {
+        return None;
+    }
+    let assoc = match args.get(1) {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return None,
+    };
+    let ts = date_ts(args, 0)?;
+    let tz = default_tz(vm)?;
+    Some(date_value(&api::localtime(ts, &tz, assoc)))
+}
+
+/// `getdate(?int $timestamp = null)`
+/// (ref: `ext/date/php_date.c` `PHP_FUNCTION(getdate)`).
+fn getdate(vm: &Vm, args: &[&Value]) -> Option<Value> {
+    if args.len() > 1 {
+        return None;
+    }
+    let ts = date_ts(args, 0)?;
+    let tz = default_tz(vm)?;
+    Some(date_value(&api::getdate(ts, &tz)))
+}
+
 pub(super) const ENTRIES: &[Entry] = &[
     (b"checkdate", checkdate),
     (b"hash_equals", hash_equals),
@@ -450,4 +619,12 @@ pub(super) const ENTRIES: &[Entry] = &[
     (b"parse_url", parse_url),
     (b"is_a", is_a),
     (b"is_subclass_of", is_subclass_of),
+    (b"date_default_timezone_get", date_default_timezone_get),
+    (b"date", date),
+    (b"gmdate", gmdate),
+    (b"idate", idate),
+    (b"mktime", mktime),
+    (b"gmmktime", gmmktime),
+    (b"localtime", localtime),
+    (b"getdate", getdate),
 ];

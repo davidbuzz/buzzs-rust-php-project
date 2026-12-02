@@ -13,6 +13,7 @@ rustc-hash = "2"
 php-lexer = { path = "../php-lexer" }
 php-parser = { path = "../php-parser" }
 php-mbstring = { path = "../php-mbstring" }
+php-date = { path = "../php-date" }
 php-runtime = { path = "../php-runtime" }
 php-support = { path = "../php-support" }
 php-sapi = { path = "../php-sapi" }
