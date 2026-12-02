@@ -207,7 +207,7 @@ impl<'a> Lookahead<'a> {
         text: &'a [u8],
     ) {
         debug_assert_eq!(self.len, 0);
-        let slot = &mut self.slots[self.head];
+        let slot = &mut self.slots[self.head & RING];
         slot.kind = kind;
         slot.end_line = end_line;
         slot.span = span;
@@ -225,7 +225,7 @@ impl<'a> Lookahead<'a> {
         if self.len == 0 {
             return None;
         }
-        let slot = &mut self.slots[self.head];
+        let slot = &mut self.slots[self.head & RING];
         // SAFETY: a live slot holds a valid token, moved out here; its
         // owning fields are then cleared without a drop (the token owns
         // them now), so the slot owns nothing, as a free slot must (it is
@@ -249,7 +249,7 @@ impl<'a> Lookahead<'a> {
         if self.len == 0 {
             return;
         }
-        let slot = &mut self.slots[self.head];
+        let slot = &mut self.slots[self.head & RING];
         if slot.value.is_some() || slot.extra.is_some() {
             *slot = Tok::empty();
         }
@@ -267,7 +267,7 @@ impl<'a> Lookahead<'a> {
     /// The first token's slot: the token when the ring is not empty.
     #[inline(always)]
     fn first(&self) -> &Tok<'a> {
-        &self.slots[self.head]
+        &self.slots[self.head & RING]
     }
 
     /// The `i`th token (0 = the first); `None` past the filled ones.

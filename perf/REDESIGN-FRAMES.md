@@ -1190,3 +1190,11 @@ source slice is read again after the scan, so only `self` is live across
 it. Parsing the Laravel files 597.33M -> 593.43M (identical output);
 PHPUnit 1,270.85M -> 1,266.95M, route:list 712.23M -> 710.01M; gate 0
 of 12,630 changed.
+
+The lookahead ring's head index is masked where it is used (it always
+is below the ring size), so reading the current token has no bounds
+check: parsing 593.43M -> 589.51M; PHPUnit 1,266.95M -> 1,263.10M,
+route:list 710.01M -> 707.81M; gate 0 of 12,630 changed. Tried and
+dropped: one `plain_lexing` flag for the two tests before each scan
+(+0.8M); growing the parse region's last block in place on realloc
+(-0.03M: the growing vector is rarely the last block).
