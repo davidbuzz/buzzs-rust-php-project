@@ -1198,3 +1198,6 @@ route:list 710.01M -> 707.81M; gate 0 of 12,630 changed. Tried and
 dropped: one `plain_lexing` flag for the two tests before each scan
 (+0.8M); growing the parse region's last block in place on realloc
 (-0.03M: the growing vector is rarely the last block).
+Also dropped: `memchr` for phar's include-time filename probe
+(`has_marker_in_filename`, `util::find`): PHPUnit +0.05M, the paths are
+too short for it to pay.
