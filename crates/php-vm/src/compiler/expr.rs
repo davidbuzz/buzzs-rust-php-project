@@ -4083,7 +4083,19 @@ impl Compiler<'_> {
                                 t.insert(i, v);
                             }
                             Value::Str(s) => {
-                                t.insert(php_runtime::ArrayKey::from_zstr(&s), v);
+                                // Interned at once, as `intern_array_strings`
+                                // would make it later (php-src's keys come
+                                // from the AST's interned strings): the
+                                // literal's own block becomes the interned
+                                // one, not a copy made and freed afterwards.
+                                let key = match php_runtime::ArrayKey::from_zstr(&s) {
+                                    php_runtime::ArrayKey::Str(k) => {
+                                        drop(k);
+                                        php_runtime::ArrayKey::Str(s.into_interned())
+                                    }
+                                    php_runtime::ArrayKey::Int(i) => php_runtime::ArrayKey::Int(i),
+                                };
+                                t.insert(key, v);
                             }
                             _ => return None,
                         },
