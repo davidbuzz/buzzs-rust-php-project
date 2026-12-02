@@ -27,12 +27,14 @@
 
 mod bigint;
 mod error;
+mod fast;
 mod functions;
 mod num;
 mod number;
 mod ops;
 
 pub use error::{BcError, ErrorKind};
+pub use fast::{FastOp, SmallOut};
 pub use functions::{BcMath, MAX_DIGITS, MAX_SCALE};
 pub use num::{BcNum, Parsed, Sign};
 pub use number::{BinaryOp, Number, Operand, CLASS_NAME, EXPAND_SCALE};

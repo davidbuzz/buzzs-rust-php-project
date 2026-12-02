@@ -10,6 +10,7 @@
 use std::cmp::Ordering;
 
 use crate::error::BcError;
+use crate::fast::{self, FastOp, SmallOut};
 use crate::num::BcNum;
 use crate::ops::{RaiseError, RaiseModError, RoundingMode};
 
@@ -113,6 +114,50 @@ impl BcMath {
             self.set_ini_scale(s);
         }
         Ok(old)
+    }
+
+    /// The scale of a fast-path call: the explicit `$scale`, or the INI
+    /// default; `None` for a scale the general path must reject.
+    #[inline]
+    fn fast_scale(self, scale: Option<i64>) -> Option<usize> {
+        match scale {
+            None => usize::try_from(self.scale).ok(),
+            Some(s) => usize::try_from(s).ok(),
+        }
+    }
+
+    /// Allocation-free `bcadd`/`bcsub`/`bcmul`/`bcdiv`/`bcmod`/`bcpow` for
+    /// small operands. `None` means "use the general method", which also
+    /// produces every error.
+    #[inline]
+    pub fn fast_binary(
+        &self,
+        op: FastOp,
+        num1: &[u8],
+        num2: &[u8],
+        scale: Option<i64>,
+    ) -> Option<SmallOut> {
+        fast::binary(op, num1, num2, self.fast_scale(scale)?)
+    }
+
+    /// Allocation-free `bcpowmod` for small integer operands; `None` means
+    /// "use [`BcMath::bcpowmod`]".
+    #[inline]
+    pub fn fast_powmod(
+        &self,
+        num: &[u8],
+        exponent: &[u8],
+        modulus: &[u8],
+        scale: Option<i64>,
+    ) -> Option<SmallOut> {
+        fast::powmod(num, exponent, modulus, self.fast_scale(scale)?)
+    }
+
+    /// Allocation-free `bccomp` for small operands; `None` means "use
+    /// [`BcMath::bccomp`]".
+    #[inline]
+    pub fn fast_bccomp(&self, num1: &[u8], num2: &[u8], scale: Option<i64>) -> Option<i64> {
+        fast::comp(num1, num2, self.fast_scale(scale)?)
     }
 
     /// `bcadd(string $num1, string $num2, ?int $scale = null): string`.

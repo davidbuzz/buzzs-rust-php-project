@@ -16,7 +16,7 @@
 
 mod number;
 
-use php_bcmath::{BcError, BcMath, ErrorKind, RoundingMode};
+use php_bcmath::{BcError, BcMath, ErrorKind, FastOp, RoundingMode, SmallOut};
 use php_runtime::{Obj, Value, ZArray, ZStr};
 use php_support::ini::{Access, IniDirective, ModifyHandler};
 use php_vm::ext::{Args, ClassBuilder, Extension, ModuleBuilder, Throw, VmResult};
@@ -96,6 +96,22 @@ fn state(vm: &Vm) -> BcMath {
     bc
 }
 
+/// The library state for a call whose `$scale` argument is `scale`: the INI
+/// default is only read when the argument is `null`.
+#[inline]
+fn state_for(vm: &Vm, scale: Option<i64>) -> BcMath {
+    if scale.is_some() {
+        BcMath::new()
+    } else {
+        state(vm)
+    }
+}
+
+#[inline]
+fn small_value(o: &SmallOut) -> Value {
+    Value::Str(ZStr::from(o.as_bytes()))
+}
+
 /// A `?int $scale = null` argument.
 pub(crate) fn scale_arg(a: &Args, n: usize) -> Option<i64> {
     match a.opt(n) {
@@ -120,39 +136,40 @@ pub(crate) fn rounding_mode(vm: &mut Vm, v: Option<Value>) -> VmResult<RoundingM
 
 type Binary = fn(&BcMath, &[u8], &[u8], Option<i64>) -> Result<String, BcError>;
 
-fn binary(vm: &mut Vm, a: &Args, f: Binary) -> VmResult<Value> {
-    let bc = state(vm);
-    let r = f(
-        &bc,
-        a.str(0).as_bytes(),
-        a.str(1).as_bytes(),
-        scale_arg(a, 2),
-    );
+#[inline]
+fn binary(vm: &mut Vm, a: &Args, op: FastOp, f: Binary) -> VmResult<Value> {
+    let scale = scale_arg(a, 2);
+    let bc = state_for(vm, scale);
+    let (n1, n2) = (a.zstr(0), a.zstr(1));
+    if let Some(o) = bc.fast_binary(op, n1.as_bytes(), n2.as_bytes(), scale) {
+        return Ok(small_value(&o));
+    }
+    let r = f(&bc, n1.as_bytes(), n2.as_bytes(), scale);
     lift(vm, r).map(|s| str_value(&s))
 }
 
 fn bcadd(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
-    binary(vm, a, BcMath::bcadd)
+    binary(vm, a, FastOp::Add, BcMath::bcadd)
 }
 
 fn bcsub(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
-    binary(vm, a, BcMath::bcsub)
+    binary(vm, a, FastOp::Sub, BcMath::bcsub)
 }
 
 fn bcmul(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
-    binary(vm, a, BcMath::bcmul)
+    binary(vm, a, FastOp::Mul, BcMath::bcmul)
 }
 
 fn bcdiv(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
-    binary(vm, a, BcMath::bcdiv)
+    binary(vm, a, FastOp::Div, BcMath::bcdiv)
 }
 
 fn bcmod(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
-    binary(vm, a, BcMath::bcmod)
+    binary(vm, a, FastOp::Mod, BcMath::bcmod)
 }
 
 fn bcpow(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
-    binary(vm, a, BcMath::bcpow)
+    binary(vm, a, FastOp::Pow, BcMath::bcpow)
 }
 
 fn bcdivmod(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
@@ -166,13 +183,13 @@ fn bcdivmod(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
 }
 
 fn bcpowmod(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
-    let bc = state(vm);
-    let r = bc.bcpowmod(
-        a.str(0).as_bytes(),
-        a.str(1).as_bytes(),
-        a.str(2).as_bytes(),
-        scale_arg(a, 3),
-    );
+    let scale = scale_arg(a, 3);
+    let bc = state_for(vm, scale);
+    let (n, e, m) = (a.zstr(0), a.zstr(1), a.zstr(2));
+    if let Some(o) = bc.fast_powmod(n.as_bytes(), e.as_bytes(), m.as_bytes(), scale) {
+        return Ok(small_value(&o));
+    }
+    let r = bc.bcpowmod(n.as_bytes(), e.as_bytes(), m.as_bytes(), scale);
     lift(vm, r).map(|s| str_value(&s))
 }
 
@@ -183,8 +200,13 @@ fn bcsqrt(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
 }
 
 fn bccomp(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
-    let bc = state(vm);
-    let r = bc.bccomp(a.str(0).as_bytes(), a.str(1).as_bytes(), scale_arg(a, 2));
+    let scale = scale_arg(a, 2);
+    let bc = state_for(vm, scale);
+    let (n1, n2) = (a.zstr(0), a.zstr(1));
+    if let Some(v) = bc.fast_bccomp(n1.as_bytes(), n2.as_bytes(), scale) {
+        return Ok(Value::Int(v));
+    }
+    let r = bc.bccomp(n1.as_bytes(), n2.as_bytes(), scale);
     lift(vm, r).map(Value::Int)
 }
 
