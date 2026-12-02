@@ -136,9 +136,7 @@ impl HttpEnv for VmEnv {
     fn invalid_uri_parser(&self) {
         bridge::with_vm(|vm| {
             let f = vm
-                .frames
-                .iter()
-                .rev()
+                .walk_frames()
                 .find_map(|f| f.builtin_name().map(ZStr::to_string_lossy))
                 .unwrap_or_default();
             let t = vm.throw(

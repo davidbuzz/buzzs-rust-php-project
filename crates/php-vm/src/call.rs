@@ -1119,15 +1119,11 @@ impl Vm {
     ) -> VmResult<PendingCall> {
         let scope = self.scope();
         let this = self
-            .frames
-            .iter()
-            .rev()
+            .walk_frames()
             .find(|f| f.kind() != FrameKind::Builtin)
             .and_then(|f| f.this().cloned());
         let cur_called = self
-            .frames
-            .iter()
-            .rev()
+            .walk_frames()
             .find(|f| f.kind() != FrameKind::Builtin)
             .and_then(|f| f.called().cloned());
         let lc = if name.as_bytes().iter().any(u8::is_ascii_uppercase) {
@@ -5373,7 +5369,7 @@ impl Vm {
             n + 1,
             given_type(v)
         );
-        let through_call_user_func = self.frames.iter().rev().nth(1).is_some_and(|caller| {
+        let through_call_user_func = self.walk_frames().nth(1).is_some_and(|caller| {
             caller.builtin_name().is_none()
                 && caller.func_ref().as_ref().is_some_and(|func| {
                     let name = func.name();
@@ -5395,9 +5391,7 @@ impl Vm {
             && self.frames.len() >= 2
         {
             let caller = self
-                .frames
-                .iter()
-                .rev()
+                .walk_frames()
                 .skip(1)
                 .find(|f| f.kind() != FrameKind::Builtin);
             if let Some(caller) = caller {
@@ -5581,12 +5575,10 @@ impl Vm {
         let exact = uf.required as usize == declared;
         let mut msg = format!("Too few arguments to function {fname}(), {passed} passed");
         let caller = self
-            .frames
-            .iter()
-            .rev()
+            .walk_frames()
             .skip(1)
             .find(|caller| caller.kind() != FrameKind::Builtin);
-        let through_call_user_func = self.frames.iter().rev().nth(1).is_some_and(|caller| {
+        let through_call_user_func = self.walk_frames().nth(1).is_some_and(|caller| {
             caller.builtin_name().is_none()
                 && caller.func_ref().as_ref().is_some_and(|func| {
                     let name = func.name();

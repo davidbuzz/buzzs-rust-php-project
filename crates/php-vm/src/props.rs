@@ -334,9 +334,7 @@ impl Vm {
     /// Whether the current code is a hook of property `pi` on `o`.
     fn in_hook(&self, pi: &PropInfo, o: &Obj) -> bool {
         let Some(f) = self
-            .frames
-            .iter()
-            .rev()
+            .walk_frames()
             .find(|f| f.kind() != crate::vm::FrameKind::Builtin)
         else {
             return false;
@@ -968,9 +966,7 @@ impl Vm {
     /// (`zend_get_called_scope`).
     fn asym_error_scope(&self) -> String {
         let called = self
-            .frames
-            .iter()
-            .rev()
+            .walk_frames()
             .find(|f| f.kind() != crate::vm::FrameKind::Builtin)
             .and_then(|f| f.called().cloned().or_else(|| f.scope().cloned()));
         scope_display(called.as_ref())
@@ -1116,9 +1112,7 @@ impl Vm {
             return Ok(v);
         }
         let strict = self
-            .frames
-            .iter()
-            .rev()
+            .walk_frames()
             .find(|f| f.kind() != crate::vm::FrameKind::Builtin)
             .is_some_and(|f| f.code().strict_types);
         self.coerce_prop_with(o, pi, v, strict)

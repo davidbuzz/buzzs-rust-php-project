@@ -786,9 +786,7 @@ impl Vm {
     /// The called scope (`static`), as `resolve_class_spec` finds it.
     #[inline]
     fn rt_called(&self) -> Option<Rc<Class>> {
-        self.frames
-            .iter()
-            .rev()
+        self.walk_frames()
             .find(|f| f.kind() != FrameKind::Builtin)
             .and_then(|f| f.called().cloned())
     }

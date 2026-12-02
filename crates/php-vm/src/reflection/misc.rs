@@ -362,9 +362,7 @@ fn gen_frame(vm: &Vm, g: &Obj) -> Option<GenFrame> {
         Some(x) => x,
         None => {
             let own = vm
-                .frames
-                .iter()
-                .rev()
+                .walk_frames()
                 .find(|f| f.generator().is_some_and(|x| x.handle() == g.handle()));
             match own {
                 Some(f) => Some(GenFrame::of(f)),
@@ -372,9 +370,7 @@ fn gen_frame(vm: &Vm, g: &Obj) -> Option<GenFrame> {
                     // Lent to a delegate: find the frame running its function.
                     let func = GEN_FUNCS.with(|m| m.borrow().get(&g.handle()).cloned());
                     func.and_then(|func| {
-                        vm.frames
-                            .iter()
-                            .rev()
+                        vm.walk_frames()
                             .find(|f| {
                                 f.generator().is_none()
                                     && f.func_ref()
@@ -632,9 +628,7 @@ fn fiber_location(vm: &Vm, f: &Obj) -> Option<(ZStr, u32)> {
         }
         crate::fiber::FiberState::Running => {
             let fr = vm
-                .frames
-                .iter()
-                .rev()
+                .walk_frames()
                 .find(|fr| fr.kind() != crate::vm::FrameKind::Builtin)?;
             Some((fr.code().filename.clone(), fr.line()))
         }

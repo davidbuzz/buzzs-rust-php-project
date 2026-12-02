@@ -227,9 +227,7 @@ fn constant_class(vm: &mut Vm, name: &[u8], silent: bool) -> VmResult<Option<Rc<
     }
     if name.eq_ignore_ascii_case(b"static") {
         let called = vm
-            .frames
-            .iter()
-            .rev()
+            .walk_frames()
             .find(|f| f.kind() != FrameKind::Builtin)
             .and_then(|f| match f.this_ref() {
                 Some(t) => Some(object::class_of(t).clone()),
@@ -339,7 +337,7 @@ fn constant_fn(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
 /// `zend_fiber_function` frame, an unscoped internal caller) and past our
 /// invisible constant-expression frames. `None` when nothing is left.
 fn scoped_caller(vm: &Vm) -> Option<&crate::vm::Frame> {
-    vm.frames.iter().rev().skip(1).find(|f| match f.kind() {
+    vm.walk_frames().skip(1).find(|f| match f.kind() {
         FrameKind::ConstExpr => false,
         FrameKind::Builtin => f.scope().is_some() || f.this().is_some() || f.called().is_some(),
         _ => true,
@@ -1881,7 +1879,7 @@ fn fsc_forward_called_scope(vm: &Vm, mut call: PendingCall) -> PendingCall {
         return call;
     };
     let mut called = None;
-    for f in vm.frames.iter().rev() {
+    for f in vm.walk_frames() {
         if let Some(o) = f.this_ref() {
             called = Some(object::class_of(o).clone());
             break;
@@ -2046,12 +2044,7 @@ fn compact(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
                     }
                     None => {
                         if n.as_bytes() == b"this" {
-                            if let Some(t) = vm
-                                .frames
-                                .iter()
-                                .rev()
-                                .nth(1)
-                                .and_then(|f| f.this().cloned())
+                            if let Some(t) = vm.walk_frames().nth(1).and_then(|f| f.this().cloned())
                             {
                                 out.insert(ArrayKey::Str(n.clone()), Value::Object(t));
                                 return Ok(());

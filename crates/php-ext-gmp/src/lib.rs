@@ -80,7 +80,7 @@ pub(crate) fn new_gmp(vm: &mut Vm, m: Mpz) -> VmResult<Value> {
 /// operator handlers, the running code) uses `strict_types`
 /// (`ZEND_ARG_USES_STRICT_TYPES()`).
 pub(crate) fn caller_strict(vm: &Vm) -> bool {
-    let mut frames = vm.frames.iter().rev();
+    let mut frames = vm.walk_frames();
     let top = frames.next();
     match top {
         Some(f) if matches!(f.kind(), php_vm::vm::FrameKind::Builtin) => {

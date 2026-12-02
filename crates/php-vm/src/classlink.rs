@@ -220,9 +220,7 @@ impl Vm {
             },
             ClassSpec::Static => {
                 let c = self
-                    .frames
-                    .iter()
-                    .rev()
+                    .walk_frames()
                     .find(|f| f.kind() != FrameKind::Builtin)
                     .and_then(|f| f.called().cloned());
                 match c {
@@ -338,9 +336,7 @@ impl Vm {
                     }
                 },
                 ClassSpec::Static => self
-                    .frames
-                    .iter()
-                    .rev()
+                    .walk_frames()
                     .find(|f| f.kind() != FrameKind::Builtin)
                     .and_then(|f| f.called().cloned())
                     .unwrap_or(scope),

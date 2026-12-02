@@ -3952,9 +3952,7 @@ impl Vm {
 
     /// The current class scope.
     pub(crate) fn scope(&self) -> Option<Rc<crate::class::Class>> {
-        self.frames
-            .iter()
-            .rev()
+        self.walk_frames()
             .find(|f| f.kind() != crate::vm::FrameKind::Builtin)
             .and_then(|f| f.scope().cloned())
     }

@@ -92,7 +92,7 @@ fn is_fatal(l: i64) -> bool {
 impl Vm {
     /// The file and line of the currently executing user code.
     pub fn current_location(&self) -> (ZStr, u32) {
-        for f in self.frames.iter().rev() {
+        for f in self.walk_frames() {
             if f.kind() == FrameKind::Builtin {
                 continue;
             }
@@ -121,9 +121,7 @@ impl Vm {
     /// The function `php_error_docref()` names (`get_active_function_name()`):
     /// the innermost builtin frame, as `Class::method` for methods.
     pub(crate) fn docref_function_name(&self) -> Option<String> {
-        self.frames
-            .iter()
-            .rev()
+        self.walk_frames()
             .find(|f| f.kind() == FrameKind::Builtin)
             .and_then(|f| {
                 let n = f.builtin_name().cloned()?;

@@ -182,9 +182,7 @@ const IMPLICIT_OPERATION_FUNCTIONS: &[&str] = &[
 
 /// Whether the running function has no explicit stream error operation.
 fn in_implicit_operation(vm: &Vm) -> bool {
-    vm.frames
-        .iter()
-        .rev()
+    vm.walk_frames()
         .find_map(|f| f.builtin_name())
         .is_some_and(|n| {
             let n = n.to_string_lossy().to_ascii_lowercase();

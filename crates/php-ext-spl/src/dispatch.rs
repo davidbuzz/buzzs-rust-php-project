@@ -724,11 +724,7 @@ pub fn function_signature(d: &MethodDef) -> String {
 /// the calling frame's pending `InitMethodCall` (matched by call
 /// nesting); `None` for calls made by the engine.
 fn pending_method_name(vm: &Vm) -> Option<ZStr> {
-    let f = vm
-        .frames
-        .iter()
-        .rev()
-        .find(|f| f.kind() != FrameKind::Builtin)?;
+    let f = vm.walk_frames().find(|f| f.kind() != FrameKind::Builtin)?;
     let ops = &f.code().ops;
     // The interpreter advances `ip` before executing an instruction.
     let mut i = f.ip().checked_sub(1)?;

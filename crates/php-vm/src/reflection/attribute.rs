@@ -344,9 +344,7 @@ fn source_arg(vm: &Vm, r: &AttrRef, i: usize) -> Option<Vec<u8>> {
         }
     }
     let file = r.file.clone().or_else(|| {
-        vm.frames
-            .iter()
-            .rev()
+        vm.walk_frames()
             .find(|f| f.kind() != crate::vm::FrameKind::Builtin)
             .map(|f| f.code().filename.clone())
     })?;

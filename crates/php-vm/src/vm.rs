@@ -5224,6 +5224,17 @@ impl Vm {
         &self.frames
     }
 
+    /// Every frame of the running code, newest first: the current stack's,
+    /// then (once fibers run on stacks of their own, stage 3.6) each
+    /// resumer's, as php-src's `prev_execute_data` chain crosses from a
+    /// fiber's bottom frame into the frame that resumed it. Searches for
+    /// the nearest user frame, its scope or strict types, and backtraces
+    /// walk this.
+    #[inline]
+    pub fn walk_frames(&self) -> std::iter::Rev<FrameIter<'_>> {
+        self.frames.iter().rev()
+    }
+
     /// [`Vm::root_frames`], mutably.
     #[inline(always)]
     #[allow(clippy::inline_always)] // as `root_frames`

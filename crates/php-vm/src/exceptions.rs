@@ -141,7 +141,7 @@ impl Vm {
     /// expression of a class scope is evaluated (and anything it calls),
     /// the executed location is the expression's declaration.
     pub(crate) fn filename_override(&self) -> Option<(ZStr, u32)> {
-        for f in self.frames.iter().rev() {
+        for f in self.walk_frames() {
             // `zend_lookup_class` clears the override while autoloading.
             if !self.autoloading.is_empty() && self.is_autoloader_frame(f) {
                 return None;
@@ -213,9 +213,7 @@ impl Vm {
 
     /// The executing user-code location ignoring the override.
     fn executed_location_raw(&self) -> Option<(ZStr, u32)> {
-        self.frames
-            .iter()
-            .rev()
+        self.walk_frames()
             .find(|f| !matches!(f.kind(), FrameKind::Builtin | FrameKind::ConstExpr))
             .map(|f| (f.code().filename.clone(), f.line()))
     }
