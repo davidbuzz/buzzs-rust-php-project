@@ -3,7 +3,8 @@
 //! The per-request `MBSTRG(...)` state and the glue that turns
 //! `php-mbstring` results into VM values, warnings and exceptions.
 //!
-//! The VM is single-threaded, so the [`MbState`] lives in a thread-local.
+//! The VM is single-threaded, so the [`MbState`] lives in a thread-local
+//! (in `php-mbstring`, so the VM's direct calls can read it).
 //! It is only borrowed for the duration of one library call — never across
 //! a call back into the VM — so user callbacks and error handlers may
 //! re-enter `mb_*` functions freely.
@@ -16,7 +17,6 @@ use php_vm::ext::{Args, VmResult};
 use php_vm::Vm;
 
 thread_local! {
-    static STATE: RefCell<MbState> = RefCell::new(MbState::new());
     /// The array `mb_list_encodings()` hands out (`MBSTRG(all_encodings_list)`),
     /// so that callers passing it back can be recognised.
     static ALL_ENCODINGS: RefCell<Option<ZArray>> = const { RefCell::new(None) };
@@ -24,12 +24,12 @@ thread_local! {
 
 /// Runs `f` with the request's [`MbState`].
 pub(crate) fn with<R>(f: impl FnOnce(&mut MbState) -> R) -> R {
-    STATE.with(|s| f(&mut s.borrow_mut()))
+    php_mbstring::state::with_request(f)
 }
 
 /// Replaces the request state (MINIT/RINIT).
 pub(crate) fn replace(st: MbState) {
-    STATE.with(|s| *s.borrow_mut() = st);
+    php_mbstring::state::replace_request(st);
 }
 
 /// The cached `mb_list_encodings()` array.

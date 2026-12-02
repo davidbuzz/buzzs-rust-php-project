@@ -1,7 +1,543 @@
 // buzzs-rust-php-project - Copyright (c) 2025-2026 David Buzz <davidbuzz@gmail.com>
 // Licensed under the BSD-3-Clause, the license PHP master uses; see LICENSE.
-//! Direct leaf builtins: `mb_*` functions.
+//! Direct leaf builtins: `mb_*` functions (ref: `ext/mbstring/mbstring.c`).
+//!
+//! The default encoding is the extension's request state, which lives in
+//! `php-mbstring` (thread-local) so that it can be read from here. Each
+//! function runs the same `MbState` method as the extension's handler, and
+//! answers only what that reports nothing and throws nothing about: an
+//! error, a diagnostic or an encoding it would warn about is the handler's.
 
-use super::Entry;
+use super::{str_value, Entry};
+use crate::vm::Vm;
+use php_mbstring::strings::{self, StrposError, StrstrVariant};
+use php_mbstring::{MbResult, MbState};
+use php_runtime::{Value, ZArray, ZStr};
 
-pub(super) const ENTRIES: &[Entry] = &[];
+/// The input size above which the handlers reserve `memory_limit`: left to them.
+const LARGE: usize = 64 * 1024;
+
+/// Runs `f` on the request state; `None` if it fails or reports (the state
+/// is then as it was, so the handler repeats the call and reports it).
+fn state<R>(enc: Option<&[u8]>, f: impl FnOnce(&mut MbState) -> MbResult<R>) -> Option<R> {
+    php_mbstring::state::try_with_request(|st| {
+        if enc.is_some_and(|name| !st.encoding_resolves_quietly(name)) {
+            return None;
+        }
+        let (diagnostics, illegal) = (st.diagnostics.len(), st.illegalchars);
+        match f(st) {
+            Ok(r) if st.diagnostics.len() == diagnostics => Some(r),
+            _ => {
+                st.diagnostics.truncate(diagnostics);
+                st.illegalchars = illegal;
+                None
+            }
+        }
+    })
+    .flatten()
+}
+
+/// Whether `enc` (`None`: the internal encoding) is UTF-8.
+fn is_utf8(enc: Option<&[u8]>) -> bool {
+    match enc {
+        Some(e) => e.eq_ignore_ascii_case(b"utf-8") || e.eq_ignore_ascii_case(b"utf8"),
+        None => php_mbstring::state::current_internal_encoding().is_some_and(|e| e.is_utf8()),
+    }
+}
+
+/// The string argument `i`.
+fn str_at<'a>(args: &[&'a Value], i: usize) -> Option<&'a ZStr> {
+    match args.get(i) {
+        Some(Value::Str(s)) => Some(s),
+        _ => None,
+    }
+}
+
+/// The int argument `i`, `default` if omitted.
+fn int_or(args: &[&Value], i: usize, default: i64) -> Option<i64> {
+    match args.get(i) {
+        None => Some(default),
+        Some(Value::Int(n)) => Some(*n),
+        _ => None,
+    }
+}
+
+/// The `?int` argument `i`.
+fn opt_int(args: &[&Value], i: usize) -> Option<Option<i64>> {
+    match args.get(i) {
+        None | Some(Value::Null) => Some(None),
+        Some(Value::Int(n)) => Some(Some(*n)),
+        _ => None,
+    }
+}
+
+/// The `?string` argument `i`.
+fn opt_str<'a>(args: &[&'a Value], i: usize) -> Option<Option<&'a [u8]>> {
+    match args.get(i) {
+        None | Some(Value::Null) => Some(None),
+        Some(Value::Str(s)) => Some(Some(s.as_bytes())),
+        _ => None,
+    }
+}
+
+fn int_or_false(n: Option<i64>) -> Value {
+    n.map_or(Value::Bool(false), Value::Int)
+}
+
+fn str_or_false(s: Option<Vec<u8>>) -> Value {
+    s.map_or(Value::Bool(false), str_value)
+}
+
+fn to_i64(n: usize) -> Option<i64> {
+    i64::try_from(n).ok()
+}
+
+/// `mb_strlen($string, $encoding = null)`.
+fn mb_strlen(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    if args.len() > 2 {
+        return None;
+    }
+    let s = str_at(args, 0)?;
+    let enc = opt_str(args, 1)?;
+    if s.is_valid_utf8() && is_utf8(enc) {
+        return Some(Value::Int(to_i64(strings::fast_strlen_utf8(s.as_bytes()))?));
+    }
+    state(enc, |st| st.mb_strlen(s.as_bytes(), enc)).map(Value::Int)
+}
+
+/// `mb_substr($string, $start, $length = null, $encoding = null)`.
+fn mb_substr(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    if args.len() > 4 || args.len() < 2 {
+        return None;
+    }
+    let s = str_at(args, 0)?;
+    let start = int_or(args, 1, 0)?;
+    let len = opt_int(args, 2)?;
+    let enc = opt_str(args, 3)?;
+    if s.len() > LARGE {
+        return None;
+    }
+    state(enc, |st| st.mb_substr(s.as_bytes(), start, len, enc)).map(str_value)
+}
+
+/// The arguments of `mb_strpos` and the like; `bounded` for the functions
+/// that fold the case of a copy of both strings.
+fn pos_args<'a>(
+    args: &[&'a Value],
+    bounded: bool,
+) -> Option<(&'a ZStr, &'a ZStr, i64, Option<&'a [u8]>)> {
+    if args.len() > 4 || args.len() < 2 {
+        return None;
+    }
+    let (h, n) = (str_at(args, 0)?, str_at(args, 1)?);
+    if bounded && (h.len() > LARGE || n.len() > LARGE) {
+        return None;
+    }
+    Some((h, n, int_or(args, 2, 0)?, opt_str(args, 3)?))
+}
+
+/// `mb_strpos($haystack, $needle, $offset = 0, $encoding = null)`.
+fn mb_strpos(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let (h, n, off, enc) = pos_args(args, false)?;
+    if is_utf8(enc) {
+        return match strings::find_strpos_utf8(h.as_bytes(), n.as_bytes(), off, false) {
+            Ok(p) => Some(Value::Int(to_i64(p)?)),
+            Err(StrposError::NotFound) => Some(Value::Bool(false)),
+            Err(StrposError::Offset) => None,
+        };
+    }
+    state(enc, |st| st.mb_strpos(h.as_bytes(), n.as_bytes(), off, enc)).map(int_or_false)
+}
+
+/// `mb_strrpos($haystack, $needle, $offset = 0, $encoding = null)`.
+fn mb_strrpos(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let (h, n, off, enc) = pos_args(args, false)?;
+    state(enc, |st| {
+        st.mb_strrpos(h.as_bytes(), n.as_bytes(), off, enc)
+    })
+    .map(int_or_false)
+}
+
+/// `mb_stripos($haystack, $needle, $offset = 0, $encoding = null)`.
+fn mb_stripos(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let (h, n, off, enc) = pos_args(args, true)?;
+    state(enc, |st| {
+        st.mb_stripos(h.as_bytes(), n.as_bytes(), off, enc)
+    })
+    .map(int_or_false)
+}
+
+/// `mb_strripos($haystack, $needle, $offset = 0, $encoding = null)`.
+fn mb_strripos(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let (h, n, off, enc) = pos_args(args, true)?;
+    state(enc, |st| {
+        st.mb_strripos(h.as_bytes(), n.as_bytes(), off, enc)
+    })
+    .map(int_or_false)
+}
+
+/// `mb_strstr($haystack, $needle, $before_needle = false, $encoding = null)`
+/// and its variants.
+fn strstr(args: &[&Value], variant: StrstrVariant) -> Option<Value> {
+    if args.len() > 4 || args.len() < 2 {
+        return None;
+    }
+    let (h, n) = (str_at(args, 0)?, str_at(args, 1)?);
+    if h.len() > LARGE || n.len() > LARGE {
+        return None;
+    }
+    let before = match args.get(2) {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        _ => return None,
+    };
+    let enc = opt_str(args, 3)?;
+    state(enc, |st| {
+        st.mb_strstr_variant(variant, h.as_bytes(), n.as_bytes(), before, enc)
+    })
+    .map(str_or_false)
+}
+
+fn mb_strstr(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    strstr(args, StrstrVariant::Strstr)
+}
+
+fn mb_strrchr(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    strstr(args, StrstrVariant::Strrchr)
+}
+
+fn mb_stristr(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    strstr(args, StrstrVariant::Stristr)
+}
+
+fn mb_strrichr(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    strstr(args, StrstrVariant::Strrichr)
+}
+
+/// `mb_substr_count($haystack, $needle, $encoding = null)`.
+fn mb_substr_count(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    if args.len() > 3 || args.len() < 2 {
+        return None;
+    }
+    let (h, n) = (str_at(args, 0)?, str_at(args, 1)?);
+    if h.len() > LARGE || n.len() > LARGE {
+        return None;
+    }
+    let enc = opt_str(args, 2)?;
+    state(enc, |st| {
+        st.mb_substr_count(h.as_bytes(), n.as_bytes(), enc)
+    })
+    .map(Value::Int)
+}
+
+/// A function of a string and the encoding that gives a string.
+fn of_string(
+    args: &[&Value],
+    f: impl FnOnce(&mut MbState, &[u8], Option<&[u8]>) -> MbResult<Vec<u8>>,
+) -> Option<Value> {
+    if args.len() > 2 {
+        return None;
+    }
+    let s = str_at(args, 0)?;
+    let enc = opt_str(args, 1)?;
+    if s.len() > LARGE {
+        return None;
+    }
+    state(enc, |st| f(st, s.as_bytes(), enc)).map(str_value)
+}
+
+fn mb_strtoupper(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    of_string(args, MbState::mb_strtoupper)
+}
+
+fn mb_strtolower(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    of_string(args, MbState::mb_strtolower)
+}
+
+fn mb_ucfirst(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    of_string(args, MbState::mb_ucfirst)
+}
+
+fn mb_lcfirst(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    of_string(args, MbState::mb_lcfirst)
+}
+
+/// `mb_convert_case($string, $mode, $encoding = null)`.
+fn mb_convert_case(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    if args.len() > 3 || args.len() < 2 {
+        return None;
+    }
+    let s = str_at(args, 0)?;
+    let mode = int_or(args, 1, 0)?;
+    let enc = opt_str(args, 2)?;
+    if s.len() > LARGE {
+        return None;
+    }
+    state(enc, |st| st.mb_convert_case(s.as_bytes(), mode, enc)).map(str_value)
+}
+
+/// `mb_str_pad($string, $length, $pad_string = " ", $pad_type = STR_PAD_RIGHT,
+/// $encoding = null)`.
+fn mb_str_pad(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    if args.len() > 5 || args.len() < 2 {
+        return None;
+    }
+    let s = str_at(args, 0)?;
+    let len = int_or(args, 1, 0)?;
+    let pad = match args.get(2) {
+        None => b" ".as_slice(),
+        Some(Value::Str(p)) => p.as_bytes(),
+        _ => return None,
+    };
+    let ty = int_or(args, 3, strings::STR_PAD_RIGHT)?;
+    let enc = opt_str(args, 4)?;
+    if s.len() > LARGE || len > to_i64(LARGE)? {
+        return None;
+    }
+    let sb = s.as_bytes();
+    if is_utf8(enc) {
+        let input_length = if sb.is_ascii() {
+            sb.len()
+        } else if s.is_valid_utf8() {
+            strings::fast_strlen_utf8(sb)
+        } else {
+            strings::get_strlen(sb, php_mbstring::encoding::utf8())
+        };
+        let target = usize::try_from(len).unwrap_or(0);
+        if len < 0 || target <= input_length {
+            return Some(Value::Str(s.clone()));
+        }
+        if let [p] = pad {
+            if p.is_ascii() && (strings::STR_PAD_LEFT..=strings::STR_PAD_BOTH).contains(&ty) {
+                let num = target - input_length;
+                let left = match ty {
+                    strings::STR_PAD_RIGHT => 0,
+                    strings::STR_PAD_LEFT => num,
+                    _ => num / 2,
+                };
+                let mut out = Vec::with_capacity(sb.len() + num);
+                out.resize(left, *p);
+                out.extend_from_slice(sb);
+                out.resize(sb.len() + num, *p);
+                let z = ZStr::new(out);
+                if s.is_valid_utf8() {
+                    z.mark_valid_utf8();
+                }
+                return Some(Value::Str(z));
+            }
+        }
+    }
+    state(enc, |st| st.mb_str_pad(sb, len, pad, ty, enc)).map(str_value)
+}
+
+/// `mb_strimwidth($string, $start, $width, $trim_marker = "", $encoding = null)`.
+fn mb_strimwidth(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    if args.len() > 5 || args.len() < 3 {
+        return None;
+    }
+    let s = str_at(args, 0)?;
+    let (start, width) = (int_or(args, 1, 0)?, int_or(args, 2, 0)?);
+    let marker = match args.get(3) {
+        None => b"".as_slice(),
+        Some(Value::Str(m)) => m.as_bytes(),
+        _ => return None,
+    };
+    let enc = opt_str(args, 4)?;
+    if s.len() > LARGE || marker.len() > LARGE {
+        return None;
+    }
+    state(enc, |st| {
+        st.mb_strimwidth(s.as_bytes(), start, width, marker, enc)
+    })
+    .map(str_value)
+}
+
+/// `mb_ord($string, $encoding = null)`.
+fn mb_ord(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    if args.len() > 2 {
+        return None;
+    }
+    let s = str_at(args, 0)?;
+    let enc = opt_str(args, 1)?;
+    state(enc, |st| st.mb_ord(s.as_bytes(), enc)).map(int_or_false)
+}
+
+/// `mb_chr($codepoint, $encoding = null)`.
+fn mb_chr(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    if args.len() > 2 || args.is_empty() {
+        return None;
+    }
+    let cp = int_or(args, 0, 0)?;
+    let enc = opt_str(args, 1)?;
+    if is_utf8(enc) {
+        let Some(ch) = u32::try_from(cp).ok().and_then(char::from_u32) else {
+            return Some(Value::Bool(false));
+        };
+        let z = ZStr::from(ch.encode_utf8(&mut [0; 4]).as_bytes());
+        z.mark_valid_utf8();
+        return Some(Value::Str(z));
+    }
+    state(enc, |st| st.mb_chr(cp, enc)).map(str_or_false)
+}
+
+/// `mb_scrub($string, $encoding = null)`: a string known to be valid UTF-8
+/// is returned itself (`RETURN_STR_COPY`).
+fn mb_scrub(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    if args.len() > 2 {
+        return None;
+    }
+    let s = str_at(args, 0)?;
+    let enc = opt_str(args, 1)?;
+    if s.len() > LARGE {
+        return None;
+    }
+    state(enc, |st| {
+        let encoding = st.get_encoding(enc, 2, "encoding")?;
+        if encoding.is_utf8() && s.is_valid_utf8() {
+            return Ok(Value::Str(s.clone()));
+        }
+        let z = ZStr::new(st.convert_ex(s.as_bytes(), encoding, encoding));
+        if encoding.is_utf8() {
+            z.mark_valid_utf8();
+        }
+        Ok(Value::Str(z))
+    })
+}
+
+/// `mb_str_split($string, $length = 1, $encoding = null)`.
+fn mb_str_split(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    if args.len() > 3 {
+        return None;
+    }
+    let s = str_at(args, 0)?;
+    let len = int_or(args, 1, 1)?;
+    let enc = opt_str(args, 2)?;
+    if s.len() > LARGE {
+        return None;
+    }
+    let parts = state(enc, |st| st.mb_str_split(s.as_bytes(), len, enc))?;
+    Some(Value::Array(ZArray::from_values(
+        parts.into_iter().map(|p| Value::Str(ZStr::from(p))),
+    )))
+}
+
+/// `mb_check_encoding($value, $encoding = null)` of a string.
+fn mb_check_encoding(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    if args.len() > 2 {
+        return None;
+    }
+    let s = str_at(args, 0)?;
+    let enc = opt_str(args, 1)?;
+    if s.len() > LARGE {
+        return None;
+    }
+    state(enc, |st| {
+        if st.get_encoding(enc, 2, "encoding")?.is_utf8() {
+            if s.is_valid_utf8() {
+                return Ok(true);
+            }
+            let ok = std::str::from_utf8(s.as_bytes()).is_ok();
+            if ok {
+                s.mark_valid_utf8();
+            }
+            return Ok(ok);
+        }
+        st.mb_check_encoding(s.as_bytes(), enc)
+    })
+    .map(Value::Bool)
+}
+
+/// `mb_trim`, `mb_ltrim` and `mb_rtrim($string, $characters = null, $encoding = null)`.
+fn trim(
+    args: &[&Value],
+    f: impl FnOnce(&mut MbState, &[u8], Option<&[u8]>, Option<&[u8]>) -> MbResult<Vec<u8>>,
+) -> Option<Value> {
+    if args.len() > 3 {
+        return None;
+    }
+    let s = str_at(args, 0)?;
+    let (chars, enc) = (opt_str(args, 1)?, opt_str(args, 2)?);
+    if s.len() > LARGE || chars.is_some_and(|c| c.len() > LARGE) {
+        return None;
+    }
+    state(enc, |st| f(st, s.as_bytes(), chars, enc)).map(str_value)
+}
+
+fn mb_trim(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    trim(args, MbState::mb_trim)
+}
+
+fn mb_ltrim(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    trim(args, MbState::mb_ltrim)
+}
+
+fn mb_rtrim(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    trim(args, MbState::mb_rtrim)
+}
+
+/// Whether `args` call a getter (no argument, or `null`).
+fn is_getter(args: &[&Value]) -> bool {
+    matches!(args, [] | [Value::Null])
+}
+
+/// `mb_internal_encoding()`.
+fn mb_internal_encoding(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    if !is_getter(args) {
+        return None;
+    }
+    php_mbstring::state::try_with_request(|st| Value::from(st.mb_internal_encoding_get()))
+}
+
+/// `mb_language()`.
+fn mb_language(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    if !is_getter(args) {
+        return None;
+    }
+    php_mbstring::state::try_with_request(|st| Value::from(st.mb_language_get()))
+}
+
+/// `mb_substitute_character()`.
+fn mb_substitute_character(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    use php_mbstring::SubstituteChar;
+    if !is_getter(args) {
+        return None;
+    }
+    php_mbstring::state::try_with_request(|st| match st.mb_substitute_character_get() {
+        SubstituteChar::None => Value::from("none"),
+        SubstituteChar::Long => Value::from("long"),
+        SubstituteChar::Entity => Value::from("entity"),
+        SubstituteChar::Char(c) => Value::Int(i64::from(c)),
+    })
+}
+
+pub(super) const ENTRIES: &[Entry] = &[
+    (b"mb_strlen", mb_strlen),
+    (b"mb_substr", mb_substr),
+    (b"mb_strpos", mb_strpos),
+    (b"mb_strrpos", mb_strrpos),
+    (b"mb_stripos", mb_stripos),
+    (b"mb_strripos", mb_strripos),
+    (b"mb_strstr", mb_strstr),
+    (b"mb_strrchr", mb_strrchr),
+    (b"mb_stristr", mb_stristr),
+    (b"mb_strrichr", mb_strrichr),
+    (b"mb_substr_count", mb_substr_count),
+    (b"mb_strtoupper", mb_strtoupper),
+    (b"mb_strtolower", mb_strtolower),
+    (b"mb_convert_case", mb_convert_case),
+    (b"mb_ucfirst", mb_ucfirst),
+    (b"mb_lcfirst", mb_lcfirst),
+    (b"mb_str_pad", mb_str_pad),
+    (b"mb_strimwidth", mb_strimwidth),
+    (b"mb_ord", mb_ord),
+    (b"mb_chr", mb_chr),
+    (b"mb_scrub", mb_scrub),
+    (b"mb_str_split", mb_str_split),
+    (b"mb_check_encoding", mb_check_encoding),
+    (b"mb_trim", mb_trim),
+    (b"mb_ltrim", mb_ltrim),
+    (b"mb_rtrim", mb_rtrim),
+    (b"mb_internal_encoding", mb_internal_encoding),
+    (b"mb_language", mb_language),
+    (b"mb_substitute_character", mb_substitute_character),
+];

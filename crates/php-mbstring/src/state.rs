@@ -13,6 +13,52 @@ use crate::convert::ErrorMode;
 use crate::encoding::{self, Encoding, EncodingNo};
 use crate::error::{Diagnostic, Level, MbError, MbResult};
 
+thread_local! {
+    /// The request's `MBSTRG(...)` state, shared by the `php-ext-mbstring`
+    /// binding and the VM's direct calls (which read the internal encoding).
+    static REQUEST: std::cell::RefCell<MbState> = std::cell::RefCell::new(MbState::new());
+}
+
+/// Runs `f` with the request's [`MbState`]. Must not be re-entered from `f`.
+pub fn with_request<R>(f: impl FnOnce(&mut MbState) -> R) -> R {
+    REQUEST.with(|s| f(&mut s.borrow_mut()))
+}
+
+/// Like [`with_request`], but `None` while the state is already borrowed.
+pub fn try_with_request<R>(f: impl FnOnce(&mut MbState) -> R) -> Option<R> {
+    REQUEST
+        .try_with(|s| s.try_borrow_mut().ok().map(|mut s| f(&mut s)))
+        .ok()
+        .flatten()
+}
+
+/// Replaces the request's [`MbState`] (MINIT/RINIT).
+pub fn replace_request(st: MbState) {
+    REQUEST.with(|s| *s.borrow_mut() = st);
+}
+
+/// The current internal encoding (`MBSTRG(current_internal_encoding)`), or
+/// `None` while the state is borrowed.
+pub fn current_internal_encoding() -> Option<&'static Encoding> {
+    REQUEST
+        .try_with(|s| s.try_borrow().ok().map(|s| s.internal_encoding()))
+        .ok()
+        .flatten()
+}
+
+/// The current substitution mode and character (`MBSTRG(current_filter_illegal_*)`),
+/// or `None` while the state is borrowed.
+pub fn current_substitution() -> Option<(ErrorMode, u32)> {
+    REQUEST
+        .try_with(|s| {
+            s.try_borrow()
+                .ok()
+                .map(|s| (s.illegal_mode(), s.illegal_substchar()))
+        })
+        .ok()
+        .flatten()
+}
+
 /// A language known to mbstring (`mbfl_language`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Language {
@@ -781,6 +827,19 @@ impl MbState {
         }
         self.last_used_encoding = Some((name.to_vec(), enc));
         Ok(enc)
+    }
+
+    /// Whether [`Self::get_encoding`] resolves `name` without a diagnostic:
+    /// a known encoding that is not one of the deprecated ones (or the one
+    /// resolved last, which is remembered).
+    pub fn encoding_resolves_quietly(&self, name: &[u8]) -> bool {
+        if let Some((last, _)) = &self.last_used_encoding {
+            if last.eq_ignore_ascii_case(name) {
+                return true;
+            }
+        }
+        encoding::by_cname(name)
+            .is_some_and(|e| !matches!(e.no, N::Base64 | N::Qprint | N::HtmlEnt | N::Uuencode))
     }
 
     /// `php_mb_parse_encoding_list`: a comma-separated list using the language's
