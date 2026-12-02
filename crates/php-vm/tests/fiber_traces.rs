@@ -294,3 +294,35 @@ int(42)
 "#
     );
 }
+
+/// A fiber runs on a frame stack of its own, chained to whichever stack
+/// resumed it last: errors of a builtin callable take the resumer's
+/// location, and backtraces continue into the resumer's frames however
+/// deep it is (expected output from `/usr/bin/php8.5`).
+#[test]
+fn fiber_stacks_chain_to_their_latest_resumer() {
+    let (status, output) = run(r#"<?php
+function show($e) { echo get_class($e), ": ", $e->getMessage(), " @", $e->getLine(), "\n"; }
+try { (new Fiber('intdiv'))->start(1, 0); } catch (Throwable $e) { show($e); }
+function names() { return implode(",", array_map(fn($x) => $x['function'], debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS))); }
+$f = new Fiber(function () { while (true) { echo names(), "\n"; Fiber::suspend(); } });
+function deep($f, $n) { return $n ? deep($f, $n - 1) : $f->resume(); }
+$f->start();
+deep($f, 3);
+$r = new ReflectionFiber($f);
+echo count($r->getTrace()), " ", $r->getExecutingLine(), "\n";
+deep($f, 1);
+echo "end\n";
+"#);
+    assert_eq!(status, 0);
+    assert_eq!(
+        output,
+        "DivisionByZeroError: Division by zero @3
+names,{closure:t.php:5},start
+names,{closure:t.php:5},resume,deep,deep,deep,deep
+2 5
+names,{closure:t.php:5},resume,deep,deep
+end
+"
+    );
+}

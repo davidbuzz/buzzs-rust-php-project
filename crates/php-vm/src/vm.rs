@@ -1327,6 +1327,13 @@ impl FrameStack {
         }
     }
 
+    /// Frees the spare frames kept above the live ones (the stack of a
+    /// fiber being suspended: its pool would otherwise live as long as the
+    /// fiber does).
+    pub(crate) fn drop_spare(&mut self) {
+        self.vec.truncate(self.live);
+    }
+
     /// Takes the live frames in `range` off the stack, in their boxes
     /// (a fiber's prefix stashed while it runs: they move as pointers).
     pub fn drain<R>(&mut self, range: R) -> std::vec::Drain<'_, Box<Frame>>
@@ -1451,6 +1458,27 @@ impl<'a> DoubleEndedIterator for FrameIter<'a> {
 
 impl ExactSizeIterator for FrameIter<'_> {}
 impl std::iter::FusedIterator for FrameIter<'_> {}
+
+/// [`Vm::walk_frames`]: the current stack's frames, then each resumer's,
+/// newest first.
+pub type FrameWalk<'a> = std::iter::Chain<
+    std::iter::Rev<FrameIter<'a>>,
+    std::iter::FlatMap<
+        std::iter::Rev<std::slice::Iter<'a, FrameStack>>,
+        std::iter::Rev<FrameIter<'a>>,
+        fn(&'a FrameStack) -> std::iter::Rev<FrameIter<'a>>,
+    >,
+>;
+
+/// [`Vm::walk_frames_mut`].
+pub type FrameWalkMut<'a> = std::iter::Chain<
+    std::iter::Rev<FrameIterMut<'a>>,
+    std::iter::FlatMap<
+        std::iter::Rev<std::slice::IterMut<'a, FrameStack>>,
+        std::iter::Rev<FrameIterMut<'a>>,
+        fn(&'a mut FrameStack) -> std::iter::Rev<FrameIterMut<'a>>,
+    >,
+>;
 
 /// The live frames of a [`FrameStack`], oldest first, to change
 /// ([`FrameStack::iter_mut`]).
@@ -4799,8 +4827,14 @@ impl<T> std::ops::DerefMut for Versioned<T> {
 
 /// The PHP virtual machine (one request).
 pub struct Vm {
-    /// Call frames.
+    /// Call frames: the current stack (the running fiber's, or the main
+    /// script's when no fiber runs).
     pub frames: FrameStack,
+    /// The stacks of the contexts that resumed the running fibers, the
+    /// main script's first, the innermost resumer's last (php-src's
+    /// `stack_bottom->prev_execute_data` links, `zend_fiber_switch_to`):
+    /// empty when no fiber runs. `fiber.rs` swaps `frames` with them.
+    pub(crate) resumers: Vec<FrameStack>,
     /// Functions by lower-case name (`EG(function_table)`). A [`NameMap`],
     /// like php-src's tables hashed with the unseeded
     /// `zend_inline_hash_func`; nothing depends on its iteration order
@@ -5242,74 +5276,112 @@ impl Vm {
     #[inline(always)]
     #[allow(clippy::inline_always)] // a field read on the global-variable paths
     pub(crate) fn root_frames(&self) -> &FrameStack {
-        &self.frames
+        self.resumers.first().unwrap_or(&self.frames)
     }
 
     /// Every frame of the running code, newest first: the current stack's,
-    /// then (once fibers run on stacks of their own, stage 3.6) each
-    /// resumer's, as php-src's `prev_execute_data` chain crosses from a
-    /// fiber's bottom frame into the frame that resumed it. Searches for
-    /// the nearest user frame, its scope or strict types, and backtraces
-    /// walk this.
+    /// then each resumer's, as php-src's `prev_execute_data` chain crosses
+    /// from a fiber's bottom frame into the frame that resumed it. Searches
+    /// for the nearest user frame, its scope or strict types, and
+    /// backtraces walk this.
     #[inline]
-    pub fn walk_frames(&self) -> std::iter::Rev<FrameIter<'_>> {
-        self.frames.iter().rev()
+    pub fn walk_frames(&self) -> FrameWalk<'_> {
+        fn stack(s: &FrameStack) -> std::iter::Rev<FrameIter<'_>> {
+            s.iter().rev()
+        }
+        self.frames.iter().rev().chain(
+            self.resumers
+                .iter()
+                .rev()
+                .flat_map(stack as fn(&FrameStack) -> std::iter::Rev<FrameIter<'_>>),
+        )
     }
 
     /// The number of frames in the whole chain of the running code, for
     /// the readers that address frames by index across it (backtraces and
     /// the index keys they compare: `attribute_call_sites`,
     /// `trampoline_entry`). Chain index 0 is the root stack's bottom frame;
-    /// once fibers run on stacks of their own (stage 3.6), each resumer's
-    /// stack is numbered before the stack it resumed, the current stack
-    /// last. Today the one stack.
+    /// each resumer's stack is numbered before the stack it resumed, the
+    /// current stack last.
     #[inline]
     pub fn chain_len(&self) -> usize {
-        self.frames.len()
+        self.chain_base() + self.frames.len()
     }
 
     /// Frame `i` of the chain ([`Vm::chain_len`]), mutably; `None` when
     /// out of range.
-    #[inline]
-    pub fn chain_frame_mut(&mut self, i: usize) -> Option<&mut Frame> {
+    pub fn chain_frame_mut(&mut self, mut i: usize) -> Option<&mut Frame> {
+        for s in &mut self.resumers {
+            if i < s.len() {
+                return s.get_mut(i);
+            }
+            i -= s.len();
+        }
         self.frames.get_mut(i)
     }
 
     /// The chain index ([`Vm::chain_len`]) of the current stack's bottom
-    /// frame: a current-stack index plus this is a chain index. Today 0.
+    /// frame: a current-stack index plus this is a chain index.
     #[inline]
-    #[allow(clippy::unused_self)] // reads the stack chain from stage 3.6's swap on
     pub(crate) fn chain_base(&self) -> usize {
-        0
+        self.resumers.iter().map(FrameStack::len).sum()
     }
 
     /// Frame `i` of the chain ([`Vm::chain_len`]). Panics when out of
     /// range, as indexing `frames` did.
-    #[inline]
-    pub fn chain_frame(&self, i: usize) -> &Frame {
+    pub fn chain_frame(&self, mut i: usize) -> &Frame {
+        for s in &self.resumers {
+            if i < s.len() {
+                return &s[i];
+            }
+            i -= s.len();
+        }
         &self.frames[i]
+    }
+
+    /// The chain indices ([`Vm::chain_len`]) of the bottom frames of the
+    /// stacks above the root one, outermost first: where each running
+    /// fiber's VM stack starts (`zend_fiber_execute`'s frame).
+    #[must_use]
+    pub fn fiber_stack_starts(&self) -> Vec<usize> {
+        let mut at = 0;
+        let mut out = Vec::with_capacity(self.resumers.len());
+        for s in &self.resumers {
+            at += s.len();
+            out.push(at);
+        }
+        out
     }
 
     /// [`Vm::walk_frames`], mutably.
     #[inline]
-    pub fn walk_frames_mut(&mut self) -> std::iter::Rev<FrameIterMut<'_>> {
-        self.frames.iter_mut().rev()
+    pub fn walk_frames_mut(&mut self) -> FrameWalkMut<'_> {
+        fn stack(s: &mut FrameStack) -> std::iter::Rev<FrameIterMut<'_>> {
+            s.iter_mut().rev()
+        }
+        self.frames.iter_mut().rev().chain(
+            self.resumers
+                .iter_mut()
+                .rev()
+                .flat_map(stack as fn(&mut FrameStack) -> std::iter::Rev<FrameIterMut<'_>>),
+        )
     }
 
     /// [`Vm::root_frames`], mutably.
     #[inline(always)]
     #[allow(clippy::inline_always)] // as `root_frames`
     pub(crate) fn root_frames_mut(&mut self) -> &mut FrameStack {
-        &mut self.frames
+        match self.resumers.first_mut() {
+            Some(s) => s,
+            None => &mut self.frames,
+        }
     }
 
-    /// Whether the running frame is on [`Vm::root_frames`] (no fiber runs
-    /// on a stack of its own). Today always.
+    /// Whether the running frame is on [`Vm::root_frames`] (no fiber runs).
     #[inline(always)]
     #[allow(clippy::inline_always)] // as `root_frames`
-    #[allow(clippy::unused_self)] // reads the stack chain from stage 3.6's swap on
     pub(crate) fn root_is_current(&self) -> bool {
-        true
+        self.resumers.is_empty()
     }
 
     pub(crate) fn sync_global_frames(&mut self) {
@@ -5477,9 +5549,10 @@ impl Vm {
         };
         let r = {
             // The frame the generic bind would synchronise.
-            // ROOT (stage 3.6): `root_frames()`, by the field, as a borrow
-            // apart from `global_main_cv`, written below.
-            let (Some(main), Some(cur)) = (self.frames.get(top), self.frames.last()) else {
+            // `root_frames()`, by the fields, as a borrow apart from
+            // `global_main_cv`, written below.
+            let root = self.resumers.first().unwrap_or(&self.frames);
+            let (Some(main), Some(cur)) = (root.get(top), self.frames.last()) else {
                 return false;
             };
             let Some(lit_value @ Value::Str(name)) = cur.code.literals.get(lit as usize) else {

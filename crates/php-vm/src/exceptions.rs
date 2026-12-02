@@ -225,7 +225,7 @@ impl Vm {
         // code is running (e.g. `__toString()` of an uncaught exception).
         let (file, line) = if let Some(o) = self.filename_override() {
             o
-        } else if self.frames.iter().any(|f| f.kind() != FrameKind::Builtin) {
+        } else if self.walk_frames().any(|f| f.kind() != FrameKind::Builtin) {
             self.current_location()
         } else {
             (ZStr::from("[no active file]"), 0)

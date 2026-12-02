@@ -246,6 +246,7 @@ impl Vm {
         let empty_code = opcode::Code::new(opcode::OpArray::default());
         Vm {
             frames: vm::FrameStack::new(),
+            resumers: Vec::new(),
             functions: class::NameMap::default(),
             classes: vm::Versioned::default(),
             class_order: vm::Versioned::default(),

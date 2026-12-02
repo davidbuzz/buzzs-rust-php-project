@@ -939,3 +939,24 @@ GC scan of suspended fibers' stacks (`gc/traverse.rs`), `drop_pool`
 before `memory_get_usage()` for every stack, the 50,000-frame limit per
 stack, and the depth markers (`including`, `QUIET_AT`,
 `PENDING_NONVAR_REF`) across a switch.
+
+* Step 3 (the swap): `FiberData::stacks` holds a suspended fiber's
+  `FrameStack` (plus the stacks of fibers suspended with it, a
+  `_ZendTestFiber` inside a `Fiber` or the reverse: one stack per running
+  fiber, so running fiber `k` of `vm.fibers` runs on chain stack `k + 1`).
+  `fiber_switch_in` swaps it in as `vm.frames` and pushes the resumer's
+  on `vm.resumers`; on the way back it splits them off again and frees
+  their spare frames (`FrameStack::drop_spare`: a suspended fiber keeps
+  no pool). Deleted: fillers, stash, `base`, `SLACK`,
+  `running_fiber_bases` (zend_test's observer reads
+  `Vm::fiber_stack_starts()`, chain indices). `walk_frames()` is a chain
+  of the current stack and the resumers' (`FrameWalk`, a nameable
+  `Chain<Rev, FlatMap<.., fn>>`), `ReflectionFiber::getTrace()` swaps the
+  fiber's stack in alone. `memory_get_usage()` drops every resumer's
+  pool. One reader still walked the current stack only (the
+  "[no active file]" test of `init_throwable`), found by `new
+  Fiber('intdiv')`; a Rust test pins it and backtraces of a fiber resumed
+  from deeper stacks. The 50,000-frame guard is per stack now (a fiber's
+  is bounded by its native stack long before); the depth markers
+  (`including`, `QUIET_AT`, `PENDING_NONVAR_REF`) hold current-stack
+  depths and are only compared while their stack is current.

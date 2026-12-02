@@ -92,8 +92,9 @@ fn wants(vm: &Vm, f: &ObservedFrame) -> bool {
 fn show_init_backtrace(vm: &mut Vm) {
     let mut s = format!("{}<!--\n", indent(0));
     let pad = indent(4);
-    let fiber_bases = vm.running_fiber_bases();
-    for (i, fr) in vm.frames.iter().enumerate().rev() {
+    let fiber_bases = vm.fiber_stack_starts();
+    for i in (0..vm.chain_len()).rev() {
+        let fr = vm.chain_frame(i);
         match (fr.kind(), &fr.func_ref()) {
             (FrameKind::Function | FrameKind::Builtin, Some(func)) => {
                 let name = func.name().to_string_lossy();
