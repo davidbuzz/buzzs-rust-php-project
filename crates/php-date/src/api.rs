@@ -584,29 +584,33 @@ pub fn date_sunrise_sunset(
 
 /// `timezone_abbreviations_list()`.
 pub fn timezone_abbreviations_list() -> Value {
-    let mut v = Value::assoc();
-    for e in tz::abbreviations_list() {
-        let mut el = Value::assoc();
-        el.set("dst", Value::Bool(e.dst));
-        el.set("offset", Value::Int(e.offset));
-        el.set(
-            "timezone_id",
-            e.tz_id.map_or(Value::Null, |s| Value::Str(s.to_string())),
-        );
-        if let Value::Array(items) = &mut v {
-            if let Some((_, arr)) = items
-                .iter_mut()
-                .find(|(k, _)| matches!(k, Key::Str(s) if s == e.name))
-            {
-                arr.push(el);
-                continue;
+    // One pass: a map from abbreviation name to its slot in `items`
+    // (the ordered result) in place of repeated linear scans.
+    let entries = tz::abbreviations_list();
+    let mut items: Vec<(Key, Value)> = Vec::with_capacity(entries.len() / 3 + 8);
+    let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for e in entries {
+        let el = Value::Array(vec![
+            (Key::Str("dst".into()), Value::Bool(e.dst)),
+            (Key::Str("offset".into()), Value::Int(e.offset)),
+            (
+                Key::Str("timezone_id".into()),
+                e.tz_id.map_or(Value::Null, |s| Value::Str(s.to_string())),
+            ),
+        ]);
+        match seen.get(e.name) {
+            Some(&i) => {
+                if let Value::Array(inner) = &mut items[i].1 {
+                    inner.push((Key::Int(inner.len() as i64), el));
+                }
+            }
+            None => {
+                items.push((Key::Str(e.name.to_string()), Value::Array(vec![(Key::Int(0), el)])));
+                seen.insert(e.name, items.len() - 1);
             }
         }
-        let mut arr = Value::assoc();
-        arr.push(el);
-        v.set(e.name, arr);
     }
-    v
+    Value::Array(items)
 }
 
 impl TimezoneSpec {
