@@ -1083,3 +1083,19 @@ this is cold code, run a few times each. Class linking is a contained
 ~20M target (one subsystem, one crate); the interpreter's cold-path
 cost (tape lowering 12.9M, plan building, first-call caches) is the
 other.
+
+Class linking, first attempt (dropped): methods' lower-cased names made
+once at compile time (`MethodDecl::lc_name`) instead of at each link:
+Laravel PHPUnit 1,295.43M -> 1,295.11M (-0.02%). In these apps every
+class is compiled once and linked once, so moving work from link to
+compile saves nothing; only removing it does. The ~32M of own linking
+work splits into trait binding 5.2M (`trait_method_copy` per used trait
+method), method/property/constant table building ~6M (hashbrown inserts
+and the parent's entries re-probed one by one), `check_class` 8.6M
+(3,068 obligations at ~1,150 each, 40k method-table probes), property
+declaration clones 1M. The structural cut is to start a child's tables
+from the parent's (a hashbrown clone: control bytes copied, entries
+refcounted) instead of re-inserting each inherited member, which needs
+the own-before-inherited override logic and the trait binder to tell
+inherited entries apart (today they rely on the table holding only own
+and trait members while they run).
