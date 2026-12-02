@@ -13,6 +13,7 @@
 //! [`GROUP_SIZE`] entries, and a function's leaf class is [`BASE`] plus
 //! `GROUP_SIZE` times its group's number plus its index in the group.
 
+use crate::vm::Vm;
 use php_runtime::{Value, ZStr};
 
 mod arrays;
@@ -21,9 +22,9 @@ mod misc;
 mod strings;
 mod text;
 
-/// One direct function: the sent values, the result or `None` (not a shape
+/// One direct function: the VM (read only: the sent values borrow its frame), the sent values, the result or `None` (not a shape
 /// it answers).
-pub(super) type DirectFn = fn(&[&Value]) -> Option<Value>;
+pub(super) type DirectFn = fn(&Vm, &[&Value]) -> Option<Value>;
 
 /// A group's entry: the function's lower-case name and its evaluation.
 pub(super) type Entry = (&'static [u8], DirectFn);
@@ -63,16 +64,16 @@ pub(crate) fn class_of(lc: &[u8]) -> Option<u8> {
 /// The result of the direct function of leaf class `id` on `args`, `None`
 /// when the shape is not one it answers.
 #[inline]
-pub(crate) fn eval(id: u8, args: &[&Value]) -> Option<Value> {
+pub(crate) fn eval(vm: &Vm, id: u8, args: &[&Value]) -> Option<Value> {
     let k = id.checked_sub(BASE)?;
     let entries = GROUPS.get(usize::from(k / GROUP_SIZE))?;
     let (_, f) = entries.get(usize::from(k % GROUP_SIZE))?;
-    f(args)
+    f(vm, args)
 }
 
 /// Whether `args` have a shape the direct function of leaf class `id`
 /// answers (it has no effect to evaluate it: the callers that run the
 /// handler instead only need the gate).
-pub(crate) fn shape_ok(id: u8, args: &[&Value]) -> bool {
-    eval(id, args).is_some()
+pub(crate) fn shape_ok(vm: &Vm, id: u8, args: &[&Value]) -> bool {
+    eval(vm, id, args).is_some()
 }

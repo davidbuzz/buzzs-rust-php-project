@@ -4,12 +4,13 @@
 //! (ref: `ext/standard/string.c`, `url.c`, `base64.c`).
 
 use super::{str_value, Entry};
+use crate::vm::Vm;
 use php_runtime::{Value, ZStr};
 
 /// A function of one string whose handler cannot report.
 macro_rules! of_string {
     ($name:ident, $body:expr) => {
-        fn $name(args: &[&Value]) -> Option<Value> {
+        fn $name(_vm: &Vm, args: &[&Value]) -> Option<Value> {
             let [Value::Str(s)] = args else {
                 return None;
             };
@@ -59,7 +60,7 @@ of_string!(stripslashes, |s| {
 });
 
 /// `mt_getrandmax()`, `getrandmax()`.
-fn getrandmax(args: &[&Value]) -> Option<Value> {
+fn getrandmax(_vm: &Vm, args: &[&Value]) -> Option<Value> {
     args.is_empty().then_some(Value::Int(2_147_483_647))
 }
 

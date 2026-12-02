@@ -700,7 +700,7 @@ impl Vm {
         use Value::{Array, Bool, Float, Int, Null, Object, Str};
         let loaded = |name: &ZStr| self.find_class(name.as_bytes()).is_some();
         if id >= crate::direct::BASE {
-            return crate::direct::shape_ok(id, args);
+            return crate::direct::shape_ok(self, id, args);
         }
         match (id, args) {
             (leaf::DEFINED, [Str(name)]) => {

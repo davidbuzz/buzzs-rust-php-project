@@ -3673,7 +3673,7 @@ pub(super) fn leaf_now(
     // A direct function is evaluated here, from the sent values.
     let id = b.leaf_id();
     if id >= crate::direct::BASE {
-        let v = crate::direct::eval(id, &sent[..n])?;
+        let v = crate::direct::eval(vm, id, &sent[..n])?;
         let done = at + 1 + n;
         let caller = vm.frames.last_mut()?;
         for t in tmps[..n].iter().flatten() {
