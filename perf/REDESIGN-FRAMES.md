@@ -912,10 +912,30 @@ usual gate, and `new Fiber('<builtin>')` error locations against C.
 * Each step: PHPT gate 0 of 12,630 changed; Laravel and the global/call
   micros unchanged.
 
-Left for step 2: the full walks and index keys of the WALK class
-(backtrace in exceptions.rs and its `attribute_call_sites` /
-`trampoline_entry` keys, `frame_args`, the GC root scan, symbol-table
-mirrors, `sync_symbol_table_writes`, ReflectionGenerator), the
-`CallerSymbols` / `rebuild_symbol_table(idx)` index API, and the
-`rposition` searches (streams/http.rs, zend_test set_local_var). Then
-step 3, the swap.
+* Step 2c (badd0deb): chain indices. `Vm::chain_len()` /
+  `chain_frame(i)` / `chain_frame_mut(i)` number every frame oldest
+  first (root stack first, then each resumed stack); `chain_base()` turns
+  a current-stack index into a chain index. The backtrace, the argument
+  lists it reads, `attribute_call_sites` and `trampoline_entry` use them;
+  `func_get_args()` passes `chain_base() + idx`. The order-free full
+  walks use `walk_frames()` / `walk_frames_mut()`.
+* Step 2d (77568878): `nearest_code_frame()` and
+  `rebuild_chain_symbol_table()` for the HTTP wrapper's and zend_test's
+  `set_local_var`. `rebuild_symbol_table(idx)` stays a current-stack
+  index (CallerSymbols: the caller is on the current stack, a fiber's
+  bottom frame included).
+
+Step 3, the swap, changes only these accessors' bodies plus fiber.rs and
+ReflectionFiber: `FiberData` holds a `FrameStack`; `fiber_switch_in`
+swaps it with `vm.frames` and pushes the resumer's stack on
+`vm.resumers`; `root_frames()` is `resumers.first()` or `frames`;
+`walk_frames()` chains `frames` then `resumers` newest first (a struct
+without drop); `chain_len()` sums, `chain_frame(i)` indexes through
+`resumers` then `frames`; `chain_base()` is the resumers' total;
+`root_is_current()` is `resumers.is_empty()`. Deleted: fillers, stash,
+`base`, `SLACK`, `running_fiber_bases` (the zend_test observer marks a
+fiber's bottom by its nameless frame instead). Still to check then: the
+GC scan of suspended fibers' stacks (`gc/traverse.rs`), `drop_pool`
+before `memory_get_usage()` for every stack, the 50,000-frame limit per
+stack, and the depth markers (`including`, `QUIET_AT`,
+`PENDING_NONVAR_REF`) across a switch.
