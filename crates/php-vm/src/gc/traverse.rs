@@ -236,11 +236,7 @@ fn insert<T: Any>(f: fn(&T, &mut GcVisitor<'_>), replace: bool) {
 }
 
 pub(super) fn lookup(t: TypeId) -> Option<TraverseFn> {
-    REGISTRY
-        .get()?
-        .read()
-        .ok()
-        .and_then(|r| r.get(&t).cloned())
+    REGISTRY.get()?.read().ok().and_then(|r| r.get(&t).cloned())
 }
 
 /// Whether native state of this type is traversed (and hence dropped when

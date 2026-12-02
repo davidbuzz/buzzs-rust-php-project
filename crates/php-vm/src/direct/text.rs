@@ -104,9 +104,7 @@ ncompare_fn! {
 fn substr_compare(_vm: &Vm, args: &[&Value]) -> Option<Value> {
     let (h, n, offset, length, ci) = match args {
         [Value::Str(h), Value::Str(n), Value::Int(o)] => (h, n, *o, None, false),
-        [Value::Str(h), Value::Str(n), Value::Int(o), Value::Int(l)] => {
-            (h, n, *o, Some(*l), false)
-        }
+        [Value::Str(h), Value::Str(n), Value::Int(o), Value::Int(l)] => (h, n, *o, Some(*l), false),
         [Value::Str(h), Value::Str(n), Value::Int(o), Value::Null] => (h, n, *o, None, false),
         [Value::Str(h), Value::Str(n), Value::Int(o), Value::Int(l), Value::Bool(ci)] => {
             (h, n, *o, Some(*l), *ci)

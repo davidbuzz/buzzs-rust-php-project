@@ -168,8 +168,7 @@ fn array_column(_vm: &Vm, args: &[&Value]) -> Option<Value> {
     };
     // A row that is an object reads a property (`__isset`, `__get`); one
     // that is a reference may hold one.
-    if a
-        .values()
+    if a.values()
         .any(|r| matches!(r, Value::Object(_) | Value::Reference(_)))
     {
         return None;

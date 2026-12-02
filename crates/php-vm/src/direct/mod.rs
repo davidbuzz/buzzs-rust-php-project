@@ -18,6 +18,7 @@ use php_runtime::{Value, ZStr};
 
 mod arrays;
 mod math;
+mod mbstring;
 mod misc;
 mod strings;
 mod text;
@@ -41,12 +42,13 @@ pub(crate) const GROUP_SIZE: u8 = 32;
 pub(crate) const BASE: u8 = 64;
 
 /// The groups, in the order of their numbers.
-const GROUPS: [&[Entry]; 5] = [
+const GROUPS: [&[Entry]; 6] = [
     strings::ENTRIES,
     text::ENTRIES,
     arrays::ENTRIES,
     math::ENTRIES,
     misc::ENTRIES,
+    mbstring::ENTRIES,
 ];
 
 /// The leaf class of the direct function named `lc`, if there is one.

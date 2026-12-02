@@ -3589,7 +3589,8 @@ pub(super) fn leaf_now(
     let Callee::Native(b, PlainCall::Named) = &call.callee else {
         return None;
     };
-    if b.leaf_id() == crate::special::leaf::NONE
+    let id = b.leaf_id();
+    if id == crate::special::leaf::NONE
         || b.flags & (flags::DEPRECATED | flags::NODISCARD) != 0
         || vm.observer.enabled
     {
@@ -3599,16 +3600,22 @@ pub(super) fn leaf_now(
     // leaf shapes is a sent reference to an array (`Vm::leaf_args`), so
     // its `Send` is read like any other.
     let arr_mut = matches!(
-        b.leaf_id(),
+        id,
         crate::special::leaf::ARR_POP | crate::special::leaf::ARR_PUSH
     );
     // Leaf classes whose first parameter, and only it, is by reference:
     // their handler works through the sent handle (`splice` returns the
     // removed slice, the sorts mutate in place).
     let by_ref0 = matches!(
-        b.leaf_id(),
+        id,
         crate::special::leaf::ARR_SPLICE | crate::special::leaf::SORT_REF
     );
+    // The array a plain variable holds, mutated in place.
+    if arr_mut {
+        if let Some(done) = arr_mut_plain(vm, b, ops, at) {
+            return Some(done | done_flag);
+        }
+    }
     let caller = vm.frames.last()?;
     // The sent values, read where they are.
     let mut sent: [&Value; LEAF_ARGS] = [&Value::Null; LEAF_ARGS];
@@ -3671,7 +3678,6 @@ pub(super) fn leaf_now(
         n += 1;
     };
     // A direct function is evaluated here, from the sent values.
-    let id = b.leaf_id();
     if id >= crate::direct::BASE {
         let v = crate::direct::eval(vm, id, &sent[..n])?;
         let done = at + 1 + n;
@@ -3708,7 +3714,9 @@ pub(super) fn leaf_now(
             _ => arr::UNSHIFT,
         };
         let done = at + 1 + n;
-        return arr_mut_now(vm, op, done, &mut tmps, dst, r, extra, done_flag, threw_flag);
+        return arr_mut_now(
+            vm, op, done, &mut tmps, dst, r, extra, done_flag, threw_flag,
+        );
     }
     // The handler's copies; a temporary is consumed (its `Send` would
     // have moved it).
@@ -3733,7 +3741,7 @@ pub(super) fn leaf_now(
     // builds one for every miss) is ever read. A non-string, non-object
     // argument is not callable in one test (`zend_is_callable`'s switch
     // default), answered without even a name lookup.
-    if b.leaf_id() == crate::special::leaf::IS_CALLABLE && args.values.len() == 1 {
+    if id == crate::special::leaf::IS_CALLABLE && args.values.len() == 1 {
         let hit = match &args.values[0] {
             Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Null => Some(false),
             v => callable_name_fast(vm, v),
@@ -3837,6 +3845,120 @@ fn arr_mut_now(
             Some(done | threw_flag)
         }
     }
+}
+
+/// `array_pop`/`array_shift`/`array_push`/`array_unshift` of the array a
+/// variable holds, done in place at the call site `at` (`InitFCall`, the
+/// `Send`s, the `DoCall`): no reference is made of the variable, no frame
+/// or `Args` record is built (the framed call wraps the variable in a
+/// reference for its by-reference parameter and unwraps it after). The
+/// variable holds the array itself or a reference to one; the pushed value
+/// of a push/unshift is one value that is no reference. The index of the
+/// `DoCall` when the call is done (the consumed temporary dropped, the
+/// resume point saved, the result stored); `None`, nothing changed, for
+/// anything else (a variable that is no array, its `TypeError`, is the
+/// framed call's).
+pub(super) fn arr_mut_plain(
+    vm: &mut Vm,
+    b: &crate::func::Builtin,
+    ops: &[Op],
+    at: usize,
+) -> Option<usize> {
+    let op = match b.name.as_bytes() {
+        b"array_pop" => arr::POP,
+        b"array_shift" => arr::SHIFT,
+        b"array_push" => arr::PUSH,
+        b"array_unshift" => arr::UNSHIFT,
+        _ => return None,
+    };
+    let caller = vm.frames.last_mut()?;
+    if caller.symtab_attached {
+        return None;
+    }
+    let Some(Op::Send {
+        src: ArgSrc::Place(pid),
+    }) = ops.get(at + 1)
+    else {
+        return None;
+    };
+    let cv = place_cv(caller.code(), *pid)? as usize;
+    let (extra, tmp, done) = if matches!(op, arr::PUSH | arr::UNSHIFT) {
+        let Some(Op::Send { src }) = ops.get(at + 2) else {
+            return None;
+        };
+        let (v, tmp) = match *src {
+            ArgSrc::Val(Operand::Lit(l)) => (caller.code().literals.get(l as usize)?, None),
+            ArgSrc::Val(Operand::Tmp(t)) | ArgSrc::CallResult(Operand::Tmp(t)) => {
+                (caller.slots.tmps().get(t as usize)?, Some(t))
+            }
+            ArgSrc::Val(Operand::Cv(c)) => (caller.slots.cvs().get(c as usize)?.get()?, None),
+            ArgSrc::Place(p) => {
+                let c = place_cv(caller.code(), p)?;
+                (caller.slots.cvs().get(c as usize)?.get()?, None)
+            }
+            _ => return None,
+        };
+        if matches!(v, Value::Reference(_)) {
+            return None;
+        }
+        (Some(crate::func::copy_arg(v)), tmp, at + 3)
+    } else {
+        (None, None, at + 2)
+    };
+    let Some(&Op::DoCall { dst }) = ops.get(done) else {
+        return None;
+    };
+    let slot = caller.slots.cvs_mut().get_mut(cv)?;
+    let target = slot.as_mut().as_mut()?;
+    let raw = match target {
+        Value::Reference(r) => {
+            let r = r.clone();
+            let mut g = r.borrow_mut();
+            arr_apply(op, &mut g, extra)
+        }
+        v => arr_apply(op, v, extra),
+    }?;
+    // Read after the borrow ended: the element may be a reference to the
+    // array's own variable.
+    let out = match raw {
+        Value::Reference(r) => r.get(),
+        v => v,
+    };
+    if let Some(t) = tmp {
+        if let Some(s) = caller.slots.tmps_mut().get_mut(t as usize) {
+            drop(std::mem::take(s));
+        }
+    }
+    // `SAVE_OPLINE()`: the op after the `DoCall`.
+    caller.set_ip(done + 1);
+    vm.put_call_result(dst, out);
+    Some(done)
+}
+
+/// [`arr_mut_plain`]'s change of the value `v`, as the handlers make it
+/// (`php_stdarr::stack`): the call's result, `None` (nothing changed) for
+/// a value that is no array.
+fn arr_apply(op: u8, v: &mut Value, extra: Option<Value>) -> Option<Value> {
+    let Value::Array(a) = v else {
+        return None;
+    };
+    let len = |a: &php_runtime::ZArray| Value::Int(i64::try_from(a.len()).unwrap_or(i64::MAX));
+    Some(match op {
+        arr::POP if a.is_empty() => Value::Null,
+        arr::POP => a.make_mut().pop().map(|(_, x)| x).unwrap_or_default(),
+        arr::SHIFT if a.is_empty() => Value::Null,
+        arr::SHIFT => a.make_mut().shift().unwrap_or_default(),
+        arr::PUSH => {
+            a.make_mut().push(extra?).ok()?;
+            len(a)
+        }
+        _ => {
+            let t = a.make_mut();
+            t.unshift(vec![extra?]);
+            t.reset();
+            len(a)
+        }
+    })
 }
 
 /// What [`accessor_now`] found at a method call site.

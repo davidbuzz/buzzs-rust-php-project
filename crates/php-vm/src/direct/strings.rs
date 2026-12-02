@@ -133,7 +133,9 @@ fn nl2br(_vm: &Vm, args: &[&Value]) -> Option<Value> {
         .filter(|&&c| c == b'\n' || c == b'\r')
         .count();
     let tag = if xhtml { 6 } else { 4 };
-    if !fits(zstr_size(b.len().saturating_add(breaks.saturating_mul(tag)))) {
+    if !fits(zstr_size(
+        b.len().saturating_add(breaks.saturating_mul(tag)),
+    )) {
         return None;
     }
     Some(str_value(transform::nl2br(b, xhtml)))
@@ -212,10 +214,12 @@ fn base64_decode(_vm: &Vm, args: &[&Value]) -> Option<Value> {
         [Value::Str(s), Value::Bool(b)] => (s, *b),
         _ => return None,
     };
-    Some(match php_stdstr::base64::base64_decode(s.as_bytes(), strict) {
-        Some(v) => str_value(v),
-        None => Value::Bool(false),
-    })
+    Some(
+        match php_stdstr::base64::base64_decode(s.as_bytes(), strict) {
+            Some(v) => str_value(v),
+            None => Value::Bool(false),
+        },
+    )
 }
 
 /// `chunk_split()` with a positive length (ref: `ext/standard/string.c`).
@@ -334,9 +338,7 @@ fn wordwrap(_vm: &Vm, args: &[&Value]) -> Option<Value> {
         [Value::Str(t)] => (t, 75, NL, false),
         [Value::Str(t), Value::Int(w)] => (t, *w, NL, false),
         [Value::Str(t), Value::Int(w), Value::Str(b)] => (t, *w, b.as_bytes(), false),
-        [Value::Str(t), Value::Int(w), Value::Str(b), Value::Bool(c)] => {
-            (t, *w, b.as_bytes(), *c)
-        }
+        [Value::Str(t), Value::Int(w), Value::Str(b), Value::Bool(c)] => (t, *w, b.as_bytes(), *c),
         _ => return None,
     };
     if text.is_empty() {

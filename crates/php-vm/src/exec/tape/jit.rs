@@ -1395,6 +1395,73 @@ unsafe extern "C" fn jit_row_new(frame: *mut crate::vm::Frame, inst: *const Inst
     unsafe { super::calls::new_plain(frame, &*inst) }
 }
 
+/// The call of the direct function of leaf class `leaf` ([`crate::direct`])
+/// at op `at`, for [`jit_row_builtin`]: the sent values are read in place
+/// (no `Args` record, no handler). `None` when the call is not one it
+/// answers (a send it cannot read in place, a reference, a shape the
+/// function declines): nothing has changed and the ordinary path runs.
+fn jit_row_direct(
+    vm: &mut crate::vm::Vm,
+    f: &mut crate::vm::Frame,
+    code: &crate::opcode::OpArray,
+    at: usize,
+    leaf: u8,
+) -> Option<bool> {
+    const MAX: usize = 4;
+    let mut consumed = [u32::MAX; MAX];
+    let mut n = 0usize;
+    let mut ci = at + 1;
+    let (v, dst) = {
+        let mut sent: [&php_runtime::Value; MAX] = [&php_runtime::Value::Null; MAX];
+        let dst = loop {
+            match code.ops.get(ci)? {
+                Op::Send { src } => {
+                    if n == MAX {
+                        return None;
+                    }
+                    let v = match src {
+                        ArgSrc::Val(Operand::Lit(l)) => code.literals.get(*l as usize)?,
+                        ArgSrc::Val(Operand::Cv(cv)) => f.slots.cvs().get(*cv as usize)?.get()?,
+                        ArgSrc::Val(Operand::Tmp(t)) | ArgSrc::CallResult(Operand::Tmp(t)) => {
+                            consumed[n] = *t;
+                            f.slots.tmps().get(*t as usize)?
+                        }
+                        ArgSrc::Place(pid) => {
+                            let cv = super::calls::place_cv(code, *pid)?;
+                            f.slots.cvs().get(cv as usize)?.get()?
+                        }
+                        _ => return None,
+                    };
+                    if matches!(v, php_runtime::Value::Reference(_)) {
+                        return None;
+                    }
+                    sent[n] = v;
+                    n += 1;
+                    ci += 1;
+                }
+                Op::DoCall { dst } => break *dst,
+                _ => return None,
+            }
+        };
+        (crate::direct::eval(vm, leaf, &sent[..n])?, dst)
+    };
+    f.set_ip(ci + 1);
+    for &t in consumed.iter().filter(|&&t| t != u32::MAX) {
+        if let Some(slot) = f.slots.tmps_mut().get_mut(t as usize) {
+            *slot = php_runtime::Value::Null;
+        }
+    }
+    if let Some(d) = dst {
+        if let Some(slot) = f.slots.tmps_mut().get_mut(d as usize) {
+            *slot = v;
+        }
+    }
+    if crate::object::has_pending_destructors() && vm.run_pending_destructors().is_err() {
+        return Some(false);
+    }
+    Some(true)
+}
+
 /// Pure/non-reentrant builtin call executed directly from a JIT trace
 /// ([`plan_builtin_row`]): reads 0..=6 arguments straight from the caller's
 /// slots/literals, verifies `b.accepts()`, invokes `b.handler` without
@@ -1442,6 +1509,24 @@ unsafe extern "C" fn jit_row_builtin(frame: *mut crate::vm::Frame, inst: *const 
             _ => return false,
         }
     };
+    let leaf = b.leaf_id();
+    if leaf >= crate::direct::BASE {
+        if let Some(done) = jit_row_direct(vm, f, code, at, leaf) {
+            return done;
+        }
+    }
+    // An array mutator (a by-reference first parameter) is done in place or
+    // left to the interpreter: its handler is never called with a copy.
+    if matches!(
+        leaf,
+        crate::special::leaf::ARR_POP | crate::special::leaf::ARR_PUSH
+    ) {
+        if super::calls::arr_mut_plain(vm, &b, &code.ops, at).is_none() {
+            return false;
+        }
+        return !(crate::object::has_pending_destructors()
+            && vm.run_pending_destructors().is_err());
+    }
     let table = b.accepts();
     let last_accept = table.last().copied().unwrap_or(u32::MAX);
     let mut args = vm.call_bufs.take_args();
@@ -1768,6 +1853,13 @@ fn jit_builtin_safe(b: &crate::func::Builtin, n_args: usize) -> bool {
     if b.flags & (flags::DEPRECATED | flags::NODISCARD) != 0 {
         return false;
     }
+    // An array mutator, as `jit_row_builtin` does it in place: a variable
+    // and, for a push or unshift, one value.
+    match b.leaf_id() {
+        crate::special::leaf::ARR_POP => return n_args == 1,
+        crate::special::leaf::ARR_PUSH => return n_args == 2,
+        _ => {}
+    }
     if b.sends_ref_within(n_args) {
         return false;
     }
@@ -1842,10 +1934,7 @@ fn jit_builtin_safe(b: &crate::func::Builtin, n_args: usize) -> bool {
 /// Plans a `TOp::CallInit` targeting a cached `Func::Builtin` as a `C_ROW`
 /// calling [`jit_row_builtin`], so loops calling any pure/non-reentrant
 /// internal PHP function stay in native JIT code.
-fn plan_builtin_row(
-    code: &crate::opcode::OpArray,
-    i: usize,
-) -> Option<(JitMeta, usize)> {
+fn plan_builtin_row(code: &crate::opcode::OpArray, i: usize) -> Option<(JitMeta, usize)> {
     if OBSERVER_ON.load(Ordering::Relaxed) {
         return None;
     }
@@ -1860,6 +1949,18 @@ fn plan_builtin_row(
             _ => return None,
         }
     };
+    // An array mutator's array is a variable, which the row changes.
+    if matches!(
+        b.leaf_id(),
+        crate::special::leaf::ARR_POP | crate::special::leaf::ARR_PUSH
+    ) && !matches!(
+        code.ops.get(i + 1),
+        Some(Op::Send {
+            src: ArgSrc::Place(_)
+        })
+    ) {
+        return None;
+    }
     let mut ci = i + 1;
     let mut n_args = 0usize;
     let mut tmps = [NO_DST; 3];
