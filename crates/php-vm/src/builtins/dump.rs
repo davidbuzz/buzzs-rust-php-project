@@ -606,7 +606,7 @@ fn class_handles(vm: &Vm) -> ClassHandles {
             }
         }
     }
-    for f in vm.frames.iter() {
+    for f in vm.walk_frames() {
         if !f.symtab_attached() {
             continue;
         }

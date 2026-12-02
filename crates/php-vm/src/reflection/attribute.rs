@@ -553,7 +553,7 @@ fn ra_new_instance(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
             let site = r
                 .file
                 .clone()
-                .map(|f| (vm.frames.len().saturating_sub(1), f, r.info.line));
+                .map(|f| (vm.chain_len().saturating_sub(1), f, r.info.line));
             let pushed = site.is_some();
             vm.attribute_call_sites.extend(site);
             let result = vm.call_pending(call);

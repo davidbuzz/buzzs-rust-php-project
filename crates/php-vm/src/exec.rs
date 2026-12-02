@@ -2720,7 +2720,7 @@ impl Vm {
                         let idx = self.frames.len() - 1;
                         let mut args = match crate::builtins::plain_frame_args(&self.frames[idx]) {
                             Some(a) => a,
-                            None => self.frame_args(idx),
+                            None => self.frame_args(self.chain_base() + idx),
                         };
                         if let Some(n) = *skip {
                             args = Vm::frame_args_after(&args, n as usize);

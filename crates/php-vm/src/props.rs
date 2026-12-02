@@ -246,9 +246,7 @@ impl Vm {
             // A proxy's guard covers its instance: the frames' `$this` are
             // tested for being the proxy first, which nearly none is, and
             // only then looked up in the set.
-            || self
-                .frames
-                .iter()
+            || self.walk_frames()
                 .filter_map(|f| f.this())
                 .any(|this| {
                     object::data(this)

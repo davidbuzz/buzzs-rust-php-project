@@ -5235,6 +5235,39 @@ impl Vm {
         self.frames.iter().rev()
     }
 
+    /// The number of frames in the whole chain of the running code, for
+    /// the readers that address frames by index across it (backtraces and
+    /// the index keys they compare: `attribute_call_sites`,
+    /// `trampoline_entry`). Chain index 0 is the root stack's bottom frame;
+    /// once fibers run on stacks of their own (stage 3.6), each resumer's
+    /// stack is numbered before the stack it resumed, the current stack
+    /// last. Today the one stack.
+    #[inline]
+    pub(crate) fn chain_len(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// The chain index ([`Vm::chain_len`]) of the current stack's bottom
+    /// frame: a current-stack index plus this is a chain index. Today 0.
+    #[inline]
+    #[allow(clippy::unused_self)] // reads the stack chain from stage 3.6's swap on
+    pub(crate) fn chain_base(&self) -> usize {
+        0
+    }
+
+    /// Frame `i` of the chain ([`Vm::chain_len`]). Panics when out of
+    /// range, as indexing `frames` did.
+    #[inline]
+    pub(crate) fn chain_frame(&self, i: usize) -> &Frame {
+        &self.frames[i]
+    }
+
+    /// [`Vm::walk_frames`], mutably.
+    #[inline]
+    pub fn walk_frames_mut(&mut self) -> std::iter::Rev<FrameIterMut<'_>> {
+        self.frames.iter_mut().rev()
+    }
+
     /// [`Vm::root_frames`], mutably.
     #[inline(always)]
     #[allow(clippy::inline_always)] // as `root_frames`
@@ -5246,6 +5279,7 @@ impl Vm {
     /// on a stack of its own). Today always.
     #[inline(always)]
     #[allow(clippy::inline_always)] // as `root_frames`
+    #[allow(clippy::unused_self)] // reads the stack chain from stage 3.6's swap on
     pub(crate) fn root_is_current(&self) -> bool {
         true
     }
@@ -5279,7 +5313,7 @@ impl Vm {
     /// visible to the compiled variables of every frame attached to it
     /// (php-src's attached tables hold `IS_INDIRECT` slots into the CVs).
     pub fn sync_symbol_table_writes(&mut self, vars: &Rc<RefCell<VarStore>>) {
-        for f in &mut self.frames {
+        for f in self.walk_frames_mut() {
             if f.symtab_attached && Rc::ptr_eq(&f.vars_store, vars) {
                 f.sync_from_symbol_table();
             }

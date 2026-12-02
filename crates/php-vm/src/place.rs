@@ -3375,8 +3375,7 @@ impl Vm {
     /// [`Frame::attach_symbol_table`](crate::vm::Frame::attach_symbol_table)).
     #[cold]
     fn global_ref_mirrors(&self, name: &ZStr, r: &PhpRef) -> usize {
-        self.frames
-            .iter()
+        self.walk_frames()
             .filter(|f| Rc::ptr_eq(f.vars_store(), &self.globals))
             .filter(|f| {
                 f.code()
@@ -3399,7 +3398,7 @@ impl Vm {
         let holds =
             |v: Option<&Value>| matches!(v, Some(Value::Array(a)) if ZArray::ptr_eq(a, arr));
         let mut n = 0;
-        for f in self.frames.iter().filter(|f| f.symtab_attached()) {
+        for f in self.walk_frames().filter(|f| f.symtab_attached()) {
             let Ok(mut st) = f.vars().try_borrow_mut() else {
                 continue;
             };

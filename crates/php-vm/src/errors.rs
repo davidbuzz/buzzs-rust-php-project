@@ -104,7 +104,7 @@ impl Vm {
 
     /// Whether code is executing.
     pub fn is_executing(&self) -> bool {
-        self.frames.iter().any(|f| f.kind() != FrameKind::Builtin)
+        self.walk_frames().any(|f| f.kind() != FrameKind::Builtin)
     }
 
     /// Reports an error at the current location.
@@ -142,10 +142,10 @@ impl Vm {
         if !self.ini.get_bool("error_include_args") {
             return String::new();
         }
-        let Some(idx) = self
-            .frames
-            .iter()
-            .rposition(|f| f.kind() == FrameKind::Builtin)
+        // (A chain index: the nearest builtin may be below a fiber's stack.)
+        let Some(idx) = (0..self.chain_len())
+            .rev()
+            .find(|&i| self.chain_frame(i).kind() == FrameKind::Builtin)
         else {
             return String::new();
         };

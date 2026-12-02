@@ -3614,7 +3614,8 @@ impl Vm {
             && self.frames[idx].magic_name().is_some()
             && closure.is_none()
         {
-            self.trampoline_entry = Some(idx);
+            // (A chain index: the backtrace compares it with its own.)
+            self.trampoline_entry = Some(self.chain_base() + idx);
         }
         if let Some(c) = closure {
             self.bind_closure_vars(idx, &c);
@@ -5545,7 +5546,8 @@ impl Vm {
     /// file and line, so argument errors report it as the caller.
     #[cold]
     fn attribute_caller_site(&self) -> Option<(ZStr, u32)> {
-        let caller = self.frames.len().checked_sub(2)?;
+        // (A chain index, as the sites record.)
+        let caller = self.chain_len().checked_sub(2)?;
         self.attribute_call_sites
             .iter()
             .rev()

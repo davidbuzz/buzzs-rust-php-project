@@ -248,7 +248,7 @@ impl Vm {
         limit: usize,
     ) -> ZArray {
         let mut out = HashTable::new();
-        let n = self.frames.len();
+        let n = self.chain_len();
         if n == 0 {
             return ZArray::new();
         }
@@ -282,7 +282,7 @@ impl Vm {
             if limit != 0 && count >= limit {
                 break;
             }
-            let f = &self.frames[idx];
+            let f = self.chain_frame(idx);
             if f.kind() == FrameKind::Main
                 || (idx == 0 && !matches!(f.kind(), FrameKind::Function | FrameKind::Builtin))
                 || crate::fiber::ends_backtrace(f)
@@ -305,13 +305,13 @@ impl Vm {
             let prev = (idx > 0).then(|| {
                 let mut pidx = idx - 1;
                 while pidx > 0
-                    && (self.frames[pidx].kind() == FrameKind::ConstExpr
-                        || (self.frames[pidx].kind() == FrameKind::Builtin
-                            && self.frames[pidx].builtin_name().is_none()))
+                    && (self.chain_frame(pidx).kind() == FrameKind::ConstExpr
+                        || (self.chain_frame(pidx).kind() == FrameKind::Builtin
+                            && self.chain_frame(pidx).builtin_name().is_none()))
                 {
                     pidx -= 1;
                 }
-                &self.frames[pidx]
+                self.chain_frame(pidx)
             });
             // `zend_fetch_debug_backtrace`: code an internal function runs
             // directly (`zend_execute`, e.g. zend_test_compile_string()) is a
@@ -555,7 +555,7 @@ impl Vm {
 
     /// `debug_backtrace_get_args`: (named key, value, sensitive) triples.
     fn frame_arg_list(&self, idx: usize) -> Vec<(Option<ZStr>, Value, bool)> {
-        let f = &self.frames[idx];
+        let f = self.chain_frame(idx);
         let mut out = Vec::new();
         if f.kind() == FrameKind::Builtin {
             // `#[\SensitiveParameter]` of native signatures.

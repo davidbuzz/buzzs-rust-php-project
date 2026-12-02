@@ -40,7 +40,7 @@ fn func_get_args(vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
     if let Some(args) = plain_frame_args(&vm.frames[idx]) {
         return Ok(Value::Array(args));
     }
-    Ok(Value::Array(vm.frame_args(idx)))
+    Ok(Value::Array(vm.frame_args(vm.chain_base() + idx)))
 }
 
 /// `func_get_args()` of a user function's frame whose variables are only
@@ -116,7 +116,7 @@ fn func_get_arg(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     if n < 0 {
         return Err(value_error(vm, a, 1, "must be greater than or equal to 0"));
     }
-    let args = vm.frame_args(idx);
+    let args = vm.frame_args(vm.chain_base() + idx);
     match args.get(&ArrayKey::Int(n)) {
         Some(v) => Ok(v.clone()),
         None => Err(value_error(
