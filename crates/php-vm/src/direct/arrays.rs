@@ -1,7 +1,506 @@
 // buzzs-rust-php-project - Copyright (c) 2025-2026 David Buzz <davidbuzz@gmail.com>
 // Licensed under the BSD-3-Clause, the license PHP master uses; see LICENSE.
-//! Direct leaf builtins: array functions.
+//! Direct leaf builtins: array functions (ref: `ext/standard/array.c`).
+//!
+//! Each function computes what its handler in `php-ext-stdarr` computes,
+//! with the same php-stdarr routine, and answers only the shapes for which
+//! that routine cannot report, throw or run PHP code: the library is given
+//! a `CollectingContext`, whose diagnostics (and errors) turn the call back
+//! into the framed one. Results that could exhaust `memory_limit` are the
+//! framed call's (the handlers reserve their size first).
 
 use super::Entry;
+use crate::vm::Vm;
+use php_runtime::{ops, ArrayKey, CollectingContext, HashTable, Value, ZArray};
+use php_stdarr as sa;
+use php_stdarr::util::copy_elem;
 
-pub(super) const ENTRIES: &[Entry] = &[];
+/// The largest list a result built to a size the caller names may have
+/// (the handlers check such a size against `memory_limit` first).
+const SMALL: u64 = 4096;
+
+/// The most elements of an input `array_chunk()` answers (its handler
+/// reserves the result's size).
+const CHUNK_INPUT: usize = 8192;
+
+/// The arguments, all arrays, as owned values (what the library takes of
+/// a variadic); `None` for any other kind or more than four.
+fn owned_arrays(args: &[&Value]) -> Option<[Value; 4]> {
+    if args.len() > 4 {
+        return None;
+    }
+    let mut out = [Value::Null, Value::Null, Value::Null, Value::Null];
+    for (slot, a) in out.iter_mut().zip(args) {
+        if !matches!(**a, Value::Array(_)) {
+            return None;
+        }
+        *slot = Value::clone(a);
+    }
+    Some(out)
+}
+
+/// Whether every member of every array in `vals` is an integer or a
+/// string (what the value-comparing set functions convert without a
+/// report or a hook).
+fn int_str_members(vals: &[Value]) -> bool {
+    vals.iter().all(|v| match v {
+        Value::Array(a) => a
+            .values()
+            .all(|e| matches!(e, Value::Int(_) | Value::Str(_))),
+        _ => false,
+    })
+}
+
+/// `?int`: `Some(Some(n))` for an integer, `Some(None)` for null.
+fn opt_int(v: &Value) -> Option<Option<i64>> {
+    match v {
+        Value::Int(n) => Some(Some(*n)),
+        Value::Null => Some(None),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------
+// keys, values, slices
+// ---------------------------------------------------------------------
+
+fn array_values(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let [Value::Array(a)] = args else {
+        return None;
+    };
+    Some(Value::Array(sa::basic::array_values(a)))
+}
+
+fn array_keys(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let [Value::Array(a)] = args else {
+        return None;
+    };
+    let mut ctx = CollectingContext::new();
+    sa::basic::array_keys(&mut ctx, a, None, false)
+        .ok()
+        .map(Value::Array)
+}
+
+fn array_key_first(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let [Value::Array(a)] = args else {
+        return None;
+    };
+    Some(sa::basic::array_key_first(a))
+}
+
+fn array_key_last(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let [Value::Array(a)] = args else {
+        return None;
+    };
+    Some(sa::basic::array_key_last(a))
+}
+
+fn array_first(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let [Value::Array(a)] = args else {
+        return None;
+    };
+    Some(sa::basic::array_first(a))
+}
+
+fn array_last(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let [Value::Array(a)] = args else {
+        return None;
+    };
+    Some(sa::basic::array_last(a))
+}
+
+fn array_is_list(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let [Value::Array(a)] = args else {
+        return None;
+    };
+    Some(Value::Bool(sa::basic::array_is_list(a)))
+}
+
+fn array_reverse(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let (a, preserve) = match args {
+        [Value::Array(a)] => (a, false),
+        [Value::Array(a), Value::Bool(p)] => (a, *p),
+        _ => return None,
+    };
+    Some(Value::Array(sa::basic::array_reverse(a, preserve)))
+}
+
+fn array_slice(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let (a, offset, length, preserve) = match args {
+        [Value::Array(a), Value::Int(o)] => (a, *o, None, false),
+        [Value::Array(a), Value::Int(o), l] => (a, *o, opt_int(l)?, false),
+        [Value::Array(a), Value::Int(o), l, Value::Bool(p)] => (a, *o, opt_int(l)?, *p),
+        _ => return None,
+    };
+    Some(Value::Array(sa::basic::array_slice(
+        a, offset, length, preserve,
+    )))
+}
+
+fn array_chunk(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let (a, size, preserve) = match args {
+        [Value::Array(a), Value::Int(n)] => (a, *n, false),
+        [Value::Array(a), Value::Int(n), Value::Bool(p)] => (a, *n, *p),
+        _ => return None,
+    };
+    if a.len() > CHUNK_INPUT {
+        return None;
+    }
+    sa::basic::array_chunk(a, size, preserve)
+        .ok()
+        .map(Value::Array)
+}
+
+fn array_column(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let [Value::Array(a), column, rest @ ..] = args else {
+        return None;
+    };
+    // (A value of an index key could be an object: only the two-argument
+    // form, and a null index key, is answered.)
+    if !matches!(rest, [] | [Value::Null]) {
+        return None;
+    }
+    let column = match *column {
+        Value::Int(i) => Some(sa::basic::ColumnKey::Int(*i)),
+        Value::Str(s) => Some(sa::basic::ColumnKey::Str(s.clone())),
+        Value::Null => None,
+        _ => return None,
+    };
+    // A row that is an object reads a property (`__isset`, `__get`); one
+    // that is a reference may hold one.
+    if a
+        .values()
+        .any(|r| matches!(r, Value::Object(_) | Value::Reference(_)))
+    {
+        return None;
+    }
+    let mut ctx = CollectingContext::new();
+    sa::basic::array_column(&mut ctx, a, column.as_ref(), None)
+        .ok()
+        .map(Value::Array)
+}
+
+fn array_change_key_case(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let (a, case) = match args {
+        [Value::Array(a)] => (a, sa::CASE_LOWER),
+        [Value::Array(a), Value::Int(c)] => (a, *c),
+        _ => return None,
+    };
+    sa::basic::array_change_key_case(a, case)
+        .ok()
+        .map(Value::Array)
+}
+
+// ---------------------------------------------------------------------
+// building arrays
+// ---------------------------------------------------------------------
+
+fn array_fill(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let [Value::Int(start), Value::Int(num), v] = args else {
+        return None;
+    };
+    if !(0..=4096).contains(num) {
+        return None;
+    }
+    sa::basic::array_fill(*start, *num, v)
+        .ok()
+        .map(Value::Array)
+}
+
+fn array_fill_keys(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let [Value::Array(keys), v] = args else {
+        return None;
+    };
+    let mut out = HashTable::with_capacity(keys.len());
+    for k in keys.values() {
+        let key = match k {
+            Value::Int(i) => ArrayKey::Int(*i),
+            Value::Str(s) => ArrayKey::from_zstr(s),
+            _ => return None,
+        };
+        let _ = out.add(key, Value::clone(v));
+    }
+    Some(Value::Array(ZArray::from_table(out)))
+}
+
+fn array_pad(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let [Value::Array(a), Value::Int(n), v] = args else {
+        return None;
+    };
+    if n.unsigned_abs() > SMALL {
+        return None;
+    }
+    sa::basic::array_pad(a, *n, v).ok().map(Value::Array)
+}
+
+fn array_combine(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let [Value::Array(keys), Value::Array(values)] = args else {
+        return None;
+    };
+    if keys.len() != values.len() {
+        return None;
+    }
+    if keys.is_empty() {
+        return Some(Value::Array(ZArray::new()));
+    }
+    let mut out = HashTable::with_capacity(keys.len());
+    for (k, v) in keys.values().zip(values.values()) {
+        let key = match k {
+            Value::Int(i) => ArrayKey::Int(*i),
+            Value::Str(s) => ArrayKey::from_zstr(s),
+            _ => return None,
+        };
+        out.insert(key, copy_elem(v));
+    }
+    Some(Value::Array(ZArray::from_table(out)))
+}
+
+/// `range()` of integers, up to `SMALL / 4` elements.
+fn range(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let (start, end, step) = match args {
+        [Value::Int(s), Value::Int(e)] => (*s, *e, 1),
+        [Value::Int(s), Value::Int(e), Value::Int(st)] => (*s, *e, *st),
+        _ => return None,
+    };
+    if step == 0 || start.abs_diff(end) / step.unsigned_abs() >= SMALL / 4 {
+        return None;
+    }
+    let mut ctx = CollectingContext::new();
+    let r = sa::range::range(&mut ctx, args[0], args[1], args.get(2).copied()).ok()?;
+    ctx.diagnostics.is_empty().then_some(Value::Array(r))
+}
+
+fn array_merge(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let owned = owned_arrays(args)?;
+    let mut ctx = CollectingContext::new();
+    sa::merge::array_merge(&mut ctx, &owned[..args.len()])
+        .ok()
+        .map(Value::Array)
+}
+
+fn array_replace(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    if args.is_empty() {
+        return None;
+    }
+    let owned = owned_arrays(args)?;
+    sa::merge::array_replace(&owned[..args.len()])
+        .ok()
+        .map(Value::Array)
+}
+
+// ---------------------------------------------------------------------
+// set operations
+// ---------------------------------------------------------------------
+
+/// A set function of arrays compared by key alone (no value is looked at).
+macro_rules! by_key {
+    ($name:ident, $f:path) => {
+        fn $name(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+            if args.is_empty() {
+                return None;
+            }
+            let owned = owned_arrays(args)?;
+            let mut ctx = CollectingContext::new();
+            $f(&mut ctx, &owned[..args.len()]).ok().map(Value::Array)
+        }
+    };
+}
+
+/// A set function that compares values as strings: answered for integer
+/// and string members, whose conversion reports nothing.
+macro_rules! by_value {
+    ($name:ident, $f:path) => {
+        fn $name(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+            if args.is_empty() {
+                return None;
+            }
+            let owned = owned_arrays(args)?;
+            let owned = &owned[..args.len()];
+            if !int_str_members(owned) {
+                return None;
+            }
+            let mut ctx = CollectingContext::new();
+            $f(&mut ctx, owned).ok().map(Value::Array)
+        }
+    };
+}
+
+by_key!(array_diff_key, sa::setops::array_diff_key);
+by_key!(array_intersect_key, sa::setops::array_intersect_key);
+by_value!(array_diff, sa::setops::array_diff);
+by_value!(array_diff_assoc, sa::setops::array_diff_assoc);
+by_value!(array_intersect_assoc, sa::setops::array_intersect_assoc);
+
+// ---------------------------------------------------------------------
+// counting, searching, summing
+// ---------------------------------------------------------------------
+
+fn array_count_values(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let [Value::Array(a)] = args else {
+        return None;
+    };
+    let mut ctx = CollectingContext::new();
+    let r = sa::basic::array_count_values(&mut ctx, a).ok()?;
+    ctx.diagnostics.is_empty().then_some(Value::Array(r))
+}
+
+fn array_flip(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let [Value::Array(a)] = args else {
+        return None;
+    };
+    let mut ctx = CollectingContext::new();
+    let r = sa::basic::array_flip(&mut ctx, a).ok()?;
+    ctx.diagnostics.is_empty().then_some(Value::Array(r))
+}
+
+/// `array_search()` of an integer or string needle among integers,
+/// strings, booleans and nulls (the comparison of other members may
+/// convert with a report or a hook).
+fn array_search(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let (needle, h, strict) = match args {
+        [n, Value::Array(h)] => (*n, h, false),
+        [n, Value::Array(h), Value::Bool(s)] => (*n, h, *s),
+        _ => return None,
+    };
+    if !matches!(needle, Value::Int(_) | Value::Str(_)) {
+        return None;
+    }
+    let mut ctx = CollectingContext::new();
+    for pos in 0..h.used() {
+        let Some((v, key)) = h.entry_at(pos) else {
+            continue;
+        };
+        let found = match (needle, v) {
+            (Value::Int(a), Value::Int(b)) => a == b,
+            (_, Value::Int(_) | Value::Str(_) | Value::Bool(_) | Value::Null) => {
+                if strict {
+                    ops::is_identical(needle, v).ok()?
+                } else {
+                    ops::is_equal(needle, v, &mut ctx).ok()?
+                }
+            }
+            _ => return None,
+        };
+        if found {
+            if !ctx.diagnostics.is_empty() {
+                return None;
+            }
+            // (A list's key is its position.)
+            return Some(match key {
+                Some(k) => k.to_value(),
+                None => Value::Int(i64::from(pos)),
+            });
+        }
+    }
+    ctx.diagnostics.is_empty().then_some(Value::Bool(false))
+}
+
+/// `array_sum()` of integers and floats.
+#[allow(clippy::cast_precision_loss)]
+fn array_sum(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let [Value::Array(a)] = args else {
+        return None;
+    };
+    let mut int_acc: i64 = 0;
+    let mut float_acc: f64 = 0.0;
+    let mut is_float = false;
+    for entry in a.values() {
+        match entry {
+            Value::Int(n) => {
+                if is_float {
+                    float_acc += *n as f64;
+                } else if let Some(s) = int_acc.checked_add(*n) {
+                    int_acc = s;
+                } else {
+                    float_acc = int_acc as f64 + *n as f64;
+                    is_float = true;
+                }
+            }
+            Value::Float(f) => {
+                if is_float {
+                    float_acc += *f;
+                } else {
+                    float_acc = int_acc as f64 + *f;
+                    is_float = true;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(if is_float {
+        Value::Float(float_acc)
+    } else {
+        Value::Int(int_acc)
+    })
+}
+
+/// `array_product()` of integers and floats.
+#[allow(clippy::cast_precision_loss)]
+fn array_product(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let [Value::Array(a)] = args else {
+        return None;
+    };
+    let mut int_acc: i64 = 1;
+    let mut float_acc: f64 = 1.0;
+    let mut is_float = false;
+    for entry in a.values() {
+        match entry {
+            Value::Int(n) => {
+                if is_float {
+                    float_acc *= *n as f64;
+                } else if let Some(p) = int_acc.checked_mul(*n) {
+                    int_acc = p;
+                } else {
+                    float_acc = int_acc as f64 * *n as f64;
+                    is_float = true;
+                }
+            }
+            Value::Float(f) => {
+                if is_float {
+                    float_acc *= *f;
+                } else {
+                    float_acc = int_acc as f64 * *f;
+                    is_float = true;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(if is_float {
+        Value::Float(float_acc)
+    } else {
+        Value::Int(int_acc)
+    })
+}
+
+pub(super) const ENTRIES: &[Entry] = &[
+    (b"array_values", array_values),
+    (b"array_keys", array_keys),
+    (b"array_key_first", array_key_first),
+    (b"array_key_last", array_key_last),
+    (b"array_first", array_first),
+    (b"array_last", array_last),
+    (b"array_is_list", array_is_list),
+    (b"array_reverse", array_reverse),
+    (b"array_slice", array_slice),
+    (b"array_chunk", array_chunk),
+    (b"array_column", array_column),
+    (b"array_change_key_case", array_change_key_case),
+    (b"array_fill", array_fill),
+    (b"array_fill_keys", array_fill_keys),
+    (b"array_pad", array_pad),
+    (b"array_combine", array_combine),
+    (b"range", range),
+    (b"array_merge", array_merge),
+    (b"array_replace", array_replace),
+    (b"array_diff_key", array_diff_key),
+    (b"array_intersect_key", array_intersect_key),
+    (b"array_diff", array_diff),
+    (b"array_diff_assoc", array_diff_assoc),
+    (b"array_intersect_assoc", array_intersect_assoc),
+    (b"array_count_values", array_count_values),
+    (b"array_flip", array_flip),
+    (b"array_search", array_search),
+    (b"array_sum", array_sum),
+    (b"array_product", array_product),
+];
