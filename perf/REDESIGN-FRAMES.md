@@ -894,3 +894,28 @@ by the gate on its own; (3) the swap itself, deleting fillers, stash,
 `base` and `running_fiber_bases`. Checks per step: Zend/tests/fibers,
 ext/reflection, ext/zend_test (observer fiber tests), the GC tests, the
 usual gate, and `new Fiber('<builtin>')` error locations against C.
+
+### Stage 3.6 progress (2 Dec 2026, branch `perf/frame-stack`)
+
+* Step 1 (a2e0029a): every fiber's frames start with a nameless internal
+  frame. It exposed `get_called_class()` (and `get_class()` /
+  `get_parent_class()` without arguments) looking only at `len - 2`; they
+  now walk past unscoped internal frames as `zend_get_called_scope` /
+  `zend_get_executed_scope` do (`new Fiber('get_called_class')` gives
+  "Fiber", as in C; a Rust test pins it).
+* Step 2a (ce42404c): the 21 ROOT sites read `Vm::root_frames()` /
+  `root_frames_mut()` / `root_is_current()`. One site needing a split
+  borrow reads the field and is marked `ROOT (stage 3.6)`.
+* Step 2b (2933a718): the 41 `frames.iter().rev()` searches call
+  `Vm::walk_frames()` (concrete `Rev<FrameIter>`: an opaque iterator
+  kept borrows alive across later `&mut vm` uses).
+* Each step: PHPT gate 0 of 12,630 changed; Laravel and the global/call
+  micros unchanged.
+
+Left for step 2: the full walks and index keys of the WALK class
+(backtrace in exceptions.rs and its `attribute_call_sites` /
+`trampoline_entry` keys, `frame_args`, the GC root scan, symbol-table
+mirrors, `sync_symbol_table_writes`, ReflectionGenerator), the
+`CallerSymbols` / `rebuild_symbol_table(idx)` index API, and the
+`rposition` searches (streams/http.rs, zend_test set_local_var). Then
+step 3, the swap.
