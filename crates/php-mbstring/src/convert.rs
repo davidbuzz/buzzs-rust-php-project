@@ -214,6 +214,14 @@ pub fn fast_convert(
     error_mode: ErrorMode,
 ) -> (Vec<u8>, u32) {
     let (from, to) = effective_pair(from, to);
+    // ASCII text is the same bytes in these encodings; nothing can fail.
+    let ascii_identity = |e: &Encoding| {
+        use crate::encoding::EncodingNo as N;
+        matches!(e.no, N::Utf8 | N::Ascii | N::Iso8859_1)
+    };
+    if ascii_identity(from) && ascii_identity(to) && input.is_ascii() {
+        return (input.to_vec(), 0);
+    }
     let mut wchar_buf = [0u32; 128];
     let mut state = 0u32;
     let mut buf = ConvertBuf::new(input.len(), replacement_char, error_mode);

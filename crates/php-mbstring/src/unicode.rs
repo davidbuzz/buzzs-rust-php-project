@@ -358,6 +358,33 @@ fn sigma_is_final(
     }
 }
 
+/// [`convert_case`] for UTF-8 text that is all ASCII: every mapping is 1:1 and
+/// no sigma or encoding-specific rule applies.
+fn convert_case_ascii(mode: CaseMode, src: &[u8]) -> Vec<u8> {
+    match mode {
+        CaseMode::Upper | CaseMode::UpperSimple => src.to_ascii_uppercase(),
+        CaseMode::Lower | CaseMode::LowerSimple | CaseMode::Fold | CaseMode::FoldSimple => {
+            src.to_ascii_lowercase()
+        }
+        CaseMode::Title | CaseMode::TitleSimple => {
+            let mut out = Vec::with_capacity(src.len());
+            let mut title_mode = false;
+            for &c in src {
+                out.push(if title_mode {
+                    c.to_ascii_lowercase()
+                } else {
+                    c.to_ascii_uppercase()
+                });
+                let w = u32::from(c);
+                if !is_case_ignorable(w) {
+                    title_mode = is_cased(w);
+                }
+            }
+            out
+        }
+    }
+}
+
 /// `php_unicode_convert_case`: convert `src` (in `src_enc`) to the given case,
 /// outputting in `dst_enc` with the given error handling.
 #[allow(clippy::too_many_lines)]
@@ -369,6 +396,9 @@ pub fn convert_case(
     illegal_mode: ErrorMode,
     illegal_substchar: u32,
 ) -> Vec<u8> {
+    if src_enc.no == EncodingNo::Utf8 && dst_enc.no == EncodingNo::Utf8 && src.is_ascii() {
+        return convert_case_ascii(mode, src);
+    }
     let mut wchar_buf = [0u32; 64];
     let mut converted = [0u32; 192];
     let mut state = 0u32;
