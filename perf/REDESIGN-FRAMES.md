@@ -1208,3 +1208,10 @@ PHPUnit run, 2.9M): PHPUnit 1,263.10M -> 1,262.78M, route:list
 707.81M -> 707.60M, empty script +3.8K. Measured and dropped: a tape
 built after twice as many untaped ops as the function has (PHPUnit
 -0.5M, route:list 0; 4x: +0.3M/+0.7M), so the threshold stays.
+
+`Compiler::lit_str` interns the bytes directly (`ZStr::intern`) instead
+of building a counted string that `lit_idx` then interns (and frees,
+when the string was interned already): PHPUnit 1,262.78M -> 1,259.89M,
+route:list 707.60M -> 705.35M; gate 0 of 12,630 changed. The same for
+string literals in expressions (`ExprKind::String`) changed nothing
+(±0.03M) and was dropped.
