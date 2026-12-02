@@ -851,3 +851,46 @@ A block stack has no middle to splice into. So this stage comes first:
 
 Estimate: two to three days. Then 3.4: blocks on each stack, header and
 slots in one block, generators' frames in heap blocks.
+
+### Stage 3.6: the sites, classified (2 Dec 2026)
+
+A full pass over `crates/*/src` (multi-line forms included) found 428
+frame-index sites, not ~200: **233 LOCAL, 60 CALLER, 92 WALK, 43 FIBER**.
+The list, by file and line, is `perf/stage36-sites.md` (taken on
+e827f48a; recheck line numbers before use). Decisions it forces:
+
+* **Each fiber stack starts with a hidden builtin frame** (php-src's
+  `zend_fiber_function` frame; today `fiber_start_internal` pushes it on
+  the resumer's side). With it, the 60 CALLER sites (`len - 2`: strict
+  types of the caller, `func_get_args`, `get_called_class`, `compact`,
+  `extract`, `Closure::getCurrent`, ...) see what php-src sees at a
+  fiber's bottom and need no change.
+* **A root-stack handle for the global scope.** 21 sites take frame 0 as
+  `{main}` (`main_is_global_top`, `global_scope_top`, `GlobalCv`,
+  `global_slot_addr`, the cached global reads in `exec/spec.rs`,
+  `store_in_globals`, `bind_global_cached`). Inside a fiber they would
+  read the fiber's first frame as the global scope, silently. They get
+  `Vm::root_frames()` (the outermost resumer stack, or `vm.frames` when
+  no fiber runs) and must be converted in the same commit as the swap.
+* **A chain walker for the 92 WALK sites:** `Vm::walk_frames()` (the
+  current stack top-down, then each resumer's). 45 are nearest-match
+  searches (nearest user frame for `static::`, strict types, the error
+  location); they only cross when every frame of the fiber stack is a
+  builtin (`new Fiber('intdiv')`), which is observable in error
+  file/line. 26 are full walks (backtraces, the GC root scan, symbol
+  table mirrors) or keys into side tables.
+* **Index-keyed side tables become (stack, index)**: `attribute_call_sites`,
+  `trampoline_entry`, `CallerSymbols.frame`, `cv_root.frame`, and the
+  depth markers `including`, `QUIET_AT`, `PENDING_NONVAR_REF` (a fiber
+  switch inside their window is unlikely, but possible).
+* **Per stack:** the 50,000-frame limit; the frame pool (each fiber stack
+  pools its own frames); `drop_pool` before `memory_get_usage()` must
+  drop every stack's pool. The GC root scan covers `vm.resumers` too.
+
+Order: (1) add the hidden bottom frame on the fiber side, behaviour
+unchanged; (2) `walk_frames` / `root_frames` / (stack, index) keys,
+introduced while there is still one stack, so each conversion is checked
+by the gate on its own; (3) the swap itself, deleting fillers, stash,
+`base` and `running_fiber_bases`. Checks per step: Zend/tests/fibers,
+ext/reflection, ext/zend_test (observer fiber tests), the GC tests, the
+usual gate, and `new Fiber('<builtin>')` error locations against C.
