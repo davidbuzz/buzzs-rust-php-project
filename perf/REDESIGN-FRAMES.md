@@ -1020,3 +1020,14 @@ returned early and failed 26 override tests, caught by the gate).
 Totals with the lexer and validator cuts, against 3.6's d598f9b9 base
 build: route:list 740.08M -> 733.35M (-0.91%), PHPUnit 1,318.99M ->
 1,307.76M (-0.85%). Gate 0 of 12,630 changed.
+
+Name tables hashed with the strings' own hash (`ZStrHasher`): `ZStr`
+feeds `ZSTR_HASH` (cached in a block, a multiplication in a word) to
+the hasher, and every `ZStr`-keyed map in php-vm (`NameMap`, `NameSet`,
+`cv_index`, the side tables) uses `ZStrBuildHasher`, which hashes a
+`&[u8]` probe to the same value. Laravel route:list 733.35M -> 732.81M,
+PHPUnit 1,307.76M -> 1,306.24M (-0.12%, less than the 12.6M the byte
+hashing cost: probes by bytes still hash them, and fresh strings
+compute their hash once). Gate 0 of 12,630 changed; per-call micros
+unchanged. A `ZStr`-keyed map under any other hasher must not be
+probed by `&[u8]` (the doc of `impl Hash for ZStr`).

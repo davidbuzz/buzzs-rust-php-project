@@ -21,15 +21,15 @@ use std::rc::Rc;
 /// name. Iteration order is fixed per build and, as with any hash map,
 /// means nothing: declaration order lives in [`Class::consts`],
 /// [`Class::props`], [`Class::static_props`] and [`Class::method_order`].
-pub type NameMap<V> = HashMap<ZStr, V, rustc_hash::FxBuildHasher>;
+pub type NameMap<V> = HashMap<ZStr, V, php_runtime::ZStrBuildHasher>;
 
 /// A set of names hashed as [`NameMap`] hashes them.
-pub type NameSet = std::collections::HashSet<ZStr, rustc_hash::FxBuildHasher>;
+pub type NameSet = std::collections::HashSet<ZStr, php_runtime::ZStrBuildHasher>;
 
 /// An empty [`NameMap`] that holds `capacity` entries without regrowing.
 #[must_use]
 pub fn name_map_with_capacity<V>(capacity: usize) -> NameMap<V> {
-    HashMap::with_capacity_and_hasher(capacity, rustc_hash::FxBuildHasher)
+    HashMap::with_capacity_and_hasher(capacity, php_runtime::ZStrBuildHasher::default())
 }
 
 /// Class flags (`ZEND_ACC_*` subset) stored in [`Class::flags`].

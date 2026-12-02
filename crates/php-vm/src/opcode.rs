@@ -1757,7 +1757,8 @@ pub struct OpArray {
     pub dropped_tmps: Vec<u32>,
     /// [`OpArray::cv_named`]'s index of `cv_names`, built on the first
     /// lookup of an op array with many variables.
-    pub(crate) cv_index: std::cell::OnceCell<rustc_hash::FxHashMap<ZStr, u32>>,
+    pub(crate) cv_index:
+        std::cell::OnceCell<std::collections::HashMap<ZStr, u32, php_runtime::ZStrBuildHasher>>,
 }
 
 impl OpArray {
@@ -1777,7 +1778,7 @@ impl OpArray {
         self.cv_index
             .get_or_init(|| {
                 php_memlimit::persistent(|| {
-                    let mut m = rustc_hash::FxHashMap::default();
+                    let mut m = std::collections::HashMap::default();
                     m.reserve(self.cv_names.len());
                     for (i, n) in self.cv_names.iter().enumerate() {
                         if let Ok(i) = u32::try_from(i) {

@@ -68,8 +68,8 @@ pub fn set_shared_preload(hooks: SharedPreload) {
 /// The preloaded declarations of the running request, by lowercase name.
 struct Preloaded {
     info: Rc<PreloadInfo>,
-    functions: HashSet<ZStr>,
-    classes: HashSet<ZStr>,
+    functions: HashSet<ZStr, php_runtime::ZStrBuildHasher>,
+    classes: HashSet<ZStr, php_runtime::ZStrBuildHasher>,
 }
 
 thread_local! {
@@ -80,7 +80,7 @@ thread_local! {
     static PRELOADED: RefCell<Option<Preloaded>> = const { RefCell::new(None) };
     /// While `install_persistent_declarations` runs: the image's classes
     /// not declared yet, by lowercase name.
-    static INSTALLING: RefCell<HashMap<ZStr, Rc<ClassDecl>>> = RefCell::new(HashMap::new());
+    static INSTALLING: RefCell<HashMap<ZStr, Rc<ClassDecl>, php_runtime::ZStrBuildHasher>> = RefCell::new(HashMap::default());
 }
 
 /// The name of a class as `%s` prints it: an anonymous class's name ends
@@ -110,12 +110,12 @@ pub struct PersistentDeclarations {
     pub(crate) classes: Vec<Rc<ClassDecl>>,
     /// The indices of `classes` in an order that declares each after its
     /// parent, interfaces and traits; empty when `classes` already is one.
-    pub(crate) install_order: Vec<u32>,
-    pub(crate) aliases: Vec<(ZStr, ZStr)>,
-    pub(crate) units: Vec<Rc<CompiledUnit>>,
-    pub(crate) halt_offsets: HashMap<ZStr, i64>,
-    pub(crate) parsed_sources: HashMap<ZStr, Rc<php_parser::Program>>,
-    pub(crate) info: Rc<PreloadInfo>,
+    install_order: Vec<u32>,
+    aliases: Vec<(ZStr, ZStr)>,
+    units: Vec<Rc<CompiledUnit>>,
+    halt_offsets: HashMap<ZStr, i64, php_runtime::ZStrBuildHasher>,
+    parsed_sources: HashMap<ZStr, Rc<php_parser::Program>, php_runtime::ZStrBuildHasher>,
+    info: Rc<PreloadInfo>,
 }
 
 impl std::fmt::Debug for PersistentDeclarations {
@@ -820,7 +820,8 @@ impl Vm {
             }
             let at = start.min(vm.class_order.len());
             let installed = vm.class_order.split_off(at);
-            let mut left: HashSet<ZStr> = installed.iter().cloned().collect();
+            let mut left: HashSet<ZStr, php_runtime::ZStrBuildHasher> =
+                installed.iter().cloned().collect();
             for class in &classes {
                 let lc = class.name.to_ascii_lowercase();
                 if left.remove(&lc) {
@@ -849,7 +850,7 @@ impl Vm {
         self.parsed_sources
             .borrow_mut()
             .extend(persistent.parsed_sources.clone());
-        let lower = |names: &[ZStr]| -> HashSet<ZStr> {
+        let lower = |names: &[ZStr]| -> HashSet<ZStr, php_runtime::ZStrBuildHasher> {
             names.iter().map(ZStr::to_ascii_lowercase).collect()
         };
         let preloaded = Preloaded {

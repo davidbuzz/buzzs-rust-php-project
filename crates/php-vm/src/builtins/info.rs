@@ -123,7 +123,7 @@ struct Slot {
 #[derive(Default)]
 struct Attributed {
     list: Vec<(ZStr, &'static str)>,
-    index: FxHashMap<ZStr, Slot>,
+    index: std::collections::HashMap<ZStr, Slot, php_runtime::ZStrBuildHasher>,
 }
 
 impl Attributed {
@@ -188,7 +188,7 @@ struct Registry {
     /// Constant names.
     constants: Attributed,
     /// Lower-case class name → the extension whose `register` inserted it.
-    classes: FxHashMap<ZStr, &'static str>,
+    classes: std::collections::HashMap<ZStr, &'static str, php_runtime::ZStrBuildHasher>,
     /// The VM's own builtin functions, in registration order: what the
     /// builtin groups insert as new keys before any extension registers
     /// (closed by [`register`], which runs last among them).
@@ -484,7 +484,8 @@ pub(crate) fn internal_functions(vm: &Vm) -> Vec<ZStr> {
     let is_builtin = |n: &[u8]| matches!(vm.functions.get(n), Some(Func::Builtin(_)));
     // (module rank, place in the module, name)
     let mut keyed: Vec<(usize, usize, ZStr)> = Vec::with_capacity(vm.functions.len());
-    let mut seen: FxHashSet<ZStr> = FxHashSet::default();
+    let mut seen: std::collections::HashSet<ZStr, php_runtime::ZStrBuildHasher> =
+        std::collections::HashSet::default();
     seen.reserve(vm.functions.len());
     let mut take =
         |keyed: &mut Vec<(usize, usize, ZStr)>, rank: usize, place: usize, name: &ZStr| {
@@ -676,7 +677,8 @@ fn get_defined_constants(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
             .map(|(n, m)| (n.clone(), (*m).to_string()))
             .collect()
     });
-    let noted: HashSet<ZStr> = internal.iter().map(|(n, _)| n.clone()).collect();
+    let noted: HashSet<ZStr, php_runtime::ZStrBuildHasher> =
+        internal.iter().map(|(n, _)| n.clone()).collect();
     let mut rest: Vec<&ZStr> = vm
         .constants
         .keys()

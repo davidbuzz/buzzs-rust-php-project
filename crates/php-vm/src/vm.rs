@@ -4878,18 +4878,12 @@ pub struct Vm {
     /// not chosen keys an attacker can collide).
     ///
     /// [`FxHasher`]: rustc_hash::FxHasher
-    pub included_set: HashSet<ZStr, rustc_hash::FxBuildHasher>,
-    /// The VM's own script cache, used when no script-cache extension
-    /// hooks includes: every file included while it was compiled is kept
-    /// with the file's stat stamp, so re-including it (same request, or
-    /// a later one on a persistent VM) skips the open, read, lex and
-    /// compile until the file changes.
-    pub(crate) script_cache: HashMap<ZStr, crate::include::CachedScript, rustc_hash::FxBuildHasher>,
+    pub included_set: HashSet<ZStr, php_runtime::ZStrBuildHasher>,
     /// Registered class loaders, in call order
     /// (`zend_class_autoload_functions`).
     pub autoloaders: Vec<ClassLoader>,
     /// Classes currently being autoloaded.
-    pub autoloading: HashSet<ZStr>,
+    pub autoloading: HashSet<ZStr, php_runtime::ZStrBuildHasher>,
     /// The dummy call frames of `ReflectionAttribute::newInstance()`
     /// (`zend_get_attribute_object`): the index of the builtin frame and
     /// the attribute's file and line, which calls made from it report as
@@ -5111,11 +5105,14 @@ pub struct Vm {
     /// arguments on the VM stack; these pools avoid per-call mallocs).
     pub(crate) call_bufs: CallBufs,
     /// Named native output handlers (`ob_start('ob_gzhandler')`).
-    pub output_handler_aliases: HashMap<ZStr, crate::ext::OutputHandlerAlias>,
+    pub output_handler_aliases:
+        HashMap<ZStr, crate::ext::OutputHandlerAlias, php_runtime::ZStrBuildHasher>,
     /// Module conflict checks, keyed by exact handler name.
-    pub output_handler_conflicts: HashMap<ZStr, crate::ext::OutputHandlerConflictFn>,
+    pub output_handler_conflicts:
+        HashMap<ZStr, crate::ext::OutputHandlerConflictFn, php_runtime::ZStrBuildHasher>,
     /// Request-setting refresh hooks for internal handlers.
-    pub output_handler_hooks: HashMap<ZStr, crate::ext::OutputHandlerHookFn>,
+    pub output_handler_hooks:
+        HashMap<ZStr, crate::ext::OutputHandlerHookFn, php_runtime::ZStrBuildHasher>,
     /// `include` opener hook.
     pub include_opener: Option<crate::ext::IncludeOpenerFn>,
     /// The include the opener hook is running ([`Vm::frame_key`], kind, name):
@@ -5154,30 +5151,33 @@ pub struct Vm {
     /// Current mbstring encoding/substitution settings.
     pub(crate) script_encoding_provider: Option<crate::ext::ScriptEncodingFn>,
     /// Source ASTs retained with their original compile-time encoding semantics.
-    pub(crate) parsed_sources: std::cell::RefCell<HashMap<ZStr, Rc<php_parser::Program>>>,
+    pub(crate) parsed_sources:
+        std::cell::RefCell<HashMap<ZStr, Rc<php_parser::Program>, php_runtime::ZStrBuildHasher>>,
     /// `#[\Deprecated]` suffixes (" since X, msg") of native functions,
     /// by lowercase name.
-    pub builtin_deprecations: HashMap<ZStr, Vec<u8>>,
+    pub builtin_deprecations: HashMap<ZStr, Vec<u8>, php_runtime::ZStrBuildHasher>,
     /// Attributes of native functions and methods declared by stubs
     /// (`zend_add_function_attribute`), by lowercase `name` or
     /// `class::method`.
-    pub builtin_attributes: HashMap<ZStr, Rc<Vec<crate::class::AttributeInfo>>>,
+    pub builtin_attributes:
+        HashMap<ZStr, Rc<Vec<crate::class::AttributeInfo>>, php_runtime::ZStrBuildHasher>,
     /// Doc comments of native functions and methods exposed by stubs
     /// (`@genstubs-expose-comment-block`), keyed like
     /// [`Vm::builtin_attributes`].
-    pub builtin_doc_comments: HashMap<ZStr, ZStr>,
+    pub builtin_doc_comments: HashMap<ZStr, ZStr, php_runtime::ZStrBuildHasher>,
     /// Class constants whose `#[\Deprecated]` notice is being built.
     pub(crate) const_deprecation_guard: HashSet<usize>,
     /// Attributes of user constants declared with `const` (by name).
-    pub const_attributes: HashMap<ZStr, Rc<Vec<crate::class::AttributeInfo>>>,
+    pub const_attributes:
+        HashMap<ZStr, Rc<Vec<crate::class::AttributeInfo>>, php_runtime::ZStrBuildHasher>,
     /// File that defined each user constant (`ReflectionConstant::getFileName`).
-    pub const_files: HashMap<ZStr, ZStr>,
+    pub const_files: HashMap<ZStr, ZStr, php_runtime::ZStrBuildHasher>,
     /// `zend_constant.name` of user constants whose name differs from
     /// their `EG(zend_constants)` key (`define()` lowercases the key's
     /// namespace part only; GH-11423).
-    pub const_names: HashMap<ZStr, ZStr>,
+    pub const_names: HashMap<ZStr, ZStr, php_runtime::ZStrBuildHasher>,
     /// Deprecated native constants: name → " since X, msg" suffix.
-    pub deprecated_constants: HashMap<ZStr, Vec<u8>>,
+    pub deprecated_constants: HashMap<ZStr, Vec<u8>, php_runtime::ZStrBuildHasher>,
     /// `(entries, sorted hashes)` of the names in `deprecated_constants`
     /// and `const_attributes`, rebuilt when their size changes (entries
     /// are only ever added).
