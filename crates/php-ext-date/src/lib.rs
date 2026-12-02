@@ -63,7 +63,8 @@ fn localtime_offset(vm: &mut Vm, ts: i64) -> Option<(i64, bool)> {
 
 /// The current `date.timezone` if it is a valid identifier
 /// (`DATEG(default_timezone)`), else `UTC`.
-fn valid_ini_timezone(vm: &Vm) -> String {    vm.ini_string("date.timezone")
+fn valid_ini_timezone(vm: &Vm) -> String {
+    vm.ini_string("date.timezone")
         .map(|v| String::from_utf8_lossy(&v).into_owned())
         .filter(|s| php_date::tz::is_valid_id(s))
         .unwrap_or_else(|| "UTC".to_string())
@@ -168,6 +169,7 @@ impl Extension for Date {
         interval::register(m);
         period::register(m);
         duration::register(m);
+        objects::cache_classes(m.vm());
 
         // `gettimeofday()`'s (and the log formats') direct ask: the
         // local offset and DST flag, without a framed `date('Z I')`.
@@ -183,6 +185,7 @@ impl Extension for Date {
         m.on_request_shutdown(|_| {
             common::reset_request_state();
             duration::reset_cache();
+            timezone::reset_cache();
             php_date::tz::clear_cache();
         });
     }

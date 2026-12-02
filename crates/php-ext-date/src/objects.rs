@@ -5,12 +5,13 @@
 //! `php_period_obj`, uninitialised-object errors, raw clones, the standard
 //! property table).
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use php_date::api::Interval;
 use php_date::parse::TimezoneSpec;
 use php_date::{RelTime, Time};
-use php_runtime::{ArrayKey, Obj, Value, ZArray, ZStr};
+use php_runtime::{ArrayKey, HashTable, Obj, Value, ZArray, ZStr};
 use php_vm::class::{cflags, Class};
 use php_vm::ext::{Throw, VmResult};
 use php_vm::func::flags;
@@ -58,9 +59,60 @@ pub(crate) fn time_of(o: &Obj) -> Option<Time> {
 
 /// Replaces the time of a date object.
 pub(crate) fn set_time(o: &Obj, t: Option<Time>) {
-    if object::internal::<DateObj, _>(o, |s| s.time.clone_from(&t)).is_none() {
-        object::set_internal(o, DateObj { time: t });
+    let mut slot = Some(t);
+    if object::internal::<DateObj, _>(o, |s| s.time = slot.take().flatten()).is_none() {
+        object::set_internal(
+            o,
+            DateObj {
+                time: slot.flatten(),
+            },
+        );
     }
+}
+
+/// Whether `o` holds an initialised time.
+pub(crate) fn has_time(o: &Obj) -> bool {
+    object::internal::<DateObj, _>(o, |s| s.time.is_some()).unwrap_or(false)
+}
+
+/// Whether `o` holds an initialised interval.
+pub(crate) fn has_interval(o: &Obj) -> bool {
+    object::internal::<IntervalObj, _>(o, |s| s.iv.is_some()).unwrap_or(false)
+}
+
+/// Runs `f` on the time of `o` and the interval of `iv` without cloning
+/// either; `None` when either is uninitialised. `o` and `iv` must be
+/// distinct objects (a date object is never an interval).
+pub(crate) fn with_time_interval<R>(
+    o: &Obj,
+    iv: &Obj,
+    f: impl FnOnce(&mut Time, &Interval) -> R,
+) -> Option<R> {
+    if Obj::ptr_eq(o, iv) {
+        return None;
+    }
+    object::internal::<DateObj, _>(o, |d| {
+        let t = d.time.as_mut()?;
+        object::internal::<IntervalObj, _>(iv, |i| i.iv.as_ref().map(|iv| f(t, iv))).flatten()
+    })
+    .flatten()
+}
+
+/// Runs `f` on the times of two distinct date objects; `None` when either
+/// is uninitialised.
+pub(crate) fn with_two_times<R>(
+    a: &Obj,
+    b: &Obj,
+    f: impl FnOnce(&mut Time, &mut Time) -> R,
+) -> Option<R> {
+    if Obj::ptr_eq(a, b) {
+        return None;
+    }
+    object::internal::<DateObj, _>(a, |d| {
+        let t1 = d.time.as_mut()?;
+        object::internal::<DateObj, _>(b, |e| e.time.as_mut().map(|t2| f(t1, t2))).flatten()
+    })
+    .flatten()
 }
 
 /// Runs `f` on the initialised time of `o`, or throws the uninitialised
@@ -88,13 +140,20 @@ pub(crate) fn tz_of(o: &Obj) -> Option<TimezoneSpec> {
 
 /// Sets the zone of a `DateTimeZone` object.
 pub(crate) fn set_tz(o: &Obj, tz: Option<TimezoneSpec>) {
+    let mut slot = Some(tz);
     if object::internal::<TzObj, _>(o, |s| {
-        s.tz.clone_from(&tz);
+        s.tz = slot.take().flatten();
         s.name = None;
     })
     .is_none()
     {
-        object::set_internal(o, TzObj { tz, name: None });
+        object::set_internal(
+            o,
+            TzObj {
+                tz: slot.flatten(),
+                name: None,
+            },
+        );
     }
 }
 
@@ -125,60 +184,78 @@ pub(crate) fn interval_of(o: &Obj) -> Option<Interval> {
     object::internal::<IntervalObj, _>(o, |s| s.iv.clone()).flatten()
 }
 
+/// The property-table keys `DateInterval` mirrors its fields under, interned
+/// once so each interval construction hashes and allocates none of them.
+const KEY_NAMES: [&str; 11] = [
+    "y",
+    "m",
+    "d",
+    "h",
+    "i",
+    "s",
+    "f",
+    "invert",
+    "days",
+    "from_string",
+    "date_string",
+];
+const K_F: usize = 6;
+const K_INVERT: usize = 7;
+const K_DAYS: usize = 8;
+const K_FROM_STRING: usize = 9;
+const K_DATE_STRING: usize = 10;
+
+thread_local! {
+    static KEYS: [ZStr; 11] = KEY_NAMES.map(ZStr::from);
+}
+
 /// Sets the interval of a `DateInterval` object and mirrors its fields into
 /// the property table, like `date_object_get_properties_interval()` does
 /// (so `(array)`, `get_object_vars()` and `foreach` see them).
 pub(crate) fn set_interval(o: &Obj, iv: Option<Interval>) {
     if let Some(iv) = &iv {
-        if iv.from_string {
-            // Only `from_string`/`date_string` describe such an interval;
-            // drop mirrored numeric fields (PHP fills the table lazily).
-            if let Some(t) = object::data(o).dynamic.borrow_mut().as_mut() {
-                for k in ["y", "m", "d", "h", "i", "s", "f", "invert", "days"] {
-                    t.remove(&ArrayKey::Str(ZStr::from(k)));
+        KEYS.with(|keys| {
+            if iv.from_string {
+                // Only `from_string`/`date_string` describe such an interval;
+                // drop mirrored numeric fields (PHP fills the table lazily).
+                if let Some(t) = object::data(o).dynamic.borrow_mut().as_mut() {
+                    for k in &keys[..=K_DAYS] {
+                        t.remove(&ArrayKey::Str(k.clone()));
+                    }
                 }
-            }
-        }
-        if iv.from_string {
-            write_table_prop(o, "from_string", Value::Bool(true));
-            let ds = iv.date_string.as_deref().unwrap_or_default();
-            write_table_prop(o, "date_string", Value::Str(ZStr::from(ds)));
-        } else {
-            // `date_interval_object_to_hash()`, without the intermediate tree.
-            let r = &iv.rel;
-            for (k, v) in [
-                ("y", r.y),
-                ("m", r.m),
-                ("d", r.d),
-                ("h", r.h),
-                ("i", r.i),
-                ("s", r.s),
-            ] {
-                write_table_prop(o, k, Value::Int(v));
-            }
-            #[allow(clippy::cast_precision_loss)]
-            write_table_prop(o, "f", Value::Float(r.us as f64 / 1_000_000.0));
-            write_table_prop(o, "invert", Value::Int(i64::from(r.invert)));
-            let days = if r.days == php_date::UNSET {
-                Value::Bool(false)
+                write_table_key(o, &keys[K_FROM_STRING], Value::Bool(true));
+                let ds = iv.date_string.as_deref().unwrap_or_default();
+                write_table_key(o, &keys[K_DATE_STRING], Value::Str(ZStr::from(ds)));
             } else {
-                Value::Int(r.days)
-            };
-            write_table_prop(o, "days", days);
-            write_table_prop(o, "from_string", Value::Bool(false));
-        }
+                // `date_interval_object_to_hash()`, without the intermediate tree.
+                let r = &iv.rel;
+                for (k, v) in keys.iter().zip([r.y, r.m, r.d, r.h, r.i, r.s]) {
+                    write_table_key(o, k, Value::Int(v));
+                }
+                #[allow(clippy::cast_precision_loss)]
+                write_table_key(o, &keys[K_F], Value::Float(r.us as f64 / 1_000_000.0));
+                write_table_key(o, &keys[K_INVERT], Value::Int(i64::from(r.invert)));
+                let days = if r.days == php_date::UNSET {
+                    Value::Bool(false)
+                } else {
+                    Value::Int(r.days)
+                };
+                write_table_key(o, &keys[K_DAYS], days);
+                write_table_key(o, &keys[K_FROM_STRING], Value::Bool(false));
+            }
+        });
     }
-    if object::internal::<IntervalObj, _>(o, |s| s.iv.clone_from(&iv)).is_none() {
-        object::set_internal(o, IntervalObj { iv });
+    let mut slot = Some(iv);
+    if object::internal::<IntervalObj, _>(o, |s| s.iv = slot.take().flatten()).is_none() {
+        object::set_internal(o, IntervalObj { iv: slot.flatten() });
     }
 }
 
 /// `zend_hash_str_update()` on the object's property table: the declared
 /// slot when there is one, the dynamic table otherwise.
-pub(crate) fn write_table_prop(o: &Obj, name: &str, v: Value) {
+fn write_table_key(o: &Obj, key: &ZStr, v: Value) {
     let d = object::data(o);
-    let key = ZStr::from(name);
-    if let Some(pi) = d.class.prop_map.get(&key) {
+    if let Some(pi) = d.class.prop_map.get(key) {
         if pi.flags & flags::STATIC == 0 && !pi.is_virtual() {
             if let Some(s) = d.slots.borrow_mut().get_mut(pi.slot as usize) {
                 *s = Some(v);
@@ -188,8 +265,8 @@ pub(crate) fn write_table_prop(o: &Obj, name: &str, v: Value) {
     }
     d.dynamic
         .borrow_mut()
-        .get_or_insert_with(Box::default)
-        .insert(ArrayKey::Str(key), v);
+        .get_or_insert_with(|| Box::new(HashTable::with_capacity(KEY_NAMES.len())))
+        .insert_str_raw(key.clone(), v);
 }
 
 /// The interval of `o` or the uninitialised error.
@@ -258,8 +335,32 @@ pub(crate) fn uninit_error(vm: &mut Vm, ce: &Rc<Class>) -> Throw {
     )
 }
 
+/// The classes the hot paths instantiate, resolved once at registration.
+const CACHED_CLASSES: [&str; 4] = [
+    "DateTime",
+    "DateTimeImmutable",
+    "DateTimeZone",
+    "DateInterval",
+];
+
+thread_local! {
+    static CLASS_CACHE: RefCell<[Option<Rc<Class>>; 4]> = const { RefCell::new([None, None, None, None]) };
+}
+
+/// Resolves [`CACHED_CLASSES`] (the built-in classes live as long as the
+/// class table, so the handles stay valid for the whole VM).
+pub(crate) fn cache_classes(vm: &Vm) {
+    let found = CACHED_CLASSES.map(|n| vm.find_class(n.as_bytes()));
+    CLASS_CACHE.with(|c| *c.borrow_mut() = found);
+}
+
 /// Looks up a registered class by name.
 pub(crate) fn class(vm: &Vm, name: &str) -> Rc<Class> {
+    if let Some(i) = CACHED_CLASSES.iter().position(|&n| n == name) {
+        if let Some(c) = CLASS_CACHE.with(|c| c.borrow()[i].clone()) {
+            return c;
+        }
+    }
     vm.find_class(name.as_bytes())
         .unwrap_or_else(|| panic!("class {name} is registered at startup"))
 }
@@ -313,17 +414,33 @@ pub(crate) fn clone_raw(o: &Obj) -> Obj {
     n
 }
 
+/// Copies the `T` state of `from` into `to`, in place when `to` already
+/// holds one (the create hook made it). `false` if `from` has none.
+fn copy_internal<T: Clone + 'static>(from: &Obj, to: &Obj) -> bool {
+    let Some(s) = object::internal::<T, _>(from, |s| s.clone()) else {
+        return false;
+    };
+    let mut slot = Some(s);
+    if object::internal::<T, _>(to, |d| {
+        if let Some(s) = slot.take() {
+            *d = s;
+        }
+    })
+    .is_none()
+    {
+        if let Some(s) = slot {
+            object::set_internal(to, s);
+        }
+    }
+    true
+}
+
 /// Copies whichever native state `from` has to `to`.
 pub(crate) fn copy_state(from: &Obj, to: &Obj) {
-    if let Some(s) = object::internal::<DateObj, _>(from, |s| s.clone()) {
-        object::set_internal(to, s);
-    } else if let Some(s) = object::internal::<TzObj, _>(from, |s| s.clone()) {
-        object::set_internal(to, s);
-    } else if let Some(s) = object::internal::<IntervalObj, _>(from, |s| s.clone()) {
-        object::set_internal(to, s);
-    } else if let Some(s) = object::internal::<PeriodObj, _>(from, |s| s.clone()) {
-        object::set_internal(to, s);
-    }
+    let _ = copy_internal::<DateObj>(from, to)
+        || copy_internal::<TzObj>(from, to)
+        || copy_internal::<IntervalObj>(from, to)
+        || copy_internal::<PeriodObj>(from, to);
 }
 
 /// The mangled property-table key of a declared property.

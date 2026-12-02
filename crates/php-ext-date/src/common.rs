@@ -19,8 +19,9 @@ pub(crate) const E_WARNING: i64 = 2;
 pub(crate) const E_DEPRECATED: i64 = 8192;
 
 thread_local! {
-    /// `DATEG(last_errors)`.
-    static LAST_ERRORS: RefCell<Option<Errors>> = const { RefCell::new(None) };
+    /// `DATEG(last_errors)`, with the array `date_get_last_errors()` returns
+    /// for it once built (the same value on every call until the next parse).
+    static LAST_ERRORS: RefCell<Option<(Errors, Option<Value>)>> = const { RefCell::new(None) };
 }
 
 /// Clears the per-request state (`RSHUTDOWN`).
@@ -37,7 +38,11 @@ pub(crate) fn set_tz_override(name: &str) {
 /// `update_errors_warnings()`: remembers the parse messages for
 /// `date_get_last_errors()` (only when there are any).
 pub(crate) fn update_errors(e: &Errors) {
-    let v = if e.is_empty() { None } else { Some(e.clone()) };
+    let v = if e.is_empty() {
+        None
+    } else {
+        Some((e.clone(), None))
+    };
     LAST_ERRORS.with(|l| *l.borrow_mut() = v);
 }
 
@@ -47,9 +52,17 @@ pub(crate) fn clear_errors() {
     LAST_ERRORS.with(|l| *l.borrow_mut() = None);
 }
 
-/// `DATEG(last_errors)`.
-pub(crate) fn last_errors() -> Option<Errors> {
-    LAST_ERRORS.with(|l| l.borrow().clone())
+/// The `date_get_last_errors()` array for `DATEG(last_errors)`; `None` when
+/// there were no messages.
+pub(crate) fn last_errors_value() -> Option<Value> {
+    LAST_ERRORS.with(|l| {
+        let mut l = l.borrow_mut();
+        let (e, cached) = l.as_mut()?;
+        if cached.is_none() {
+            *cached = api::last_errors(e).map(|v| to_php(&v));
+        }
+        cached.clone()
+    })
 }
 
 /// `guess_timezone()`: the override, else a valid `date.timezone`, else UTC.
@@ -199,12 +212,12 @@ mod tests {
     #[test]
     fn errors_state() {
         clear_errors();
-        assert!(last_errors().is_none());
+        assert!(last_errors_value().is_none());
         let (_, e) = php_date::parse::strtotime(b"foo");
         update_errors(&e);
-        assert!(last_errors().is_some());
+        assert!(last_errors_value().is_some());
         update_errors(&Errors::default());
-        assert!(last_errors().is_none());
+        assert!(last_errors_value().is_none());
     }
 
     #[test]

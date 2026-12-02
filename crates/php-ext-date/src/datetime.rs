@@ -20,8 +20,9 @@ use php_vm::Vm;
 use crate::common::{default_tz, get_str, lossy, now, to_php, update_errors};
 use crate::functions::date_get_last_errors;
 use crate::objects::{
-    class, clone_raw, instantiate, new_date, new_interval, new_tz, require_interval, require_time,
-    restore_property, set_time, std_props, time_of, tz_of, uninit_error, with_time, DateObj,
+    class, clone_raw, has_interval, has_time, instantiate, new_date, new_interval, new_tz,
+    require_interval, require_time, restore_property, set_time, std_props, time_of, tz_of,
+    uninit_error, with_time, with_time_interval, with_two_times, DateObj, TzObj,
 };
 
 /// The `DATE_*` / `DateTimeInterface::*` format constants.
@@ -91,8 +92,8 @@ fn initialize(
 ) -> VmResult<bool> {
     let dtz = default_tz(vm)?;
     let (sec, usec) = now();
-    let zone_ok = zone.clone().unwrap_or(None);
-    let (t, errors) = api::date_initialize(time_str, format, zone_ok.as_ref(), &dtz, sec, usec);
+    let zone_ok = zone.as_ref().ok().and_then(Option::as_ref);
+    let (t, errors) = api::date_initialize(time_str, format, zone_ok, &dtz, sec, usec);
     update_errors(&errors);
     if !errors.errors.is_empty() {
         set_time(o, None);
@@ -115,9 +116,10 @@ fn initialize(
 }
 
 fn date_create_impl(vm: &mut Vm, a: &Args, cls: &Rc<Class>) -> VmResult<Value> {
-    let s = if a.has(0) { a.str(0) } else { ZStr::from("") };
+    let s = a.has(0).then(|| a.str(0));
     let o = instantiate(vm, cls)?;
-    if initialize(vm, &o, s.as_bytes(), None, &zone_arg(a, 1), false)? {
+    let bytes = s.as_ref().map_or(&b""[..], ZStr::as_bytes);
+    if initialize(vm, &o, bytes, None, &zone_arg(a, 1), false)? {
         Ok(Value::Object(o))
     } else {
         Ok(Value::Bool(false))
@@ -472,11 +474,7 @@ fn get_timezone(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     }
 }
 
-fn with_subject_time<R>(
-    vm: &mut Vm,
-    a: &Args,
-    f: impl FnOnce(&mut Time) -> R,
-) -> VmResult<R> {
+fn with_subject_time<R>(vm: &mut Vm, a: &Args, f: impl FnOnce(&mut Time) -> R) -> VmResult<R> {
     if let Some(o) = a.this.as_ref() {
         with_time(vm, o, f)
     } else if let Some(Value::Object(o)) = a.values.first() {
@@ -513,9 +511,16 @@ fn diff(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
         return Ok(Value::Null);
     };
     let absolute = a.has(n + 1) && a.bool(n + 1);
-    with_time(vm, &o, |_| ())?;
-    let t2 = require_time(vm, &other)?;
-    let iv = with_time(vm, &o, |t1| api::diff(t1, &t2, absolute))?;
+    if !has_time(&o) {
+        return Err(uninit_error(vm, object::class_of(&o)));
+    }
+    if !has_time(&other) {
+        return Err(uninit_error(vm, object::class_of(&other)));
+    }
+    let iv = match with_two_times(&o, &other, |t1, t2| api::diff(t1, t2, absolute)) {
+        Some(iv) => iv,
+        None => with_time(vm, &o, |t| api::diff(t, t, absolute))?,
+    };
     Ok(Value::Object(new_interval(vm, iv)?))
 }
 
@@ -525,9 +530,6 @@ fn diff(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
 
 /// `php_date_modify()`. Returns `false` after a warning in warning mode.
 fn op_modify(vm: &mut Vm, o: &Obj, s: &[u8], throw_as: Option<&str>) -> VmResult<bool> {
-    if time_of(o).is_none() {
-        return Err(uninit_error(vm, object::class_of(o)));
-    }
     let r = with_time(vm, o, |t| api::modify(t, s))?;
     match r {
         Ok(e) => {
@@ -547,19 +549,35 @@ fn op_modify(vm: &mut Vm, o: &Obj, s: &[u8], throw_as: Option<&str>) -> VmResult
 }
 
 fn op_add(vm: &mut Vm, o: &Obj, iv: &Obj) -> VmResult<()> {
-    require_time(vm, o)?;
+    if !has_time(o) {
+        return Err(uninit_error(vm, object::class_of(o)));
+    }
+    if !has_interval(iv) {
+        return Err(uninit_error(vm, object::class_of(iv)));
+    }
+    if with_time_interval(o, iv, |t, iv| api::add_assign(t, iv)).is_some() {
+        return Ok(());
+    }
     let iv = require_interval(vm, iv)?;
-    with_time(vm, o, |t| *t = api::add(t, &iv))
+    with_time(vm, o, |t| api::add_assign(t, &iv))
 }
 
 fn op_sub(vm: &mut Vm, o: &Obj, iv: &Obj, throw_as: Option<&str>) -> VmResult<()> {
-    let t = require_time(vm, o)?;
-    let iv = require_interval(vm, iv)?;
-    match api::sub(&t, &iv) {
-        Ok(n) => {
-            set_time(o, Some(n));
-            Ok(())
+    if !has_time(o) {
+        return Err(uninit_error(vm, object::class_of(o)));
+    }
+    if !has_interval(iv) {
+        return Err(uninit_error(vm, object::class_of(iv)));
+    }
+    let r = match with_time_interval(o, iv, |t, iv| api::sub_assign(t, iv)) {
+        Some(r) => r,
+        None => {
+            let iv = require_interval(vm, iv)?;
+            with_time(vm, o, |t| api::sub_assign(t, &iv))?
         }
+    };
+    match r {
+        Ok(()) => Ok(()),
         Err(m) => match throw_as {
             Some(func) => Err(vm.throw("DateInvalidOperationException", &format!("{func}(): {m}"))),
             None => vm.php_warning(m),
@@ -568,12 +586,18 @@ fn op_sub(vm: &mut Vm, o: &Obj, iv: &Obj, throw_as: Option<&str>) -> VmResult<()
 }
 
 fn op_set_timezone(vm: &mut Vm, o: &Obj, z: &Obj) -> VmResult<()> {
-    require_time(vm, o)?;
-    let zone = tz_of(z);
+    if !has_time(o) {
+        return Err(uninit_error(vm, object::class_of(o)));
+    }
+    let same = Obj::ptr_eq(o, z);
     with_time(vm, o, |t| {
-        if let Some(z) = zone {
-            api::set_timezone(t, &z);
-        } else {
+        let done = !same
+            && object::internal::<TzObj, _>(z, |s| {
+                s.tz.as_ref().map(|zz| api::set_timezone(t, zz))
+            })
+            .flatten()
+            .is_some();
+        if !done {
             let sse = t.sse;
             t.unixtime2local(sse);
         }
@@ -756,7 +780,9 @@ fn set_microsecond(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
             &format!("{name}(): Argument #1 ($microsecond) {m}"),
         ));
     }
-    require_time(vm, &o)?;
+    if !has_time(&o) {
+        return Err(uninit_error(vm, object::class_of(&o)));
+    }
     apply(vm, a, |vm, o| with_time(vm, o, |t| t.us = us))
 }
 

@@ -188,6 +188,12 @@ fn scaled(interval: &RelTime, bias: i64) -> RelTime {
 /// `createFromDateString()`).
 pub fn add(old: &Time, interval: &RelTime) -> Time {
     let mut t = old.clone();
+    add_in_place(&mut t, interval);
+    t
+}
+
+/// [`add`] applied to `t` itself.
+pub fn add_in_place(t: &mut Time, interval: &RelTime) {
     if interval.have_weekday_relative || interval.have_special_relative {
         t.relative = interval.clone();
     } else {
@@ -199,12 +205,17 @@ pub fn add(old: &Time, interval: &RelTime) -> Time {
     t.update_ts(None);
     t.update_from_sse();
     t.have_relative = false;
-    t
 }
 
 /// `timelib_sub`: civil subtraction.
 pub fn sub(old: &Time, interval: &RelTime) -> Time {
     let mut t = old.clone();
+    sub_in_place(&mut t, interval);
+    t
+}
+
+/// [`sub`] applied to `t` itself.
+pub fn sub_in_place(t: &mut Time, interval: &RelTime) {
     let bias: i64 = if interval.invert != 0 { -1 } else { 1 };
     t.relative = scaled(interval, -bias);
     t.have_relative = true;
@@ -212,11 +223,15 @@ pub fn sub(old: &Time, interval: &RelTime) -> Time {
     t.update_ts(None);
     t.update_from_sse();
     t.have_relative = false;
-    t
 }
 
 fn wall(old: &Time, interval: &RelTime, sign: i64) -> Time {
     let mut t = old.clone();
+    wall_in_place(&mut t, interval, sign);
+    t
+}
+
+fn wall_in_place(t: &mut Time, interval: &RelTime, sign: i64) {
     t.have_relative = true;
     t.sse_uptodate = false;
     if interval.have_weekday_relative || interval.have_special_relative {
@@ -261,7 +276,6 @@ fn wall(old: &Time, interval: &RelTime, sign: i64) -> Time {
         }
     }
     t.have_relative = false;
-    t
 }
 
 /// `timelib_add_wall`: wall-clock addition (used for intervals constructed
@@ -273,6 +287,16 @@ pub fn add_wall(old: &Time, interval: &RelTime) -> Time {
 /// `timelib_sub_wall`: wall-clock subtraction.
 pub fn sub_wall(old: &Time, interval: &RelTime) -> Time {
     wall(old, interval, -1)
+}
+
+/// [`add_wall`] applied to `t` itself.
+pub fn add_wall_in_place(t: &mut Time, interval: &RelTime) {
+    wall_in_place(t, interval, 1);
+}
+
+/// [`sub_wall`] applied to `t` itself.
+pub fn sub_wall_in_place(t: &mut Time, interval: &RelTime) {
+    wall_in_place(t, interval, -1);
 }
 
 #[cfg(test)]

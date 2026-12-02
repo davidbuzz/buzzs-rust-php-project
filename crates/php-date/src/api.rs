@@ -323,15 +323,20 @@ pub fn localtime(ts: i64, tz: &Arc<TzInfo>, associative: bool) -> Value {
         ("tm_yday", day_of_year(t.y, t.m, t.d)),
         ("tm_isdst", t.dst),
     ];
-    let mut v = Value::assoc();
-    for (k, x) in fields {
-        if associative {
-            v.set(k, Value::Int(x));
-        } else {
-            v.push(Value::Int(x));
-        }
-    }
-    v
+    Value::Array(
+        fields
+            .into_iter()
+            .zip(0i64..)
+            .map(|((k, x), i)| {
+                let key = if associative {
+                    Key::Str(k.to_string())
+                } else {
+                    Key::Int(i)
+                };
+                (key, Value::Int(x))
+            })
+            .collect(),
+    )
 }
 
 /// `getdate($ts)`.
@@ -605,7 +610,10 @@ pub fn timezone_abbreviations_list() -> Value {
                 }
             }
             None => {
-                items.push((Key::Str(e.name.to_string()), Value::Array(vec![(Key::Int(0), el)])));
+                items.push((
+                    Key::Str(e.name.to_string()),
+                    Value::Array(vec![(Key::Int(0), el)]),
+                ));
                 seen.insert(e.name, items.len() - 1);
             }
         }
@@ -1202,6 +1210,26 @@ pub fn add(t: &Time, iv: &Interval) -> Time {
     }
 }
 
+/// [`add`] applied to `t` itself.
+pub fn add_assign(t: &mut Time, iv: &Interval) {
+    match iv.kind {
+        IntervalKind::Wall => interval::add_wall_in_place(t, &iv.rel),
+        IntervalKind::Civil => interval::add_in_place(t, &iv.rel),
+    }
+}
+
+/// [`sub`] applied to `t` itself; on `Err` the time is untouched.
+pub fn sub_assign(t: &mut Time, iv: &Interval) -> Result<(), &'static str> {
+    if iv.rel.have_weekday_relative || iv.rel.have_special_relative {
+        return Err(SUB_SPECIAL_ERROR);
+    }
+    match iv.kind {
+        IntervalKind::Wall => interval::sub_wall_in_place(t, &iv.rel),
+        IntervalKind::Civil => interval::sub_in_place(t, &iv.rel),
+    }
+    Ok(())
+}
+
 /// The message for subtracting special relative intervals.
 pub const SUB_SPECIAL_ERROR: &str =
     "Only non-special relative time specifications are supported for subtraction";
@@ -1238,10 +1266,9 @@ pub fn offset(t: &Time) -> i64 {
         return 0;
     }
     match t.zone_type {
-        ZoneType::Id => t
-            .tz_info
-            .as_ref()
-            .map_or(0, |tz| i64::from(tz.offset_dst_at(t.sse).map_or(0, |(o, _)| o))),
+        ZoneType::Id => t.tz_info.as_ref().map_or(0, |tz| {
+            i64::from(tz.offset_dst_at(t.sse).map_or(0, |(o, _)| o))
+        }),
         ZoneType::Offset => t.z,
         ZoneType::Abbr => t.z + 3600 * t.dst,
         ZoneType::None => 0,

@@ -4,26 +4,28 @@
 
 use php_date::api;
 use php_date::parse::{parse_timezone_spec, TimezoneSpec};
-use php_date::tz;
+use php_date::tz::{self, TzInfo};
 use php_runtime::{Obj, PropertyPurpose, Value, ZArray, ZStr};
 use php_vm::ext::{acc, Args, ClassBuilder, ClassHooks, ModuleBuilder, VmResult};
 use php_vm::object;
 use php_vm::Vm;
+use std::cell::RefCell;
+use std::sync::Arc;
 
-use crate::common::{get_str, lossy, set_str, to_php, E_WARNING};
+use crate::common::{get_str, set_str, to_php, E_WARNING};
 use crate::datetime::{
     add_common_properties, clone_hook, invalid_serialization, null_byte_check, obj_arg,
     restore_custom, wakeup_deprecation,
 };
-use crate::objects::with_time;
 use crate::functions::{timezone_abbreviations_list, timezone_identifiers_list};
+use crate::objects::with_time;
 use crate::objects::{
-    class, instantiate, require_tz, set_tz, std_props, tz_name, tz_of, TzObj,
+    class, instantiate, new_tz, require_tz, set_tz, std_props, tz_name, tz_of, TzObj,
 };
 
 /// `timezone_initialize()`.
 fn initialize(s: &[u8]) -> Result<TimezoneSpec, String> {
-    parse_timezone_spec(&lossy(s))
+    parse_timezone_spec(&String::from_utf8_lossy(s))
 }
 
 /// The `timezone_type` / `timezone` pair of a zone.
@@ -43,12 +45,7 @@ fn timezone_open(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     let s = a.str(0);
     null_byte_check(vm, a, 1, &s)?;
     match initialize(s.as_bytes()) {
-        Ok(z) => {
-            let cls = class(vm, "DateTimeZone");
-            let o = instantiate(vm, &cls)?;
-            set_tz(&o, Some(z));
-            Ok(Value::Object(o))
-        }
+        Ok(z) => Ok(Value::Object(new_tz(vm, z)?)),
         Err(m) => {
             vm.php_warning(&m)?;
             Ok(Value::Bool(false))
@@ -159,10 +156,50 @@ fn get_transitions(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
         .map_or(Value::Bool(false), |v| to_php(&v)))
 }
 
+thread_local! {
+    /// The `getLocation()` array of the last zone asked, with the zone it
+    /// belongs to (the location of a loaded zone never changes).
+    static LOCATION: RefCell<Option<(Arc<TzInfo>, ZArray)>> = const { RefCell::new(None) };
+    static LOCATION_KEYS: [ZStr; 4] = ["country_code", "latitude", "longitude", "comments"].map(ZStr::from);
+}
+
+/// Forgets the cached location array (`RSHUTDOWN`).
+pub(crate) fn reset_cache() {
+    LOCATION.with(|c| *c.borrow_mut() = None);
+}
+
+fn location_array(tz: &Arc<TzInfo>) -> ZArray {
+    if let Some(a) = LOCATION.with(|c| {
+        c.borrow()
+            .as_ref()
+            .filter(|(t, _)| Arc::ptr_eq(t, tz))
+            .map(|(_, a)| a.clone())
+    }) {
+        return a;
+    }
+    let loc = &tz.location;
+    let mut arr = ZArray::with_capacity(4);
+    LOCATION_KEYS.with(|k| {
+        let t = arr.make_mut();
+        t.insert_str_raw(
+            k[0].clone(),
+            Value::Str(ZStr::from(loc.country_code.as_str())),
+        );
+        t.insert_str_raw(k[1].clone(), Value::Float(loc.latitude));
+        t.insert_str_raw(k[2].clone(), Value::Float(loc.longitude));
+        t.insert_str_raw(k[3].clone(), Value::Str(ZStr::from(loc.comments.as_str())));
+    });
+    LOCATION.with(|c| *c.borrow_mut() = Some((Arc::clone(tz), arr.clone())));
+    arr
+}
+
 fn get_location(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     let (o, _) = this_or_arg(a);
     let z = require_tz(vm, &o)?;
-    Ok(z.location().map_or(Value::Bool(false), |v| to_php(&v)))
+    Ok(match &z {
+        TimezoneSpec::Id(tz) => Value::Array(location_array(tz)),
+        _ => Value::Bool(false),
+    })
 }
 
 fn create_hook(_vm: &mut Vm, o: &Obj) -> VmResult<()> {

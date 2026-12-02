@@ -11,7 +11,7 @@ use php_vm::ext::{Args, ModuleBuilder, VmResult};
 use php_vm::Vm;
 
 use crate::common::{
-    default_tz, ini_double, last_errors, lossy, php_time, set_tz_override, to_php,
+    default_tz, ini_double, last_errors_value, lossy, php_time, set_tz_override, to_php,
 };
 
 /// The optional `?int $timestamp` argument `n`, defaulting to now.
@@ -155,9 +155,7 @@ fn date_parse_from_format(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
 /// `date_get_last_errors()` / `DateTime::getLastErrors()`.
 #[allow(clippy::unnecessary_wraps)]
 pub(crate) fn date_get_last_errors(_vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
-    Ok(last_errors()
-        .and_then(|e| api::last_errors(&e))
-        .map_or(Value::Bool(false), |v| to_php(&v)))
+    Ok(last_errors_value().unwrap_or(Value::Bool(false)))
 }
 
 #[allow(clippy::unnecessary_wraps)]
