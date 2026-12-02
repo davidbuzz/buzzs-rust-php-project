@@ -623,8 +623,6 @@ pub(crate) fn leaf_id(lc: &[u8]) -> u8 {
         b"time"
         | b"get_current_user"
         | b"pi"
-        | b"getrandmax"
-        | b"mt_getrandmax"
         | b"date_default_timezone_get"
         | b"date_get_last_errors"
         | b"preg_last_error"
@@ -664,13 +662,11 @@ pub(crate) fn leaf_id(lc: &[u8]) -> u8 {
         | b"strripos" => leaf::STR2,
         b"preg_quote" => leaf::PREG_QUOTE,
         b"ucfirst" | b"lcfirst" | b"crc32" | b"function_exists" | b"chop" | b"rtrim"
-        | b"ltrim" | b"trim" | b"nl2br" | b"addslashes" | b"stripslashes" | b"strrev"
-        | b"str_rot13" | b"bin2hex" | b"base64_encode" | b"urlencode" | b"urldecode"
-        | b"rawurlencode" | b"rawurldecode" | b"md5" | b"sha1" | b"get_cfg_var" => leaf::STR1,
+        | b"ltrim" | b"trim" | b"nl2br" | b"md5" | b"sha1" | b"get_cfg_var" => leaf::STR1,
         b"preg_match" => leaf::PREG_MATCH,
         b"preg_replace" => leaf::PREG_REPLACE,
         b"is_callable" => leaf::IS_CALLABLE,
-        _ => leaf::NONE,
+        _ => crate::direct::class_of(lc).unwrap_or(leaf::NONE),
     }
 }
 
@@ -703,6 +699,9 @@ impl Vm {
     pub(crate) fn leaf_args(&self, id: u8, args: &[&Value]) -> bool {
         use Value::{Array, Bool, Float, Int, Null, Object, Str};
         let loaded = |name: &ZStr| self.find_class(name.as_bytes()).is_some();
+        if id >= crate::direct::BASE {
+            return crate::direct::shape_ok(id, args);
+        }
         match (id, args) {
             (leaf::DEFINED, [Str(name)]) => {
                 crate::call::find_double_colon(name.as_bytes()).is_none()
@@ -736,7 +735,7 @@ impl Vm {
             // is its TypeError, as on the framed path) and mutates in
             // place through the shared handle when it is an array.
             | (leaf::ARR_POP, [Value::Reference(_)])
-            | (leaf::ARR_PUSH, [Value::Reference(_), ..])
+            | (leaf::ARR_PUSH, [Value::Reference(_)] | [Value::Reference(_), _])
             | (
                 leaf::ARR_SPLICE,
                 [Value::Reference(_), Int(_)] | [Value::Reference(_), Int(_), Int(_) | Null],

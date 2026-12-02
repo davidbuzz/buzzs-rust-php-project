@@ -3670,7 +3670,22 @@ pub(super) fn leaf_now(
         };
         n += 1;
     };
-    if !vm.leaf_args(b.leaf_id(), &sent[..n]) {
+    // A direct function is evaluated here, from the sent values.
+    let id = b.leaf_id();
+    if id >= crate::direct::BASE {
+        let v = crate::direct::eval(id, &sent[..n])?;
+        let done = at + 1 + n;
+        let caller = vm.frames.last_mut()?;
+        for t in tmps[..n].iter().flatten() {
+            if let Some(slot) = caller.slots.tmps_mut().get_mut(*t as usize) {
+                drop(std::mem::take(slot));
+            }
+        }
+        caller.set_ip(done + 1);
+        vm.put_call_result(dst, v);
+        return Some(done | done_flag);
+    }
+    if !vm.leaf_args(id, &sent[..n]) {
         return None;
     }
     // An array mutator's handler needs no `Args`: it works through the

@@ -52,6 +52,7 @@ mod props;
 mod reflection;
 pub mod reset;
 pub mod rtcache;
+mod direct;
 mod special;
 mod typecheck;
 mod typed_refs;
