@@ -1424,6 +1424,48 @@ unsafe extern "C" fn jit_row_concat_tmp(frame: *mut crate::vm::Frame, inst: *con
     unsafe { super::dims::concat_tmp(frame, &*inst) }
 }
 
+/// `$cv = $cv2` (`TOp::AssignC`) as a trace calls it ([`plan_row`]): the
+/// tape's own arm, a scalar copied as its 16 bytes over a variable that
+/// owns nothing, anything else through `scalar::assign_cv_any` (which
+/// releases the old value; the row then polls).
+///
+/// # Safety
+/// `frame` is the running frame and `inst` a `TOp::AssignC` row of its
+/// tape.
+#[allow(clippy::cast_ptr_alignment)] // slot offsets from the slot vectors' bases
+unsafe extern "C" fn jit_row_assign_cv(frame: *mut crate::vm::Frame, inst: *const Inst) -> bool {
+    use php_runtime::Value;
+    // SAFETY: the caller's contract: the running frame, a row of its tape.
+    let (f, row) = unsafe { (&mut *frame, &*inst) };
+    let cvs = f.slots.cvs_mut().as_mut_ptr().cast::<u8>();
+    // SAFETY: `a` and `b` are slot offsets of the frame's variables (the
+    // tape is only run on a frame it fits, see `usable`).
+    let (s, d) = unsafe {
+        (
+            cvs.add(row.b as usize).cast::<Option<Value>>(),
+            cvs.add(row.a as usize).cast::<Option<Value>>(),
+        )
+    };
+    // SAFETY: both point at live variable slots.
+    let plain = unsafe {
+        matches!(
+            &*s,
+            Some(Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_))
+        ) && matches!(
+            &*d,
+            None | Some(Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_))
+        )
+    };
+    if !plain {
+        // SAFETY: the caller's contract, passed on.
+        return unsafe { super::scalar::assign_cv_any(frame, inst, false) };
+    }
+    // SAFETY: a scalar owns nothing and the destination holds nothing to
+    // release; `copy`, as `$x = $x` names one slot.
+    unsafe { std::ptr::copy(s, d, 1) };
+    true
+}
+
 /// The tape's `??` of a temporary as a trace calls it ([`plan_row`]):
 /// `scalar::coalesce_tmp` behind the helper convention, as
 /// [`jit_row_new`].
@@ -1676,6 +1718,13 @@ fn plan_row(code: &crate::opcode::OpArray, i: usize, inst: &Inst) -> Option<(u16
             m.mask = ROW_BR_RET;
             (m.sb, m.db, m.arith) = (inst.a, inst.b, ROW_VAL);
             (C_ROWBR, jit_row_coalesce_tmp as *const (), 1)
+        }
+        // `$cv = $cv2` (`a` and `b` slot offsets): the variable is
+        // written; releasing an old value may run a destructor (the poll).
+        TOp::AssignC => {
+            m.lit_c = i64::from(inst.a);
+            m.inc = true;
+            (C_ROW, jit_row_assign_cv as *const (), 1)
         }
         // `$cv .= value`: the variable (its index in `a`) is written, a
         // value temporary (its index in `p`) consumed.
@@ -9843,6 +9892,17 @@ mod layout_tests {
         let (_, m, _) = plan_row(&code, 0, &cmp).expect("a handler row");
         assert_eq!((m.db, m.arith), (0x50, ROW_BOOL));
         assert!(plan_row(&code, 0, &Inst::plain(TOp::Jmp)).is_none());
+        // `$cv = $cv2`: the handler writes the variable and may release.
+        let copy = Inst {
+            a: 0x30,
+            b: 0x10,
+            ..Inst::plain(TOp::AssignC)
+        };
+        let (class, m, step) = plan_row(&code, 0, &copy).expect("a handler row");
+        assert_eq!(
+            (class, step, m.db, m.lit_c, m.inc),
+            (C_ROW, 1, NO_DST, 0x30, true)
+        );
         // (A frameless call's row needs its op.)
         assert!(plan_row(&code, 0, &Inst::plain(TOp::FramelessQ)).is_none());
     }
