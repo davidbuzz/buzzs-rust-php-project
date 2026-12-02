@@ -44,7 +44,11 @@ pub struct ParseOptions {
 }
 
 /// Result type of parser functions.
-pub(crate) type PResult<T> = Result<T, ParseError>;
+/// The parser's result: the error boxed, so that `PResult<()>` is one
+/// register and `PResult<Expr>` no larger than an `Expr` (a 64-byte error
+/// inline made every `Ok` go through memory: the parse of the files
+/// Laravel's tests include took 0.8% more).
+pub(crate) type PResult<T> = Result<T, Box<ParseError>>;
 
 /// A token with its semantic value.
 ///
@@ -680,12 +684,13 @@ impl<'a> Parser<'a> {
 
     /// A syntax error at the current token, with bison's expected-token
     /// list (only printed when it has 1 to 4 entries).
-    pub fn unexpected(&mut self, expected: &[TokenKind]) -> ParseError {
+    #[allow(clippy::unnecessary_box_returns)] // the error side of `PResult`, boxed
+    pub fn unexpected(&mut self, expected: &[TokenKind]) -> Box<ParseError> {
         self.front();
         let tok = self.buf[0].clone();
         if tok.kind == TokenKind::Error {
             if let Some(e) = &self.lex_error {
-                return ParseError::parse(e.message.clone(), e.line);
+                return Box::new(ParseError::parse(e.message.clone(), e.line));
             }
         }
         let text = &self.lexer.source()[tok.span.lo()..tok.span.hi()];
@@ -694,7 +699,10 @@ impl<'a> Parser<'a> {
         } else {
             expected
         };
-        ParseError::parse(syntax_error_message(tok.kind, text, expected), tok.end_line)
+        Box::new(ParseError::parse(
+            syntax_error_message(tok.kind, text, expected),
+            tok.end_line,
+        ))
     }
 
     // ---- helpers ---------------------------------------------------------
@@ -719,10 +727,10 @@ impl<'a> Parser<'a> {
     pub fn ident_checked(&mut self, tok: &Tok<'a>) -> PResult<Ident> {
         if tok.text() == b"<?=" {
             let line = self.cur().end_line;
-            return Err(ParseError::parse(
+            return Err(Box::new(ParseError::parse(
                 "Cannot use \"<?=\" as an identifier",
                 line,
-            ));
+            )));
         }
         if tok.kind != TokenKind::String {
             self.record_identifier(tok.span.lo());
@@ -769,12 +777,13 @@ impl<'a> Parser<'a> {
     /// [`Self::enter`] past the limit: the error, out of line.
     #[cold]
     #[inline(never)]
-    fn enter_failed(&mut self, low_stack: bool) -> ParseError {
+    #[allow(clippy::unnecessary_box_returns)] // the error side of `PResult`, boxed
+    fn enter_failed(&mut self, low_stack: bool) -> Box<ParseError> {
         {
             self.stack_exhausted |= low_stack && self.depth <= MAX_DEPTH;
             let line = self.cur().end_line;
             self.depth -= 1;
-            ParseError::parse("memory exhausted", line)
+            Box::new(ParseError::parse("memory exhausted", line))
         }
     }
 
@@ -834,7 +843,7 @@ fn parse_program_inner(p: &mut Parser<'_>) -> Result<Program, ParseError> {
         }
         Err(mut e) => {
             e.warnings = std::mem::take(&mut p.warnings);
-            Err(e)
+            Err(*e)
         }
     }
 }

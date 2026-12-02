@@ -44,13 +44,13 @@ pub(crate) fn validate_limited(
         }
     }
     program.warnings.append(&mut v.warnings);
-    r.map_err(|e| (e, v.stack_exhausted))
+    r.map_err(|e| (*e, v.stack_exhausted))
 }
 
-type VResult = Result<(), ParseError>;
+type VResult = Result<(), Box<ParseError>>;
 
 fn err(msg: impl Into<String>, line: u32) -> VResult {
-    Err(ParseError::compile(msg, line))
+    Err(Box::new(ParseError::compile(msg, line)))
 }
 
 /// Fetch context of `zend_compile_var` (`BP_VAR_*`).
@@ -344,7 +344,7 @@ impl Validator {
     fn check_stack(&mut self, line: u32) -> VResult {
         if crate::stack::exhausted(self.stack_limit) {
             self.stack_exhausted = true;
-            return Err(ParseError::parse("memory exhausted", line));
+            return Err(Box::new(ParseError::parse("memory exhausted", line)));
         }
         Ok(())
     }

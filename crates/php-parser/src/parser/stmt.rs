@@ -101,7 +101,7 @@ impl Parser<'_> {
                 } else {
                     format!("Unclosed '{{' on line {}", open.line)
                 };
-                return Err(crate::ParseError::parse(msg, line));
+                return Err(Box::new(crate::ParseError::parse(msg, line)));
             }
         }
     }
@@ -183,10 +183,10 @@ impl Parser<'_> {
                 self.expect1_skip(T::RParen)?;
                 self.expect1_skip(T::Semicolon)?;
                 // zend_language_parser.y throws a CompileError here.
-                Err(crate::ParseError::compile_exception(
+                Err(Box::new(crate::ParseError::compile_exception(
                     "__HALT_COMPILER() can only be used from the outermost scope",
                     self.prev_end_line,
-                ))
+                )))
             }
             T::Attribute => {
                 let attrs = self.parse_attributes()?;
@@ -807,10 +807,10 @@ impl Parser<'_> {
                     d.value.kind,
                     ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::String(_)
                 ) {
-                    return Err(crate::ParseError::compile_exception(
+                    return Err(Box::new(crate::ParseError::compile_exception(
                         "Encoding must be a literal",
                         line,
-                    ));
+                    )));
                 }
                 if self.multibyte {
                     let name = match &d.value.kind {

@@ -1031,3 +1031,11 @@ hashing cost: probes by bytes still hash them, and fresh strings
 compute their hash once). Gate 0 of 12,630 changed; per-call micros
 unchanged. A `ZStr`-keyed map under any other hasher must not be
 probed by `&[u8]` (the doc of `impl Hash for ZStr`).
+
+Boxed errors in the front end: `PResult<T>` (parser, validator) and
+`CResult<T>` (compiler) carry `Box<ParseError>` / `Box<CompileError>`.
+Inline, the 56-64-byte error made every result larger than two
+registers, so each `Ok(())` and `?` went through memory. Parse of the
+1,889 files 615.6M -> 610.6M (hashes unchanged); Laravel route:list
+732.81M -> 727.54M, PHPUnit 1,306.24M -> 1,297.10M (-0.70%). Gate 0 of
+12,630 changed.

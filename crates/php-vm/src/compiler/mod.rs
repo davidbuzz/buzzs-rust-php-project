@@ -153,7 +153,9 @@ impl CompileError {
 }
 
 /// Result type of compiler functions.
-pub type CResult<T> = Result<T, CompileError>;
+/// The compiler's result, its error boxed as the parser's (`PResult`):
+/// `CResult<()>` and `CResult<Operand>` come back in registers.
+pub type CResult<T> = Result<T, Box<CompileError>>;
 
 /// A compiled file (or `eval` string).
 #[derive(Debug)]
@@ -1051,7 +1053,11 @@ impl Compiler<'_> {
     }
 
     pub(crate) fn err<T>(&self, msg: impl Into<String>, line: u32) -> CResult<T> {
-        Err(CompileError::new(msg, line, self.warnings.clone()))
+        Err(Box::new(CompileError::new(
+            msg,
+            line,
+            self.warnings.clone(),
+        )))
     }
 
     /// The `Op::UserOpcode` before an instruction implementing `opcode`,
