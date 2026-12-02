@@ -4,6 +4,18 @@
 //! `zend_do_bind_traits`, interface implementation), class lookup with
 //! autoloading, class constants and static properties.
 
+/// A class name shown whole (`%pS`: an anonymous class's NUL and the
+/// suffix after it included), formatted only into the message that needs
+/// it rather than converted on every link.
+#[derive(Clone, Copy)]
+pub(crate) struct FullName<'a>(pub(crate) &'a ZStr);
+
+impl std::fmt::Display for FullName<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0.to_string_lossy())
+    }
+}
+
 use crate::class::{
     cflags, name_map_with_capacity, Class, ClassConst, ClassDecl, ClassKind, ConstExpr,
     InternalKind, Magic, NameMap, PropInfo, StaticProp, TraitRule,
@@ -1586,7 +1598,7 @@ impl Vm {
         let display = object::display_name(&name);
         // Messages formatted with `%pS` print the whole name, including the
         // NUL-separated suffix of an anonymous class.
-        let full = name.to_string_lossy();
+        let full = FullName(&name);
         let line = decl.line_start;
         // Parent.
         let parent = match &decl.parent {
@@ -1710,7 +1722,13 @@ impl Vm {
             if direct_ifaces.iter().any(|x| Rc::ptr_eq(x, &ic)) {
                 // `zend_do_implement_interfaces`: the same interface named
                 // twice (e.g. through a `class_alias()`).
-                return Err(dup_interface_error(self, decl.kind, &full, &ic.name, line));
+                return Err(dup_interface_error(
+                    self,
+                    decl.kind,
+                    &full.to_string(),
+                    &ic.name,
+                    line,
+                ));
             }
             if is_pending(&ic) {
                 deps.push(ic.clone());

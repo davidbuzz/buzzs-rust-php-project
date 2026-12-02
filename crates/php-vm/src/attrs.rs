@@ -290,7 +290,7 @@ pub(crate) fn check_override(cls: &Rc<Class>) -> Option<(String, u32)> {
     let parent = cls.parent.as_ref();
     // Every form prints the whole class name (`%pS`), the NUL of an
     // anonymous class name and what follows it included (GH-25352).
-    let full = cls.name.to_string_lossy();
+    let full = crate::classlink::FullName(&cls.name);
     // (As `variance::check_class`: past the class's own methods, the rest
     // of `method_order` is inherited.)
     // Most classes have no `#[\Override]` method: found by a walk over

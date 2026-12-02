@@ -31,7 +31,7 @@ use super::util::{b, s};
 use crate::func::{Args, Func};
 use crate::vm::{Vm, VmResult};
 use php_runtime::{ArrayKey, HashTable, Value, ZArray, ZStr};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 use std::collections::HashSet;
