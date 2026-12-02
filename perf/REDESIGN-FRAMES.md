@@ -960,3 +960,14 @@ stack, and the depth markers (`including`, `QUIET_AT`,
   is bounded by its native stack long before); the depth markers
   (`including`, `QUIET_AT`, `PENDING_NONVAR_REF`) hold current-stack
   depths and are only compared while their stack is current.
+* Measured after step 3 (release, x86 callgrind; base d1d78546, before
+  stage 3.6): Laravel route:list 739.92M → 740.08M (+0.02%), PHPUnit
+  1,318.63M → 1,318.99M (+0.03%); JIT-off micros `f2` 685 → 667 and
+  `$o->m` 812 → 793 (1cbd4226's all-variable arguments), `global $x`
+  1,156 → 1,180 (+24: choosing the root stack, `resumers.first()` or
+  `frames`, costs registers across `bind_global_cached`; a const-generic
+  split for the no-fiber case won only 2 and was dropped).
+* 742e5f50: `QUIET_AT`, `PENDING_NONVAR_REF` and `including` hold
+  `Vm::frame_key()` (the running frame's address) instead of a depth, which
+  could match a frame of another stack after a switch. Gate 0 of 12,630
+  changed.
