@@ -174,9 +174,17 @@ fn microtime(_vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     Ok(system::microtime(a.has(0) && a.bool(0)))
 }
 
-/// The local UTC offset (seconds) and DST flag at `ts`, from the date
-/// extension's `date('Z')`/`date('I')`.
+/// The local UTC offset (seconds) and DST flag at `ts`. The date
+/// extension installs a hook that answers this from its timezone
+/// database directly; without it, fall back to `date('Z I')` through
+/// the VM (a framed call, only reached when the date extension is
+/// absent).
 fn tz_offset(vm: &mut Vm, ts: i64) -> VmResult<(i64, bool)> {
+    if let Some(f) = php_vm::ext::localtime_offset_hook() {
+        if let Some(t) = f(vm, ts) {
+            return Ok(t);
+        }
+    }
     let r = vm.call_value(
         &Value::from("date"),
         vec![Value::from("Z I"), Value::Int(ts)],

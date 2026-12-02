@@ -52,10 +52,18 @@ const EXCEPTIONS: [(&str, &str); 9] = [
     ("DateException", "DateMalformedPeriodStringException"),
 ];
 
+/// The local UTC offset (seconds east of UTC) and DST flag at `ts`
+/// (`date('Z I')`'s answer, without the call: the hook
+/// [`php_vm::ext::set_localtime_offset_hook`] installs).
+fn localtime_offset(vm: &mut Vm, ts: i64) -> Option<(i64, bool)> {
+    let tz = common::default_tz(vm).ok()?;
+    let info = tz.time_zone_info(ts);
+    Some((i64::from(info.offset), info.is_dst))
+}
+
 /// The current `date.timezone` if it is a valid identifier
 /// (`DATEG(default_timezone)`), else `UTC`.
-fn valid_ini_timezone(vm: &Vm) -> String {
-    vm.ini_string("date.timezone")
+fn valid_ini_timezone(vm: &Vm) -> String {    vm.ini_string("date.timezone")
         .map(|v| String::from_utf8_lossy(&v).into_owned())
         .filter(|s| php_date::tz::is_valid_id(s))
         .unwrap_or_else(|| "UTC".to_string())
@@ -160,6 +168,10 @@ impl Extension for Date {
         interval::register(m);
         period::register(m);
         duration::register(m);
+
+        // `gettimeofday()`'s (and the log formats') direct ask: the
+        // local offset and DST flag, without a framed `date('Z I')`.
+        php_vm::ext::set_localtime_offset_hook(localtime_offset);
 
         functions::register(m);
         datetime::register_functions(m);

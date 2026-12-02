@@ -336,6 +336,29 @@ pub(crate) fn preg_leaf(pattern: &ZStr) -> bool {
         .is_some_and(|f| f(pattern))
 }
 
+/// The local UTC offset (seconds east of UTC) and DST flag at a
+/// timestamp, installed by the date extension: `gettimeofday()` and the
+/// log formats then ask it directly instead of calling `date('Z I')`
+/// through the VM (a whole framed call, ~700ns, for two integers).
+pub type LocaltimeOffsetFn = fn(vm: &mut Vm, ts: i64) -> Option<(i64, bool)>;
+
+thread_local! {
+    static LOCALTIME_OFFSET_HOOK: std::cell::Cell<Option<LocaltimeOffsetFn>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Installs the date extension's [`LocaltimeOffsetFn`].
+pub fn set_localtime_offset_hook(f: LocaltimeOffsetFn) {
+    LOCALTIME_OFFSET_HOOK.with(|h| h.set(Some(f)));
+}
+
+/// The installed [`LocaltimeOffsetFn`]'s answer for `ts`; `None` without
+/// one (no date extension: the caller falls back to `date('Z I')`).
+#[must_use]
+pub fn localtime_offset_hook() -> Option<LocaltimeOffsetFn> {
+    LOCALTIME_OFFSET_HOOK.with(std::cell::Cell::get)
+}
+
 /// Installs the request input parser of an extension (see
 /// [`RequestInputFn`]).
 pub fn set_request_input_hook(f: RequestInputFn) {
