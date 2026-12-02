@@ -654,9 +654,8 @@ pub(crate) fn leaf_id(lc: &[u8]) -> u8 {
         b"array_pop" | b"array_shift" => leaf::ARR_POP,
         b"array_push" | b"array_unshift" => leaf::ARR_PUSH,
         b"array_splice" => leaf::ARR_SPLICE,
-        b"sort" | b"rsort" | b"asort" | b"arsort" | b"ksort" | b"krsort" | b"shuffle" => {
-            leaf::SORT_REF
-        }
+        b"sort" | b"rsort" | b"asort" | b"arsort" | b"ksort" | b"krsort" | b"shuffle"
+        | b"array_multisort" => leaf::SORT_REF,
         b"date_timestamp_get" | b"date_timezone_get" | b"date_offset_get" => leaf::DATE_OBJ1,
         b"timezone_name_get" => leaf::DATE_TZ1,
         b"timezone_offset_get" => leaf::DATE_TZ2,

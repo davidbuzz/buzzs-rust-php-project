@@ -390,6 +390,36 @@ pub fn array_multisort<C: ArrayContext + ?Sized>(ctx: &mut C, args: &[Value]) ->
     }
     funcs.push((SortKind::from_flags(sort_type), sort_order != SORT_ASC));
 
+    // One list of scalars: sorted in place like `sort()` (no column copies;
+    // scalar comparisons run no user code, so the variable can be emptied
+    // meanwhile).
+    if let ([argi], [table]) = (arrays.as_slice(), tables.as_slice()) {
+        if let (Value::Reference(r), true) = (&args[*argi], table.is_packed()) {
+            let scalars = table.values().all(|v| {
+                matches!(
+                    v,
+                    Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Str(_)
+                )
+            });
+            if scalars {
+                let (kind, reverse) = funcs[0];
+                drop(tables);
+                let taken = std::mem::replace(&mut *r.borrow_mut(), Value::Null);
+                return match taken {
+                    Value::Array(mut work) => {
+                        let res = sort_table(ctx, work.make_mut(), false, reverse, kind, true);
+                        *r.borrow_mut() = Value::Array(work);
+                        res
+                    }
+                    other => {
+                        *r.borrow_mut() = other;
+                        Ok(())
+                    }
+                };
+            }
+        }
+    }
+
     // rows[k][i] = (key, value) of the k-th element of array i.
     let columns: Vec<Vec<(ArrayKey, Value)>> = tables
         .iter()

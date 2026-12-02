@@ -3943,7 +3943,14 @@ pub(super) fn arr_mut_plain(
 pub(super) fn is_by_ref0_plain(name: &[u8]) -> bool {
     matches!(
         name,
-        b"sort" | b"rsort" | b"asort" | b"arsort" | b"ksort" | b"krsort" | b"array_splice"
+        b"sort"
+            | b"rsort"
+            | b"asort"
+            | b"arsort"
+            | b"ksort"
+            | b"krsort"
+            | b"array_splice"
+            | b"array_multisort"
     )
 }
 
@@ -3968,6 +3975,8 @@ pub(super) fn by_ref0_plain(
         b"arsort" => Some((false, true, false)),
         b"ksort" => Some((true, false, false)),
         b"krsort" => Some((true, true, false)),
+        // One list, ascending: `sort()` (the leaf shape of the call).
+        b"array_multisort" => Some((false, false, true)),
         b"array_splice" => None,
         _ => return None,
     };
@@ -4009,7 +4018,12 @@ pub(super) fn by_ref0_plain(
         (true, _, false) | (false, true, _) => {}
         _ => return None,
     }
+    let multisort = name == b"array_multisort";
+    if multisort && a1.is_some() {
+        return None;
+    }
     let scalar = |v: &Value| match v {
+        Value::Array(a) if multisort && !a.is_packed() => false,
         Value::Array(a) => a.values().all(|x| {
             matches!(
                 x,
