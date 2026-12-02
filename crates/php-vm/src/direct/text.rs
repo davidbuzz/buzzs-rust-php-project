@@ -1,7 +1,381 @@
 // buzzs-rust-php-project - Copyright (c) 2025-2026 David Buzz <davidbuzz@gmail.com>
 // Licensed under the BSD-3-Clause, the license PHP master uses; see LICENSE.
 //! Direct leaf builtins: text functions: ctype_*, string searches and comparisons.
+//!
+//! The `mb_*` functions in the default encoding are not here: the
+//! internal encoding is the mbstring extension's request state, which a
+//! direct function cannot see (they keep their handler leaf classes).
 
 use super::Entry;
+use crate::vm::Vm;
+use php_runtime::{Value, ZStr};
+use php_stdstr::{compare, search};
 
-pub(super) const ENTRIES: &[Entry] = &[];
+// ---- ext/ctype ------------------------------------------------------------
+// ref: ext/ctype/ctype.c. Only strings of ASCII bytes are answered here: those
+// are classified the same in every locale; a byte >= 0x80 depends on the
+// current `LC_CTYPE`, so such a string is the handler's.
+
+/// `ctype_*($s)` of the string `s`: `None` for a byte the locale decides.
+#[inline]
+fn ctype(s: &[u8], is: impl Fn(u8) -> bool) -> Option<Value> {
+    if s.is_empty() {
+        return Some(Value::Bool(false));
+    }
+    for &c in s {
+        if !c.is_ascii() {
+            return None;
+        }
+        if !is(c) {
+            return Some(Value::Bool(false));
+        }
+    }
+    Some(Value::Bool(true))
+}
+
+macro_rules! ctype_fn {
+    ($($name:ident => $is:expr),* $(,)?) => {$(
+        fn $name(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+            let [Value::Str(s)] = args else {
+                return None;
+            };
+            ctype(s.as_bytes(), $is)
+        }
+    )*};
+}
+
+ctype_fn! {
+    ctype_alnum => |c: u8| c.is_ascii_alphanumeric(),
+    ctype_alpha => |c: u8| c.is_ascii_alphabetic(),
+    ctype_cntrl => |c: u8| c < 0x20 || c == 0x7f,
+    ctype_digit => |c: u8| c.is_ascii_digit(),
+    ctype_graph => |c: u8| (0x21..0x7f).contains(&c),
+    ctype_lower => |c: u8| c.is_ascii_lowercase(),
+    ctype_print => |c: u8| (0x20..0x7f).contains(&c),
+    ctype_punct => |c: u8| c.is_ascii_punctuation(),
+    ctype_space => |c: u8| c == b' ' || (0x09..=0x0d).contains(&c),
+    ctype_upper => |c: u8| c.is_ascii_uppercase(),
+    ctype_xdigit => |c: u8| c.is_ascii_hexdigit(),
+}
+
+// ---- comparisons ----------------------------------------------------------
+// ref: Zend/zend_operators.c zend_binary_strcmp & co,
+// ext/standard/string.c PHP_FUNCTION(strcmp) ..., ext/standard/strnatcmp.c
+
+macro_rules! compare_fn {
+    ($($name:ident => $f:expr),* $(,)?) => {$(
+        fn $name(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+            let [Value::Str(a), Value::Str(b)] = args else {
+                return None;
+            };
+            let f: fn(&[u8], &[u8]) -> i64 = $f;
+            Some(Value::Int(f(a.as_bytes(), b.as_bytes())))
+        }
+    )*};
+}
+
+compare_fn! {
+    strcmp => compare::strcmp,
+    strcasecmp => compare::strcasecmp,
+    strnatcmp => |a, b| compare::strnatcmp(a, b, false),
+    strnatcasecmp => |a, b| compare::strnatcmp(a, b, true),
+}
+
+macro_rules! ncompare_fn {
+    ($($name:ident => $f:expr),* $(,)?) => {$(
+        fn $name(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+            let [Value::Str(a), Value::Str(b), Value::Int(n)] = args else {
+                return None;
+            };
+            // A negative length is the ValueError.
+            let n = usize::try_from(*n).ok()?;
+            let f: fn(&[u8], &[u8], usize) -> i64 = $f;
+            Some(Value::Int(f(a.as_bytes(), b.as_bytes(), n)))
+        }
+    )*};
+}
+
+ncompare_fn! {
+    strncmp => compare::binary_strncmp,
+    strncasecmp => compare::binary_strncasecmp,
+}
+
+/// `substr_compare($haystack, $needle, $offset, ?$length, $case_insensitive)`.
+fn substr_compare(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let (h, n, offset, length, ci) = match args {
+        [Value::Str(h), Value::Str(n), Value::Int(o)] => (h, n, *o, None, false),
+        [Value::Str(h), Value::Str(n), Value::Int(o), Value::Int(l)] => {
+            (h, n, *o, Some(*l), false)
+        }
+        [Value::Str(h), Value::Str(n), Value::Int(o), Value::Null] => (h, n, *o, None, false),
+        [Value::Str(h), Value::Str(n), Value::Int(o), Value::Int(l), Value::Bool(ci)] => {
+            (h, n, *o, Some(*l), *ci)
+        }
+        [Value::Str(h), Value::Str(n), Value::Int(o), Value::Null, Value::Bool(ci)] => {
+            (h, n, *o, None, *ci)
+        }
+        _ => return None,
+    };
+    compare::substr_compare(h.as_bytes(), n.as_bytes(), offset, length, ci)
+        .ok()
+        .map(Value::Int)
+}
+
+// ---- searches -------------------------------------------------------------
+// ref: ext/standard/string.c PHP_FUNCTION(strpos) family, strstr, strspn,
+// substr_count, strpbrk
+
+/// The arguments `(string, string, int $offset = 0, ?int $length = null)`.
+#[inline]
+fn window<'a>(args: &[&'a Value]) -> Option<(&'a [u8], &'a [u8], i64, Option<i64>)> {
+    match args {
+        [Value::Str(a), Value::Str(b)] => Some((a.as_bytes(), b.as_bytes(), 0, None)),
+        [Value::Str(a), Value::Str(b), Value::Int(o)] => {
+            Some((a.as_bytes(), b.as_bytes(), *o, None))
+        }
+        [Value::Str(a), Value::Str(b), Value::Int(o), Value::Int(l)] => {
+            Some((a.as_bytes(), b.as_bytes(), *o, Some(*l)))
+        }
+        [Value::Str(a), Value::Str(b), Value::Int(o), Value::Null] => {
+            Some((a.as_bytes(), b.as_bytes(), *o, None))
+        }
+        _ => None,
+    }
+}
+
+/// The arguments `(string, string, int $offset = 0)`.
+#[inline]
+fn offset_args<'a>(args: &[&'a Value]) -> Option<(&'a [u8], &'a [u8], i64)> {
+    match args {
+        [Value::Str(a), Value::Str(b)] => Some((a.as_bytes(), b.as_bytes(), 0)),
+        [Value::Str(a), Value::Str(b), Value::Int(o)] => Some((a.as_bytes(), b.as_bytes(), *o)),
+        _ => None,
+    }
+}
+
+/// `int|false` of a position; an offset error is the handler's.
+#[inline]
+fn position<E>(r: Result<Option<i64>, E>) -> Option<Value> {
+    match r {
+        Ok(Some(p)) => Some(Value::Int(p)),
+        Ok(None) => Some(Value::Bool(false)),
+        Err(_) => None,
+    }
+}
+
+fn stripos(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let (h, n, o) = offset_args(args)?;
+    position(search::stripos(h, n, o))
+}
+
+fn strrpos(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let (h, n, o) = offset_args(args)?;
+    position(search::strrpos(h, n, o))
+}
+
+fn strripos(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let (h, n, o) = offset_args(args)?;
+    position(search::strripos(h, n, o))
+}
+
+fn substr_count(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let (h, n, o, l) = window(args)?;
+    search::substr_count(h, n, o, l).ok().map(Value::Int)
+}
+
+fn strspn(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let (s, c, o, l) = window(args)?;
+    Some(Value::Int(search::strspn(s, c, o, l)))
+}
+
+fn strcspn(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let (s, c, o, l) = window(args)?;
+    Some(Value::Int(search::strcspn(s, c, o, l)))
+}
+
+/// The arguments `(string, string, bool $before = false)`.
+#[inline]
+fn before_args<'a>(args: &[&'a Value]) -> Option<(&'a ZStr, &'a ZStr, bool)> {
+    match args {
+        [Value::Str(a), Value::Str(b)] => Some((a, b, false)),
+        [Value::Str(a), Value::Str(b), Value::Bool(before)] => Some((a, b, *before)),
+        _ => None,
+    }
+}
+
+/// The part of `h` from or before the match at `found`, `false` if none.
+#[inline]
+fn split_at_found(h: &ZStr, found: Option<usize>, before: bool) -> Value {
+    match found {
+        None => Value::Bool(false),
+        Some(0) if !before => Value::Str(h.clone()),
+        Some(f) if before => Value::Str(ZStr::from(&h.as_bytes()[..f])),
+        Some(f) => Value::Str(ZStr::from(&h.as_bytes()[f..])),
+    }
+}
+
+fn strstr(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let (h, n, before) = before_args(args)?;
+    Some(split_at_found(
+        h,
+        search::memnstr(h.as_bytes(), n.as_bytes()),
+        before,
+    ))
+}
+
+fn stristr(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let (h, n, before) = before_args(args)?;
+    Some(split_at_found(
+        h,
+        search::memnistr(h.as_bytes(), n.as_bytes()),
+        before,
+    ))
+}
+
+/// The last occurrence of the first byte of the needle (NUL if empty).
+fn strrchr(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let (h, n, before) = before_args(args)?;
+    let c = n.as_bytes().first().copied().unwrap_or(0);
+    Some(split_at_found(
+        h,
+        h.as_bytes().iter().rposition(|&x| x == c),
+        before,
+    ))
+}
+
+fn strpbrk(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let [Value::Str(s), Value::Str(chars)] = args else {
+        return None;
+    };
+    // An empty character list is the ValueError.
+    if chars.is_empty() {
+        return None;
+    }
+    let shift = usize::try_from(search::strcspn(s.as_bytes(), chars.as_bytes(), 0, None)).ok()?;
+    Some(if shift < s.len() {
+        split_at_found(s, Some(shift), false)
+    } else {
+        Value::Bool(false)
+    })
+}
+
+// ---- ext/mbstring, with an explicit encoding --------------------------------
+// ref: ext/mbstring/mbstring.c
+
+/// Whether `enc` names UTF-8 as the mbstring functions take it.
+fn is_utf8_name(enc: &[u8]) -> bool {
+    enc.eq_ignore_ascii_case(b"utf-8") || enc.eq_ignore_ascii_case(b"utf8")
+}
+
+/// `mb_strwidth($s, 'UTF-8')`.
+fn mb_strwidth(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let [Value::Str(s), Value::Str(enc)] = args else {
+        return None;
+    };
+    if !is_utf8_name(enc.as_bytes()) {
+        return None;
+    }
+    let w = php_mbstring::strings::get_strwidth(s.as_bytes(), php_mbstring::encoding::utf8());
+    Some(Value::Int(i64::try_from(w).ok()?))
+}
+
+/// `mb_preferred_mime_name($encoding)` of a known encoding that has one.
+fn mb_preferred_mime_name(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let [Value::Str(name)] = args else {
+        return None;
+    };
+    let enc = php_mbstring::encoding::by_cname(name.as_bytes())?;
+    Some(Value::from(enc.preferred_mime_name()?))
+}
+
+/// The input size above which `memory_limit` reservations apply.
+const LARGE: usize = 64 * 1024;
+
+/// `mb_strcut($s, $start, $length, 'UTF-8')`.
+fn mb_strcut(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let [Value::Str(s), Value::Int(start), len @ (Value::Int(_) | Value::Null), Value::Str(enc)] =
+        args
+    else {
+        return None;
+    };
+    if !is_utf8_name(enc.as_bytes()) || s.len() > LARGE {
+        return None;
+    }
+    let sb = s.as_bytes();
+    let slen = i64::try_from(sb.len()).ok()?;
+    let mut from = *start;
+    let mut length = match len {
+        Value::Int(l) => *l,
+        _ => slen,
+    };
+    if from < 0 {
+        from = (slen + from).max(0);
+    }
+    if length < 0 {
+        length = ((slen - from) + length).max(0);
+    }
+    if from > slen || length == 0 {
+        return Some(Value::Str(ZStr::from("")));
+    }
+    let from = usize::try_from(from).ok()?;
+    let length = usize::try_from(length).ok()?;
+    let (lo, hi) = php_mbstring::codecs::utf8::cut_utf8_range(sb, from, length);
+    if lo == 0 && hi == sb.len() {
+        return Some(Value::Str(s.clone()));
+    }
+    let cut = ZStr::from(&sb[lo..hi]);
+    if s.is_valid_utf8() {
+        cut.mark_valid_utf8();
+    }
+    Some(Value::Str(cut))
+}
+
+pub(super) const ENTRIES: &[Entry] = &[
+    (b"ctype_alnum", ctype_alnum),
+    (b"ctype_alpha", ctype_alpha),
+    (b"ctype_cntrl", ctype_cntrl),
+    (b"ctype_digit", ctype_digit),
+    (b"ctype_graph", ctype_graph),
+    (b"ctype_lower", ctype_lower),
+    (b"ctype_print", ctype_print),
+    (b"ctype_punct", ctype_punct),
+    (b"ctype_space", ctype_space),
+    (b"ctype_upper", ctype_upper),
+    (b"ctype_xdigit", ctype_xdigit),
+    (b"strcmp", strcmp),
+    (b"strcasecmp", strcasecmp),
+    (b"strncmp", strncmp),
+    (b"strncasecmp", strncasecmp),
+    (b"strnatcmp", strnatcmp),
+    (b"strnatcasecmp", strnatcasecmp),
+    (b"substr_compare", substr_compare),
+    (b"substr_count", substr_count),
+    (b"stripos", stripos),
+    (b"strrpos", strrpos),
+    (b"strripos", strripos),
+    (b"strstr", strstr),
+    (b"strchr", strstr),
+    (b"stristr", stristr),
+    (b"strrchr", strrchr),
+    (b"strpbrk", strpbrk),
+    (b"strspn", strspn),
+    (b"strcspn", strcspn),
+    (b"mb_strwidth", mb_strwidth),
+    (b"mb_preferred_mime_name", mb_preferred_mime_name),
+    (b"mb_strcut", mb_strcut),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ctype_declines_a_locale_byte() {
+        let is = |c: u8| c.is_ascii_alphabetic();
+        assert!(matches!(ctype(b"abc", is), Some(Value::Bool(true))));
+        assert!(matches!(ctype(b"ab1", is), Some(Value::Bool(false))));
+        assert!(matches!(ctype(b"", is), Some(Value::Bool(false))));
+        assert!(ctype(b"ab\xe9", is).is_none());
+        assert!(matches!(ctype(b"1\xe9", is), Some(Value::Bool(false))));
+    }
+}
