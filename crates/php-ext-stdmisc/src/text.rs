@@ -330,14 +330,16 @@ fn input_settings(vm: &Vm) -> InputSettings {
         arg_separator_input: vm
             .ini_string("arg_separator.input")
             .unwrap_or(d.arg_separator_input),
-        max_input_vars: vm
-            .ini_string("max_input_vars")
-            .map_or(d.max_input_vars, |_| vm.ini_long("max_input_vars")),
-        max_input_nesting_level: vm
-            .ini_string("max_input_nesting_level")
-            .map_or(d.max_input_nesting_level, |_| {
-                vm.ini_long("max_input_nesting_level")
-            }),
+        max_input_vars: if vm.ini.contains("max_input_vars") {
+            vm.ini_long("max_input_vars")
+        } else {
+            d.max_input_vars
+        },
+        max_input_nesting_level: if vm.ini.contains("max_input_nesting_level") {
+            vm.ini_long("max_input_nesting_level")
+        } else {
+            d.max_input_nesting_level
+        },
         display_errors: vm.ini_bool("display_errors"),
     }
 }
@@ -345,8 +347,8 @@ fn input_settings(vm: &Vm) -> InputSettings {
 /// `filter.default` / `filter.default_flags` when the filter extension is
 /// loaded and selects a filter other than `FILTER_UNSAFE_RAW`.
 fn default_filter(vm: &Vm) -> Option<(i64, i64)> {
-    let raw = vm.ini_string("filter.default")?;
-    let (id, _) = php_filter::parse_default_filter_ini(&raw);
+    let raw = vm.ini.get("filter.default")?;
+    let (id, _) = php_filter::parse_default_filter_ini(raw);
     if id == php_filter::constants::FILTER_UNSAFE_RAW {
         return None;
     }

@@ -42,18 +42,42 @@ fn hex_upper(n: u8) -> u8 {
     b"0123456789ABCDEF"[usize::from(n & 15)]
 }
 
+/// Bytes `php_url_encode` / `php_raw_url_encode` pass through unchanged:
+/// `[0-9A-Za-z_.-]` (bit 0), plus `~` for the raw form (bit 1).
+const URL_SAFE: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        let c = i as u8;
+        if c.is_ascii_alphanumeric() || c == b'-' || c == b'_' || c == b'.' {
+            t[i] = 3;
+        } else if c == b'~' {
+            t[i] = 2;
+        }
+        i += 1;
+    }
+    t
+};
+
 /// `php_url_encode` (`raw = false`, RFC 1738) / `php_raw_url_encode`
 /// (`raw = true`, RFC 3986) appended to `out`.
 pub fn url_encode_into(out: &mut Vec<u8>, s: &[u8], raw: bool) {
-    for &c in s {
-        if c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.') || (raw && c == b'~') {
-            out.push(c);
-        } else if c == b' ' && !raw {
+    let mask = if raw { 2 } else { 1 };
+    out.reserve(s.len() + s.len() / 4);
+    let mut run = 0;
+    for (i, &c) in s.iter().enumerate() {
+        if URL_SAFE[usize::from(c)] & mask != 0 {
+            continue;
+        }
+        out.extend_from_slice(&s[run..i]);
+        run = i + 1;
+        if c == b' ' && !raw {
             out.push(b'+');
         } else {
             out.extend_from_slice(&[b'%', hex_upper(c >> 4), hex_upper(c)]);
         }
     }
+    out.extend_from_slice(&s[run..]);
 }
 
 fn hex_val(c: u8) -> Option<u8> {
@@ -69,6 +93,9 @@ fn hex_val(c: u8) -> Option<u8> {
 /// `php_raw_url_decode()`.
 #[must_use]
 pub fn url_decode(s: &[u8], raw: bool) -> Vec<u8> {
+    if !s.iter().any(|&c| c == b'%' || (c == b'+' && !raw)) {
+        return s.to_vec();
+    }
     let mut out = Vec::with_capacity(s.len());
     let mut i = 0;
     while i < s.len() {
@@ -88,6 +115,35 @@ pub fn url_decode(s: &[u8], raw: bool) -> Vec<u8> {
         i += 1;
     }
     out
+}
+
+/// [`url_decode`] that borrows `s` when there is nothing to decode.
+#[must_use]
+fn url_decode_cow(s: &[u8], raw: bool) -> std::borrow::Cow<'_, [u8]> {
+    if s.iter().any(|&c| c == b'%' || (c == b'+' && !raw)) {
+        std::borrow::Cow::Owned(url_decode(s, raw))
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
+}
+
+/// Appends the decimal digits of `n` to `out`.
+fn push_i64(out: &mut Vec<u8>, n: i64) {
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    let mut v = n.unsigned_abs();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    if n < 0 {
+        out.push(b'-');
+    }
+    out.extend_from_slice(&buf[pos..]);
 }
 
 /// Recursion bound standing in for the C stack limit check.
@@ -137,18 +193,19 @@ impl Builder<'_> {
                 if let Some(np) = num_prefix {
                     self.out.extend_from_slice(np);
                 }
-                self.out.extend_from_slice(i.to_string().as_bytes());
+                push_i64(&mut self.out, *i);
             }
         }
         if key_prefix.is_some() {
             self.out.extend_from_slice(b"%5D");
         }
         self.out.push(b'=');
-        let mut scalar = scalar.clone();
+        let mut owned;
+        let mut scalar = scalar;
         loop {
-            match &scalar {
+            match scalar {
                 Value::Str(s) => url_encode_into(&mut self.out, s.as_bytes(), self.raw),
-                Value::Int(i) => self.out.extend_from_slice(i.to_string().as_bytes()),
+                Value::Int(i) => push_i64(&mut self.out, *i),
                 Value::Float(d) => {
                     let s = php_runtime::float::double_to_string(*d, ctx.precision());
                     url_encode_into(&mut self.out, s.as_bytes(), self.raw);
@@ -156,7 +213,8 @@ impl Builder<'_> {
                 Value::Bool(b) => self.out.push(if *b { b'1' } else { b'0' }),
                 Value::Object(o) => match ctx.enum_case_value(o)? {
                     Some(Some(v)) => {
-                        scalar = v;
+                        owned = v;
+                        scalar = &owned;
                         continue;
                     }
                     _ => {
@@ -189,26 +247,53 @@ impl Builder<'_> {
                 "Maximum call stack size reached.".into(),
             ));
         }
-        let entries: Vec<(ArrayKey, Value)> = match container {
-            Container::Array(a) => a.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-            Container::Object(o) => ctx.accessible_properties(o)?,
-        };
         self.active.push(id);
-        let r = self.encode_entries(ctx, entries, num_prefix, key_prefix);
+        let r = match container {
+            Container::Array(a) => {
+                let mut r = Ok(());
+                for (key, data) in a.iter() {
+                    r = self.encode_entry(ctx, key, data, num_prefix, key_prefix);
+                    if r.is_err() {
+                        break;
+                    }
+                }
+                r
+            }
+            Container::Object(o) => match ctx.accessible_properties(o) {
+                Ok(entries) => {
+                    let mut r = Ok(());
+                    for (key, data) in &entries {
+                        r = self.encode_entry(ctx, key, data, num_prefix, key_prefix);
+                        if r.is_err() {
+                            break;
+                        }
+                    }
+                    r
+                }
+                Err(e) => Err(e),
+            },
+        };
         self.active.pop();
         r
     }
 
-    fn encode_entries(
+    fn encode_entry(
         &mut self,
         ctx: &mut (impl QueryContext + ?Sized),
-        entries: Vec<(ArrayKey, Value)>,
+        key: &ArrayKey,
+        data: &Value,
         num_prefix: Option<&[u8]>,
         key_prefix: Option<&[u8]>,
     ) -> RtResult<()> {
-        for (key, data) in entries {
-            let data = data.deref();
-            let nested = match &data {
+        {
+            let derefed;
+            let data = if let Value::Reference(r) = data {
+                derefed = r.get();
+                &derefed
+            } else {
+                data
+            };
+            let nested = match data {
                 Value::Array(a) => Some(Container::Array(a.clone())),
                 Value::Object(o) => {
                     if ctx.enum_case_value(o)?.is_some() {
@@ -224,8 +309,8 @@ impl Builder<'_> {
                 _ => None,
             };
             if let Some(child) = nested {
-                let mut new_prefix = Vec::new();
-                match &key {
+                let mut new_prefix = Vec::with_capacity(32);
+                match key {
                     ArrayKey::Str(s) => {
                         if let Some(kp) = key_prefix {
                             new_prefix.extend_from_slice(kp);
@@ -237,19 +322,18 @@ impl Builder<'_> {
                         }
                     }
                     ArrayKey::Int(i) => {
-                        let idx = i.to_string();
                         if let Some(kp) = key_prefix {
                             new_prefix.extend_from_slice(kp);
                             if let Some(np) = num_prefix {
                                 new_prefix.extend_from_slice(np);
                             }
-                            new_prefix.extend_from_slice(idx.as_bytes());
+                            push_i64(&mut new_prefix, *i);
                             new_prefix.extend_from_slice(b"%5D%5B");
                         } else {
                             if let Some(np) = num_prefix {
                                 new_prefix.extend_from_slice(np);
                             }
-                            new_prefix.extend_from_slice(idx.as_bytes());
+                            push_i64(&mut new_prefix, *i);
                             new_prefix.extend_from_slice(b"%5B");
                         }
                     }
@@ -257,7 +341,7 @@ impl Builder<'_> {
                 self.encode_hash(ctx, &child, None, Some(&new_prefix))?;
             } else if matches!(data, Value::Null | Value::Resource(_)) {
             } else {
-                self.encode_scalar(ctx, &data, &key, num_prefix, key_prefix)?;
+                self.encode_scalar(ctx, data, key, num_prefix, key_prefix)?;
             }
         }
         Ok(())
@@ -303,7 +387,7 @@ pub fn http_build_query(
         None => default_separator,
     };
     let mut b = Builder {
-        out: Vec::new(),
+        out: Vec::with_capacity(128),
         arg_sep: sep,
         raw: encoding_type == PHP_QUERY_RFC3986,
         active: Vec::new(),
@@ -430,6 +514,19 @@ pub fn register_variable_ex(
         .position(|&c| c != b' ')
         .unwrap_or(var_name.len());
     let var_name = &var_name[start..];
+    if !var_name.is_empty() && !var_name.iter().any(|&c| matches!(c, b' ' | b'.' | b'[')) {
+        let table: &mut HashTable = track.make_mut();
+        plain_var(
+            table,
+            var_name,
+            Some((0, var_name.len())),
+            val,
+            var_name,
+            opts,
+            true,
+        );
+        return Ok(());
+    }
     let mut buf: Vec<u8> = var_name.to_vec();
     buf.push(0);
     let at = |buf: &Vec<u8>, i: usize| buf.get(i).copied().unwrap_or(0);
@@ -607,16 +704,20 @@ pub fn treat_data(
     mut filter: Option<InputFilter<'_>>,
     ctx: &mut (impl RuntimeContext + ?Sized),
 ) -> RtResult<()> {
-    let prefix = if func.is_empty() {
-        "PHP Request Startup: ".to_string()
-    } else {
-        format!("{func}(): ")
+    let owned_prefix;
+    let prefix: &str = match func {
+        "" => "PHP Request Startup: ",
+        "parse_str" => "parse_str(): ",
+        _ => {
+            owned_prefix = format!("{func}(): ");
+            &owned_prefix
+        }
     };
     let opts = RegisterOptions {
         max_nesting_level: settings.max_input_nesting_level,
         display_errors: settings.display_errors,
         cookie: kind == ParseKind::Cookie,
-        warning_prefix: &prefix,
+        warning_prefix: prefix,
     };
     if kind == ParseKind::Post {
         return treat_post(data, track, settings, &opts, filter, ctx);
@@ -658,22 +759,22 @@ pub fn treat_data(
             break;
         }
         let val = match value {
-            Some(v) => url_decode(v, kind == ParseKind::Cookie),
-            None => Vec::new(),
+            Some(v) => url_decode_cow(v, kind == ParseKind::Cookie),
+            None => std::borrow::Cow::Borrowed(&[][..]),
         };
         let name = if kind == ParseKind::Cookie {
-            name.to_vec()
+            std::borrow::Cow::Borrowed(name)
         } else {
-            url_decode(name, false)
+            url_decode_cow(name, false)
         };
         let val = match filter.as_mut() {
-            Some(f) => match f(kind, &name, val) {
-                Some(v) => v,
+            Some(f) => match f(kind, &name, val.into_owned()) {
+                Some(v) => ZStr::new(&v),
                 None => continue,
             },
-            None => val,
+            None => ZStr::new(&*val),
         };
-        register_variable_ex(&name, Value::Str(ZStr::new(val)), track, &opts, ctx)?;
+        register_variable_ex(&name, Value::Str(val), track, &opts, ctx)?;
     }
     Ok(())
 }
