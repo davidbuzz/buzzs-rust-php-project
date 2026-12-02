@@ -1147,3 +1147,16 @@ else. Ours: compiling 967M (parsing 608M, +85M; lowering 346M, +22M),
 everything else 320M (+184M). Our lexer (`next_kind` 167M +
 `scan_label` 40M) is below C's `lex_scan`: the front-end gap is in the
 parser and the AST, and the largest single gap is now outside compiling.
+
+Runtime outside compiling, by area (PHPUnit; full profile minus one
+with `--toggle-collect='*compile_source_default*'`): 323M, against C's
+136M (`--toggle-collect=compile_file`; C's execute_ex itself 11M,
+malloc+emalloc ~20M, dynamic linking 21M). Ours: interpreter and calls
+120M, allocation and drops 41M, uncategorised VM helpers 66M (builtin
+call glue, `discard`, `read`, `place_fetch`, ...), class linking 18M,
+string/memory primitives 16M, builtin registration and signatures 15M
+(`sig_head`, `ClassBuilder::register`, php_dom `is_subclass_uncached`
+2.2M), include path resolution 13.6M (`vcwd::Walk::resolve` 6.4M),
+tape lowering 11.5M, hashing 9M. Startup alone is close (empty script:
+22.8M vs 20.0M). No single item dominates: the gap is spread over the
+cold-code paths of the interpreter.
