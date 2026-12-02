@@ -1183,3 +1183,10 @@ Parsing the 1,889 Laravel files: 610.68M -> 597.33M; tokens and ASTs
 identical (`parse_files check`). Laravel PHPUnit 1,284.28M ->
 1,270.85M (-1.05%), route:list 719.92M -> 712.23M; gate 0 of 12,630
 changed. Left: function entry/exit 14 a token, lexer state tests ~9.
+
+`front_slow` saved six registers a token for its rare paths: those are
+now out of line (`push_lexed_slow`, `front_apply`, both cold), and the
+source slice is read again after the scan, so only `self` is live across
+it. Parsing the Laravel files 597.33M -> 593.43M (identical output);
+PHPUnit 1,270.85M -> 1,266.95M, route:list 712.23M -> 710.01M; gate 0
+of 12,630 changed.

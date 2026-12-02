@@ -439,45 +439,62 @@ impl<'a> Parser<'a> {
     /// `front`: the buffer is empty (from `front_slow`), so the token goes
     /// to the front slot (a constant at each call, folded away).
     fn push_lexed(&mut self, front: bool) -> Option<TokenKind> {
-        if let (false, Some(src)) = (self.lexer_stopped, self.plain_src) {
-            let kind = self.lexer.next_kind();
-            if self.lexer.warnings().is_empty()
-                && !matches!(
-                    kind,
-                    TokenKind::Whitespace
-                        | TokenKind::Comment
-                        | TokenKind::OpenTag
-                        | TokenKind::DocComment
-                        | TokenKind::Error
-                )
-            {
-                let t = self.lexer.last_token();
-                if let Some(text) = src.get(t.span.lo()..t.span.hi()) {
-                    // (Most tokens have no value: its tag tested before a
-                    // take, which copies all of it.)
-                    let value = if self.lexer.has_value() {
-                        self.lexer.take_value()
-                    } else {
-                        None
-                    };
-                    // Written field by field into the free slot (a whole
-                    // token built first was then copied there, 72 bytes).
-                    if front {
-                        self.buf
-                            .push_fields_front(kind, t.end_line, t.span, value, text);
-                    } else {
-                        self.buf.push_fields(kind, t.end_line, t.span, value, text);
-                    }
-                    return Some(kind);
-                }
-            }
-            let tok = self.lex_from(Some(self.lexer.last_token()));
-            self.buf.push_back(tok);
+        if self.lexer_stopped || self.plain_src.is_none() {
+            self.push_lexed_slow(false);
             return None;
         }
-        let tok = self.lex_one();
-        self.buf.push_back(tok);
+        // Only `self` is live across the scan (the source is read again
+        // after it): the caller saves no more registers than that.
+        let kind = self.lexer.next_kind();
+        if self.lexer.warnings().is_empty()
+            && !matches!(
+                kind,
+                TokenKind::Whitespace
+                    | TokenKind::Comment
+                    | TokenKind::OpenTag
+                    | TokenKind::DocComment
+                    | TokenKind::Error
+            )
+        {
+            let t = self.lexer.last_token();
+            if let Some(text) = self
+                .plain_src
+                .and_then(|src| src.get(t.span.lo()..t.span.hi()))
+            {
+                // (Most tokens have no value: its tag tested before a
+                // take, which copies all of it.)
+                let value = if self.lexer.has_value() {
+                    self.lexer.take_value()
+                } else {
+                    None
+                };
+                // Written field by field into the free slot (a whole
+                // token built first was then copied there, 72 bytes).
+                if front {
+                    self.buf
+                        .push_fields_front(kind, t.end_line, t.span, value, text);
+                } else {
+                    self.buf.push_fields(kind, t.end_line, t.span, value, text);
+                }
+                return Some(kind);
+            }
+        }
+        self.push_lexed_slow(true);
         None
+    }
+
+    /// [`Self::push_lexed`] of a token built by [`Self::lex_from`]: from
+    /// the token just scanned when `scanned`. Out of line, so that the
+    /// common path keeps few registers.
+    #[cold]
+    #[inline(never)]
+    fn push_lexed_slow(&mut self, scanned: bool) {
+        let tok = if scanned {
+            self.lex_from(Some(self.lexer.last_token()))
+        } else {
+            self.lex_one()
+        };
+        self.buf.push_back(tok);
     }
 
     fn lex_one(&mut self) -> Tok<'a> {
@@ -608,6 +625,18 @@ impl<'a> Parser<'a> {
                 }
                 return;
             }
+        }
+        self.front_apply();
+    }
+
+    /// The rest of [`Self::front_slow`]: a token looked ahead or built by
+    /// [`Self::lex_from`] (which may carry a doc comment) becomes the
+    /// front one.
+    #[cold]
+    #[inline(never)]
+    fn front_apply(&mut self) {
+        if self.buf.is_empty() {
+            let _ = self.push_lexed(false);
         }
         if !self.front_applied {
             self.front_applied = true;
