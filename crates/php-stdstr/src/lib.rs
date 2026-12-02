@@ -26,6 +26,7 @@ pub mod pack;
 pub mod quoted_printable;
 pub mod scanf;
 pub mod search;
+pub mod sink;
 pub mod slashes;
 pub mod strip_tags;
 pub mod transform;

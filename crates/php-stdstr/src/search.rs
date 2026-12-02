@@ -415,38 +415,68 @@ pub fn strripos(haystack: &[u8], needle: &[u8], offset: i64) -> StdResult<Option
     Ok(memnristr(&haystack[p..e], needle).map(|r| len_i64(p + r)))
 }
 
-fn split_at_found(haystack: &[u8], found: Option<usize>, before: bool) -> Option<Vec<u8>> {
+fn split_at_found(haystack: &[u8], found: Option<usize>, before: bool) -> Option<&[u8]> {
     found.map(|f| {
         if before {
-            haystack[..f].to_vec()
+            &haystack[..f]
         } else {
-            haystack[f..].to_vec()
+            &haystack[f..]
         }
     })
 }
 
 /// Backs `strstr(string $haystack, string $needle, bool $before_needle =
-/// false): string|false`.
-pub fn strstr(haystack: &[u8], needle: &[u8], before_needle: bool) -> Option<Vec<u8>> {
+/// false): string|false`, as a slice of `haystack`.
+pub fn strstr_slice<'a>(
+    haystack: &'a [u8],
+    needle: &[u8],
+    before_needle: bool,
+) -> Option<&'a [u8]> {
     split_at_found(haystack, memnstr(haystack, needle), before_needle)
 }
 
-/// Backs `stristr()`: like [`strstr`] with ASCII case folding.
-pub fn stristr(haystack: &[u8], needle: &[u8], before_needle: bool) -> Option<Vec<u8>> {
+/// Backs `stristr()` ([`strstr_slice`] with ASCII case folding).
+pub fn stristr_slice<'a>(
+    haystack: &'a [u8],
+    needle: &[u8],
+    before_needle: bool,
+) -> Option<&'a [u8]> {
     let found = memnistr(haystack, needle);
     split_at_found(haystack, found, before_needle)
 }
 
-/// Backs `strrchr(string $haystack, string $needle, bool $before_needle =
-/// false)`: searches for the last occurrence of the *first byte* of
-/// `needle` (a NUL byte when `needle` is empty).
-pub fn strrchr(haystack: &[u8], needle: &[u8], before_needle: bool) -> Option<Vec<u8>> {
+/// Backs `strrchr()` as a slice of `haystack`: searches for the last
+/// occurrence of the *first byte* of `needle` (a NUL byte when `needle` is
+/// empty).
+pub fn strrchr_slice<'a>(
+    haystack: &'a [u8],
+    needle: &[u8],
+    before_needle: bool,
+) -> Option<&'a [u8]> {
     let c = needle.first().copied().unwrap_or(0);
     split_at_found(
         haystack,
         haystack.iter().rposition(|&x| x == c),
         before_needle,
     )
+}
+
+/// Backs `strstr(string $haystack, string $needle, bool $before_needle =
+/// false): string|false`.
+pub fn strstr(haystack: &[u8], needle: &[u8], before_needle: bool) -> Option<Vec<u8>> {
+    strstr_slice(haystack, needle, before_needle).map(<[u8]>::to_vec)
+}
+
+/// Backs `stristr()`: like [`strstr`] with ASCII case folding.
+pub fn stristr(haystack: &[u8], needle: &[u8], before_needle: bool) -> Option<Vec<u8>> {
+    stristr_slice(haystack, needle, before_needle).map(<[u8]>::to_vec)
+}
+
+/// Backs `strrchr(string $haystack, string $needle, bool $before_needle =
+/// false)`: searches for the last occurrence of the *first byte* of
+/// `needle` (a NUL byte when `needle` is empty).
+pub fn strrchr(haystack: &[u8], needle: &[u8], before_needle: bool) -> Option<Vec<u8>> {
+    strrchr_slice(haystack, needle, before_needle).map(<[u8]>::to_vec)
 }
 
 /// Backs `str_contains()`.

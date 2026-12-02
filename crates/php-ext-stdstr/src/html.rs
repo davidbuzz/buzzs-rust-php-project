@@ -5,6 +5,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Once;
 
 use php_runtime::{Value, ZStr};
 use php_stdstr::error::Notices;
@@ -12,7 +13,7 @@ use php_stdstr::html;
 use php_vm::ext::{Args, ModuleBuilder, VmResult};
 use php_vm::Vm;
 
-use crate::{assoc, bytes, emit};
+use crate::{assoc, bytes, emit, Out};
 
 thread_local! {
     /// The charset hint of a call without `$encoding`
@@ -59,6 +60,7 @@ fn flags(a: &Args, n: usize) -> i64 {
 }
 
 fn htmlspecialchars(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
+    warm_tables();
     let enc = a.opt(2).map(|_| a.str(2));
     let cs = charset_hint(vm, enc.as_ref());
     let double = !a.has(3) || a.bool(3);
@@ -68,52 +70,95 @@ fn htmlspecialchars(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
         return Ok(Value::Str(ZStr::empty()));
     }
     let mut n = Notices::new();
-    let r =
-        html::htmlspecialchars_cow(input.as_bytes(), flags(a, 1), cs.as_deref(), double, &mut n);
-    drop(cs);
-    // escape_html_entities() returns the input itself when nothing needs
-    // encoding (`zend_string_copy`), found by its verbatim prefix without
-    // building a copy to compare.
-    let out = match r {
-        std::borrow::Cow::Borrowed(_) => ZStr::clone(&input),
-        std::borrow::Cow::Owned(v) => ZStr::from(v),
-    };
-    emit(vm, n)?;
-    Ok(Value::Str(out))
-}
-
-fn htmlentities(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
-    let enc = a.opt(2).map(|_| a.str(2));
-    let cs = charset_hint(vm, enc.as_ref());
-    let double = !a.has(3) || a.bool(3);
-    let mut n = Notices::new();
-    let r = html::htmlentities(
-        a.str(0).as_bytes(),
+    let mut out = Out::new();
+    let r = html::htmlspecialchars_into(
+        input.as_bytes(),
         flags(a, 1),
         cs.as_deref(),
         double,
         &mut n,
+        &mut out,
     );
     drop(cs);
+    // escape_html_entities() returns the input itself when nothing needs
+    // encoding (`zend_string_copy`), found by its verbatim prefix without
+    // building a copy to compare.
+    let res = finish_escaped(r, out, &input);
     emit(vm, n)?;
-    Ok(bytes(r))
+    Ok(Value::Str(res))
+}
+
+fn finish_escaped(r: html::Escaped, out: Out, input: &ZStr) -> ZStr {
+    match r {
+        html::Escaped::Unchanged => ZStr::clone(input),
+        html::Escaped::Written => out.finish(),
+        html::Escaped::Empty => ZStr::empty(),
+    }
+}
+
+fn htmlentities(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
+    warm_tables();
+    let enc = a.opt(2).map(|_| a.str(2));
+    let cs = charset_hint(vm, enc.as_ref());
+    let double = !a.has(3) || a.bool(3);
+    let input = a.zstr(0);
+    let mut n = Notices::new();
+    let mut out = Out::new();
+    let r = html::htmlentities_into(
+        input.as_bytes(),
+        flags(a, 1),
+        cs.as_deref(),
+        double,
+        &mut n,
+        &mut out,
+    );
+    drop(cs);
+    let res = finish_escaped(r, out, &input);
+    emit(vm, n)?;
+    Ok(Value::Str(res))
 }
 
 fn htmlspecialchars_decode(_vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
-    Ok(bytes(html::htmlspecialchars_decode(
-        a.str(0).as_bytes(),
-        flags(a, 1),
-    )))
+    warm_tables();
+    let input = a.zstr(0);
+    let mut out = Out::new();
+    let res = if html::htmlspecialchars_decode_into(input.as_bytes(), flags(a, 1), &mut out) {
+        out.finish()
+    } else {
+        ZStr::clone(&input)
+    };
+    Ok(Value::Str(res))
 }
 
 fn html_entity_decode(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
+    warm_tables();
     let enc = a.opt(2).map(|_| a.str(2));
     let cs = charset_hint(vm, enc.as_ref());
+    let input = a.zstr(0);
     let mut n = Notices::new();
-    let r = html::html_entity_decode(a.str(0).as_bytes(), flags(a, 1), cs.as_deref(), &mut n);
+    let mut out = Out::new();
+    let changed = html::html_entity_decode_into(
+        input.as_bytes(),
+        flags(a, 1),
+        cs.as_deref(),
+        &mut n,
+        &mut out,
+    );
     drop(cs);
+    let res = if changed {
+        out.finish()
+    } else {
+        ZStr::clone(&input)
+    };
     emit(vm, n)?;
-    Ok(bytes(r))
+    Ok(Value::Str(res))
+}
+
+/// Builds the entity lookup tables once per process, outside the request's
+/// memory accounting (they are process memory in php-src).
+fn warm_tables() {
+    static WARM: Once = Once::new();
+    WARM.call_once(|| php_memlimit::persistent(html::init_tables));
 }
 
 fn get_html_translation_table(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {

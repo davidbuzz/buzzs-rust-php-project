@@ -164,7 +164,8 @@ fn unpack_fn(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
         if off_u <= db.len() {
             let s = &db[off_u..];
             let fast = match fmt[0] {
-                b'c' if !s.is_empty() => {
+                b'c' if !s.is_empty() =>
+                {
                     #[allow(clippy::cast_possible_wrap)]
                     Some(Value::Int(i64::from(s[0] as i8)))
                 }
@@ -181,9 +182,11 @@ fn unpack_fn(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
                 b'i' | b'l' if s.len() >= 4 => Some(Value::Int(i64::from(i32::from_le_bytes([
                     s[0], s[1], s[2], s[3],
                 ])))),
-                b'I' | b'L' | b'V' if s.len() >= 4 => Some(Value::Int(i64::from(
-                    u32::from_le_bytes([s[0], s[1], s[2], s[3]]),
-                ))),
+                b'I' | b'L' | b'V' if s.len() >= 4 => {
+                    Some(Value::Int(i64::from(u32::from_le_bytes([
+                        s[0], s[1], s[2], s[3],
+                    ]))))
+                }
                 b'N' if s.len() >= 4 => Some(Value::Int(i64::from(u32::from_be_bytes([
                     s[0], s[1], s[2], s[3],
                 ])))),
@@ -256,7 +259,7 @@ fn scan_value(v: ScanValue) -> Value {
 
 fn sscanf(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     let num_vars = a.values.len().saturating_sub(2);
-    let r = scanf::sscanf(a.str(0).as_bytes(), a.str(1).as_bytes(), num_vars);
+    let r = scanf::sscanf(a.zstr(0).as_bytes(), a.zstr(1).as_bytes(), num_vars);
     Ok(match check(vm, r)? {
         SscanfResult::Array(None) => Value::Null,
         SscanfResult::Array(Some(vals)) => Value::Array(ZArray::from_values(

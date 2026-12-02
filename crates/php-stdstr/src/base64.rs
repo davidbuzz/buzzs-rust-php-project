@@ -2,52 +2,79 @@
 // Licensed under the BSD-3-Clause, the license PHP master uses; see LICENSE.
 //! MIME base64 — a port of `ext/standard/base64.c`.
 
+use crate::sink::ByteSink;
+
 const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const PAD: u8 = b'=';
 
 /// `base64_reverse_table`: `-1` for skippable whitespace (`\t`, `\n`,
 /// `\r`, space), `-2` for any other non-alphabet byte.
-fn reverse(c: u8) -> i8 {
-    match c {
-        b'A'..=b'Z' => i8::try_from(c - b'A').unwrap_or(-2),
-        b'a'..=b'z' => i8::try_from(c - b'a' + 26).unwrap_or(-2),
-        b'0'..=b'9' => i8::try_from(c - b'0' + 52).unwrap_or(-2),
-        b'+' => 62,
-        b'/' => 63,
-        b'\t' | b'\n' | b'\r' | b' ' => -1,
-        _ => -2,
+#[allow(clippy::cast_possible_wrap, clippy::cast_possible_truncation)]
+const REVERSE: [i8; 256] = {
+    let mut t = [-2i8; 256];
+    let mut i = 0;
+    while i < 64 {
+        t[TABLE[i] as usize] = i as i8;
+        i += 1;
+    }
+    t[b'\t' as usize] = -1;
+    t[b'\n' as usize] = -1;
+    t[b'\r' as usize] = -1;
+    t[b' ' as usize] = -1;
+    t
+};
+
+/// The length of the base64 text of `n` bytes.
+pub const fn encoded_len(n: usize, padding: bool) -> usize {
+    if padding {
+        n.div_ceil(3) * 4
+    } else {
+        n / 3 * 4
+            + match n % 3 {
+                0 => 0,
+                1 => 2,
+                _ => 3,
+            }
+    }
+}
+
+/// [`base64_encode_ex`] into `dst`, which is [`encoded_len`] bytes long.
+pub fn base64_encode_to_slice(input: &[u8], padding: bool, dst: &mut [u8]) {
+    let mut chunks = input.chunks_exact(3);
+    let mut outs = dst.chunks_exact_mut(4);
+    for (c, o) in (&mut chunks).zip(&mut outs) {
+        o[0] = TABLE[usize::from(c[0] >> 2)];
+        o[1] = TABLE[usize::from(((c[0] & 0x03) << 4) | (c[1] >> 4))];
+        o[2] = TABLE[usize::from(((c[1] & 0x0f) << 2) | (c[2] >> 6))];
+        o[3] = TABLE[usize::from(c[2] & 0x3f)];
+    }
+    let rest = outs.into_remainder();
+    match *chunks.remainder() {
+        [a] => {
+            rest[0] = TABLE[usize::from(a >> 2)];
+            rest[1] = TABLE[usize::from((a & 0x03) << 4)];
+            if padding {
+                rest[2] = PAD;
+                rest[3] = PAD;
+            }
+        }
+        [a, b] => {
+            rest[0] = TABLE[usize::from(a >> 2)];
+            rest[1] = TABLE[usize::from(((a & 0x03) << 4) | (b >> 4))];
+            rest[2] = TABLE[usize::from((b & 0x0f) << 2)];
+            if padding {
+                rest[3] = PAD;
+            }
+        }
+        _ => {}
     }
 }
 
 /// `php_base64_encode_ex(str, len, flags)`; `padding = false` is
 /// `PHP_BASE64_NO_PADDING`.
 pub fn base64_encode_ex(input: &[u8], padding: bool) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len().div_ceil(3) * 4);
-    let mut chunks = input.chunks_exact(3);
-    for c in &mut chunks {
-        out.push(TABLE[usize::from(c[0] >> 2)]);
-        out.push(TABLE[usize::from(((c[0] & 0x03) << 4) | (c[1] >> 4))]);
-        out.push(TABLE[usize::from(((c[1] & 0x0f) << 2) | (c[2] >> 6))]);
-        out.push(TABLE[usize::from(c[2] & 0x3f)]);
-    }
-    match *chunks.remainder() {
-        [a] => {
-            out.push(TABLE[usize::from(a >> 2)]);
-            out.push(TABLE[usize::from((a & 0x03) << 4)]);
-            if padding {
-                out.extend_from_slice(b"==");
-            }
-        }
-        [a, b] => {
-            out.push(TABLE[usize::from(a >> 2)]);
-            out.push(TABLE[usize::from(((a & 0x03) << 4) | (b >> 4))]);
-            out.push(TABLE[usize::from((b & 0x0f) << 2)]);
-            if padding {
-                out.push(PAD);
-            }
-        }
-        _ => {}
-    }
+    let mut out = vec![0; encoded_len(input.len(), padding)];
+    base64_encode_to_slice(input, padding, &mut out);
     out
 }
 
@@ -67,23 +94,56 @@ pub fn base64_encode(input: &[u8]) -> Vec<u8> {
 /// wrong padding length.  The VM coerces `$string` to string and `$strict`
 /// to bool.
 pub fn base64_decode(input: &[u8], strict: bool) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(input.len() / 4 * 3 + 3);
+    let mut out = Vec::new();
+    base64_decode_into(input, strict, &mut out).then_some(out)
+}
+
+/// [`base64_decode`] writing to `out`; `false` is the `false` result (what
+/// was written is to be dropped).
+pub fn base64_decode_into<S: ByteSink>(input: &[u8], strict: bool, out: &mut S) -> bool {
+    out.init(input.len() / 4 * 3 + 3);
+    let mut pos: usize = 0;
     let mut i: usize = 0;
     let mut padding: usize = 0;
     // The partially assembled byte (`out[j]` in C).
     let mut cur: u8 = 0;
-    for &c in input {
-        if c == PAD {
+    while pos < input.len() {
+        // A whole group of four alphabet characters at a group boundary.
+        if i % 4 == 0 && padding == 0 {
+            if let Some(&[c0, c1, c2, c3]) = input[pos..].first_chunk::<4>() {
+                let (a, b, c, d) = (
+                    REVERSE[usize::from(c0)],
+                    REVERSE[usize::from(c1)],
+                    REVERSE[usize::from(c2)],
+                    REVERSE[usize::from(c3)],
+                );
+                if (a | b | c | d) >= 0 {
+                    let (a, b, c, d) = (
+                        a.unsigned_abs(),
+                        b.unsigned_abs(),
+                        c.unsigned_abs(),
+                        d.unsigned_abs(),
+                    );
+                    out.push_slice(&[(a << 2) | (b >> 4), (b << 4) | (c >> 2), (c << 6) | d]);
+                    pos += 4;
+                    i += 4;
+                    continue;
+                }
+            }
+        }
+        let byte = input[pos];
+        pos += 1;
+        if byte == PAD {
             padding += 1;
             continue;
         }
-        let ch = reverse(c);
+        let ch = REVERSE[usize::from(byte)];
         if strict {
             if ch == -1 {
                 continue;
             }
             if ch == -2 || padding > 0 {
-                return None;
+                return false;
             }
         } else if ch < 0 {
             continue;
@@ -92,24 +152,24 @@ pub fn base64_decode(input: &[u8], strict: bool) -> Option<Vec<u8>> {
         match i % 4 {
             0 => cur = ch << 2,
             1 => {
-                out.push(cur | (ch >> 4));
+                out.push_byte(cur | (ch >> 4));
                 cur = (ch & 0x0f) << 4;
             }
             2 => {
-                out.push(cur | (ch >> 2));
+                out.push_byte(cur | (ch >> 2));
                 cur = (ch & 0x03) << 6;
             }
-            _ => out.push(cur | ch),
+            _ => out.push_byte(cur | ch),
         }
         i += 1;
     }
     if strict && i % 4 == 1 {
-        return None;
+        return false;
     }
     if strict && padding > 0 && (padding > 2 || (i + padding) % 4 != 0) {
-        return None;
+        return false;
     }
-    Some(out)
+    true
 }
 
 #[cfg(test)]
@@ -145,5 +205,30 @@ mod tests {
             Some(&b"foob\x06"[..])
         );
         assert_eq!(base64_decode(b"Zm9vYg===", true), None);
+    }
+
+    #[test]
+    fn group_fast_path_matches_state_machine() {
+        assert_eq!(
+            base64_decode(b"Zm9vYmFy Zm9v\nYmFyYg==", false).as_deref(),
+            Some(&b"foobarfoobarb"[..])
+        );
+        assert_eq!(
+            base64_decode(b"Zm9vYmFyZm9vYmFy", true).as_deref(),
+            Some(&b"foobarfoobar"[..])
+        );
+        assert_eq!(base64_decode(b"Zm9v=Zm9v", true), None);
+        assert_eq!(
+            base64_decode(b"Zm9v=Zm9v", false).as_deref(),
+            Some(&b"foofoo"[..])
+        );
+        for k in 0..9u8 {
+            let n = usize::from(k);
+            let data: Vec<u8> = (0..k).map(|b| b.wrapping_mul(97)).collect();
+            for padding in [true, false] {
+                let e = base64_encode_ex(&data, padding);
+                assert_eq!(e.len(), encoded_len(n, padding));
+            }
+        }
     }
 }

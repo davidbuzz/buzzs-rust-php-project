@@ -18,7 +18,7 @@
 use crate::analysis::charmask;
 use crate::error::{Notice, Notices, StdError, StdResult};
 use crate::search::memnstr;
-
+use crate::sink::ByteSink;
 /// Converts a length to `i64` (string lengths always fit).
 pub(crate) fn len_i64(n: usize) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
@@ -60,6 +60,40 @@ pub fn lcfirst(s: &[u8]) -> Vec<u8> {
 /// Default `$separators` of `ucwords()`.
 pub const UCWORDS_DEFAULT_DELIMITERS: &[u8] = b" \t\r\n\x0c\x0b";
 
+/// [`ucwords`]'s mask of [`UCWORDS_DEFAULT_DELIMITERS`].
+#[allow(clippy::cast_lossless)]
+pub const UCWORDS_DEFAULT_MASK: [bool; 256] = {
+    let mut mask = [false; 256];
+    let mut i = 0;
+    while i < UCWORDS_DEFAULT_DELIMITERS.len() {
+        mask[UCWORDS_DEFAULT_DELIMITERS[i] as usize] = true;
+        i += 1;
+    }
+    mask
+};
+
+/// The delimiter mask `ucwords()` uses for `delimiters` (`..` ranges may push
+/// `ucwords(): Invalid '..'-range…` warnings).
+pub fn ucwords_mask(delimiters: &[u8], notices: &mut Notices) -> [bool; 256] {
+    charmask(delimiters, "ucwords", notices)
+}
+
+/// The in-place step of [`ucwords`]: `buf` holds the string; its first byte
+/// and every byte after a delimiter (as `buf` then holds it) is uppercased.
+pub fn ucwords_in_place(buf: &mut [u8], mask: &[bool; 256]) {
+    let Some(first) = buf.first_mut() else {
+        return;
+    };
+    first.make_ascii_uppercase();
+    let mut prev = *first;
+    for c in &mut buf[1..] {
+        if mask[usize::from(prev)] {
+            c.make_ascii_uppercase();
+        }
+        prev = *c;
+    }
+}
+
 /// Backs `ucwords(string $string, string $separators = " \t\r\n\f\v")`.
 ///
 /// `..` ranges in `delimiters` are expanded by [`charmask`] and may push
@@ -68,14 +102,9 @@ pub fn ucwords(s: &[u8], delimiters: &[u8], notices: &mut Notices) -> Vec<u8> {
     if s.is_empty() {
         return Vec::new();
     }
-    let mask = charmask(delimiters, "ucwords", notices);
+    let mask = ucwords_mask(delimiters, notices);
     let mut out = s.to_vec();
-    out[0] = out[0].to_ascii_uppercase();
-    for i in 1..out.len() {
-        if mask[usize::from(out[i - 1])] {
-            out[i] = out[i].to_ascii_uppercase();
-        }
-    }
+    ucwords_in_place(&mut out, &mask);
     out
 }
 
@@ -172,15 +201,34 @@ pub const STR_PAD_RIGHT: i64 = 1;
 /// `STR_PAD_BOTH`.
 pub const STR_PAD_BOTH: i64 = 2;
 
-fn pad_fill(out: &mut Vec<u8>, n: usize, pad: &[u8]) {
-    out.extend(pad.iter().copied().cycle().take(n));
+fn pad_fill_into<S: ByteSink>(out: &mut S, mut n: usize, pad: &[u8]) {
+    if let [b] = pad {
+        let block = [*b; 64];
+        while n >= block.len() {
+            out.push_slice(&block);
+            n -= block.len();
+        }
+        out.push_slice(&block[..n]);
+        return;
+    }
+    while n >= pad.len() {
+        out.push_slice(pad);
+        n -= pad.len();
+    }
+    out.push_slice(&pad[..n]);
 }
 
-/// Backs `str_pad(string $string, int $length, string $pad_string = " ",
-/// int $pad_type = STR_PAD_RIGHT)`.
-pub fn str_pad(input: &[u8], pad_length: i64, pad: &[u8], pad_type: i64) -> StdResult<Vec<u8>> {
+/// [`str_pad`] writing to `out`; `false`, with nothing written, when
+/// `input` itself is the result (`RETURN_STR_COPY`).
+pub fn str_pad_into<S: ByteSink>(
+    input: &[u8],
+    pad_length: i64,
+    pad: &[u8],
+    pad_type: i64,
+    out: &mut S,
+) -> StdResult<bool> {
     if pad_length < 0 || to_usize(pad_length) <= input.len() {
-        return Ok(input.to_vec());
+        return Ok(false);
     }
     if pad.is_empty() {
         return Err(StdError::arg_value(
@@ -204,11 +252,44 @@ pub fn str_pad(input: &[u8], pad_length: i64, pad: &[u8], pad_type: i64) -> StdR
             ))
         }
     };
-    let mut out = Vec::with_capacity(input.len() + num);
-    pad_fill(&mut out, left, pad);
-    out.extend_from_slice(input);
-    pad_fill(&mut out, right, pad);
-    Ok(out)
+    out.init(input.len() + num);
+    pad_fill_into(out, left, pad);
+    out.push_slice(input);
+    pad_fill_into(out, right, pad);
+    Ok(true)
+}
+
+/// Backs `str_pad(string $string, int $length, string $pad_string = " ",
+/// int $pad_type = STR_PAD_RIGHT)`.
+pub fn str_pad(input: &[u8], pad_length: i64, pad: &[u8], pad_type: i64) -> StdResult<Vec<u8>> {
+    let mut out = Vec::new();
+    if str_pad_into(input, pad_length, pad, pad_type, &mut out)? {
+        Ok(out)
+    } else {
+        Ok(input.to_vec())
+    }
+}
+
+/// The one-byte-break, no-cut case of [`wordwrap`]: `buf` holds the text and
+/// spaces are replaced by `b` in place.
+pub fn wordwrap_single_break(buf: &mut [u8], b: u8, width: i64) {
+    let (mut laststart, mut lastspace) = (0i64, 0i64);
+    for current in 0..len_i64(buf.len()) {
+        let c = buf[to_usize(current)];
+        if c == b {
+            laststart = current + 1;
+            lastspace = current + 1;
+        } else if c == b' ' {
+            if current - laststart >= width {
+                buf[to_usize(current)] = b;
+                laststart = current + 1;
+            }
+            lastspace = current;
+        } else if current - laststart >= width && laststart != lastspace {
+            buf[to_usize(lastspace)] = b;
+            laststart = lastspace + 1;
+        }
+    }
 }
 
 /// Backs `wordwrap(string $string, int $width = 75, string $break = "\n",
@@ -236,24 +317,8 @@ pub fn wordwrap(text: &[u8], width: i64, brk: &[u8], cut: bool) -> StdResult<Vec
     let len = len_i64(text.len());
     let at = |i: i64| text[to_usize(i)];
     if brk.len() == 1 && !cut {
-        let b = brk[0];
         let mut out = text.to_vec();
-        let (mut laststart, mut lastspace) = (0i64, 0i64);
-        for current in 0..len {
-            if at(current) == b {
-                laststart = current + 1;
-                lastspace = current + 1;
-            } else if at(current) == b' ' {
-                if current - laststart >= width {
-                    out[to_usize(current)] = b;
-                    laststart = current + 1;
-                }
-                lastspace = current;
-            } else if current - laststart >= width && laststart != lastspace {
-                out[to_usize(lastspace)] = b;
-                laststart = lastspace + 1;
-            }
-        }
+        wordwrap_single_break(&mut out, brk[0], width);
         return Ok(out);
     }
     let blen = len_i64(brk.len());
@@ -298,9 +363,13 @@ pub fn wordwrap(text: &[u8], width: i64, brk: &[u8], cut: bool) -> StdResult<Vec
     Ok(out)
 }
 
-/// Backs `chunk_split(string $string, int $length = 76, string $separator
-/// = "\r\n")`.
-pub fn chunk_split(s: &[u8], chunklen: i64, end: &[u8]) -> StdResult<Vec<u8>> {
+/// [`chunk_split`] writing to `out`.
+pub fn chunk_split_into<S: ByteSink>(
+    s: &[u8],
+    chunklen: i64,
+    end: &[u8],
+    out: &mut S,
+) -> StdResult<()> {
     if chunklen <= 0 {
         return Err(StdError::arg_value(
             "chunk_split",
@@ -311,16 +380,52 @@ pub fn chunk_split(s: &[u8], chunklen: i64, end: &[u8]) -> StdResult<Vec<u8>> {
     }
     let chunklen = to_usize(chunklen);
     if chunklen > s.len() {
-        let mut out = s.to_vec();
-        out.extend_from_slice(end);
-        return Ok(out);
+        out.init(s.len() + end.len());
+        out.push_slice(s);
+        out.push_slice(end);
+        return Ok(());
     }
-    let mut out = Vec::with_capacity(s.len() + (s.len() / chunklen + 1) * end.len());
+    out.init(s.len() + s.len().div_ceil(chunklen) * end.len());
     for chunk in s.chunks(chunklen) {
-        out.extend_from_slice(chunk);
-        out.extend_from_slice(end);
+        out.push_slice(chunk);
+        out.push_slice(end);
     }
+    Ok(())
+}
+
+/// Backs `chunk_split(string $string, int $length = 76, string $separator
+/// = "\r\n")`.
+pub fn chunk_split(s: &[u8], chunklen: i64, end: &[u8]) -> StdResult<Vec<u8>> {
+    let mut out = Vec::new();
+    chunk_split_into(s, chunklen, end, &mut out)?;
     Ok(out)
+}
+
+/// [`nl2br`] writing to `out` for an `s` that holds a line break at `first`
+/// (the caller has called `out.init`).
+pub fn nl2br_from<S: ByteSink>(s: &[u8], first: usize, is_xhtml: bool, out: &mut S) {
+    let tag: &[u8] = if is_xhtml { b"<br />" } else { b"<br>" };
+    let mut pos = 0;
+    let mut i = first;
+    loop {
+        out.push_slice(&s[pos..i]);
+        out.push_slice(tag);
+        let c = s[i];
+        let next = s.get(i + 1).copied();
+        if (c == b'\r' && next == Some(b'\n')) || (c == b'\n' && next == Some(b'\r')) {
+            out.push_byte(c);
+            i += 1;
+        }
+        out.push_byte(s[i]);
+        pos = i + 1;
+        match crate::search::find_any_byte2(&s[pos..], b'\n', b'\r') {
+            Some(rel) => i = pos + rel,
+            None => {
+                out.push_slice(&s[pos..]);
+                break;
+            }
+        }
+    }
 }
 
 /// Backs `nl2br(string $string, bool $use_xhtml = true)`: inserts `<br />`
@@ -329,29 +434,8 @@ pub fn nl2br(s: &[u8], is_xhtml: bool) -> Vec<u8> {
     let Some(first) = crate::search::find_any_byte2(s, b'\n', b'\r') else {
         return s.to_vec();
     };
-    let tag: &[u8] = if is_xhtml { b"<br />" } else { b"<br>" };
-    let mut out = Vec::with_capacity(s.len() + tag.len());
-    let mut pos = 0;
-    let mut i = first;
-    loop {
-        out.extend_from_slice(&s[pos..i]);
-        out.extend_from_slice(tag);
-        let c = s[i];
-        let next = s.get(i + 1).copied();
-        if (c == b'\r' && next == Some(b'\n')) || (c == b'\n' && next == Some(b'\r')) {
-            out.push(c);
-            i += 1;
-        }
-        out.push(s[i]);
-        pos = i + 1;
-        match crate::search::find_any_byte2(&s[pos..], b'\n', b'\r') {
-            Some(rel) => i = pos + rel,
-            None => {
-                out.extend_from_slice(&s[pos..]);
-                break;
-            }
-        }
-    }
+    let mut out = Vec::with_capacity(s.len() + 6);
+    nl2br_from(s, first, is_xhtml, &mut out);
     out
 }
 
@@ -1253,5 +1337,29 @@ mod tests {
         });
         assert_eq!(out, Err("conversion failed"));
         assert_eq!(converted, [0]);
+    }
+
+    #[test]
+    fn in_place_and_sink_variants() {
+        let mut n = Notices::new();
+        assert_eq!(
+            ucwords(b"hello wOrld-foo bar_baz", b" -", &mut n),
+            b"Hello WOrld-Foo Bar_baz"
+        );
+        let mut buf = b"hello world".to_vec();
+        ucwords_in_place(&mut buf, &UCWORDS_DEFAULT_MASK);
+        assert_eq!(buf, b"Hello World");
+        assert_eq!(str_pad(b"5", 3, b"ab", STR_PAD_BOTH).unwrap(), b"a5a");
+        assert_eq!(str_pad(b"abc", 2, b"x", STR_PAD_LEFT).unwrap(), b"abc");
+        assert_eq!(str_pad(b"1", 70, b"0", STR_PAD_LEFT).unwrap().len(), 70);
+        assert_eq!(chunk_split(b"abcdefg", 3, b"|").unwrap(), b"abc|def|g|");
+        assert_eq!(chunk_split(b"ab", 3, b"|").unwrap(), b"ab|");
+        assert_eq!(
+            nl2br(b"a\r\nb\n\rc\n", true),
+            b"a<br />\r\nb<br />\n\rc<br />\n"
+        );
+        let mut text = b"The quick brown fox".to_vec();
+        wordwrap_single_break(&mut text, b'\n', 10);
+        assert_eq!(text, b"The quick\nbrown fox");
     }
 }

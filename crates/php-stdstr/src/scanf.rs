@@ -87,18 +87,53 @@ fn strtoul_at(s: &[u8], mut i: usize) -> (u64, usize) {
     (v, i)
 }
 
+/// How many conversions assign each result slot (`nassign`): the first
+/// slots are counted inline, so an ordinary format allocates nothing.
+/// Counts saturate: only "none" and "more than one" are told apart.
+struct AssignCounts {
+    inline: [u8; 16],
+    spill: Vec<u8>,
+}
+
+impl AssignCounts {
+    const fn new() -> Self {
+        Self {
+            inline: [0; 16],
+            spill: Vec::new(),
+        }
+    }
+
+    fn bump(&mut self, idx: i64) {
+        let idx = usize::try_from(idx).unwrap_or(0);
+        let slot = if let Some(slot) = self.inline.get_mut(idx) {
+            slot
+        } else {
+            let spill_idx = idx - self.inline.len();
+            if self.spill.len() <= spill_idx {
+                self.spill.resize(spill_idx + 1, 0);
+            }
+            &mut self.spill[spill_idx]
+        };
+        *slot = slot.saturating_add(1);
+    }
+
+    fn get(&self, idx: usize) -> u8 {
+        match self.inline.get(idx) {
+            Some(&n) => n,
+            None => self
+                .spill
+                .get(idx - self.inline.len())
+                .copied()
+                .unwrap_or(0),
+        }
+    }
+}
+
 /// `ValidateFormat()`: checks the format and returns the number of result
 /// slots (`totalSubs`).
 #[allow(clippy::too_many_lines)]
 fn validate_format(format: &[u8], num_vars: i64) -> StdResult<i64> {
-    let mut nassign: Vec<i64> = Vec::new();
-    let mut bump = |idx: i64| {
-        let idx = usize::try_from(idx).unwrap_or(0);
-        if nassign.len() <= idx {
-            nassign.resize(idx + 1, 0);
-        }
-        nassign[idx] += 1;
-    };
+    let mut nassign = AssignCounts::new();
     let (mut xpg_size, mut obj_index): (i64, i64) = (0, 0);
     let (mut got_xpg, mut got_sequential) = (false, false);
     let bad_index = |got_xpg: bool| {
@@ -220,7 +255,7 @@ fn validate_format(format: &[u8], num_vars: i64) -> StdResult<i64> {
             }
         }
         if !suppress {
-            bump(obj_index);
+            nassign.bump(obj_index);
             obj_index += 1;
         }
     }
@@ -235,7 +270,7 @@ fn validate_format(format: &[u8], num_vars: i64) -> StdResult<i64> {
         num_vars
     };
     for i in 0..usize::try_from(total).unwrap_or(0) {
-        let n = nassign.get(i).copied().unwrap_or(0);
+        let n = nassign.get(i);
         if n > 1 {
             return Err(verr(
                 "Variable is assigned by multiple \"%n$\" conversion specifiers",
@@ -247,6 +282,46 @@ fn validate_format(format: &[u8], num_vars: i64) -> StdResult<i64> {
         }
     }
     Ok(total)
+}
+
+/// The characters of a number being scanned: at most 63 (the width cap),
+/// kept on the stack.
+struct ScanBuf {
+    bytes: [u8; 64],
+    len: usize,
+}
+
+impl ScanBuf {
+    const fn new() -> Self {
+        Self {
+            bytes: [0; 64],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, c: u8) {
+        if let Some(slot) = self.bytes.get_mut(self.len) {
+            *slot = c;
+            self.len += 1;
+        }
+    }
+
+    fn pop(&mut self) -> Option<u8> {
+        self.len = self.len.checked_sub(1)?;
+        Some(self.bytes[self.len])
+    }
+
+    fn last(&self) -> Option<&u8> {
+        self.as_slice().last()
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
 }
 
 /// `BuildCharSet()` result: `(exclude, chars, ranges)` with C `char`
@@ -589,7 +664,7 @@ pub fn sscanf(input: &[u8], format: &[u8], num_vars: usize) -> StdResult<SscanfR
                     width = 63;
                 }
                 let mut flags = FLAG_SIGNOK | FLAG_NODIGITS | FLAG_NOZERO;
-                let mut buf: Vec<u8> = Vec::new();
+                let mut buf = ScanBuf::new();
                 while width > 0 {
                     let c = at(input, s);
                     let add = match c {
@@ -665,7 +740,7 @@ pub fn sscanf(input: &[u8], format: &[u8], num_vars: usize) -> StdResult<SscanfR
                     s -= 1;
                 }
                 if !suppress {
-                    let value = parse_int(&buf, base, unsigned);
+                    let value = parse_int(buf.as_slice(), base, unsigned);
                     if unsigned && value < 0 {
                         assign(
                             &mut obj_index,
@@ -681,7 +756,7 @@ pub fn sscanf(input: &[u8], format: &[u8], num_vars: usize) -> StdResult<SscanfR
                     width = 63;
                 }
                 let mut flags = FLAG_SIGNOK | FLAG_NODIGITS | FLAG_PTOK | FLAG_EXPOK;
-                let mut buf: Vec<u8> = Vec::new();
+                let mut buf = ScanBuf::new();
                 while width > 0 {
                     let c = at(input, s);
                     let add = match c {
@@ -730,7 +805,10 @@ pub fn sscanf(input: &[u8], format: &[u8], num_vars: usize) -> StdResult<SscanfR
                     }
                 }
                 if !suppress {
-                    assign(&mut obj_index, ScanValue::Float(parse_float(&buf)));
+                    assign(
+                        &mut obj_index,
+                        ScanValue::Float(parse_float(buf.as_slice())),
+                    );
                 }
             }
         }

@@ -10,12 +10,13 @@ use php_runtime::{ArrayKey, HashTable, Value, ZArray, ZStr};
 use php_stdstr::analysis::{self, CharCounts, WordCount};
 use php_stdstr::error::Notices;
 use php_stdstr::search::{self, Strtok};
+use php_stdstr::sink::ByteSink;
 use php_stdstr::transform::{self, ReplaceArg, TrimMode};
 use php_stdstr::{compare, slashes, strip_tags};
 use php_vm::ext::{Args, ModuleBuilder, VmResult};
 use php_vm::Vm;
 
-use crate::{assoc, bytes, check, emit, mem, opt_bytes, str_list, to_str};
+use crate::{assoc, bytes, check, emit, mem, opt_bytes, str_list, to_str, Out};
 
 thread_local! {
     /// `BG(strtok_string)` / `BG(strtok_last)`.
@@ -117,8 +118,14 @@ fn rtrim(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
 
 fn wordwrap(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     let width = if a.has(1) { a.int(1) } else { 75 };
-    let brk = if a.has(2) { a.str(2) } else { ZStr::from("\n") };
-    let text = a.str(0);
+    let brk_arg;
+    let brk: &[u8] = if a.has(2) {
+        brk_arg = a.zstr(2);
+        brk_arg.as_bytes()
+    } else {
+        b"\n"
+    };
+    let text = a.zstr(0);
     let cut = a.bool(3);
     if !text.is_empty() && !brk.is_empty() && (width != 0 || !cut) {
         // The buffer php_wordwrap() allocates up front.
@@ -132,8 +139,16 @@ fn wordwrap(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
             tl.saturating_mul(brk.len() + 1)
         };
         mem::check(vm, mem::zstr(alloc))?;
+        if let ([b], false) = (brk, cut) {
+            return Ok(Value::Str(ZStr::from_slice_mapped(
+                text.as_bytes(),
+                |buf| {
+                    transform::wordwrap_single_break(buf, *b, width);
+                },
+            )));
+        }
     }
-    let r = transform::wordwrap(text.as_bytes(), width, brk.as_bytes(), cut);
+    let r = transform::wordwrap(text.as_bytes(), width, brk, cut);
     Ok(bytes(check(vm, r)?))
 }
 
@@ -357,8 +372,12 @@ fn str_decrement(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     Ok(bytes(check(vm, r)?))
 }
 
+fn slice_or_false(r: Option<&[u8]>) -> Value {
+    r.map_or(Value::Bool(false), |s| Value::Str(ZStr::new(s)))
+}
+
 fn strstr(_vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
-    Ok(opt_bytes(search::strstr(
+    Ok(slice_or_false(search::strstr_slice(
         a.zstr(0).as_bytes(),
         a.zstr(1).as_bytes(),
         a.bool(2),
@@ -366,7 +385,7 @@ fn strstr(_vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
 }
 
 fn stristr(_vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
-    Ok(opt_bytes(search::stristr(
+    Ok(slice_or_false(search::stristr_slice(
         a.zstr(0).as_bytes(),
         a.zstr(1).as_bytes(),
         a.bool(2),
@@ -374,7 +393,7 @@ fn stristr(_vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
 }
 
 fn strrchr(_vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
-    Ok(opt_bytes(search::strrchr(
+    Ok(slice_or_false(search::strrchr_slice(
         a.zstr(0).as_bytes(),
         a.zstr(1).as_bytes(),
         a.bool(2),
@@ -424,19 +443,23 @@ fn str_ends_with(_vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
 
 fn chunk_split(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     let len = if a.has(1) { a.int(1) } else { 76 };
-    let end = if a.has(2) {
-        a.str(2)
+    let end_arg;
+    let end: &[u8] = if a.has(2) {
+        end_arg = a.zstr(2);
+        end_arg.as_bytes()
     } else {
-        ZStr::from("\r\n")
+        b"\r\n"
     };
-    let s = a.str(0);
+    let s = a.zstr(0);
     if len > 0 {
         let chunks = s.len() / usize::try_from(len).unwrap_or(usize::MAX) + 1;
         let alloc = s.len().saturating_add(chunks.saturating_mul(end.len()));
         mem::check(vm, mem::zstr(alloc))?;
     }
-    let r = transform::chunk_split(s.as_bytes(), len, end.as_bytes());
-    Ok(bytes(check(vm, r)?))
+    let mut out = Out::new();
+    let r = transform::chunk_split_into(s.as_bytes(), len, end, &mut out);
+    check(vm, r)?;
+    Ok(Value::Str(out.finish()))
 }
 
 fn substr(_vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
@@ -619,15 +642,21 @@ fn lcfirst(_vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
 }
 
 fn ucwords(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
-    let delims = if a.has(1) {
-        a.str(1)
-    } else {
-        ZStr::from(transform::UCWORDS_DEFAULT_DELIMITERS)
-    };
+    let s = a.zstr(0);
+    if s.is_empty() {
+        return Ok(Value::Str(ZStr::empty()));
+    }
     let mut n = Notices::new();
-    let r = transform::ucwords(a.zstr(0).as_bytes(), delims.as_bytes(), &mut n);
+    let custom;
+    let mask = if a.has(1) {
+        custom = transform::ucwords_mask(a.zstr(1).as_bytes(), &mut n);
+        &custom
+    } else {
+        &transform::UCWORDS_DEFAULT_MASK
+    };
+    let out = ZStr::from_slice_mapped(s.as_bytes(), |b| transform::ucwords_in_place(b, mask));
     emit(vm, n)?;
-    Ok(bytes(r))
+    Ok(Value::Str(out))
 }
 
 fn strtr(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
@@ -767,7 +796,13 @@ fn strtr_table(vm: &mut Vm, s: ZStr, pairs: &ZArray) -> VmResult<ZStr> {
 }
 
 fn strrev(_vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
-    Ok(bytes(transform::strrev(a.zstr(0).as_bytes())))
+    let s = a.zstr(0);
+    let src = s.as_bytes();
+    Ok(Value::Str(ZStr::build(src.len(), |dst| {
+        for (d, &c) in dst.iter_mut().zip(src.iter().rev()) {
+            *d = c;
+        }
+    })))
 }
 
 fn similar_text(_vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
@@ -1047,12 +1082,12 @@ fn nl2br(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
         .filter(|&&c| c == b'\n' || c == b'\r')
         .count();
     let tag = if xhtml { 6 } else { 4 };
-    mem::check(
-        vm,
-        mem::zstr(bytes_in.len().saturating_add(breaks.saturating_mul(tag))),
-    )?;
-    let out = transform::nl2br(bytes_in, xhtml);
-    Ok(bytes(out))
+    let total = bytes_in.len().saturating_add(breaks.saturating_mul(tag));
+    mem::check(vm, mem::zstr(total))?;
+    let mut out = Out::new();
+    out.init(total);
+    transform::nl2br_from(bytes_in, first, xhtml, &mut out);
+    Ok(Value::Str(out.finish()))
 }
 
 fn strip_tags_fn(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
@@ -1202,20 +1237,31 @@ fn substr_count(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
 }
 
 fn str_pad(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
-    let pad = if a.has(2) { a.str(2) } else { ZStr::from(" ") };
+    let pad_arg;
+    let pad: &[u8] = if a.has(2) {
+        pad_arg = a.zstr(2);
+        pad_arg.as_bytes()
+    } else {
+        b" "
+    };
     let ty = if a.has(3) {
         a.int(3)
     } else {
         transform::STR_PAD_RIGHT
     };
-    let s = a.str(0);
+    let s = a.zstr(0);
     let len = a.int(1);
     let target = usize::try_from(len).unwrap_or(0);
     if target > s.len() && !pad.is_empty() && (0..=2).contains(&ty) {
         mem::check(vm, mem::zstr(target))?;
     }
-    let r = transform::str_pad(s.as_bytes(), len, pad.as_bytes(), ty);
-    Ok(bytes(check(vm, r)?))
+    let mut out = Out::new();
+    let r = transform::str_pad_into(s.as_bytes(), len, pad, ty, &mut out);
+    Ok(Value::Str(if check(vm, r)? {
+        out.finish()
+    } else {
+        ZStr::clone(&s)
+    }))
 }
 
 fn str_rot13(_vm: &mut Vm, a: &mut Args) -> VmResult<Value> {

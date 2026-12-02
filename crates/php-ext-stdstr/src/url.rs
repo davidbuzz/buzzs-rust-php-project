@@ -2,13 +2,13 @@
 // Licensed under the BSD-3-Clause, the license PHP master uses; see LICENSE.
 //! `ext/standard/url.c` and `base64.c`.
 
-use php_runtime::Value;
+use php_runtime::{Value, ZStr};
 use php_stdstr::base64;
 use php_stdstr::url::{self, ParseUrlResult, UrlPart};
 use php_vm::ext::{Args, ModuleBuilder, VmResult};
 use php_vm::Vm;
 
-use crate::{assoc, bytes, check, opt_bytes};
+use crate::{assoc, bytes, check, Out};
 
 fn part_value(p: UrlPart) -> Value {
     match p {
@@ -49,14 +49,24 @@ fn rawurldecode(_vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
 }
 
 fn base64_encode(_vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
-    Ok(bytes(base64::base64_encode(a.str(0).as_bytes())))
+    let s = a.zstr(0);
+    let src = s.as_bytes();
+    Ok(Value::Str(ZStr::build(
+        base64::encoded_len(src.len(), true),
+        |dst| base64::base64_encode_to_slice(src, true, dst),
+    )))
 }
 
 fn base64_decode(_vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
-    Ok(opt_bytes(base64::base64_decode(
-        a.str(0).as_bytes(),
-        a.bool(1),
-    )))
+    let s = a.zstr(0);
+    let mut out = Out::new();
+    Ok(
+        if base64::base64_decode_into(s.as_bytes(), a.bool(1), &mut out) {
+            Value::Str(out.finish())
+        } else {
+            Value::Bool(false)
+        },
+    )
 }
 
 /// Registers the `url.c` / `base64.c` functions and constants.

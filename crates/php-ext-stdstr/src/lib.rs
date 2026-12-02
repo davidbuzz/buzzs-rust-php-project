@@ -91,6 +91,36 @@ pub(crate) fn bytes(v: impl Into<ZStr>) -> Value {
     Value::Str(v.into())
 }
 
+/// A [`php_stdstr::sink::ByteSink`] that builds the result `ZStr` in place.
+pub(crate) struct Out(php_runtime::string::ZStrBuilder);
+
+impl Out {
+    pub(crate) const fn new() -> Self {
+        Out(php_runtime::string::ZStrBuilder::new())
+    }
+
+    pub(crate) fn finish(self) -> ZStr {
+        self.0.finish()
+    }
+}
+
+impl php_stdstr::sink::ByteSink for Out {
+    #[inline]
+    fn init(&mut self, capacity: usize) {
+        self.0 = php_runtime::string::ZStrBuilder::with_capacity(capacity);
+    }
+
+    #[inline]
+    fn push_byte(&mut self, b: u8) {
+        self.0.push(b);
+    }
+
+    #[inline]
+    fn push_slice(&mut self, s: &[u8]) {
+        self.0.push_bytes(s);
+    }
+}
+
 /// `string|false`.
 pub(crate) fn opt_bytes(v: Option<Vec<u8>>) -> Value {
     v.map_or(Value::Bool(false), bytes)
