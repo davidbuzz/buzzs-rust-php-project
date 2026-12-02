@@ -2630,6 +2630,18 @@ impl HashTable {
         } else if (offset as u32).wrapping_add(length as u32) > num_in as u32 {
             length = num_in - offset;
         }
+        // A packed table spliced without a replacement: the removed
+        // elements are one slice and the tail slides down over them, all
+        // inside the table, no contents round trip. (An array under
+        // iteration takes the general path, which moves its pointers.)
+        let length = length.max(0);
+        if self.is_packed() && self.used == self.count && replacement.is_none()
+            && !self.has_iterators()
+        {
+            let length = length.min(num_in - offset);
+            return self.splice_packed(offset as u32, length as u32, want_removed);
+        }
+
         // `num_in - MAX(length, 0)` and the replacement, as php-src counts.
         let size = (num_in - length.max(0)).max(0) + replacement.map_or(0, |r| r.len() as i64);
         let mut out = HashTable::with_capacity(usize::try_from(size).unwrap_or(0));
@@ -2711,6 +2723,60 @@ impl HashTable {
         drop(self.replace_contents(out));
         self.reset();
         drop(garbage);
+        removed
+    }
+
+    /// [`splice`](Self::splice) of a packed table without a replacement:
+    /// `length` elements from `offset` (both already clamped into the
+    /// table) move out as the removed table and the rest slides down.
+    fn splice_packed(&mut self, offset: u32, length: u32, want_removed: bool) -> Option<HashTable> {
+        let used = self.used;
+        debug_assert!(self.is_packed() && u64::from(offset) + u64::from(length) <= u64::from(used));
+        // The table is a list: every slot below `used` holds a value, so
+        // `count` equals `used` and follows it.
+        debug_assert_eq!(self.count, used);
+        let removed = want_removed.then(|| HashTable::with_capacity(length as usize));
+        // Take the removed elements out (dropping them when they are not
+        // wanted), so the slide below moves into freed slots.
+        let removed = match removed {
+            Some(mut r) => {
+                // SAFETY: the range is below `used`.
+                unsafe {
+                    for i in offset..offset + length {
+                        let v = (*self.slots().add(i as usize)).take();
+                        let _ = r.push(v.unwrap_or(Value::Null));
+                    }
+                }
+                Some(r)
+            }
+            None => {
+                // SAFETY: the range is below `used`.
+                unsafe {
+                    for i in offset..offset + length {
+                        (*self.slots().add(i as usize)).take();
+                    }
+                }
+                None
+            }
+        };
+        // The tail, without needing `removed`: slide down and clear the
+        // slots it leaves at the end.
+        // SAFETY: below `used`; a value moves down into a freed slot
+        // (`i - length` was freed by an earlier step or by the removal).
+        unsafe {
+            for i in offset + length..used {
+                let v = (*self.slots().add(i as usize)).take();
+                self.slots().add(usize::try_from(i - length).unwrap()).write(v);
+            }
+            let new_used = used - length;
+            for i in new_used..used {
+                (*self.slots().add(i as usize)).take();
+            }
+            self.used = new_used;
+            self.count = new_used;
+            self.next_free = i64::from(new_used);
+        }
+        self.reset();
         removed
     }
 }
