@@ -1581,3 +1581,15 @@ above 0.15M. The variance check already takes its shortcuts
 (`builtin_only`, `named_in_proto`); the 1,208 `class_subtype_of_type`
 calls left need real lookups. Vector growth (`finish_grow`, 152k calls)
 is mostly compiling outside `compile_source_default` (lazy bodies).
+
+PGO, ae224579: Laravel PHPUnit 1,124.5M (ac67ded8: 1,125.4M; C 982.9M),
+route:list 640.7M (641.1M). Binary `target/perfwork/php-pgo-c5`.
+
+Tried, not kept: the planned call testing its variable arguments as it
+copies them (one pass instead of a check pass then a copy pass), for a
+frame the same function's last return released (undone by
+`unbind_planned` on an undefined or reference argument): fcall 624 ->
+611, but Laravel PHPUnit 1,194.90M -> 1,195.07M (plain): most of its
+calls ready a frame another function released, which pays the extra
+tests without the gain. Patch kept in `target/perfwork/fused-args.patch`
+(with its test) should the readying change.
