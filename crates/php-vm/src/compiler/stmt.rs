@@ -292,7 +292,7 @@ impl Compiler<'_> {
         self.patch(to_cond, cond_at);
         self.f().line = cond.span.line;
         let c = self.compile_expr(cond)?;
-        self.emit(Op::JmpNz(c, start));
+        self.emit_back_jump(Op::JmpNz(c, start));
         self.finish_loop(info, cond_at);
         Ok(())
     }
@@ -307,7 +307,7 @@ impl Compiler<'_> {
         let cont = self.here();
         self.f().line = cond.span.line;
         let c = self.compile_expr(cond)?;
-        self.emit(Op::JmpNz(c, start));
+        self.emit_back_jump(Op::JmpNz(c, start));
         self.finish_loop(info, cont);
         Ok(())
     }
@@ -346,8 +346,8 @@ impl Compiler<'_> {
             }
         }
         match c {
-            Some(c) => self.emit(Op::JmpNz(c, start)),
-            None => self.emit(Op::Jmp(start)),
+            Some(c) => self.emit_back_jump(Op::JmpNz(c, start)),
+            None => self.emit_back_jump(Op::Jmp(start)),
         };
         self.finish_loop(info, cont);
         Ok(())
@@ -1153,7 +1153,7 @@ impl Compiler<'_> {
         self.push_loop(LoopKind::Loop, Cleanup::FeFree(iter));
         self.compile_stmt(body)?;
         let info = self.pop_loop();
-        self.emit(Op::Jmp(fetch_at));
+        self.emit_back_jump(Op::Jmp(fetch_at));
         self.patch_here(reset);
         self.patch_here(fetch);
         self.emit(Op::FeFree { iter });

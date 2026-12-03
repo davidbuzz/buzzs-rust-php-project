@@ -98,6 +98,11 @@ const _: () = {
     assert!(std::mem::size_of::<Inst>() == 32);
 };
 
+/// [`Tape::loop_known`]: not known, no loop, a loop.
+const LOOP_UNKNOWN: u8 = 0;
+const LOOP_NO: u8 = 1;
+const LOOP_YES: u8 = 2;
+
 /// An op array's tape ([`OpArray::tape`]), decoded when the op array first
 /// runs in [`run_tape`].
 ///
@@ -180,6 +185,10 @@ pub(crate) struct Tape {
     untaped_runs: std::cell::Cell<u32>,
     /// Whether the op array was looked at for a loop.
     loop_checked: std::cell::Cell<bool>,
+    /// Whether the op array has a loop (a backward jump), as the compiler
+    /// knew it ([`Tape::compiled`]): `LOOP_UNKNOWN` for an op array made
+    /// elsewhere, which [`Tape::ready`] then scans on its first count.
+    loop_known: std::cell::Cell<u8>,
 }
 
 /// How many times its op count in hot ops an op array without a loop runs
@@ -233,7 +242,7 @@ impl Tape {
         // once, for which building the tape (~340 instructions an op) cost
         // more than it saved. (Laravel PHPUnit -3.9M, a cold-code workload
         // of 1,500 classes -7% of its run time.)
-        if !self.loop_checked.replace(true) && has_backward_jump(code) {
+        if !self.loop_checked.replace(true) && self.has_loop(code) {
             let ahead = if LOOPS_AT_ONCE.get() {
                 u32::MAX
             } else {
@@ -244,6 +253,32 @@ impl Tape {
         let n = self.untaped_runs.get().saturating_add(1);
         self.untaped_runs.set(n);
         n as usize > TAPE_AFTER * code.ops.len()
+    }
+
+    /// The tape of an op array the compiler just made, which knows
+    /// whether it emitted a backward jump (a loop or a `goto` back): the
+    /// first run then skips the scan for one (~12 instructions an op).
+    pub(crate) fn compiled(has_loop: bool) -> Self {
+        let tape = Tape::default();
+        tape.loop_known
+            .set(if has_loop { LOOP_YES } else { LOOP_NO });
+        tape
+    }
+
+    /// Whether `code` has a backward jump: as the compiler said, else
+    /// scanned.
+    fn has_loop(&self, code: &OpArray) -> bool {
+        match self.loop_known.get() {
+            LOOP_UNKNOWN => has_backward_jump(code),
+            known => {
+                // (The optimizer may drop a loop, never add one.)
+                debug_assert!(
+                    known == LOOP_YES || !has_backward_jump(code),
+                    "a backward jump the compiler did not mark"
+                );
+                known == LOOP_YES
+            }
+        }
     }
 
     /// Whether the instructions are decoded.

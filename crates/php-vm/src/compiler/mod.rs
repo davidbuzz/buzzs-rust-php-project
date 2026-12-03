@@ -537,6 +537,10 @@ pub(crate) struct FnCtx {
     /// See [`OpArray::static_vars`].
     pub static_vars: Vec<crate::opcode::StaticVarDecl>,
     pub try_table: Vec<(TryEntry, Label)>,
+    /// A backward jump was emitted (a loop, or a `goto` to an earlier
+    /// label): the tape's first run need not scan for one
+    /// (`Tape::compiled`).
+    pub back_jump: bool,
     pub loops: Vec<LoopInfo>,
     pub finally_stack: Vec<u32>,
     pub labels: FxMap<Vec<u8>, (Label, Vec<usize>)>,
@@ -634,6 +638,7 @@ impl FnCtx {
             num_statics: 0,
             static_vars: Vec::new(),
             try_table: Vec::new(),
+            back_jump: false,
             loops: Vec::new(),
             finally_stack: Vec::new(),
             labels: FxMap::default(),
@@ -1092,6 +1097,12 @@ impl Compiler<'_> {
         }
     }
 
+    /// [`Compiler::emit`] of a jump back to an earlier op (a loop's).
+    pub(crate) fn emit_back_jump(&mut self, op: Op) -> usize {
+        self.f().back_jump = true;
+        self.emit(op)
+    }
+
     pub(crate) fn emit(&mut self, op: Op) -> usize {
         let f = self.f();
         let line = f.line;
@@ -1355,8 +1366,10 @@ impl Compiler<'_> {
             }
             if let Op::Jmp(t) = &mut f.ops[at] {
                 *t = target_op;
+                f.back_jump |= target_op as usize <= at;
             }
         }
+        let back_jump = f.back_jump;
         let mut try_table: Vec<(TryEntry, Label)> = std::mem::take(&mut f.try_table);
         try_table.sort_by(|a, b| b.0.try_start.cmp(&a.0.try_start));
         let mut op_array = OpArray {
@@ -1376,7 +1389,12 @@ impl Compiler<'_> {
             filename: self.filename.clone(),
             strict_types: self.strict_types,
             decls: f.decls.unwrap_or_else(|| self.empty_decls.clone()),
-            lowered: crate::exec::tape::Lowered::default(),
+            fcall_cache: std::cell::RefCell::default(),
+            class_cache: std::cell::RefCell::default(),
+            rt_cache: crate::rtcache::RuntimeCache::default(),
+            prop_cache: std::cell::RefCell::default(),
+            method_cache: std::cell::RefCell::default(),
+            tape: crate::exec::tape::Tape::compiled(back_jump),
             cv_index: std::cell::OnceCell::new(),
         };
         // Optimizer passes run when opcache.optimization_level is nonzero

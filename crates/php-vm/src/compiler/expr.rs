@@ -3080,7 +3080,7 @@ impl Compiler<'_> {
             key: Some(Operand::Tmp(key)),
             val: Operand::Tmp(ret),
         });
-        self.emit(Op::Jmp(fetch_at));
+        self.emit_back_jump(Op::Jmp(fetch_at));
         self.patch_here(reset);
         self.patch_here(fetch);
         self.emit(Op::FeFree { iter });
