@@ -1223,12 +1223,33 @@ macro_rules! tape_ops {
                     TOp::AssignC => {
                         let s = st.cvs.add(inst.b as usize).cast::<Option<Value>>();
                         let d = st.cvs.add(inst.a as usize).cast::<Option<Value>>();
-                        if !matches!(&*s, Some(Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)))
-                            || !matches!(&*d, None | Some(Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)))
+                        if !(*s).as_ref().is_some_and(owns_nothing)
+                            || !(*d).as_ref().is_none_or(owns_nothing)
                         {
-                            // A string, an array or an object on either
-                            // side: copied and released out of line, then
-                            // the poll every releasing op ends with.
+                            // A counted string on either side, the other
+                            // side a scalar or a string: the copy is a
+                            // reference count, the release of the old
+                            // string a decrement (it runs no user code: no
+                            // poll). Made first, as `$x = $x` names one slot.
+                            if let (Some(sv), true) = (
+                                (*s).as_ref().filter(|v| owns_nothing(v) || matches!(v, Value::Str(_))),
+                                (*d).as_ref().is_none_or(|v| owns_nothing(v) || matches!(v, Value::Str(_))),
+                            ) {
+                                let copy = match sv {
+                                    Value::Str(z) => Value::Str(z.clone()),
+                                    // SAFETY: a scalar owns nothing: its
+                                    // bits are its copy.
+                                    v => std::ptr::read(v),
+                                };
+                                if let Some(Value::Str(old)) = std::ptr::replace(d, Some(copy)) {
+                                    drop(old);
+                                }
+                                ip = ip.add(1);
+                                continue;
+                            }
+                            // An array or an object on either side: copied
+                            // and released out of line, then the poll every
+                            // releasing op ends with.
                             if !scalar::assign_cv_any(st.f, inst, false) {
                                 return step_out(ip);
                             }
@@ -1252,9 +1273,18 @@ macro_rules! tape_ops {
                         // temporary (a string, an array or an object as
                         // well: `hot::assign_cv_in` moves them); the
                         // variable's old value must own nothing.
-                        if matches!(&*s, Value::Reference(_))
-                            || !matches!(&*d, None | Some(Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)))
-                        {
+                        if matches!(&*s, Value::Reference(_)) || !(*d).as_ref().is_none_or(owns_nothing) {
+                            if !matches!(&*s, Value::Reference(_)) && matches!(&*d, Some(Value::Str(_))) {
+                                // Over a counted string: moved in, the old
+                                // string released (a decrement, no user
+                                // code: no poll).
+                                if let Some(Value::Str(old)) = std::ptr::replace(d, Some(std::ptr::read(s))) {
+                                    drop(old);
+                                }
+                                std::ptr::write(s, Value::Null);
+                                ip = ip.add(1);
+                                continue;
+                            }
                             // As in `AssignC`.
                             if !scalar::assign_cv_any(st.f, inst, true) {
                                 return step_out(ip);
@@ -2222,6 +2252,22 @@ fn has_backward_jump(code: &OpArray) -> bool {
 
 pub(super) fn worth_entering(code: &Code, at: usize) -> bool {
     code.tape.ready(code) && code.tape.get(code).get(at).is_some_and(|inst| inst.enter)
+}
+
+/// Whether `v` owns nothing, so that its bits are its copy and it is
+/// overwritten without a release: a scalar, or a string that is not
+/// counted (in-word, or interned: `ZStr`'s clone and drop do nothing for
+/// those). A literal or class-name string assigned over another one
+/// (`$r = f($s)` returning `'xyz'`) took the out-of-line
+/// `scalar::assign_cv_any`, ~46 instructions.
+#[inline(always)]
+#[allow(clippy::inline_always)] // part of the assignment instructions
+fn owns_nothing(v: &Value) -> bool {
+    match v {
+        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) => true,
+        Value::Str(s) => !s.is_counted(),
+        _ => false,
+    }
 }
 
 /// Whether the tape of `code` may run on frame `f`: its slots are where
