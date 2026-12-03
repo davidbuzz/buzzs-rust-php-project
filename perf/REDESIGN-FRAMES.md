@@ -1651,3 +1651,14 @@ it would add an allocation per keyed element, not tried), `Param` 256,
 `ClassMember` 224, php-vm `UserFunction` 336 (moved twice per compiled
 function), `PendingCall` 216 (its pushes show only 0.17M of memcpy),
 `Frame` 312, `Op` 32, `Expr` 72, `Stmt` 96.
+
+#### PGO builds vary from build to build (3 Dec 2026)
+
+Two PGO builds of the same commit (9a4b32e5) differ: Laravel PHPUnit
+1,125.1M and 1,115.9M, route:list 641.1M and 636.1M; the binaries
+differ. Laravel is not in the training set, so its code layout and
+inlining follow profile counts that change from run to run (parallel
+training, timing). A single PGO build is not a measurement of a change
+to within ~1%: judge changes on plain builds (reproducible to ~0.05M)
+and report PGO numbers as a range or the best of two builds. Binaries:
+`target/perfwork/php-pgo-c7` (1,125.1M), `php-pgo-c7b` (1,115.9M).
