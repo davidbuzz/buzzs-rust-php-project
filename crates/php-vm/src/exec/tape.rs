@@ -206,11 +206,26 @@ impl Tape {
     /// a loop going round). Building costs some 340 instructions per op,
     /// more than running the ops of a body that runs once (a file's main
     /// code, much of an application's bootstrap) the general way.
-    #[inline]
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // once per untaped hot op of `Vm::run`
     pub(crate) fn ready(&self, code: &OpArray) -> bool {
         if code.lowered.get().is_some() && self.prepared.get().is_some() {
             return true;
         }
+        if !self.loop_checked.get() {
+            return self.ready_first(code);
+        }
+        let n = self.untaped_runs.get().saturating_add(1);
+        self.untaped_runs.set(n);
+        n as usize > TAPE_AFTER * code.ops.len()
+    }
+
+    /// [`Tape::ready`]'s first count for an op array: its loop test.
+    /// (Out of line: the count inlined into `Vm::run` is a few
+    /// instructions, against ~30 for the call it was.)
+    #[cold]
+    #[inline(never)]
+    fn ready_first(&self, code: &OpArray) -> bool {
         // An op array with a loop (a backward jump) runs untaped for
         // twice its op count in hot ops, one without for three times
         // that: a loop is where a tape pays, but much of an application's
@@ -2235,12 +2250,6 @@ fn likely_next(code: &OpArray, i: usize) -> usize {
     }
 }
 
-/// Whether `Vm::run` enters the tape at the op at `at` of `code` at once
-/// (the tape is decoded on first use): it has a specialised instruction
-/// and so has the op that most likely follows it ([`lower`] works that
-/// out). Any other hot op `Vm::run` runs itself first (`hot::step`), and
-/// it enters the tape when the op after that one is a hot op too.
-#[inline]
 /// Whether an op of `code` jumps back to it or to an earlier op.
 fn has_backward_jump(code: &OpArray) -> bool {
     code.ops.iter().enumerate().any(|(i, op)| {
@@ -2250,7 +2259,13 @@ fn has_backward_jump(code: &OpArray) -> bool {
     })
 }
 
-pub(super) fn worth_entering(code: &Code, at: usize) -> bool {
+/// Whether `Vm::run` enters the tape at the op at `at` of `code` at once
+/// (the tape is decoded on first use): it has a specialised instruction
+/// and so has the op that most likely follows it ([`lower`] works that
+/// out). Any other hot op `Vm::run` runs itself first (`hot::step`), and
+/// it enters the tape when the op after that one is a hot op too.
+#[inline]
+pub(super) fn worth_entering(code: &OpArray, at: usize) -> bool {
     code.tape.ready(code) && code.tape.get(code).get(at).is_some_and(|inst| inst.enter)
 }
 
