@@ -525,6 +525,8 @@ impl Compiler<'_> {
             f.ops.reserve_exact(ops);
             f.lines.reserve_exact(ops);
             f.literals.reserve_exact((bytes / 40).clamp(2, 4096));
+            // (~1 place, a property or element path, per 40 bytes.)
+            f.places.reserve_exact((bytes / 40).clamp(1, 2048));
         }
         self.fns.push(f);
         let r = self.compile_body_inner(spec, body);
