@@ -1958,8 +1958,10 @@ impl Vm {
                 }
             }
         }
+        // (One walk over the method table for the checks below.)
+        let scan = crate::variance::scan_methods(&cls);
         if cc.error.is_none() {
-            crate::variance::check_class(self, &cls, &mut cc);
+            crate::variance::check_class(self, &cls, &mut cc, &scan);
         }
         // Deprecations of the checks before a failing one are emitted
         // ahead of its fatal error.
@@ -2011,13 +2013,13 @@ impl Vm {
         let explicit_abstract = cls.flags & cflags::EXPLICIT_ABSTRACT != 0;
         if !cls.is_interface() && !cls.is_trait() {
             let mut missing: Vec<String> = Vec::new();
-            // Most classes have no abstract method left: found by a walk
-            // over the table's values, without the name lookup per method
-            // of the ordered walk (which gives the message's order).
+            // Most classes have no abstract method left: found by the walk
+            // of `scan_methods`, without the name lookup per method of the
+            // ordered walk (which gives the message's order).
             let is_missing = |m: &Rc<Method>| {
                 m.is_abstract() && (!explicit_abstract || m.visibility() == flags::PRIVATE)
             };
-            let any_missing = cls.methods.values().any(is_missing);
+            let any_missing = scan.abstract_missing;
             for lcname in cls.method_order.iter().filter(|_| any_missing) {
                 if let Some(m) = cls.methods.get(lcname) {
                     if is_missing(m) {

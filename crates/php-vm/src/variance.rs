@@ -1192,7 +1192,47 @@ fn named_interfaces(vm: &Vm, cls: &Rc<Class>) -> Option<Vec<Rc<Class>>> {
 
 /// Checks the overriding methods of a freshly linked class against their
 /// parent and interface prototypes.
-pub(crate) fn check_class(vm: &Vm, cls: &Rc<Class>, out: &mut ClassCheck) {
+/// What one walk over a linked class's method table finds, for
+/// [`check_class`] and the abstract-method check of `Vm::link_class`
+/// (each walked the whole table, inherited methods included).
+pub(crate) struct MethodScan {
+    /// The methods whose scope is the class.
+    own: usize,
+    /// Whether an inherited method comes from an interface (for
+    /// `interface_method_protos`).
+    from_interface: bool,
+    /// Whether a method is abstract that the class must implement
+    /// (`zend_verify_abstract_class`: an explicitly abstract class only
+    /// its private abstract methods).
+    pub(crate) abstract_missing: bool,
+}
+
+/// The [`MethodScan`] of `cls`.
+pub(crate) fn scan_methods(cls: &Rc<Class>) -> MethodScan {
+    let explicit_abstract = cls.flags & cflags::EXPLICIT_ABSTRACT != 0;
+    let has_interfaces = !cls.interfaces.is_empty();
+    let mut scan = MethodScan {
+        own: 0,
+        from_interface: false,
+        abstract_missing: false,
+    };
+    for m in cls.methods.values() {
+        if m.is_abstract() {
+            scan.abstract_missing |= !explicit_abstract || m.visibility() == flags::PRIVATE;
+        }
+        if m.is_scope(cls) {
+            scan.own += 1;
+        } else if has_interfaces && !scan.from_interface && m.is_abstract() {
+            // (An interface's methods are abstract, the compiler's and
+            // `ClassBuilder::abstract_method`'s: the flag first spares the
+            // scope's upgrade for each inherited concrete method.)
+            scan.from_interface = m.scope().is_interface();
+        }
+    }
+    scan
+}
+
+pub(crate) fn check_class(vm: &Vm, cls: &Rc<Class>, out: &mut ClassCheck, scan: &MethodScan) {
     check_constant_variance(vm, cls, out);
     if out.error.is_some() {
         return;
@@ -1241,20 +1281,7 @@ pub(crate) fn check_class(vm: &Vm, cls: &Rc<Class>, out: &mut ClassCheck) {
         .collect();
     // The class's own methods, in `method_order`; once all were seen, the
     // rest (inherited ones) would only be looked up to be skipped.
-    // (One walk over the table for both: the count of own methods, and
-    // whether any method comes from an interface, which
-    // `interface_method_protos` looks for.)
-    let (own, from_interface) = cls.methods.values().fold((0, false), |(own, from), m| {
-        if m.is_scope(cls) {
-            (own + 1, from)
-        } else {
-            // (An interface's methods are abstract, the compiler's and
-            // `ClassBuilder::abstract_method`'s: the flag first spares the
-            // scope's upgrade for each inherited concrete method.)
-            let iface = !cls.interfaces.is_empty() && m.is_abstract() && m.scope().is_interface();
-            (own, from || iface)
-        }
-    });
+    let (own, from_interface) = (scan.own, scan.from_interface);
     let mut seen = 0;
     for lc in &cls.method_order {
         if seen == own {
