@@ -1602,3 +1602,17 @@ parent is already known while compiling (`zend_try_early_bind` inside
 out linking that ours does at run time; compare inclusive totals
 (e.g. `php_array_walk` 131.1M vs our `array_walk` 139.6M, profiling
 build) rather than runtime splits.
+
+b88f7ef3: untaped returns (`Vm::return_simple`) test `: static`/`: self`
+with the frame's scope and called class, as `return_plain` does; before,
+`return $this` / `new static` from a `: static` method took
+`return_generic` (~370 instructions). cold.php -1.25M, Laravel +0.1M
+(its such returns are taped already).
+
+Leads not yet taken (Laravel PHPUnit profile, 3 Dec): memcpy is 48.8M
+in total (4%), most of it compiling: `region_realloc` from vector growth
+(4.8M, 7.7k large reallocs), the lexer's `scan_label` (2.5M, 170k
+copies), `finish_fn`/`compile_body` boxing (3.4M). The untaped call
+(`push_simple_ucall`, ~380 a call in cold.php) and return are tuned
+line by line already: what is left is the number of fields a call
+touches.
