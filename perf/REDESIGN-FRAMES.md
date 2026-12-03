@@ -1698,3 +1698,30 @@ per 40 bytes), like ops/lines/literals: Laravel PHPUnit 1,179.43M ->
 1,178.39M. Doc comments are most of `lex_from`'s copies (owned, as C's
 are). Left: `Place::segs` first allocations (18k; plain-variable places
 have none, so reserving up front would waste).
+
+#### Runtime profile at 82073b5e: nothing left that a small change fixes (3 Dec 2026)
+
+Laravel PHPUnit, profiling build, runtime (all minus compiling) 280.3M.
+Checked, and each is near its floor or already below C:
+
+- Dynamic linking: our whole `php -r ''` start is 21.2M (ld.so 6.3M),
+  C's 56.3M (ld.so 25.7M). Lazy binding would not pay: the libraries
+  (ICU, OpenSSL, libxml2) are BIND_NOW themselves.
+- Parse region: `alloc_while_region` is ~24 instructions per block
+  including the call (owner test, bump, store); inlining it at every
+  allocation site would save ~5 of them (~3.7M) for a lot of code.
+- Class linking, 1,453 classes: `build_class` 12.7M (8.7k a class),
+  `check_class` 6.1M (one `Obligation::check` ~460 per method checked,
+  the signature comparison itself), trait binding 5.6M. The method-table
+  lookups (`HashMap<ZStr,_>::get`, 31k from `check_class`, 26k from
+  `build_class`) cost ~56 each.
+- Planned calls: `return_plain` 31.5k returns at ~307 inclusive,
+  `call_plain` 20.4k; untaped `push_simple_ucall` 22.7k, `return_simple`
+  14.4k at ~430 inclusive. Together ~25M of their own.
+- `global $v; return $v['x'];` (micro `global`, 1,180 vs C 251): the
+  bind is the cached one (~135), the read through the reference the
+  ref-lean path (~120 with a literal key), the rest the call.
+
+So the gap (ours ~280M vs C's ~136M at runtime) is the number of steps
+per call and per op, not any one hot function: the call-path redesign
+described under "The interpreted call is the target" is what is left.
