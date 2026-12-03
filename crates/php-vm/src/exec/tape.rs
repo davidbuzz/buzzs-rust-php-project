@@ -233,9 +233,13 @@ impl Tape {
         n as usize > TAPE_AFTER * code.ops.len()
     }
 
-    /// The instructions, decoded from `code` on first use (by whichever
-    /// thread runs it first), with this thread's plan slots and JIT tables
-    /// made the first time this thread runs them.
+    /// Whether the instructions are decoded.
+    #[inline]
+    pub(crate) fn is_built(&self) -> bool {
+        self.insts.get().is_some()
+    }
+
+    /// The instructions, decoded from `code` on first use.
     #[inline]
     pub(crate) fn get<'a>(&self, code: &'a OpArray) -> &'a [Inst] {
         let tape: &'a [Inst] = code.lowered.insts(code);
@@ -2332,7 +2336,7 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
             // counting them ([`Tape::ready`]); `run_steps` below would run
             // its loops without a count.
             flush(vm, &mut prep);
-            return (ip | switched, NO_SAFE_POINT);
+            return (ip | switched, hot::UNTAPED);
         }
         let at = if can {
             let tape: &[Inst] = c.tape.get(c);

@@ -204,6 +204,14 @@ pub(super) const THREW: usize = usize::MAX - 2;
 /// released and popped, and the value is in `Vm::tape_base_value`.
 pub(super) const BASE_RETURNED: usize = usize::MAX - 3;
 
+/// The second half of [`super::tape::run_tape`]'s result when the frame it
+/// was to run (the one it was entered in, or one a call or return switched
+/// to) has no tape yet (`Tape::ready`): nothing ran in that frame, and the
+/// op at the returned `ip` is still to run, by `Vm::run`'s own fast paths
+/// ([`step`]) first. (Taken for a declined op, it went to the generic
+/// handler: every second hot op of an untaped op array did.)
+pub(super) const UNTAPED: usize = usize::MAX - 4;
+
 /// Whether `op` is a call or a return [`super::tape::run_tape`] makes itself when its
 /// fast path applies (`Vm::push_simple_ucall`, `Vm::return_simple`).
 #[inline(always)]

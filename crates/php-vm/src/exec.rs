@@ -1184,6 +1184,12 @@ impl Vm {
         let outer = std::mem::replace(&mut self.tape_base, base + 1);
         let (next, last) = tape::run_tape(self, base, ip);
         self.tape_base = outer;
+        // (Untaped: `Vm::run` runs the op, its fast path first.)
+        let last = if last == hot::UNTAPED {
+            hot::NO_SAFE_POINT
+        } else {
+            last
+        };
         if last == hot::BASE_RETURNED {
             let v = std::mem::take(&mut self.tape_base_value);
             if Self::safe_point_due() {
@@ -1675,7 +1681,10 @@ impl Vm {
                                 ip = self.safe_point(ip, op)?;
                                 continue 'ops;
                             }
-                            if !ops.get(ip).is_some_and(hot::enters_hot) {
+                            // (An op array without its tape yet runs op by
+                            // op here: `run_tape` would only hand the next
+                            // op back.)
+                            if !code.tape.is_built() || !ops.get(ip).is_some_and(hot::enters_hot) {
                                 continue 'ops;
                             }
                             ip
@@ -1704,6 +1713,12 @@ impl Vm {
                             // frame holds this op array.
                             code = unsafe { &*Rc::as_ptr(self.frame().code()) };
                             ops = &code.ops;
+                        }
+                        if last == hot::UNTAPED {
+                            // No tape yet: the op runs through
+                            // `hot::step` above, not as a declined one.
+                            ip = next;
+                            continue 'ops;
                         }
                         if last != hot::NO_SAFE_POINT {
                             // A builtin called on the tape threw: the frame's
