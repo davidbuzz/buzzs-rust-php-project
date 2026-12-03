@@ -1324,3 +1324,31 @@ handlers. Ours keeps the value in both places and syncs on every write,
 which is why the tape refuses such frames. Letting the tape run in them
 means making its CV-writing rows sync (or making the table point at the
 slots, as C does): the next structural step on this path.
+
+#### After the symbol-table fixes (29c2e824, 5c0952bb, 3 Dec 2026)
+
+Laravel PHPUnit, profile-guided build: 1,154.5M -> **1,143.6M** (C 982.9M,
+1.16x); route:list 649.1M. A function that includes a file now gets its
+variables back into its slots when the include returns, so PHPUnit's
+preload loop stays on the tape.
+
+Runtime only (profiling build, compile excluded): 326M. Call counts from
+callgrind: `run_tape` entered 19,004 times (the ~79,000 tape exits above
+are gone but for these), `step_ext` 27,476, `run_steps` 1,992;
+`return_plain` 33,751 (~200 instructions of its own each), tape
+`call_plain` 22,199, general-loop `push_simple_ucall` 16,230, `op_do_call`
+5,725, `op_init_method_call_op` 3,698, `op_send` 3,402.
+
+Measured and set aside (small or already at C's shape):
+- class linking: 1,453 classes, ~28M (`build_class` 13.8M inclusive, mostly
+  method/property table inserts inlined from hashbrown; `check_class` 7.5M;
+  trait binding 6M): ~19k instructions a class. A 2x gain here is ~1%.
+- include paths: 3,202 `tsrm_realpath` calls, ~3,100 instructions each
+  (FNV key of the full path, one `lstat` for the file, cache hits for its
+  directories), the same walk as php-src's.
+- tape building: 32,802 ops lowered, ~11M.
+
+The remaining gap is still the call path and dispatch (step 3 of the plan
+above): `return_plain` + `call_plain` + `push_simple_ucall` + `run_call`
+self costs are ~20M for ~56,000 calls and returns, against ~120
+instructions a call in C's handlers.
