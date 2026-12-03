@@ -1725,3 +1725,28 @@ Checked, and each is near its floor or already below C:
 So the gap (ours ~280M vs C's ~136M at runtime) is the number of steps
 per call and per op, not any one hot function: the call-path redesign
 described under "The interpreted call is the target" is what is left.
+
+#### What the call-path redesign could gain on Laravel (3 Dec 2026)
+
+The `fcall` micro (one function called 200k times) overstates the call
+path for applications. Laravel PHPUnit makes ~52k user calls per run;
+the call and return functions' own cost there (runtime, profiling
+build) is `return_plain` 7.1M, `call_plain` 5.6M, `push_simple_ucall`
+4.7M, `run_call` 3.9M, `return_simple` 3.3M: ~25M, 2% of the run.
+Readying a pooled frame for another function (`ready_frame_slow`) is
+only 3.4M of it. Halving the whole path would gain ~1%: worth doing for
+the micro benchmarks and hot loops the JIT does not take, but it does
+not close Laravel's gap (~280M vs C's ~136M at runtime), which has no
+part larger than a few percent.
+
+`call_plain` in the micro, instruction by instruction (245 per call):
+no dead work; ~20 for the plan slot `RefCell` borrow and the
+prologue/epilogue (6 saved registers), ~40 for the argument checks and
+copies of two variables, ~30 frame field stores, the rest tests of the
+plan's kind, `$this`, `typed`, `defaults`, `bound` and the observer.
+
+Method-table lookups (`HashMap<ZStr, _>::get`, one instantiation by
+identical code folding): ~45 instructions on a first-probe hit with a
+cached hash, of which 14 are the saved-register prologue/epilogue the
+miss path needs; a hand-inlined first-probe check before the call would
+save ~1.5M on Laravel.
