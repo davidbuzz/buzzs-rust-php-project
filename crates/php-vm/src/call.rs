@@ -2674,14 +2674,27 @@ impl Vm {
             // unused (`Vm::op_return_raw` runs it in this frame). A
             // literal is copied (a shared, immutable value). These were
             // `return_generic`'s cases: a second run of every test above.
+            // In the frame's class context (`self`, `parent`, `static`),
+            // as `return_plain` tests it: a method returning `$this` or
+            // `new static` from a `: static` function was `return_generic`'s
+            // (~370 instructions a return).
+            let crate::vm::ReturnParts {
+                scope: in_scope,
+                called: late_bound,
+                slots,
+                code,
+                ..
+            } = frame.return_parts_mut();
+            let accepts =
+                |v: &Value| return_accepts_in(rt, v, in_scope.as_ref(), late_bound.as_ref());
             let src: Result<&mut Value, Value> = match val {
                 Operand::Cv(cv) => {
-                    let Some(slot) = frame.slots.cvs_mut().get_mut(cv as usize) else {
+                    let Some(slot) = slots.cvs_mut().get_mut(cv as usize) else {
                         return self.return_generic::<false>(val, base, ip);
                     };
                     match slot.get() {
                         Some(v) if returns_directly(v) => {
-                            if rt.is_some() && !return_accepts(rt, v) {
+                            if rt.is_some() && !accepts(v) {
                                 return self.return_generic::<false>(val, base, ip);
                             }
                             Ok(slot.as_mut().as_mut()?)
@@ -2690,20 +2703,20 @@ impl Vm {
                         // handles' own `clone`), where `Value::clone` is an
                         // out-of-line call dispatching on the tag again.
                         Some(v @ Value::Array(a)) => {
-                            if rt.is_some() && !return_accepts(rt, v) {
+                            if rt.is_some() && !accepts(v) {
                                 return self.return_generic::<false>(val, base, ip);
                             }
                             Err(Value::Array(a.clone()))
                         }
                         Some(v @ Value::Object(o)) => {
-                            if rt.is_some() && !return_accepts(rt, v) {
+                            if rt.is_some() && !accepts(v) {
                                 return self.return_generic::<false>(val, base, ip);
                             }
                             Err(Value::Object(o.clone()))
                         }
                         Some(Value::Reference(r)) => {
                             let v = r.get();
-                            if rt.is_some() && !return_accepts(rt, &v) {
+                            if rt.is_some() && !accepts(&v) {
                                 return self.return_generic::<false>(val, base, ip);
                             }
                             Err(v)
@@ -2711,20 +2724,20 @@ impl Vm {
                         _ => return self.return_generic::<false>(val, base, ip),
                     }
                 }
-                Operand::Tmp(t) => match frame.slots.tmps_mut().get_mut(t as usize) {
+                Operand::Tmp(t) => match slots.tmps_mut().get_mut(t as usize) {
                     Some(slot)
                         if !matches!(slot, Value::Reference(_))
                             && (dst.is_some() || !may_destruct(slot))
-                            && (rt.is_none() || return_accepts(rt, slot)) =>
+                            && (rt.is_none() || accepts(slot)) =>
                     {
                         Ok(slot)
                     }
                     _ => return self.return_generic::<false>(val, base, ip),
                 },
-                Operand::Lit(l) => match frame.code().literals.get(l as usize) {
+                Operand::Lit(l) => match code.literals.get(l as usize) {
                     Some(lit)
                         if !matches!(lit, Value::Reference(_))
-                            && (rt.is_none() || return_accepts(rt, lit)) =>
+                            && (rt.is_none() || accepts(lit)) =>
                     {
                         Err(clone_value(lit))
                     }
