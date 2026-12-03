@@ -2458,7 +2458,15 @@ impl Vm {
             return None;
         }
         let frame = self.frames.last_mut()?;
-        if frame.symtab_attached() {
+        // A frame with a symbol table (file-level code, `compact()`,
+        // `$$name`) keeps its variables there too: the in-place call reads
+        // none when every argument is a literal (`function_exists('x')`
+        // guards of helper files), and its result goes to a temporary.
+        if frame.symtab_attached()
+            && !fc.vals[..usize::from(fc.argc).min(3)]
+                .iter()
+                .all(|v| matches!(v, Operand::Lit(_)))
+        {
             return None;
         }
         // The builtin's handle straight from its cache entry, tested
