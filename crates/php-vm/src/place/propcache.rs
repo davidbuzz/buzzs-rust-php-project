@@ -609,6 +609,42 @@ fn store_over(cur: &mut Value, value: &Value) -> Probe<Option<Value>> {
     })
 }
 
+/// `zend_std_write_property` adding a dynamic property that does not exist
+/// yet, where nothing else can happen: the class allows dynamic properties
+/// (no deprecation, `#[AllowDynamicProperties]` or `stdClass`), has no
+/// `__set()`, and is no enum or readonly class. (Left to the generic walk,
+/// each first `$o->name = ...` of a `stdClass` cost ~2,900 instructions
+/// after the cache miss.)
+#[cold]
+fn create_dynamic(
+    key: &Key,
+    data: &ObjectData,
+    code: &OpArray,
+    value: &Value,
+) -> Probe<Option<Value>> {
+    use crate::class::cflags;
+    let cls = &data.class;
+    if cls.flags & cflags::ALLOW_DYNAMIC == 0
+        || cls.flags & (cflags::READONLY | cflags::NO_DYNAMIC_PROPERTIES) != 0
+        || cls.is_enum()
+        || cls.magic.set.is_some()
+        || cls.hooks.is_some()
+    {
+        return Probe::Slow;
+    }
+    let Some(Value::Str(name)) = code.literals.get(key.lit as usize) else {
+        return Probe::Slow;
+    };
+    let akey = ArrayKey::Str(name.clone());
+    let mut table = data.dynamic.borrow_mut();
+    let t = table.get_or_insert_with(Box::default);
+    if t.contains_key(&akey) {
+        return Probe::Slow;
+    }
+    t.insert(akey, value.clone());
+    Probe::Hit(None)
+}
+
 /// `ZEND_ASSIGN_OBJ` into the property `key` describes: over its current
 /// non-reference value, or into an undefined declared slot that php-src
 /// writes without `__set()`: one never initialized nor unset (a typed
@@ -623,7 +659,10 @@ fn store_value(
     value: &Value,
 ) -> Probe<Option<Value>> {
     if key.flags & PC_DYN != 0 {
-        return with_value_mut(key, data, code, |cur| store_over(cur, value));
+        return match with_value_mut(key, data, code, |cur| store_over(cur, value)) {
+            Probe::Slow => create_dynamic(key, data, code, value),
+            res => res,
+        };
     }
     let idx = key.slot as usize;
     let mut slots = data.slots.borrow_mut();
