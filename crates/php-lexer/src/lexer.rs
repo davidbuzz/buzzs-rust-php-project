@@ -150,9 +150,13 @@ fn keyword(label: &[u8]) -> Option<TokenKind> {
     if !(2..=KEYWORD_MAX_LEN).contains(&len) || !KEYWORD_FIRST[usize::from(label[0])] {
         return None;
     }
+    // Lower-cased while copied, byte by byte: a `copy_from_slice` of the
+    // label's variable length was a `memcpy` call (~15 instructions) for
+    // every label that may be a keyword.
     let mut buf = [0u8; KEYWORD_MAX_LEN];
-    buf[..len].copy_from_slice(label);
-    buf.make_ascii_lowercase();
+    for (d, &s) in buf.iter_mut().zip(label) {
+        *d = s.to_ascii_lowercase();
+    }
     // Matches the first `$n` bytes of `buf` against `$n`-byte keywords.
     macro_rules! arms {
         ($n:literal: $($kw:literal => $kind:ident),+ $(,)?) => {{
