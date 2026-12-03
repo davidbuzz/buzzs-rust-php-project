@@ -52,8 +52,11 @@ cargo build --release -p phpt-runner || exit 2
 gen=$work/gen/release
 
 echo "pgo-build: 2/3 training"
-# %m: every process merges its counts into the one file of its binary.
-export LLVM_PROFILE_FILE="$raw/%m.profraw"
+# %8m: every process merges its counts into one of a pool of eight files of its binary.
+# (With one file, %m, a process killed while writing - a test timed out or killing
+# itself - left it truncated, and the whole training was lost: "truncated profile data",
+# "no profile can be merged". Now the merge below skips a damaged file and keeps the rest.)
+export LLVM_PROFILE_FILE="$raw/%8m.profraw"
 for jit in 1 0; do
     for script in modules/php-src/Zend/bench.php modules/php-src/Zend/micro_bench.php perf/bench/suite/*.php; do
         BUZZS_JIT=$jit "$gen/php" -d memory_limit=1G "$script" > /dev/null 2>&1
@@ -62,7 +65,7 @@ done
 # The tests are run for the code they exercise, not for their verdicts (the profiling
 # runtime may write to a test's output).
 env -u LANGUAGE "${CARGO_TARGET_DIR:-$root/target}/release/phpt-runner" --php "$gen/php" -j "$jobs" -q --no-artifacts \
-    --env "LLVM_PROFILE_FILE=$raw/%m.profraw" \
+    --env "LLVM_PROFILE_FILE=$raw/%8m.profraw" \
     modules/php-src/Zend/tests modules/php-src/tests modules/php-src/ext/standard/tests \
     modules/php-src/ext/spl/tests modules/php-src/ext/pcre/tests modules/php-src/ext/json/tests \
     modules/php-src/ext/date/tests modules/php-src/ext/mbstring/tests > "$work/train-phpt.log" 2>&1
@@ -85,7 +88,8 @@ if [ -n "${PGO_TRAIN:-}" ]; then
 fi
 unset LLVM_PROFILE_FILE
 [ -n "$(ls "$raw")" ] || { echo "pgo-build: the training wrote no profile" >&2; exit 2; }
-"$profdata" merge -o "$work/php.profdata" "$raw" || exit 2
+# --failure-mode=all: a damaged file is reported and left out; only fails when none merges.
+"$profdata" merge --failure-mode=all -o "$work/php.profdata" "$raw" || exit 2
 
 echo "pgo-build: 3/3 optimised build"
 RUSTFLAGS="-Cprofile-use=$work/php.profdata" cargo build --release -p php-cli || exit 2
