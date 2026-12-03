@@ -1630,3 +1630,14 @@ variable length into a stack buffer is an out-of-line `memcpy`.
 PGO, e3654935: Laravel PHPUnit 1,119.7M (ae224579: 1,124.5M; C 982.9M),
 route:list 638.0M (640.7M); acceptance passes (82 workloads).
 Binary `target/perfwork/php-pgo-c6`.
+
+Next lead (compiling, ~3M of Laravel PHPUnit): `memcpy` calls for
+moves of large values out of the compiler's functions:
+`compile_body` returns a whole `UserFunction` that `Rc::new` then moves
+again (decl.rs:570 and :2231, 13.8k + 13.2k copies), the parameter
+tuple of the body compile (:955, 27.6k) and `resolve_type`'s
+`CResult<TypeDecl>` (:977, 20.5k). Building the `Rc<UserFunction>` in
+its final place, and making `CResult`'s error small (boxed) so a
+`Result<TypeDecl>` is no bigger than a `TypeDecl`, should remove most
+of them. Check `size_of` of `TypeDecl`, `CompileError` and
+`UserFunction` first.
