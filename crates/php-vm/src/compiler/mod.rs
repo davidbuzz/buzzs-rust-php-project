@@ -45,77 +45,6 @@ pub type FxMap<K, V> = HashMap<K, V, rustc_hash::FxBuildHasher>;
 /// made of them.
 const CV_SCAN: usize = 16;
 
-/// The string literals of an op array being compiled, by text, for
-/// `zend_add_literal`'s reuse of an equal string. A function has a few
-/// (Laravel and Symfony average six): the first ones are found by
-/// comparing the literal table's strings, a hash map takes over past
-/// [`LitStrs::SMALL`] (hashing each literal and growing a map per function
-/// cost ~3% of a compile).
-#[derive(Debug, Default)]
-pub(crate) struct LitStrs {
-    /// Lengths and indexes of the string literals in the literal table,
-    /// while few (the length rejects most strings without reading the
-    /// literal).
-    small: Vec<(u32, u32)>,
-    /// All of them, once there are more than [`LitStrs::SMALL`].
-    map: Option<crate::class::NameMap<u32>>,
-}
-
-impl LitStrs {
-    const SMALL: usize = 16;
-
-    /// The literal holding the string `s`.
-    fn get(&self, s: &[u8], literals: &[Value]) -> Option<u32> {
-        if let Some(m) = &self.map {
-            return m.get(s).copied();
-        }
-        let len = u32::try_from(s.len()).ok()?;
-        self.small.iter().find_map(|&(n, i)| {
-            (n == len
-                && matches!(literals.get(i as usize), Some(Value::Str(l)) if l.as_bytes() == s))
-            .then_some(i)
-        })
-    }
-
-    /// [`LitStrs::get`] of a string held as a [`ZStr`]: the map is probed
-    /// with its cached hash, and the scan compares handles first (an
-    /// interned name repeated in a function is the same instance).
-    fn get_str(&self, s: &ZStr, literals: &[Value]) -> Option<u32> {
-        if let Some(m) = &self.map {
-            return m.get(s).copied();
-        }
-        let len = u32::try_from(s.len()).ok()?;
-        self.small.iter().find_map(|&(n, i)| {
-            (n == len && matches!(literals.get(i as usize), Some(Value::Str(l)) if l == s))
-                .then_some(i)
-        })
-    }
-
-    /// Records that literal `i` holds the string `s`.
-    fn insert(&mut self, s: &ZStr, i: u32, literals: &[Value]) {
-        if let Some(m) = &mut self.map {
-            m.insert(s.clone(), i);
-            return;
-        }
-        if self.small.len() < Self::SMALL {
-            if let Ok(len) = u32::try_from(s.len()) {
-                self.small.push((len, i));
-                return;
-            }
-        }
-        let mut m = crate::class::NameMap::default();
-        m.reserve(Self::SMALL * 2);
-        for &(_, j) in &self.small {
-            if let Some(Value::Str(l)) = literals.get(j as usize) {
-                m.insert(l.clone(), j);
-            }
-        }
-        m.insert(s.clone(), i);
-        self.map = Some(m);
-        self.small = Vec::new();
-    }
-}
-
 /// `ns\\name` (`name` alone in the global namespace), allocated once at its
 /// final size: a clone of the namespace grown by the push reallocated on
 /// every name the compiler resolved.
@@ -516,9 +445,6 @@ pub(crate) struct FnCtx {
     pub ops: Vec<Op>,
     pub lines: Vec<u32>,
     pub literals: Vec<Value>,
-    /// The literal slot of each string literal, keyed by its interned
-    /// instance (looked up by bytes).
-    lit_strs: LitStrs,
     pub places: Vec<Place>,
     /// The line of each segment of the place [`Compiler::compile_place`]
     /// built last, with that place: the line the compiler was on once the
@@ -624,10 +550,6 @@ impl FnCtx {
             ops: Vec::with_capacity(16),
             lines: Vec::with_capacity(16),
             literals: Vec::with_capacity(8),
-            lit_strs: LitStrs {
-                small: Vec::with_capacity(LitStrs::SMALL),
-                map: None,
-            },
             places: Vec::new(),
             place_lines: None,
             cv_names: Vec::with_capacity(8),
@@ -1125,19 +1047,20 @@ impl Compiler<'_> {
         Operand::Lit(self.lit_idx(v))
     }
 
+    /// Appends `v` to the literal table (`zend_add_literal`): every
+    /// literal gets its own slot, as in php-src, which shares equal ones
+    /// only in opcache's optimizer (`zend_optimizer_compact_literals`, the
+    /// optimizer's `compact` pass here). A table of the strings already
+    /// added, to reuse their slots, cost ~1.4% of running Laravel's tests.
     pub(crate) fn lit_idx(&mut self, v: Value) -> u32 {
         let f = self.f();
         let v = match v {
             Value::Str(s) => {
-                if let Some(i) = f.lit_strs.get_str(&s, &f.literals) {
-                    return i;
-                }
                 // `zend_insert_literal` -> `zval_make_interned_string`: a
                 // literal nothing else holds becomes the interned instance
                 // itself, without a copy.
                 let s = s.into_interned();
                 let i = u32::try_from(f.literals.len()).unwrap_or(u32::MAX);
-                f.lit_strs.insert(&s, i, &f.literals);
                 f.literals.push(Value::Str(s));
                 return i;
             }
@@ -1159,10 +1082,6 @@ impl Compiler<'_> {
     }
 
     pub(crate) fn lit_str(&mut self, s: &[u8]) -> u32 {
-        let f = self.f();
-        if let Some(i) = f.lit_strs.get(s, &f.literals) {
-            return i;
-        }
         self.lit_idx(Value::Str(ZStr::intern(s)))
     }
 
