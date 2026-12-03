@@ -1433,3 +1433,19 @@ overhead.
 `check_class` returned early only after walking a class's methods; for a
 class with no parent and no interface it now stops before (1,000
 instructions a class).
+
+#### C's runtime by function (debug symbols, 3 Dec 2026)
+
+With php8.5-cli's debug symbols, Laravel PHPUnit outside compiling splits
+as: C `php_module_startup` 46.0M (26M of it `dlopen` of the shared
+extensions), `zend_execute` of the script **76.5M**, shutdown ~3M; ours:
+startup ~23M, `Vm::execute` **268.2M**. The script's execution is 3.5x C.
+Inside C's 76.5M: the VM's own handlers ~18M self (`zend_vm_execute.h`,
+`zend_execute.c/.h`), class linking ~9.6M (`zend_do_link_class`),
+`realpath` caching ~9M (`tsrm_realpath`, the same as ours), allocation
+~12M, hashing and strings ~10M. Builtins cost the same on both sides
+(`realpath()` 5.5M vs 6.2M, `openssl_encrypt` 4.3M vs 4.3M). Ours spreads
+over the call path (`call.rs` 11.8M, `tape/calls.rs` 10.2M self), the
+tape (16.2M), frames (`vm.rs` 13.9M), strings (12.4M: lowercasing names,
+interning, hashing at run time where php-src keeps lowercased literals),
+class linking (~28M): no single item is above 2% of the gap.
