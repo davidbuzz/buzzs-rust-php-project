@@ -1362,3 +1362,26 @@ initialisation, which C pays at startup instead. `array_literal_add`
 element against C's few dozen: `array_key`'s numeric test of literal keys
 (~106) and the generic operand reads; ~1M in all. `obj_walk`'s large
 inclusive cost in callgrind is recursion through `__set`, not its own.
+
+#### Cold code and when to build a tape (3 Dec 2026)
+
+A reproducible cold-code workload: `target/perfwork/interp/cold.php`
+(generated: 1,500 classes with a constructor, a static factory and two
+small methods, and 1,500 functions with a two-element `foreach`, each
+called twice). Runtime with compiling excluded: ours 127.5M, C 30.5M
+(compiling 238.7M vs 194.5M; our empty script's startup is ~23M of the
+127.5M). Its largest item is tape building: 19.1M (~340 instructions an
+op lowered).
+
+`Tape::ready` tapes any op array with a backward jump at once. Making
+loops wait for 2-3x their op count in hot ops instead: cold.php runtime
+127.5M -> 118.8M (-7%), Laravel PHPUnit -3.9M, acceptance unchanged (like
+for like, within 0.03%). But then seven php-vm tests fail, because loops
+run in the general loop longer, and it differs from the tape in what PHP
+can observe: `debug_zval_refcount` (refcount 1 where php-src says 2,
+`possible_roots_are_php_srcs`), object handle reuse (`spl_object_id`,
+the `object_reuse` tests) and `memory_get_usage` (`literal_memory_is_returned`).
+Those differences also exist today in loop-free code run once. Fixing
+them comes first; the threshold change then follows (keeping loops taped
+at once and raising only the loop-free threshold gains nothing: Laravel
+-0.2M, cold.php worse).
