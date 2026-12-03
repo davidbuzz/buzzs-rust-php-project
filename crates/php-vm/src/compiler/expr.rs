@@ -4002,15 +4002,26 @@ impl Compiler<'_> {
     /// Constant folding of simple expressions, after
     /// `zend_eval_const_expr()`'s `zend_check_stack_limit()`: past the
     /// limit nothing folds and the compiler reports the overflow.
+    ///
+    /// Inline: every expression compiled passes here, and most kinds
+    /// (variables, calls, member fetches) never fold, so only the others
+    /// call the folder. The stack check runs for every kind, as before:
+    /// it is the compiler's stack limit.
+    #[inline]
     pub(crate) fn try_fold(&self, e: &Expr) -> Option<Value> {
         if !self.stack.enter(stack::FOLD_FRAME_BYTES) {
             return None;
         }
-        let r = self.try_fold_inner(e);
+        let r = if may_fold(&e.kind) {
+            self.try_fold_inner(e)
+        } else {
+            None
+        };
         self.stack.leave(stack::FOLD_FRAME_BYTES);
         r
     }
 
+    #[inline(never)]
     fn try_fold_inner(&self, e: &Expr) -> Option<Value> {
         match &e.kind {
             ExprKind::Int(i) => Some(Value::Int(*i)),
@@ -4962,4 +4973,22 @@ mod pipe_tests {
             assert_eq!(pipe_ops(src), *expected, "{src}");
         }
     }
+}
+
+/// The expression kinds [`Compiler::try_fold`]'s folder has an arm for;
+/// any other folds to nothing.
+fn may_fold(k: &ExprKind) -> bool {
+    matches!(
+        k,
+        ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::String(_)
+            | ExprKind::Const(_)
+            | ExprKind::Unary { .. }
+            | ExprKind::Binary { .. }
+            | ExprKind::Array { .. }
+            | ExprKind::Interpolated(_)
+            | ExprKind::ClassName(_)
+            | ExprKind::MagicConst(_)
+    )
 }
