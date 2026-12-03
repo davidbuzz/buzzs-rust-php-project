@@ -1385,3 +1385,13 @@ Those differences also exist today in loop-free code run once. Fixing
 them comes first; the threshold change then follows (keeping loops taped
 at once and raising only the loop-free threshold gains nothing: Laravel
 -0.2M, cold.php worse).
+
+Correction (same day): the seven failures were not differences PHP code can
+see. Five `object_reuse` tests and one tape unit test assert counters of
+the tape's own fast paths (objects made in a block at hand, call plans),
+whose loops of 3-8 iterations no longer get a tape; their PHP output was
+php-src's. The seventh, `literal_memory_is_returned`, was debug-build
+bookkeeping (`vm::note_borrow`'s table of borrowed op arrays) counted as
+request memory, now persistent. Those tests now opt into the old rule
+(`php_vm::set_loops_at_once`), and the threshold change is in: loops wait
+for twice their op count in hot ops, loop-free op arrays three times.

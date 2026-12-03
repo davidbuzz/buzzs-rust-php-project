@@ -2325,6 +2325,8 @@ fn functions_that_cannot_run_natively_are_settled_at_once() {
     if !jit::enabled() {
         return;
     }
+    // (Its loop of three iterations is where the sites get their plans.)
+    crate::exec::tape::set_loops_at_once(true);
     let sink = Sink::default();
     let mut vm = Vm::new(&VmOptions::default(), Box::new(sink.clone()));
     vm.run_script(

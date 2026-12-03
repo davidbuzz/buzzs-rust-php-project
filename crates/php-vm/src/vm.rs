@@ -2497,20 +2497,24 @@ thread_local! {
 /// builds.
 #[inline(always)]
 #[allow(clippy::inline_always)] // nothing in a release build
-fn note_borrow(code: &Rc<Code>, taken: bool) {
+fn note_borrow(code: &Rc<OpArray>, taken: bool) {
+    // (Persistent memory: the table's growth is no request's, and counted
+    // it showed in a debug build's `memory_get_usage()`.)
     #[cfg(debug_assertions)]
-    BORROWED_CODE.with(|b| {
-        let mut b = b.borrow_mut();
-        let key = Rc::as_ptr(code) as usize;
-        let n = b.entry(key).or_insert(0);
-        if taken {
-            *n += 1;
-        } else {
-            *n -= 1;
-            if *n == 0 {
-                b.remove(&key);
+    php_memlimit::persistent(|| {
+        BORROWED_CODE.with(|b| {
+            let mut b = b.borrow_mut();
+            let key = Rc::as_ptr(code) as usize;
+            let n = b.entry(key).or_insert(0);
+            if taken {
+                *n += 1;
+            } else {
+                *n -= 1;
+                if *n == 0 {
+                    b.remove(&key);
+                }
             }
-        }
+        });
     });
     #[cfg(not(debug_assertions))]
     let _ = (code, taken);

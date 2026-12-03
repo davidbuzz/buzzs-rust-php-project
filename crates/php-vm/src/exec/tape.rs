@@ -182,6 +182,24 @@ pub(crate) struct Tape {
     loop_checked: std::cell::Cell<bool>,
 }
 
+/// How many times its op count in hot ops an op array without a loop runs
+/// untaped ([`Tape::ready`]).
+const TAPE_AFTER: usize = 3;
+
+thread_local! {
+    /// Tape an op array with a loop at its first hot op ([`set_loops_at_once`]).
+    static LOOPS_AT_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tapes every op array with a loop at its first hot op, on this thread,
+/// as before [`Tape::ready`] let loops wait: for tests of what the tape
+/// does in a loop of a few iterations (object reuse, call plans), which
+/// would otherwise run in `Vm::run`. Not for production use.
+#[doc(hidden)]
+pub fn set_loops_at_once(on: bool) {
+    LOOPS_AT_ONCE.set(on);
+}
+
 impl Tape {
     /// Whether the tape is built, or now worth building: once the op array
     /// has run more hot ops without it than it has ops (a second call, or
@@ -195,12 +213,24 @@ impl Tape {
         }
         // An op array with a loop (a backward jump) is taped at once: its
         // loop is where a tape pays, and it may well run only once.
+        // An op array with a loop (a backward jump) runs untaped for
+        // twice its op count in hot ops, one without for three times
+        // that: a loop is where a tape pays, but much of an application's
+        // bootstrap is functions with a short loop over a small array, run
+        // once, for which building the tape (~340 instructions an op) cost
+        // more than it saved. (Laravel PHPUnit -3.9M, a cold-code workload
+        // of 1,500 classes -7% of its run time.)
         if !self.loop_checked.replace(true) && has_backward_jump(code) {
-            self.untaped_runs.set(u32::MAX);
+            let ahead = if LOOPS_AT_ONCE.get() {
+                u32::MAX
+            } else {
+                u32::try_from(code.ops.len()).unwrap_or(u32::MAX)
+            };
+            self.untaped_runs.set(ahead);
         }
         let n = self.untaped_runs.get().saturating_add(1);
         self.untaped_runs.set(n);
-        n as usize > code.ops.len()
+        n as usize > TAPE_AFTER * code.ops.len()
     }
 
     /// The instructions, decoded from `code` on first use (by whichever

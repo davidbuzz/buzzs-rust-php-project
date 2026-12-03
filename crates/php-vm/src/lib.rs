@@ -64,10 +64,10 @@ pub mod vm;
 mod weakref;
 
 pub use auto_globals::{AutoGlobalCallback, AUTO_GLOBAL_NAMES};
-pub use exec::{oom_pending, set_thread_stack_hint, try_reserve_memory};
-pub use persistence::{
-    publish_shared_preload, set_shared_preload, PersistentDeclarations, PreloadInfo, SharedPreload,
-};
+#[doc(hidden)]
+pub use exec::tape::set_loops_at_once;
+pub use exec::{oom_pending, try_reserve_memory};
+pub use persistence::{PersistentDeclarations, PreloadInfo};
 pub use vm::{ClassLoader, Throw, Vm, VmResult};
 
 use php_runtime::{InternScope, Value, ZArray, ZStr};
