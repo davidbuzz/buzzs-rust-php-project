@@ -1750,3 +1750,22 @@ identical code folding): ~45 instructions on a first-probe hit with a
 cached hash, of which 14 are the saved-register prologue/epilogue the
 miss path needs; a hand-inlined first-probe check before the call would
 save ~1.5M on Laravel.
+
+#### Includes: path check by word, frame readied in the pool (3 Dec 2026)
+
+aeeb86c1: `is_normalized_absolute` (every include) scans eight bytes at
+a time for a `/` followed by `/` or `.`, where it split the path into
+segments: Laravel PHPUnit 1,178.39M -> 1,177.23M (plain).
+
+`FrameStack::push_with_vars`: an included file's (or `eval()`'s) frame
+is readied in the released frame pooled at its depth
+(`Frame::reinit_with_vars`, `with_vars`'s work on the kept buffers),
+where `push` dropped that frame (~690 instructions) and `with_vars`
+built a new one (~600); the next call at that depth then also finds a
+frame. -> 1,174.87M, route:list -0.76M; PHPT gate unchanged.
+
+Class linking against C (Laravel PHPUnit): C links 754 classes at run
+time for ~3.8M (the rest bound while compiling); we link 1,453 at
+~16k each (`build_class` 12.7M, `check_class` 6.1M). The per-class
+work is spread over clones and inserts building the class from its
+declaration, which C does while compiling: no single fix.

@@ -128,6 +128,46 @@ fn included_files_share_the_calling_functions_variables() {
     assert_eq!(run_with("incdetach", &files, MAIN), EXPECTED);
 }
 
+/// An include made where a released frame of a function call waits in
+/// the pool (`FrameStack::push_with_vars` readies it): the included
+/// code still shares the caller's variables, `$this` and scopes, at
+/// every depth and over repeated runs. Expected output from php8.5.
+#[test]
+fn includes_in_pooled_frames_share_the_callers_state() {
+    let files = [
+        (
+            "f.php",
+            r#"<?php $seen = isset($v) ? $v : "none"; $v = ($v ?? 0) + 1; return $seen;"#,
+        ),
+        (
+            "g.php",
+            r#"<?php return isset($this) ? "this" : "nothis" . $q;"#,
+        ),
+        (
+            "m.php",
+            "<?php return $this->p . self::class . static::class;",
+        ),
+    ];
+    let main = r#"<?php
+function g($x) { $y = $x * 2; return $y; }
+function h() {
+    $v = 10;
+    for ($i = 0; $i < 3; $i++) { echo g($i), ':', (include 'DIR/f.php'), ':', $v, "\n"; }
+    echo (function () { $q = 1; return include 'DIR/g.php'; })(), "\n";
+}
+class C { public $p = 5; function m() { g(1); return include 'DIR/m.php'; } }
+class D extends C {}
+h();
+echo (new D)->m(), "\n";
+$v = 7; echo (include 'DIR/f.php'), ' ', $v, "\n";
+h();
+"#;
+    assert_eq!(
+        run_with("incpool", &files, main),
+        "0:10:11\n2:11:12\n4:12:13\nnothis1\n5CD\n7 8\n0:10:11\n2:11:12\n4:12:13\nnothis1\n"
+    );
+}
+
 /// `zend_detach_symbol_table` deletes what an included file leaves
 /// undefined; the caller adds its own variables back at the end.
 #[test]

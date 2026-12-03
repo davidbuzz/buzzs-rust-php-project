@@ -1317,6 +1317,28 @@ impl FrameStack {
         &mut self.vec[idx]
     }
 
+    /// Pushes the frame of an included file or `eval()` sharing `vars`
+    /// ([`Frame::with_vars`]), readied in the pooled frame at this depth
+    /// when there is one ([`Frame::reinit_with_vars`]).
+    pub(crate) fn push_with_vars(
+        &mut self,
+        code: &Rc<OpArray>,
+        kind: FrameKind,
+        vars: Rc<RefCell<VarStore>>,
+    ) -> &mut Frame {
+        let idx = self.live;
+        let reused = self
+            .vec
+            .get_mut(idx)
+            .is_some_and(|f| f.reinit_with_vars(code, kind, &vars));
+        if reused {
+            self.live = idx + 1;
+        } else {
+            self.push(Frame::with_vars(code.clone(), kind, vars, None));
+        }
+        &mut self.vec[idx]
+    }
+
     /// Makes sure a released frame sits right above the live ones: the
     /// frame a call made at this depth is readied in (`exec/tape/calls.rs`
     /// prepares its calls in place). The first call at a depth normally
@@ -3542,6 +3564,103 @@ impl Frame {
         if !Rc::ptr_eq(&self.code, empty_code) {
             self.set_code(empty_code.clone());
         }
+    }
+
+    /// Readies a pooled frame (released) for the code of an included file
+    /// or `eval()` sharing the variable store `vars`, as
+    /// [`Frame::with_vars`] builds one: the slots fitted to the code, each
+    /// compiled variable bound to its entry of the store (added when
+    /// missing) and the entries recorded, the table attached. The buffers
+    /// of the released frame are kept: dropping it and building a new one
+    /// cost ~1,300 instructions an include. `false`, nothing changed, for a
+    /// frame holding anything a release would have cleared, or another
+    /// kind of frame.
+    pub(crate) fn reinit_with_vars(
+        &mut self,
+        code: &Rc<OpArray>,
+        kind: FrameKind,
+        vars: &Rc<RefCell<VarStore>>,
+    ) -> bool {
+        if !matches!(kind, FrameKind::Include | FrameKind::Eval)
+            || self.symtab_attached
+            || self.this.is_some()
+            || self.closure.is_some()
+            || self.scope.is_some()
+            || self.called.is_some()
+            || self.statics.is_some()
+            || !self.calls.is_empty()
+            || !self.args.is_empty()
+            || self.builtin_name.is_some()
+            || self.magic_name.is_some()
+            || self.cold.as_ref().is_some_and(|c| !c.is_empty())
+        {
+            return false;
+        }
+        debug_assert!(self.slots_released());
+        let ncv = code.cv_names.len();
+        self.slots.fit_tmps(code.num_tmps as usize);
+        fit_released(&mut self.iters, code.num_iters as usize, || None);
+        fit_released(&mut self.fins, code.num_finally as usize, || FinState::None);
+        self.slots.fit_cvs(ncv);
+        let mut symtab_slots = self
+            .cold
+            .as_mut()
+            .map(|c| std::mem::take(&mut c.symtab_slots))
+            .unwrap_or_default();
+        symtab_slots.clear();
+        {
+            let mut st = vars.borrow_mut();
+            let cvs = self.slots.cvs_mut();
+            for (i, name) in code.cv_names.iter().enumerate() {
+                let slot = st.find_or_add(name.as_bytes());
+                record_slot(&mut symtab_slots, i, slot, ncv);
+                let val = st.slots.get(slot as usize).cloned().flatten();
+                if let Some(cv) = cvs.get_mut(i) {
+                    *cv.as_mut() = val;
+                }
+            }
+        }
+        let of = Rc::as_ptr(vars);
+        match &mut self.cold {
+            Some(c) => {
+                c.symtab_slots = symtab_slots;
+                c.symtab_slots_of = of;
+            }
+            None => {
+                self.cold = Some(Box::new(FrameCold {
+                    symtab_slots,
+                    symtab_slots_of: of,
+                    ..FrameCold::default()
+                }));
+            }
+        }
+        self.cold_used = true;
+        if self.func.is_some() {
+            drop(self.take_func());
+        }
+        if !Rc::ptr_eq(&self.code, code) {
+            self.set_code(code.clone());
+        }
+        if !Rc::ptr_eq(&self.vars_store, vars) {
+            drop(self.set_vars(vars.clone()));
+        }
+        self.vars_used.set(true);
+        self.symtab_attached = true;
+        // (No scope or class is held: the caller sets counted ones.)
+        self.scopes_borrowed = false;
+        self.kind = kind;
+        self.ip = 0;
+        self.ret = RetTarget::Discard;
+        self.is_ctor = false;
+        self.caller_strict = false;
+        self.called_from_internal = false;
+        self.observed = false;
+        self.observer_hidden = false;
+        self.direct = false;
+        self.plain = false;
+        self.direct_argc = 0;
+        self.released_direct = false;
+        true
     }
 
     /// The frame [`FrameStack::push_builtin`] appends when no pooled frame

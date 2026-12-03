@@ -1553,15 +1553,20 @@ impl Vm {
     ) {
         self.frame_mut().attach_symbol_table();
         self.frame_mut().sync_cvs_to_symtab();
-        let vars = self.frame().vars().clone();
-        let mut f = Frame::with_vars(unit.main_code_to_run(), kind, vars, None);
         let cur = self.frame();
-        *f.this_mut() = cur.this().cloned();
-        *f.scope_mut() = cur.scope().cloned();
-        *f.called_mut() = cur.called().cloned();
+        let vars = cur.vars().clone();
+        let (this, scope, called) = (
+            cur.this().cloned(),
+            cur.scope().cloned(),
+            cur.called().cloned(),
+        );
+        // (The pooled frame at this depth readied in place.)
+        let f = self.frames.push_with_vars(&unit.main.code, kind, vars);
+        *f.this_mut() = this;
+        *f.scope_mut() = scope;
+        *f.called_mut() = called;
         f.set_ret(RetTarget::Tmp(dst));
         *f.builtin_name_mut() = kind_name.map(ZStr::from);
-        self.frames.push(f);
         self.observer_begin_top();
     }
 
