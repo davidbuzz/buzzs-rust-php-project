@@ -1662,3 +1662,19 @@ training, timing). A single PGO build is not a measurement of a change
 to within ~1%: judge changes on plain builds (reproducible to ~0.05M)
 and report PGO numbers as a range or the best of two builds. Binaries:
 `target/perfwork/php-pgo-c7` (1,125.1M), `php-pgo-c7b` (1,115.9M).
+
+#### Compiler lookups (3 Dec 2026, plain builds)
+
+92596c16: `lit_idx` finds an existing string literal by handle and
+cached hash (`LitStrs::get_str`; 170k lookups in Laravel PHPUnit):
+1,185.26M -> 1,181.03M, route:list -2.9M. f3291c96: `try_fold` inline,
+its folder called only for kinds it folds (the stack check, which is
+the compiler's stack limit, still runs for every expression):
+-> 1,179.43M, route:list -0.7M.
+
+Seen and left: vector growth is 29M of the run in total (2.5%), but
+the bodies' op/line/literal vectors are already sized from the source,
+and what is left is first allocations (`Place::segs`, 18k) and a few
+huge array literals; `specialise` (14M) and `thread_short_circuits`
+(7.4M) are linear scans at a few instructions an op (merging passes
+is the way to cut them); `Compiler::cv` scans at most 16 names.
