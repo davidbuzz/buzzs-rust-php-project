@@ -2429,3 +2429,89 @@ end
 "#
     );
 }
+
+/// `+`, `-` and `*` with floats in loops the trace JIT compiles
+/// (`J_ARITH_TMPS`/`J_ARITH_CVS`, float literals included): a loop compiled
+/// on floats, then run with ints, overflowing ints, numeric and other
+/// strings, null, bools, NaN/INF/-0.0, an array and an object, and with a
+/// by-reference destination that holds a string, an array element and a
+/// reference. Expected output from `php8.5 -n`.
+#[test]
+fn float_arithmetic_in_compiled_loops() {
+    assert_eq!(
+        run(r#"<?php
+function k($x, $y, $n) {
+    $s = 0; $t = 0;
+    for ($i = 0; $i < $n; $i++) { $s = $s + $x * $y; $t = $x * 0.5 - $y; $u = $i * $y + 1.25; }
+    return [$s, $t, $u ?? null];
+}
+function r(&$out, $x, $n) {
+    for ($i = 0; $i < $n; $i++) { $out = $x * 1.5 + $i; }
+}
+function show($v) { echo implode(' ', array_map(fn($x) => var_export($x, true), $v)), "\n"; }
+$cases = [[1.5, 2.5, 3000], [3, 4, 3000], [PHP_INT_MAX, 2, 5], [PHP_INT_MAX, 1.0, 5], [-PHP_INT_MAX, 3, 5],
+          ["1.5", 2, 5], ["7", "3", 5], [null, 2.0, 5], [true, 1.5, 5], [false, 2, 5],
+          [NAN, 1.0, 5], [INF, -INF, 5], [-0.0, 1, 5], [0.1, 0.2, 7], [2**53, 1.0, 3]];
+foreach ($cases as [$x, $y, $n]) { show(k($x, $y, $n)); }
+try { show(k([1], 1.0, 5)); } catch (Throwable $e) { echo get_class($e), ": ", $e->getMessage(), "\n"; }
+try { show(k(1.5, new stdClass, 5)); } catch (Throwable $e) { echo get_class($e), ": ", $e->getMessage(), "\n"; }
+try { show(k("abc", 1.5, 3)); } catch (Throwable $e) { echo get_class($e), ": ", $e->getMessage(), "\n"; }
+$o = "a string"; r($o, 2.5, 3000); var_export($o); echo "\n";
+$arr = ['k' => [1, 2]]; r($arr['k'], 1.0, 3000); show($arr);
+$o = 5; $ref = &$o; r($ref, 3, 2000); show([$o, $ref]);
+"#),
+        r#"11250.0 -1.75 7498.75
+36000 -2.5 11997.25
+9.223372036854776E+19 4.611686018427388E+18 9.25
+4.611686018427388E+19 4.611686018427388E+18 5.25
+-1.3835058055282164E+20 -4.611686018427388E+18 13.25
+15.0 -1.25 9.25
+105 0.5 13.25
+0.0 -2.0 9.25
+7.5 -1.0 7.25
+0 -2.0 9.25
+NAN NAN 5.25
+-INF INF -INF
+0.0 -1.0 5.25
+0.14 -0.15000000000000002 2.45
+27021597764222976.0 4503599627370495.0 3.25
+TypeError: Unsupported operand types: array * float
+TypeError: Unsupported operand types: float * stdClass
+TypeError: Unsupported operand types: string * float
+3002.75
+3000.5
+2003.5 2003.5
+"#
+    );
+}
+
+/// `$m[$i][$k]` with both offsets in variables, read in a loop the JIT
+/// compiles (`jit::two_cv_dims`: the slots passed with the helper's call):
+/// lists of lists, then the reads that leave the lean path (string
+/// offsets, a row that is a hash, a row held by reference), each giving
+/// php-src's result. Expected output from `/usr/bin/php8.5 -n`.
+#[test]
+fn two_variable_offsets_read_like_php() {
+    let out = run(r#"<?php
+function sum2($m, $n, $o) {
+    $s = 0;
+    for ($r = 0; $r < $n; $r++) {
+        for ($i = 0; $i < 3; $i++) {
+            for ($k = 0; $k < 3; $k++) {
+                $s += $m[$i][$k];
+            }
+        }
+        if ($r == $o) { $i = "1"; $k = "2"; $s += $m[$i][$k]; }
+    }
+    return $s;
+}
+$m = [[1, 2, 3], [4, 5, 6], [7, 8, 9]];
+echo sum2($m, 3000, 7), "\n";
+$h = [[1, 2, 3], [4, 5, 6], [2 => 9, 0 => 7, 1 => 8]];
+echo sum2($h, 3000, -1), "\n";
+$row = [4, 5, 6];
+$r = [[1, 2, 3], &$row, [7, 8, 9]];
+echo sum2($r, 3000, 2999), "\n";
+"#);
+    assert_eq!(out, "135006\n135000\n135006\n");
+}

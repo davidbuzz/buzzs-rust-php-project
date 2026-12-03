@@ -4523,8 +4523,17 @@ unsafe extern "C" fn jit_row_fetch_dims(
     frame: *mut crate::vm::Frame,
     inst: *const Inst,
     _unused: *const u8,
-    _word: u32,
+    word: u32,
 ) -> u32 {
+    // `$cv[$i][$k]` with both offsets in variables ([`two_cv_dims`]):
+    // their slots come with the call, without the place's decoding.
+    if word != 0 {
+        // SAFETY: the caller's contract; `frame` is the running frame.
+        let (f, row) = unsafe { (&mut *frame, &*inst) };
+        if super::dims::fetch_two_cv_ints(f, row, (word & 0xffff) - 1, (word >> 16) - 1).is_some() {
+            return 0;
+        }
+    }
     // SAFETY: the caller's contract.
     let mut row = unsafe { *inst };
     row.b = super::dims::NO_TO;
@@ -4537,6 +4546,22 @@ unsafe extern "C" fn jit_row_fetch_dims(
     // the value goes.
     match unsafe { super::dims::fetch_dims_general(frame, &row) } {
         super::Br::Decline => 1,
+        _ => 0,
+    }
+}
+
+/// For a `$cv[$i][$k]` read row ([`C_DIMSR`]) whose place has exactly
+/// two offsets, each a compiled variable: both slots, each plus one, in
+/// the low and high half (`JitMeta::slot`, passed to
+/// [`jit_row_fetch_dims`] as its word); 0 for any other place.
+fn two_cv_dims(code: &crate::opcode::OpArray, place: u32) -> u32 {
+    use crate::opcode::{Operand, Seg};
+    match code.places.get(place as usize).map(|p| p.segs.as_slice()) {
+        Some([Seg::Dim(Operand::Cv(a)), Seg::Dim(Operand::Cv(b))])
+            if *a < 0xffff && *b < 0xffff =>
+        {
+            (a + 1) | ((b + 1) << 16)
+        }
         _ => 0,
     }
 }
@@ -4870,6 +4895,7 @@ fn plan_scan(
                 ka: KI,
                 kb: KI,
                 db: t << SLOT_SHIFT,
+                slot: two_cv_dims(code, tape[i].d),
                 ..JitMeta::default()
             };
             (C_DIMSR, m, 1, None)
@@ -7127,7 +7153,7 @@ impl Emitter {
                 self.emit_helper(
                     jit_row_fetch_dims as *const () as usize,
                     [HArg::Frame, row, HArg::Null],
-                    0,
+                    m.slot,
                     Target::Side(i),
                 );
                 self.put(&[0x41, 0x80, 0x3B, 0x00]); // cmp byte [r11], 0

@@ -1211,6 +1211,32 @@ pub(super) fn fetch_packed_two(f: &mut Frame, inst: &Inst) -> Option<Br> {
     }
 }
 
+/// [`fetch_packed_two`] into the row's temporary for a place of two
+/// offsets that are the compiled variables `ci` and `ck` (the trace's
+/// helper knows them from its plan): the same reads and the same result,
+/// without decoding the place. `None`, nothing changed, where that would
+/// decline.
+#[inline(always)]
+#[allow(clippy::inline_always)] // the head of the trace's helper
+pub(super) fn fetch_two_cv_ints(f: &mut Frame, inst: &Inst, ci: u32, ck: u32) -> Option<Br> {
+    let v = {
+        let cvs = f.slots.cvs();
+        let (Value::Int(i), Value::Int(k)) =
+            (cvs.get(ci as usize)?.get()?, cvs.get(ck as usize)?.get()?)
+        else {
+            return None;
+        };
+        let Value::Array(arr) = cvs.get(inst.a as usize)?.get()? else {
+            return None;
+        };
+        let Value::Array(row) = arr.get_packed(*i)? else {
+            return None;
+        };
+        plain_copy(row.get_packed(*k)?)?
+    };
+    store_into_tmp(f, inst.p, v)
+}
+
 /// The int an offset operand of a place holds directly (a temporary keeps
 /// it, as in [`int_dim`]).
 #[inline(always)]
