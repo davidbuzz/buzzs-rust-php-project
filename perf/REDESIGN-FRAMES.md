@@ -1923,3 +1923,13 @@ runs on the tape at 122 instructions an iteration against C's 117:
 `fetch_packed_into_cv`, `ZStr::from_byte`, `store_plain_into`'s slot
 tests, each 4-9) and dispatch 46. Either the JIT learns string offsets
 or the tape path loses ~10 instructions.
+
+#### zend:matrix below C (3 Dec 2026)
+
+c64693ab: the trace's two-offset read (`jit_row_fetch_dims`, called
+twice an iteration of `mmult`'s inner loop) decoded its place on every
+call; the plan now passes the two offset variables' slots in the
+helper's word. A multiplication: 9.29M -> 8.25M (C 8.82M); acceptance
+`zend:matrix` 1.06 -> 0.94. Left above 1.0x C: `micro:x_eq_str_0`
+1.05 (`$str[1]`: the JIT's plan refuses string offsets), `ops:new_obj`
+1.03, `suite:builtins` 1.02.
