@@ -1857,3 +1857,25 @@ Not taken: builtin signatures are parsed from stub text on first use
 (~3.3k instructions each, 487 in a Laravel run: ~1.6M); a faster parse
 would save under 1M, prebuilt data needs every extension's stubs at
 build time.
+
+#### Reused function buffers; compiling after (3 Dec 2026)
+
+dc5453b4: each function's ops, lines and literals started small, grew
+by reallocation and were shrunk to their length at the end (`trim`,
+`pass_two`'s `erealloc`): ~11M of Laravel PHPUnit's compiling. The
+compiler keeps the emptied vectors of finished functions for the next
+one of the file and copies a finished function's out at their length:
+1,154.71M -> 1,150.75M, route:list 659.03M -> 655.65M (plain); PHPT gate
+unchanged (new115.json). The allocator already keeps a block when a
+resize stays in its size class (`raw_realloc`), so the shrinks were
+real moves.
+
+Fresh compile-only profile (`/tmp/cp/lv9-{all,comp}.cg`, profiling
+build at dc5453b4): no item left above ~1% besides the lexer and the
+parser, which are level with C's (`next_kind` 163M + `scan_label` 39M
++ pieces against `lex_scan` 247M + `zendlex` 16M). `specialise` (14M)
+and `thread_short_circuits` (7.4M) are linear passes, ~14 and ~3
+instructions an op over ~1M ops; merging `specialise`'s three passes
+could save a few M but must keep the third pass reading the
+specialised successors. Token drops (`drop_glue::<Tok>`, 4.5M) are ~17
+instructions each, spread over the parser.
