@@ -3913,8 +3913,7 @@ fn build_class(
 pub(crate) fn with_lc<R>(name: &[u8], f: impl FnOnce(&[u8]) -> R) -> R {
     let mut buf = [0u8; 128];
     if let Some(lc) = buf.get_mut(..name.len()) {
-        lc.copy_from_slice(name);
-        lc.make_ascii_lowercase();
+        crate::compiler::lower_into(lc, name);
         f(lc)
     } else {
         f(&name.to_ascii_lowercase())

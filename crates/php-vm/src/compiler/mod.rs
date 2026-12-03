@@ -116,13 +116,22 @@ pub(crate) fn ns_join(ns: &[u8], name: &[u8]) -> Vec<u8> {
     v
 }
 
+/// `src` lower-cased (ASCII) into `dst`, of the same length, in one loop:
+/// a `copy_from_slice` then `make_ascii_lowercase` was a `memcpy` call
+/// for every name and a second pass over it.
+#[inline]
+pub(crate) fn lower_into(dst: &mut [u8], src: &[u8]) {
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d = s.to_ascii_lowercase();
+    }
+}
+
 /// `f` of the ASCII lower-case form of `name` (a key of the `use` import
 /// maps), lowered on the stack when it is short.
 pub(crate) fn with_lower<R>(name: &[u8], f: impl FnOnce(&[u8]) -> R) -> R {
     let mut buf = [0u8; 64];
     if let Some(dst) = buf.get_mut(..name.len()) {
-        dst.copy_from_slice(name);
-        dst.make_ascii_lowercase();
+        lower_into(dst, name);
         return f(dst);
     }
     f(&name.to_ascii_lowercase())
@@ -1903,5 +1912,19 @@ fn refresh_static_inits(op_array: &mut OpArray) {
                 d.init = Some(v.clone());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod lower_into_tests {
+    /// ASCII letters lower-cased, every other byte (digits, `\`, `_`,
+    /// UTF-8 bytes of a class name) kept, as `zend_str_tolower` does.
+    #[test]
+    fn lower_into_lowers_ascii_only() {
+        let src = "App\\Ns_9\\ÉtéCLASS".as_bytes();
+        let mut buf = [0u8; 64];
+        let dst = &mut buf[..src.len()];
+        super::lower_into(dst, src);
+        assert_eq!(dst, "app\\ns_9\\Étéclass".as_bytes());
     }
 }

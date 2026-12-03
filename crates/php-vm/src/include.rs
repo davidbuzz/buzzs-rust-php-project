@@ -1775,8 +1775,7 @@ fn class_declared<V>(classes: &crate::class::NameMap<V>, name: &[u8]) -> bool {
     let mut buf = [0u8; 64];
     match buf.get_mut(..name.len()) {
         Some(lc) => {
-            lc.copy_from_slice(name);
-            lc.make_ascii_lowercase();
+            crate::compiler::lower_into(lc, name);
             classes.contains_key(&*lc)
         }
         None => classes.contains_key(name.to_ascii_lowercase().as_slice()),
