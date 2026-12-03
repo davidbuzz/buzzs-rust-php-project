@@ -1808,3 +1808,28 @@ Tried, no gain (plain builds, reverted):
   last block carved: Laravel +0.03M. The parser allocates child nodes
   between a vector's pushes, so the vector being grown is almost never
   the last block (`region_realloc`'s 30.7k calls, 5.3M).
+
+#### One-time setup costs (3 Dec 2026)
+
+Setup done once per process hides in the runtime profile among the
+per-call costs; `rtfn.py ALL /tmp/empty.cg N --incl | grep -E
+"OnceLock|call_once|lazy"` lists it (the Laravel PHPUnit profile covers
+two processes, so it shows twice).
+
+- e76e851e: the strtotime scanner was compiled from its re2c rules into
+  an NFA and determinised lazily on the first date parse (~2M
+  instructions; C's re2c scanner is code). The DFA is now built ahead
+  of time into `crates/php-date/src/parse/*.dfa` (1,688 states, 80 byte
+  classes): `new DateTime(str)` 2.0M -> 50k (C 26k); Laravel PHPUnit
+  1,173.59M -> 1,172.08M (plain).
+- 14774af6: `php_xsl::class::constants` initialised libxslt (EXSLT,
+  module functions) at registration, ~0.76M per process; it now waits
+  for the first processor: -> 1,171.29M, an empty script 21.11M ->
+  20.35M. PHPT gate unchanged (new113.json).
+- Left: builtin signatures parsed from stub strings on first use
+  (`OnceCell<Signature>` 3.25M over the run, `sig_head` 1.39M at
+  startup; C's arginfo is static data); `zend_test` registered in every
+  process (0.57M; C loads it only when asked, and
+  `extension_loaded("zend_test")` differs, but the PHPT runner relies
+  on it); OpenSSL's library init on first use (~2.5M per process, C
+  pays ~1.6M at module startup).
