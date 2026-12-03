@@ -509,7 +509,7 @@ impl Compiler<'_> {
             }
         }
         let _ = delayed;
-        let mut f = Box::new(FnCtx::new(spec.kind));
+        let mut f = self.new_fn_ctx(spec.kind);
         f.line = spec.line_start;
         f.func_name = spec.name.clone();
         f.method_name = spec.method_name.clone();

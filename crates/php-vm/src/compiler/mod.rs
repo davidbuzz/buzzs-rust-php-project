@@ -542,14 +542,28 @@ impl FnCtx {
     }
 
     pub(crate) fn new(kind: FnKind) -> Self {
+        // Sized for a usual function (a few variables and literals, a
+        // score of ops), so that they grow less often from empty: growing
+        // one step at a time was ~1% of compiling Laravel.
+        Self::with_bufs(
+            kind,
+            (
+                Vec::with_capacity(16),
+                Vec::with_capacity(16),
+                Vec::with_capacity(8),
+            ),
+        )
+    }
+
+    /// [`FnCtx::new`] building its ops, lines and literals in the given
+    /// (empty) vectors ([`Compiler::new_fn_ctx`]).
+    fn with_bufs(kind: FnKind, (ops, lines, literals): SpareBufs) -> Self {
+        debug_assert!(ops.is_empty() && lines.is_empty() && literals.is_empty());
         FnCtx {
             kind,
-            // Sized for a usual function (a few variables and literals, a
-            // score of ops), so that they grow less often from empty:
-            // growing one step at a time was ~1% of compiling Laravel.
-            ops: Vec::with_capacity(16),
-            lines: Vec::with_capacity(16),
-            literals: Vec::with_capacity(8),
+            ops,
+            lines,
+            literals,
             places: Vec::new(),
             place_lines: None,
             cv_names: Vec::with_capacity(8),
@@ -620,6 +634,13 @@ pub(crate) struct Compiler<'f> {
     /// finishing one moved it whole each time (~1.5% of a compile).
     #[allow(clippy::vec_box)] // moved by pointer, see above
     pub fns: Vec<Box<FnCtx>>,
+    /// Emptied op, line and literal vectors of finished functions, which the next
+    /// function of the file builds its own in ([`Compiler::new_fn_ctx`]):
+    /// a function's are copied out at their final length when it is
+    /// finished, where building each from a small vector grew it by
+    /// reallocation and then shrank it (`pass_two`'s `erealloc`) by
+    /// another.
+    spare_bufs: Vec<SpareBufs>,
     pub classes: Vec<ClassCtx>,
     pub hoisted_functions: Vec<u32>,
     pub hoisted_classes: Vec<u32>,
@@ -906,6 +927,7 @@ impl<'f> Compiler<'f> {
             decls: Rc::new(DeclTable::default()),
             empty_decls: Rc::new(DeclTable::default()),
             fns: Vec::new(),
+            spare_bufs: Vec::new(),
             classes: Vec::new(),
             hoisted_functions: Vec::new(),
             hoisted_classes: Vec::new(),
@@ -1291,10 +1313,20 @@ impl Compiler<'_> {
         let back_jump = f.back_jump;
         let mut try_table: Vec<(TryEntry, Label)> = std::mem::take(&mut f.try_table);
         try_table.sort_by(|a, b| b.0.try_start.cmp(&a.0.try_start));
+        let ops = take_exact(&mut f.ops);
+        let lines = take_exact(&mut f.lines);
+        let literals = take_exact(&mut f.literals);
+        if self.spare_bufs.len() < SPARE_BUFS && f.ops.capacity() <= SPARE_OPS_MAX {
+            self.spare_bufs.push((
+                std::mem::take(&mut f.ops),
+                std::mem::take(&mut f.lines),
+                std::mem::take(&mut f.literals),
+            ));
+        }
         let mut op_array = OpArray {
-            ops: f.ops,
-            lines: f.lines,
-            literals: f.literals,
+            ops,
+            lines,
+            literals,
             places: f.places,
             cv_names: f.cv_names,
             num_tmps: f.num_tmps,
@@ -1710,7 +1742,7 @@ impl Compiler<'_> {
             };
             return Ok(ConstExpr::Value(v));
         }
-        let mut f = Box::new(FnCtx::new(FnKind::ConstExpr));
+        let mut f = self.new_fn_ctx(FnKind::ConstExpr);
         f.line = e.span.line;
         self.fns.push(f);
         let r = self.compile_expr(e);
@@ -1766,6 +1798,39 @@ impl Compiler<'_> {
         let mut fs = table.functions.borrow_mut();
         fs.push(f);
         u32::try_from(fs.len() - 1).unwrap_or(u32::MAX)
+    }
+}
+
+/// A finished function's emptied op, line and literal vectors.
+type SpareBufs = (Vec<Op>, Vec<u32>, Vec<Value>);
+
+/// How many emptied buffer sets [`Compiler::spare_bufs`] keeps (one per
+/// nesting level of functions being compiled at once is what is reused).
+const SPARE_BUFS: usize = 4;
+/// The largest op vector kept for reuse, in ops (a huge function's is
+/// given back rather than held while the rest of the file compiles).
+const SPARE_OPS_MAX: usize = 4096;
+
+/// `v`'s elements moved into a vector of exactly their number, leaving
+/// `v` empty with its capacity (a vector that is exact already is taken
+/// whole).
+fn take_exact<T>(v: &mut Vec<T>) -> Vec<T> {
+    if v.len() == v.capacity() {
+        return std::mem::take(v);
+    }
+    let mut out = Vec::with_capacity(v.len());
+    out.append(v);
+    out
+}
+
+impl Compiler<'_> {
+    /// A function context for `kind`, building in spare vectors when a
+    /// finished function left some.
+    pub(crate) fn new_fn_ctx(&mut self, kind: FnKind) -> Box<FnCtx> {
+        Box::new(match self.spare_bufs.pop() {
+            Some(bufs) => FnCtx::with_bufs(kind, bufs),
+            None => FnCtx::new(kind),
+        })
     }
 }
 
@@ -1877,5 +1942,24 @@ mod lower_into_tests {
         let dst = &mut buf[..src.len()];
         super::lower_into(dst, src);
         assert_eq!(dst, "app\\ns_9\\Étéclass".as_bytes());
+    }
+
+    /// A finished function's vectors are copied out at their length and
+    /// the emptied ones keep their capacity for the next function; an exact
+    /// one is taken whole.
+    #[test]
+    fn take_exact_leaves_the_capacity_behind() {
+        let mut v: Vec<u32> = Vec::with_capacity(16);
+        v.extend([1, 2, 3]);
+        let out = super::take_exact(&mut v);
+        assert_eq!(out, [1, 2, 3]);
+        assert_eq!(out.capacity(), 3);
+        assert!(v.is_empty());
+        assert_eq!(v.capacity(), 16);
+        let mut exact = vec![7u32; 4];
+        let ptr = exact.as_ptr();
+        let out = super::take_exact(&mut exact);
+        assert_eq!(out.as_ptr(), ptr);
+        assert_eq!(exact.capacity(), 0);
     }
 }
