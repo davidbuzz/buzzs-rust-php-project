@@ -1879,3 +1879,7 @@ instructions an op over ~1M ops; merging `specialise`'s three passes
 could save a few M but must keep the third pass reading the
 specialised successors. Token drops (`drop_glue::<Tok>`, 4.5M) are ~17
 instructions each, spread over the parser.
+
+PGO at dc5453b4 (`target/perfwork/php-pgo-c10`, one build): Laravel
+PHPUnit 1,087.82M (b1c215cf's: 1,111.07M; C 982.9M, so 10.7% above),
+route:list 618.92M (633.57M).
