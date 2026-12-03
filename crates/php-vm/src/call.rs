@@ -2453,7 +2453,9 @@ impl Vm {
             // (`push_user_call`'s layout, as `calls::enter` leaves it);
             // every other argument has its parameter (`simple_ucall`).
             let bound = if uf.flags & flags::VARIADIC == 0 {
-                n
+                // (More arguments than parameters: the extras as a
+                // variadic call's, below.)
+                n.min(uf.params.len())
             } else {
                 n.min(uf.params.len().saturating_sub(1))
             };
@@ -6986,9 +6988,9 @@ pub(crate) fn trampoline_name(name: &ZStr) -> ZStr {
 fn simple_ucall(uf: &UserFunction, call: &PendingCall, n: usize) -> bool {
     use crate::func::CallShape;
     let shape = uf.call_shape();
-    // `n <= params.len() <= cv_names.len()` (the shape),
-    // so every argument has its compiled variable, and a trailing variadic
-    // parameter gets none (its `RECV_VARIADIC` collects nothing).
+    // `params.len() <= cv_names.len()` (the shape): every argument up to
+    // the parameters has its compiled variable, a trailing variadic
+    // parameter gets none (its `RECV_VARIADIC` collects the extras).
     if !call.args.is_empty()
         || !call.named.is_empty()
         || call.magic_name.is_some()
@@ -7005,9 +7007,10 @@ fn simple_ucall(uf: &UserFunction, call: &PendingCall, n: usize) -> bool {
         return near_plain(uf, n)
             && (!uf.near_typed() || near_args_accepted(uf, &call.inline_args[..n]));
     }
-    if n > uf.params.len() {
-        return false;
-    }
+    // More arguments than parameters (`func_get_args()` functions): the
+    // extras go to the frame's argument buffer after an empty entry per
+    // parameter (`push_simple_ucall`, the layout `push_user_call` gives
+    // them), released after the compiled variables at the return.
     if shape == CallShape::TYPED {
         // A plain loop: the `Iterator::all` chain it replaces was an
         // out-of-line `try_fold` call per check.
