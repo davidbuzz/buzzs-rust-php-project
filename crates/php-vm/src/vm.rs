@@ -188,6 +188,23 @@ pub struct VarStore {
     /// Names, parallel to `slots`.
     pub names: VarNames,
     index: Option<NameMap<u32>>,
+    /// The order the table lists its variables in, when it is not their
+    /// slots' (`None`, nearly always): php-src deletes the variables an
+    /// included file or `eval()`'d code leaves undefined from the table
+    /// when that code ends (`zend_detach_symbol_table`), and the caller's
+    /// reattach (`zend_attach_symbol_table`) adds its own missing ones
+    /// back at the end, so `get_defined_vars()` and `$GLOBALS` list them
+    /// after the others ([`VarStore::delete_undefined`]).
+    order: Option<Box<SlotOrder>>,
+}
+
+/// [`VarStore`]'s listing order: the slots in the order of `seq`; a slot
+/// left out (`listed` false) was deleted and is listed again, at the end,
+/// once a lookup adds its name back ([`VarStore::find_or_add`]).
+#[derive(Debug, Default)]
+struct SlotOrder {
+    seq: Vec<u32>,
+    listed: Vec<bool>,
 }
 
 impl VarStore {
@@ -200,6 +217,7 @@ impl VarStore {
                 owned: names.to_vec(),
             },
             index: None,
+            order: None,
         }
     }
 
@@ -211,6 +229,7 @@ impl VarStore {
             slots: vec![None; code.cv_names.len()],
             names: VarNames::shared(code),
             index: None,
+            order: None,
         }
     }
 
@@ -220,6 +239,7 @@ impl VarStore {
     pub(crate) fn reset_for(&mut self, code: &Rc<Code>) {
         self.names.share(code);
         self.index = None;
+        self.order = None;
         self.slots.clear();
         self.slots.resize(code.cv_names.len(), None);
     }
@@ -295,7 +315,10 @@ impl VarStore {
     #[inline]
     pub fn find_or_add_cv(&mut self, cv: usize, name: &[u8]) -> u32 {
         match self.find_cv(cv, name) {
-            Some(i) => i,
+            Some(i) => {
+                self.relist(i);
+                i
+            }
             None => self.find_or_add(name),
         }
     }
@@ -303,6 +326,7 @@ impl VarStore {
     /// Finds or creates a variable slot by name.
     pub fn find_or_add(&mut self, name: &[u8]) -> u32 {
         if let Some(i) = self.find(name) {
+            self.relist(i);
             return i;
         }
         let i = u32::try_from(self.slots.len()).unwrap_or(0);
@@ -312,7 +336,87 @@ impl VarStore {
         if let Some(m) = &mut self.index {
             m.insert(z, i);
         }
+        if let Some(o) = &mut self.order {
+            o.listed.resize(i as usize, false);
+            o.listed.push(true);
+            o.seq.push(i);
+        }
         i
+    }
+
+    /// Lists a deleted slot again, at the end (php-src adds its name back
+    /// to the table).
+    #[inline]
+    fn relist(&mut self, i: u32) {
+        if let Some(o) = &mut self.order {
+            let i_us = i as usize;
+            if o.listed.len() <= i_us {
+                o.listed.resize(i_us + 1, true);
+            }
+            if !o.listed[i_us] {
+                o.listed[i_us] = true;
+                o.seq.push(i);
+            }
+        }
+    }
+
+    /// Deletes the undefined slots among `slots` from the listing order
+    /// (`zend_hash_del` of `zend_detach_symbol_table`): a name added back
+    /// later is listed after the others.
+    pub(crate) fn delete_undefined(&mut self, slots: &[u32]) {
+        let n = self.names.len().max(self.slots.len());
+        let o = self.order.get_or_insert_with(|| {
+            Box::new(SlotOrder {
+                seq: (0..u32::try_from(n).unwrap_or(u32::MAX)).collect(),
+                listed: vec![true; n],
+            })
+        });
+        let mut any = false;
+        for &i in slots {
+            let i_us = i as usize;
+            if self.slots.get(i_us).is_some_and(Option::is_none)
+                && o.listed.get(i_us).copied().unwrap_or(false)
+            {
+                o.listed[i_us] = false;
+                any = true;
+            }
+        }
+        if any {
+            let listed = &o.listed;
+            o.seq
+                .retain(|&i| listed.get(i as usize).copied().unwrap_or(true));
+        }
+    }
+
+    /// The defined variables in the table's order: their names and values.
+    pub fn defined(&self) -> impl Iterator<Item = (&ZStr, &Value)> {
+        let (seq, rest): (&[u32], &[bool]) = match &self.order {
+            Some(o) => (&o.seq, &o.listed),
+            None => (&[], &[]),
+        };
+        let plain = self.order.is_none();
+        let natural = self
+            .names
+            .iter()
+            .zip(&self.slots)
+            .take(if plain { usize::MAX } else { 0 });
+        let ordered = seq
+            .iter()
+            .filter_map(|&i| Some((self.names.get(i as usize)?, self.slots.get(i as usize)?)));
+        // A deleted slot that holds a value again without its name having
+        // been looked up (another frame's mapped slot): listed last.
+        let unlisted = self
+            .names
+            .iter()
+            .zip(&self.slots)
+            .take(if plain { 0 } else { usize::MAX })
+            .enumerate()
+            .filter(move |(i, _)| !rest.get(*i).copied().unwrap_or(true))
+            .map(|(_, e)| e);
+        natural
+            .chain(ordered)
+            .chain(unlisted)
+            .filter_map(|(n, v)| Some((n, v.as_ref()?)))
     }
 
     /// The variables as the array a `$GLOBALS` read yields
@@ -323,8 +427,7 @@ impl VarStore {
     /// `${'1'}` become integer keys (`ZEND_HANDLE_NUMERIC`).
     pub fn to_array(&self) -> HashTable {
         let mut t = HashTable::new();
-        for (n, v) in self.names.iter().zip(&self.slots) {
-            let Some(v) = v else { continue };
+        for (n, v) in self.defined() {
             let v = match v {
                 Value::Reference(r) if r.refcount() == 1 => r.get(),
                 other => other.clone(),
@@ -3208,6 +3311,7 @@ impl Frame {
                 slots: Vec::with_capacity(8),
                 names: VarNames::default(),
                 index: None,
+                order: None,
             })),
             args: Vec::with_capacity(8),
             this: None,
@@ -3744,7 +3848,10 @@ impl Frame {
             return false;
         };
         let vs = rc_mut.get_mut();
-        vs.names.owned.is_empty() && vs.index.is_none() && !vs.slots.iter().any(Option::is_some)
+        vs.names.owned.is_empty()
+            && vs.index.is_none()
+            && vs.order.is_none()
+            && !vs.slots.iter().any(Option::is_some)
     }
 
     /// [`Frame::release_returning`]'s release of the temporaries.
@@ -3891,6 +3998,7 @@ impl Frame {
                 && vs.names.shared.is_none()
                 && vs.names.owned.is_empty()
                 && vs.index.is_none()
+                && vs.order.is_none()
         })
     }
 

@@ -1359,7 +1359,27 @@ impl Vm {
             if fidx <= base && self.frames[fidx].kind() == crate::vm::FrameKind::Main {
                 return Err(Throw::Exception(exc));
             }
+            // An included file or `eval()`'d code left by the exception:
+            // its variables are the caller's (`zend_detach_symbol_table`
+            // and the caller's reattach in `zend_leave_helper`), as when it
+            // returns (the `Op::Return` path).
+            let code_frame = matches!(
+                self.frames[fidx].kind(),
+                crate::vm::FrameKind::Include | crate::vm::FrameKind::Eval
+            ) && self.frames[fidx].symtab_attached();
+            if code_frame {
+                self.frames[fidx].sync_cvs_to_symtab();
+                self.delete_undefined_code_vars(fidx);
+            }
             let popped = self.frames.pop();
+            if code_frame {
+                if let Some(caller) = self.frames.last_mut() {
+                    if caller.symtab_attached() {
+                        caller.sync_from_symbol_table();
+                        caller.sync_cvs_to_symtab();
+                    }
+                }
+            }
             if let Some(p) = &popped {
                 // `i_free_compiled_variables`: released values may be
                 // cycle roots (and may fill the root buffer).
@@ -3859,6 +3879,13 @@ impl Vm {
                 }
             }
         }
+        if matches!(
+            self.frames[fidx].kind(),
+            crate::vm::FrameKind::Include | crate::vm::FrameKind::Eval
+        ) && self.frames[fidx].symtab_attached()
+        {
+            self.delete_undefined_code_vars(fidx);
+        }
         // An included file's frame returning into a function: the function
         // gets its variables back in its own slots and leaves the table
         // detached, as after a place walk on it (`Vm::with_cv_symtab`), so
@@ -3900,6 +3927,40 @@ impl Vm {
             self.set_tmp(t, v);
         }
         Ok(Flow::Reload)
+    }
+
+    /// The end of an included file's or `eval()`'d code's frame `fidx`
+    /// for its symbol table: the variables of that code left undefined
+    /// are deleted from the table (`zend_detach_symbol_table`), and the
+    /// caller's reattach (`zend_attach_symbol_table`) adds back its own
+    /// compiled variables among them, in its order. Only the listing
+    /// order changes: a deleted variable comes after the others in
+    /// `get_defined_vars()` and `$GLOBALS` once it is defined again
+    /// (ref: `Zend/zend_vm_def.h` `zend_leave_helper`).
+    #[cold]
+    fn delete_undefined_code_vars(&mut self, fidx: usize) {
+        let frame = &self.frames[fidx];
+        let store = frame.vars_store();
+        let mut st = store.borrow_mut();
+        let mut undefined: Vec<u32> = Vec::new();
+        for n in &frame.code().cv_names {
+            if let Some(i) = st.find(n.as_bytes()) {
+                if st.slots.get(i as usize).is_some_and(Option::is_none) {
+                    undefined.push(i);
+                }
+            }
+        }
+        if undefined.is_empty() {
+            return;
+        }
+        st.delete_undefined(&undefined);
+        if let Some(caller) = fidx.checked_sub(1).map(|i| &self.frames[i]) {
+            if Rc::ptr_eq(caller.vars_store(), store) {
+                for (i, n) in caller.code().cv_names.iter().enumerate() {
+                    st.find_or_add_cv(i, n.as_bytes());
+                }
+            }
+        }
     }
 
     /// The release of a result the caller does not use, in the returning

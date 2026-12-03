@@ -1996,8 +1996,7 @@ fn get_defined_vars(vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
     // The frame's CV of the same name mirrors its slot (php-src's slot is
     // `IS_INDIRECT`), so a reference held by both counts once.
     let mut out = HashTable::new();
-    for (name, slot) in vars.names.iter().zip(&vars.slots) {
-        let Some(v) = slot else { continue };
+    for (name, v) in vars.defined() {
         let v = match v {
             Value::Reference(r) => {
                 let mirrored = frame
