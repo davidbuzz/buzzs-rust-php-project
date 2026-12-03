@@ -1395,3 +1395,41 @@ bookkeeping (`vm::note_borrow`'s table of borrowed op arrays) counted as
 request memory, now persistent. Those tests now opt into the old rule
 (`php_vm::set_loops_at_once`), and the threshold change is in: loops wait
 for twice their op count in hot ops, loop-free op arrays three times.
+
+#### The first run of code (3 Dec 2026)
+
+Where the cold-code gap comes from, measured per first call: 2,000
+functions or classes, each run once, minus a baseline that compiles the
+same and calls an empty function instead (`target/perfwork/interp/firstcall/`,
+`k_X.php` minus `k0_X.php`, divided by 2,000; release build vs php8.5 -n):
+
+| first run of                                   | ours  | C     |
+|------------------------------------------------|-------|-------|
+| a function of ~15 arithmetic/assignment ops    | 4,776 | 1,272 |
+| a function building and reading a small array  | 5,797 | 1,533 |
+| a function calling three builtins              | 4,601 | 1,535 |
+| `new P(1, 2)` + `->sum()` (two declared props) | 7,531 | 1,164 |
+| a function setting two stdClass dynamic props  | 12,388| 2,010 |
+
+Hot loops are far below C (a two-call loop: 71 instructions an iteration
+vs C's 420); the first run is 3.5-6x C. php-src pays almost nothing extra
+the first time: its handlers fill a run-time cache slot on a miss with a
+pointer store. Ours, per first property access: `prop_cache_fill` ~640
+(a ~100-byte `PropCacheEntry` built, moved four times, the site's cache
+vector allocated on the op array's first fill, weak handles taken) plus
+the generic place walk the miss falls back to (~2,900 for a dynamic
+property: `place_assign` -> `resolve_place_ex` -> `write_place` ->
+`obj_walk` -> `write_property_ex`); per first instantiation
+`class_defaults` ~660 (C builds the default table when linking); per op
+in `Vm::run` ~200 instructions of dispatch.
+
+So the remaining gap is a first-run problem, not a hot-path one. The
+large step this asks for: misses that fill and retry in one pass (no
+generic place walk after a cache miss on a plain object), a compact cache
+entry (class pointer, slot, flags: what `CACHE_POLYMORPHIC_PTR` holds),
+class defaults built at link time, and a general loop with less per-op
+overhead.
+
+`check_class` returned early only after walking a class's methods; for a
+class with no parent and no interface it now stops before (1,000
+instructions a class).
