@@ -1769,3 +1769,15 @@ time for ~3.8M (the rest bound while compiling); we link 1,453 at
 ~16k each (`build_class` 12.7M, `check_class` 6.1M). The per-class
 work is spread over clones and inserts building the class from its
 declaration, which C does while compiling: no single fix.
+
+c852cb25, 5af7c8d3: the linking checks walked each class's whole method
+table (inherited methods included) three times: `check_class`'s own
+count, `interface_method_protos`' test, `link_class`'s abstract test.
+`variance::scan_methods` walks it once (the abstract flag tested before
+a scope upgrade): -> 1,174.26M (plain), route:list 670.27M.
+
+Builtin calls' own overhead (Laravel PHPUnit, runtime): `call_native`
+(tape) ~500 instructions a call (3.3k calls), `call_builtin_pooled`
+~350 (5.6k), `call_builtin_impl` ~690 (2.2k): ~5M, spread over ~100
+lines each (no line above ~17 a call), like the user call path.
+`realpath()` (1,228 calls, 6.2M) is level with C's `zif_realpath`.
