@@ -1463,3 +1463,30 @@ arithmetic function 4,776 -> 3,571 instructions (C 1,272).
 Note on the per-call figures (`firstcall/k_X.php` minus `k0_X.php`): they
 move when the baseline (an empty function called 2,000 times) moves; check
 the absolute count of `k_X.php` too before calling a change a regression.
+
+#### New dynamic properties from the property cache (d41e9acf)
+
+`$o->name = v` for a property the object does not have yet missed the
+cache and walked the generic place path (~2,900 instructions). For classes
+that allow dynamic properties without `__set`, hooks, enum or readonly
+flags, the cache entry now inserts into the dynamic table itself.
+First-call props: 14,575 -> 8,731 instructions per call (C 2,010).
+
+What the 8,731 still is (per call of `$o = new stdClass; $o->x = $a;
+$o->y = $b; return $o->x + $o->y;`): ~1,000 per first write of a site
+(entry built by `cache_entry_for`, stored by `store_entry`, the dynamic
+table created), ~680 per first read, `new stdClass` ~1,035 (of which the
+class-cache slot vector allocation ~280 and the name lookup ~245), return
+~730, call setup and the rest ~1,300.
+
+Laravel PHPUnit runtime (outside compiling, plain profiling build): 314M.
+Class linking proper: `build_class` 13.8M (1,453 classes, ~9,500 each),
+`variance::check_class` 7.0M (~4,800 each; 3,068 signature obligations at
+~880), trait binding ~6M; C's `zend_do_inheritance_ex` +
+`do_interface_implementation` are ~6M together. The 797 property writes
+that still reach `write_property_ex` are mostly property hooks running
+user code (3.5M of 4.8M).
+
+PGO, d41e9acf: Laravel PHPUnit 1,131.5M (31622135: 1,131.6M), route:list
+644.4M (644.5M). Laravel hardly creates dynamic properties; the change
+helps code building `stdClass` objects, not this app.
