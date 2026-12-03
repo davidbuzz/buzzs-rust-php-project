@@ -1306,3 +1306,21 @@ function's ops stay on the tape instead of exiting; (2) `Nop`s skipped when the
 tape is built (and by the general loop's jump targets); (3) then the call path
 on the tape (`DoCall`/`Return` rows that make the frame switch in place), and
 only after that the frame layout.
+
+#### The remaining builtin-call exits (73b70322, 3 Dec 2026)
+
+After 73b70322 the frameless calls no longer decline, but 13,254 still leave
+the tape: 13,138 of them are the two `str_starts_with()` of one loop,
+PHPUnit's `TextUI\Application::preload()`, which walks Composer's class map
+(about 7,000 entries) and does `require_once` inside the loop. A `require`
+in a function attaches a symbol table to its frame (the included file runs
+in that scope), and a frame with a symbol table is not `usable()` by the
+tape: the whole loop runs in `hot::run_steps`, which hands every op it has
+no step for back to `Vm::run`. So one such loop costs ~10M.
+
+C keeps one copy of each variable (the symbol table holds `INDIRECT`
+pointers to the CV slots), so attaching a table changes nothing for its
+handlers. Ours keeps the value in both places and syncs on every write,
+which is why the tape refuses such frames. Letting the tape run in them
+means making its CV-writing rows sync (or making the table point at the
+slots, as C does): the next structural step on this path.
