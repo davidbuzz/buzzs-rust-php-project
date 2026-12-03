@@ -3859,6 +3859,18 @@ impl Vm {
                 }
             }
         }
+        // An included file's frame returning into a function: the function
+        // gets its variables back in its own slots and leaves the table
+        // detached, as after a place walk on it (`Vm::with_cv_symtab`), so
+        // the rest of its body runs on the tape again (a `require_once` in
+        // a loop, as PHPUnit's class-map preload, kept the whole loop off
+        // it). Lossless: a variable only the table holds stays in its
+        // store, which the next attach (`$$name`, `compact()`, another
+        // include) finds.
+        let detach_caller = self.frames[fidx].kind() == crate::vm::FrameKind::Include
+            && fidx > base
+            && self.frames[fidx - 1].kind() == crate::vm::FrameKind::Function
+            && !Rc::ptr_eq(self.frames[fidx - 1].vars_store(), &self.globals);
         let (ret, by_ref) = {
             let frame = &self.frames[fidx];
             let by_ref = frame
@@ -3869,6 +3881,11 @@ impl Vm {
         // `zend_leave_helper`: the possible roots of the frame (the
         // caller's `$this` from the frame below), then its release.
         self.frames.release_top_returning(&self.empty_code);
+        if detach_caller {
+            if let Some(f) = self.frames.last_mut() {
+                f.detach_symbol_table();
+            }
+        }
         // An exception from a destructor the release above ran is
         // rethrown in the caller once the frame is left
         // (`zend_leave_helper`'s `zend_rethrow_exception`).
