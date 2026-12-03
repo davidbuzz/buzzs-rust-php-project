@@ -1896,3 +1896,30 @@ route:list 618.92M (633.57M).
   tests (cold.php compiling +0.3M). The separate passes are tight
   loops; the profiling build's per-line figures for them (~3M) were
   mostly the iterator's attribution, not removable work.
+
+#### Where the gap is now, and the workloads still above C (3 Dec 2026)
+
+Laravel PHPUnit under PGO (php-pgo-c10), compiling only
+(`--toggle-collect=*compile_source_default*`): 831.4M against C's
+`compile_file` 847M: compiling is below C. The whole gap is execution:
+1,087.8M - 831.4M = 256M against C's 136M (of which 46M is C's module
+startup, which we don't pay). It is the interpreter core (`run_tape`
+13.9M + `Vm::run` 10.2M + `step_ext` 5.6M, against `execute_ex` ~11M
+with C's calls and returns inside it) plus the call path (~25M), then
+class linking: the frame redesign.
+
+On Laravel 73% of planned calls ready a frame another function released
+(`ready_frame_slow`, ~88 instructions each: cheap); `call_plain`'s own
+cost is ~273 a call (method plans' class and scope checks), against the
+micro's 245. OpenSSL's init is the same call as C's
+(`OPENSSL_init_ssl(OPENSSL_INIT_LOAD_CONFIG)`), only done on first use.
+
+Acceptance workloads above 1.0x C (3f858bf1, plain): `zend:matrix` 1.06,
+`micro:x_eq_str_0` 1.05, `ops:new_obj` 1.03, `suite:builtins` 1.02.
+`x_eq_str_0` (`$x = $str[1]` in a loop): the JIT refuses the loop
+("array row not inlinable": its plan inlines array reads only), so it
+runs on the tape at 122 instructions an iteration against C's 117:
+`fetch_dim_int` 76 (offset decode, the string arm of
+`fetch_packed_into_cv`, `ZStr::from_byte`, `store_plain_into`'s slot
+tests, each 4-9) and dispatch 46. Either the JIT learns string offsets
+or the tape path loses ~10 instructions.
