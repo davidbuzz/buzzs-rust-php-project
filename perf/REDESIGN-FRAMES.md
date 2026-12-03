@@ -1593,3 +1593,12 @@ frame the same function's last return released (undone by
 calls ready a frame another function released, which pays the extra
 tests without the gain. Patch kept in `target/perfwork/fused-args.patch`
 (with its test) should the readying change.
+
+Tape::ready inlined (count inline, first-count loop test out of line):
+Laravel PHPUnit 1,194.90M -> 1,193.30M, route:list -1.0M, cold.php
+-1.8M (plain). Note on comparing runtime with C: C links a class whose
+parent is already known while compiling (`zend_try_early_bind` inside
+`compile_file`), so its "runtime" (total minus `compile_file`) leaves
+out linking that ours does at run time; compare inclusive totals
+(e.g. `php_array_walk` 131.1M vs our `array_walk` 139.6M, profiling
+build) rather than runtime splits.
