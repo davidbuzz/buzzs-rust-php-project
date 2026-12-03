@@ -5701,6 +5701,8 @@ impl Vm {
             let Ok(st) = self.globals.try_borrow() else {
                 return false;
             };
+            // (`ZStr` equality: the same handle or in-word bits settle it
+            // without the byte compare, a `memcmp` call each.)
             if st.names.get(idx).is_none_or(|n| n != name) {
                 return false;
             }
