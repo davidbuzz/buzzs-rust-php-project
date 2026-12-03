@@ -1550,3 +1550,13 @@ through `ops.get(at)`/`f.plain()`/`Op::Return` decoding.
 
 Tried this round, no gain: phar's include filter probe with `memchr`
 (Laravel +0.1M); reverted.
+
+#### Per-op comparison with C, JIT off (3 Dec 2026, `cmp.sh`, plain build)
+
+Worst ratios: func_get_args 3,007 vs 508 (after the extra-arguments commit: extra arguments
+now take the plain call; the rest is `func_get_args` itself), compact/
+extract 7,817 vs 1,151, global 1,180 vs 251, ret_false 593 vs 144, the
+call family (fcall/scall/mcall/closure) 3.4-3.9x. Below C: concat,
+concat_assign, dim_read, substr, strtolower. 9d57b905 (string
+assignments inline on the tape): fcall 667 -> 624, concat 519 -> 476.
+Next by ratio: `global`, `compact`/`extract`, `static_var` (3.5x).
