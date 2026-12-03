@@ -77,6 +77,20 @@ impl LitStrs {
         })
     }
 
+    /// [`LitStrs::get`] of a string held as a [`ZStr`]: the map is probed
+    /// with its cached hash, and the scan compares handles first (an
+    /// interned name repeated in a function is the same instance).
+    fn get_str(&self, s: &ZStr, literals: &[Value]) -> Option<u32> {
+        if let Some(m) = &self.map {
+            return m.get(s).copied();
+        }
+        let len = u32::try_from(s.len()).ok()?;
+        self.small.iter().find_map(|&(n, i)| {
+            (n == len && matches!(literals.get(i as usize), Some(Value::Str(l)) if l == s))
+                .then_some(i)
+        })
+    }
+
     /// Records that literal `i` holds the string `s`.
     fn insert(&mut self, s: &ZStr, i: u32, literals: &[Value]) {
         if let Some(m) = &mut self.map {
@@ -1104,7 +1118,7 @@ impl Compiler<'_> {
         let f = self.f();
         let v = match v {
             Value::Str(s) => {
-                if let Some(i) = f.lit_strs.get(s.as_bytes(), &f.literals) {
+                if let Some(i) = f.lit_strs.get_str(&s, &f.literals) {
                     return i;
                 }
                 // `zend_insert_literal` -> `zval_make_interned_string`: a
