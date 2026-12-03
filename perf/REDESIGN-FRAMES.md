@@ -1508,3 +1508,17 @@ c28b5cb1 (variance shortcut for repeated class names, compile-time
 lower-case method names): Laravel -1.4M. 2be2449c (one-walk
 `compute_call_shape`, address hasher for `bound_decls`, no `TypeDecl`
 clone in `coerce_prop_with`): Laravel -1.3M, cold.php -2.2M.
+
+#### Exit without dropping classes (ac67ded8)
+
+`Vm::discard` (the CLI's fast shutdown) dropped every user class one by
+one after emptying its values (~3,000 instructions a class), and the
+kept links of `classlink` dropped them again at thread exit: 7M of
+Laravel PHPUnit's runtime profile, against 2.2M for C's
+`destroy_zend_class`. Both are leaked now, as the internal entries were
+already. Laravel PHPUnit -4.1M, route:list -2.2M, cold.php -2.0M.
+Startup without an ini (`php -n` of an empty script) is level with C:
+18.45M (PGO) vs 18.63M.
+
+PGO, ac67ded8 (with c28b5cb1 and 2be2449c): Laravel PHPUnit 1,125.4M
+(d41e9acf: 1,131.5M; C 982.9M), route:list 641.1M (644.4M).

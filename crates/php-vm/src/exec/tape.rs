@@ -211,8 +211,6 @@ impl Tape {
         if code.lowered.get().is_some() && self.prepared.get().is_some() {
             return true;
         }
-        // An op array with a loop (a backward jump) is taped at once: its
-        // loop is where a tape pays, and it may well run only once.
         // An op array with a loop (a backward jump) runs untaped for
         // twice its op count in hot ops, one without for three times
         // that: a loop is where a tape pays, but much of an application's
