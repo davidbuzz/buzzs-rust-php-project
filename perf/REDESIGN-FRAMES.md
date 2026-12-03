@@ -1833,3 +1833,27 @@ two processes, so it shows twice).
   `extension_loaded("zend_test")` differs, but the PHPT runner relies
   on it); OpenSSL's library init on first use (~2.5M per process, C
   pays ~1.6M at module startup).
+
+#### Literals without a reuse table (3 Dec 2026)
+
+3f858bf1: the compiler looked every string literal up in a table of
+its op array's strings to reuse an equal one's slot (`LitStrs`, then a
+`NameMap` insert per new string): ~24M of Laravel PHPUnit's compiling
+(`lit_idx` ~300 instructions a call from `compile_expr_body`). php-src's
+`zend_add_literal` appends every literal; only opcache's optimizer
+shares equal ones (our optimizer's `compact` pass does too). Laravel
+PHPUnit 1,171.29M -> 1,154.71M, route:list 667.70M -> 659.03M (plain);
+PHPT gate unchanged (new114.json); acceptance passes, 82/82. Call
+sites naming the same function no longer share a run-time cache slot
+(neither do php-src's per-opline caches).
+
+Compiling against C (profiling build, self): the lexer is level
+(`lex_scan` 247M against `next_kind` 163M + `scan_label` 39M + comments,
+strings, `memchr` ~30M), the parser too. Left on our side: `memcpy`
+33M against 18M, `specialise` 14M + `thread_short_circuits` 7M (C has
+no such pass without opcache), `finish_fn` 14M.
+
+Not taken: builtin signatures are parsed from stub text on first use
+(~3.3k instructions each, 487 in a Laravel run: ~1.6M); a faster parse
+would save under 1M, prebuilt data needs every extension's stubs at
+build time.
