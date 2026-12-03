@@ -1607,41 +1607,41 @@ impl Vm {
 /// to serve as a script cache key (symbolic links aside, which a key may
 /// keep, as `accel_make_persistent_key` does).
 fn is_normalized_absolute(name: &[u8]) -> bool {
-    let n = name.len();
-    if n < 2 || name[0] != b'/' || name[n - 1] == b'/' {
-        return false;
-    }
     // Only a `/` followed by `/` or `.` can start a bad segment: those
     // places are found eight bytes at a time (each byte against the next
     // one), and each is looked at alone. (Splitting into segments cost
     // ~10 instructions a byte, on every include.)
     const SLASH: u64 = u64::from_ne_bytes([b'/'; 8]);
     const DOT: u64 = u64::from_ne_bytes([b'.'; 8]);
-    let mut i = 0;
-    while i + 9 <= n {
-        let (Ok(a), Ok(b)) = (
-            <[u8; 8]>::try_from(&name[i..i + 8]),
-            <[u8; 8]>::try_from(&name[i + 1..i + 9]),
+    let len = name.len();
+    if len < 2 || name[0] != b'/' || name[len - 1] == b'/' {
+        return false;
+    }
+    let mut at = 0;
+    while at + 9 <= len {
+        let (Ok(cur), Ok(ahead)) = (
+            <[u8; 8]>::try_from(&name[at..at + 8]),
+            <[u8; 8]>::try_from(&name[at + 1..at + 9]),
         ) else {
             break;
         };
-        let (here, next) = (u64::from_le_bytes(a), u64::from_le_bytes(b));
+        let (here, next) = (u64::from_le_bytes(cur), u64::from_le_bytes(ahead));
         let hits = zero_bytes(here ^ SLASH) & (zero_bytes(next ^ SLASH) | zero_bytes(next ^ DOT));
         if hits == 0 {
-            i += 8;
+            at += 8;
             continue;
         }
-        let j = i + (hits.trailing_zeros() / 8) as usize;
-        if bad_segment_at(name, j) {
+        let slash = at + (hits.trailing_zeros() / 8) as usize;
+        if bad_segment_at(name, slash) {
             return false;
         }
-        i = j + 1;
+        at = slash + 1;
     }
-    while i + 1 < n {
-        if name[i] == b'/' && bad_segment_at(name, i) {
+    while at + 1 < len {
+        if name[at] == b'/' && bad_segment_at(name, at) {
             return false;
         }
-        i += 1;
+        at += 1;
     }
     true
 }
@@ -1658,11 +1658,10 @@ fn zero_bytes(v: u64) -> u64 {
 /// `.` or `..`.
 #[inline]
 fn bad_segment_at(name: &[u8], i: usize) -> bool {
-    match name.get(i + 1..) {
-        Some([b'/', ..]) => true,
-        Some([b'.'] | [b'.', b'/', ..] | [b'.', b'.'] | [b'.', b'.', b'/', ..]) => true,
-        _ => false,
-    }
+    matches!(
+        name.get(i + 1..),
+        Some([b'/', ..] | [b'.'] | [b'.', b'/', ..] | [b'.', b'.'] | [b'.', b'.', b'/', ..])
+    )
 }
 
 /// The `opened_path` of a plain file found at `path` for inclusion: its
