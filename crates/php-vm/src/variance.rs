@@ -1241,7 +1241,20 @@ pub(crate) fn check_class(vm: &Vm, cls: &Rc<Class>, out: &mut ClassCheck) {
         .collect();
     // The class's own methods, in `method_order`; once all were seen, the
     // rest (inherited ones) would only be looked up to be skipped.
-    let own = cls.methods.values().filter(|m| m.is_scope(cls)).count();
+    // (One walk over the table for both: the count of own methods, and
+    // whether any method comes from an interface, which
+    // `interface_method_protos` looks for.)
+    let (own, from_interface) = cls.methods.values().fold((0, false), |(own, from), m| {
+        if m.is_scope(cls) {
+            (own + 1, from)
+        } else {
+            // (An interface's methods are abstract, the compiler's and
+            // `ClassBuilder::abstract_method`'s: the flag first spares the
+            // scope's upgrade for each inherited concrete method.)
+            let iface = !cls.interfaces.is_empty() && m.is_abstract() && m.scope().is_interface();
+            (own, from || iface)
+        }
+    });
     let mut seen = 0;
     for lc in &cls.method_order {
         if seen == own {
@@ -1276,7 +1289,7 @@ pub(crate) fn check_class(vm: &Vm, cls: &Rc<Class>, out: &mut ClassCheck) {
             }
         }
     }
-    let inherited = interface_method_protos(vm, cls);
+    let inherited = interface_method_protos(vm, cls, from_interface);
     for (m, mut pm) in protos {
         let mut ps = pm.scope();
         let is_ctor = m.name.eq_ignore_ascii_case(b"__construct");
@@ -1330,17 +1343,17 @@ pub(crate) fn check_class(vm: &Vm, cls: &Rc<Class>, out: &mut ClassCheck) {
 /// against the same method of each later interface. `interface D extends
 /// P, Sy` is an error where `Sy::get()` narrows `P::get()`, since `D` then
 /// holds `P::get()`; `extends Sy, P` is not.
-fn interface_method_protos(vm: &Vm, cls: &Rc<Class>) -> Vec<(Rc<Method>, Rc<Method>)> {
+fn interface_method_protos(
+    vm: &Vm,
+    cls: &Rc<Class>,
+    from_interface: bool,
+) -> Vec<(Rc<Method>, Rc<Method>)> {
     let mut out: Vec<(Rc<Method>, Rc<Method>)> = Vec::new();
-    // Most classes take no method from an interface: found by a walk over
-    // the table's values, without the name lookup per method (inherited
-    // ones included) of the ordered walk below.
-    if cls.interfaces.is_empty()
-        || !cls
-            .methods
-            .values()
-            .any(|m| !m.is_scope(cls) && m.scope().is_interface())
-    {
+    // Most classes take no method from an interface (`from_interface`:
+    // found by `check_class`'s walk over the table's values), without the
+    // name lookup per method (inherited ones included) of the ordered walk
+    // below.
+    if cls.interfaces.is_empty() || !from_interface {
         return out;
     }
     let mut order: Option<Vec<Rc<Class>>> = None;
