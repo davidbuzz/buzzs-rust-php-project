@@ -1883,3 +1883,16 @@ instructions each, spread over the parser.
 PGO at dc5453b4 (`target/perfwork/php-pgo-c10`, one build): Laravel
 PHPUnit 1,087.82M (b1c215cf's: 1,111.07M; C 982.9M, so 10.7% above),
 route:list 618.92M (633.57M).
+
+#### Two more dead ends (3 Dec 2026, plain builds against 1,150.75M)
+
+- `TAPE_AFTER` (how many times its op count a loop-free op array runs
+  untaped): 5 gives Laravel PHPUnit +0.5M; 2 gives +0.04M and cold.php
+  +6%. 3 stays.
+- `specialise`'s three passes fused into one loop (the step and branch
+  fusions done as the first pass goes, lagged two ops so they see the
+  same ops): output unchanged (PHPT gate identical), but Laravel +6.0M
+  with the fusions inlined, +0.5M with them out of line behind two tag
+  tests (cold.php compiling +0.3M). The separate passes are tight
+  loops; the profiling build's per-line figures for them (~3M) were
+  mostly the iterator's attribution, not removable work.
