@@ -1641,3 +1641,13 @@ its final place, and making `CResult`'s error small (boxed) so a
 `Result<TypeDecl>` is no bigger than a `TypeDecl`, should remove most
 of them. Check `size_of` of `TypeDecl`, `CompileError` and
 `UserFunction` first.
+
+fceae4c1: `TypeDecl`'s lazily built `ClassRefs` boxed, 144 -> 104 bytes
+(LLVM copies up to 128 bytes inline; past that each move is a `memcpy`
+call): Laravel PHPUnit 1,188.93M -> 1,185.26M, route:list -1.9M,
+cold.php -1.9M (plain); typed-call micros unchanged. Sizes measured
+(3 Dec): parser `ArrayItem` 160 (an inline `Option<Expr>` key; boxing
+it would add an allocation per keyed element, not tried), `Param` 256,
+`ClassMember` 224, php-vm `UserFunction` 336 (moved twice per compiled
+function), `PendingCall` 216 (its pushes show only 0.17M of memcpy),
+`Frame` 312, `Op` 32, `Expr` 72, `Stmt` 96.
