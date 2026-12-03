@@ -1560,3 +1560,24 @@ call family (fcall/scall/mcall/closure) 3.4-3.9x. Below C: concat,
 concat_assign, dim_read, substr, strtolower. 9d57b905 (string
 assignments inline on the tape): fcall 667 -> 624, concat 519 -> 476.
 Next by ratio: `global`, `compact`/`extract`, `static_var` (3.5x).
+
+#### Name lookups by cached hash, compiler place lines (3 Dec 2026)
+
+491f2a77: `global` binding compares names as `ZStr` (global 1,180 ->
+1,135). cccc05aa: `compact`/`extract` find the caller's compiled
+variables with `OpArray::cv_named_str` (cached hash, handle compare)
+and `extract` assigns in one lookup: compact_extract 7,817 -> 6,834 (C
+1,151; the rest is the native call and the symbol-table protocol;
+neither function shows in the Laravel profile). The compiler's
+`take_place_lines` allocates room for the next segment's line instead
+of growing from empty: Laravel PHPUnit 1,195.98M -> 1,194.90M (plain).
+
+Where Laravel's runtime goes, against C (runtime = all - compile):
+path resolution is below C (`vcwd` 10.1M vs `tsrm_realpath` 13.2M);
+class linking is ~2x (`build_class` 13.8M + `check_class` 7.0M + trait
+binding ~6M for 1,453 classes, against ~12M of zend_inheritance.c),
+spread over hash lookups, `Rc` handles and allocations with no line
+above 0.15M. The variance check already takes its shortcuts
+(`builtin_only`, `named_in_proto`); the 1,208 `class_subtype_of_type`
+calls left need real lookups. Vector growth (`finish_grow`, 152k calls)
+is mostly compiling outside `compile_source_default` (lazy bodies).
