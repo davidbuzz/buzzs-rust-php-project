@@ -1522,3 +1522,31 @@ Startup without an ini (`php -n` of an empty script) is level with C:
 
 PGO, ac67ded8 (with c28b5cb1 and 2be2449c): Laravel PHPUnit 1,125.4M
 (d41e9acf: 1,131.5M; C 982.9M), route:list 641.1M (644.4M).
+
+#### The interpreted call is the target: ~650 vs C's 169 per call (3 Dec 2026)
+
+`target/perfwork/micro.sh BIN fcall` (JIT off, `$r = f2($x, $y)` in a
+loop, per iteration): ours 641 (PGO) / 667 (plain), C 169. Unchanged for
+many commits (php-keys, php-tape3, php-pgo-73b7 ... php-pgo-c4 all give
+641/667). The JIT hides it in hot loops; Laravel's calls (~50k per
+PHPUnit run) mostly take this path. Profile of the loop (profiling
+build, per iteration):
+
+| part | instructions |
+|---|---|
+| `calls::call_plain` (planned call: plan slot `RefCell` borrow, observer/depth/getter tests, argument checks and copies, frame readying, ~12 frame field stores) | ~245 |
+| `Vm::return_plain` (frame-stack split, return-type test, value move, `release_plain`: tmps in fours, cvs, ~10 field resets, `pop_cleared_top`) | ~173 |
+| `$r = <result>` (`scalar::assign_cv_any`, a string) | ~46 |
+| `run_tape` dispatch, `$i++`, `$i < N`, the call/return glue (`usable`, safe point, `ops.get(at)` re-checks) | ~150 |
+
+No single line costs more than ~9; it is the number of steps. Halving it
+needs the redesign, not tuning: a call site whose plan was checked once
+binding straight into a frame laid out by the plan (no per-call
+re-validation of what cannot change while the plan stands: `observer`,
+`getter`, `fetches`, `typed`, `uf_addr`), the call state packed into one
+word set by the call and cleared by the return in one store each, and the
+return of a plain frame handled inside `run_tape` without going back
+through `ops.get(at)`/`f.plain()`/`Op::Return` decoding.
+
+Tried this round, no gain: phar's include filter probe with `memchr`
+(Laravel +0.1M); reverted.
