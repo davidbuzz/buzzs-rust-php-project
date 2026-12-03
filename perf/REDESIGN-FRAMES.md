@@ -1678,3 +1678,17 @@ and what is left is first allocations (`Place::segs`, 18k) and a few
 huge array literals; `specialise` (14M) and `thread_short_circuits`
 (7.4M) are linear scans at a few instructions an op (merging passes
 is the way to cut them); `Compiler::cv` scans at most 16 names.
+
+Tried, not kept: `FnCtx::find_cv` comparing a per-variable key (length
+and first eight bytes as a word, in a parallel vector) before the bytes:
+Laravel PHPUnit +3.1M (1,179.43M -> 1,182.49M), the key vector's
+allocation per function costing more than the `memcmp` calls it saved.
+`Compiler::cv` (143k calls, 15.8M inclusive) is 6.5M of its own; the
+rest is the new variables' names and the comparisons.
+
+Compiling against C, profiling build (no PGO): parse+validate 564M vs
+`zendparse` 523M (lexing included in both); the rest of compiling 343M
+vs C's 324M (`zend_compile_top_stmt` 288M, `pass_two` 44M,
+`zend_ast_destroy` 26M). The parse region (bump allocator) serves 740k
+allocations at ~28 instructions (21M): fewer AST allocations, not a
+faster bump, is what would cut it.
