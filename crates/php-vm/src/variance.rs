@@ -1232,6 +1232,7 @@ pub(crate) fn scan_methods(cls: &Rc<Class>) -> MethodScan {
     scan
 }
 
+#[allow(clippy::too_many_lines)] // the checks in php-src's order, one after the other
 pub(crate) fn check_class(vm: &Vm, cls: &Rc<Class>, out: &mut ClassCheck, scan: &MethodScan) {
     check_constant_variance(vm, cls, out);
     if out.error.is_some() {
