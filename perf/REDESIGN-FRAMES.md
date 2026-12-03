@@ -1781,3 +1781,30 @@ Builtin calls' own overhead (Laravel PHPUnit, runtime): `call_native`
 ~350 (5.6k), `call_builtin_impl` ~690 (2.2k): ~5M, spread over ~100
 lines each (no line above ~17 a call), like the user call path.
 `realpath()` (1,228 calls, 6.2M) is level with C's `zif_realpath`.
+
+#### Execution outside includes against C; two dead ends (3 Dec 2026)
+
+Laravel PHPUnit, inclusive totals compiling included (profiling build,
+`rtfn.py ALL /tmp/empty.cg N --incl`, an empty profile as the second
+argument): our `run_top_level` 1,150M against C's
+`php_execute_script` 923M; of it the includes (file handling plus
+compiling) are 939M (`op_include`) against 858M
+(`zend_include_or_eval`), compiling alone 910M against 847M. So what
+runs outside includes is ours ~211M against C's ~65M (3.2x); C's lower
+total "runtime" figure (136M) also holds 46M of module startup
+(dlopen) we do not pay. C's `execute_ex` costs only ~11M of its own at
+runtime: its calls, returns and dispatch together cost less than our call/return
+functions alone (~25M for ~52k calls: `return_plain` ~223 a return
+on Laravel, `call_plain`, `push_simple_ucall`, `run_call`,
+`return_simple`). Linking stays ~1.2x C inclusive (`link_class` 272M
+against `zend_do_link_class` 231M, parents' autoloading included).
+
+Tried, no gain (plain builds, reverted):
+- `concat_in` building results of up to 48 bytes on the stack, then
+  one exact allocation, where `ZStrBuilder` grows a 64-byte block and
+  frees or shrinks it: Laravel -0.03M, the first-run arithmetic micro
+  -0.2%.
+- The parse region resizing a realloc'd block in place when it is the
+  last block carved: Laravel +0.03M. The parser allocates child nodes
+  between a vector's pushes, so the vector being grown is almost never
+  the last block (`region_realloc`'s 30.7k calls, 5.3M).
