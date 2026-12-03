@@ -1692,3 +1692,9 @@ vs C's 324M (`zend_compile_top_stmt` 288M, `pass_two` 44M,
 `zend_ast_destroy` 26M). The parse region (bump allocator) serves 740k
 allocations at ~28 instructions (21M): fewer AST allocations, not a
 faster bump, is what would cut it.
+
+2786795d: `FnCtx::places` reserved from the body's source length (one
+per 40 bytes), like ops/lines/literals: Laravel PHPUnit 1,179.43M ->
+1,178.39M. Doc comments are most of `lex_from`'s copies (owned, as C's
+are). Left: `Place::segs` first allocations (18k; plain-variable places
+have none, so reserving up front would waste).
