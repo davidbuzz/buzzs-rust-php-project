@@ -1352,3 +1352,13 @@ The remaining gap is still the call path and dispatch (step 3 of the plan
 above): `return_plain` + `call_plain` + `push_simple_ucall` + `run_call`
 self costs are ~20M for ~56,000 calls and returns, against ~120
 instructions a call in C's handlers.
+
+Also measured (3 Dec 2026): opcache's `ensure_system_id` hashed every
+builtin name once a request although opcache is off for the CLI (1.5M,
+fixed in 9792b84a: PHPUnit and route:list -1.5M each). openssl's cipher
+calls cost ~3M more than C's per request, all of it OpenSSL's one-time
+initialisation, which C pays at startup instead. `array_literal_add`
+(run-once config arrays, 8,174 elements) costs ~360 instructions an
+element against C's few dozen: `array_key`'s numeric test of literal keys
+(~106) and the generic operand reads; ~1M in all. `obj_walk`'s large
+inclusive cost in callgrind is recursion through `__set`, not its own.
