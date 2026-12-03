@@ -2581,6 +2581,29 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                 flush(vm, &mut prep);
                 return (next | switched, last);
             }
+            // `ZEND_FRAMELESS_ICALL_n` in a frame the tape cannot run on (a
+            // symbol table attached: a loop with a `require` in it, as
+            // PHPUnit's class-map preload): in place, as the `VmOp` row
+            // runs it, and the steps go on, instead of a way out to
+            // `Vm::run` and back for every call.
+            if let Some(Op::FramelessICall(fc)) = ops.get(next) {
+                flush(vm, &mut prep);
+                match vm.frameless_icall_op(fc, next + 1) {
+                    Some(Ok(())) => {
+                        let after = next + 1 + fc.tail();
+                        if crate::interrupt::safe_point_due() {
+                            return (after | switched, next);
+                        }
+                        ip = after;
+                        continue 'frames;
+                    }
+                    Some(Err(t)) => {
+                        vm.tape_throw = Some(t);
+                        return (next | switched, hot::THREW);
+                    }
+                    None => {}
+                }
+            }
             next
         };
         // `ZEND_DO_UCALL` / `ZEND_RETURN` of a plain user function: the
