@@ -1449,3 +1449,17 @@ over the call path (`call.rs` 11.8M, `tape/calls.rs` 10.2M self), the
 tape (16.2M), frames (`vm.rs` 13.9M), strings (12.4M: lowercasing names,
 interning, hashing at run time where php-src keeps lowercased literals),
 class linking (~28M): no single item is above 2% of the gap.
+
+#### Untaped code ran every second hot op generically (31622135)
+
+Before an op array has its tape, `Vm::run` still handed a hot op followed
+by another hot op to `run_tape`, which returned at once (no tape), and
+`Vm::run` took the returned op for a declined one: it ran as the generic
+op (`bin_slow` for `$d = $c * 2`). Every pair also cost a `run_tape` round
+trip and was counted twice towards the tape threshold. Fixed: Laravel
+PHPUnit -4.2M (plain), cold.php -12.8M, the first call of a 15-op
+arithmetic function 4,776 -> 3,571 instructions (C 1,272).
+
+Note on the per-call figures (`firstcall/k_X.php` minus `k0_X.php`): they
+move when the baseline (an empty function called 2,000 times) moves; check
+the absolute count of `k_X.php` too before calling a change a regression.
