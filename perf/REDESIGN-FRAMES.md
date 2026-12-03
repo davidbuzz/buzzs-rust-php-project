@@ -1616,3 +1616,17 @@ copies), `finish_fn`/`compile_body` boxing (3.4M). The untaped call
 (`push_simple_ucall`, ~380 a call in cold.php) and return are tuned
 line by line already: what is left is the number of fields a call
 touches.
+
+#### Lower-casing without memcpy (3 Dec 2026)
+
+4db2984e: the lexer's keyword lookup lower-cases while copying (a
+variable-length `copy_from_slice` was a `memcpy` call per label, 170k
+in Laravel PHPUnit): Laravel -3.2M, route:list -1.6M. e3654935: the
+same for php-vm's name helpers (`with_lc`, `with_lower`,
+`class_declared`, now `compiler::lower_into`): Laravel -1.3M,
+route:list -0.8M (plain). Look for more of this: a short copy of
+variable length into a stack buffer is an out-of-line `memcpy`.
+
+PGO, e3654935: Laravel PHPUnit 1,119.7M (ae224579: 1,124.5M; C 982.9M),
+route:list 638.0M (640.7M); acceptance passes (82 workloads).
+Binary `target/perfwork/php-pgo-c6`.
