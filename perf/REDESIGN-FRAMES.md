@@ -1490,3 +1490,21 @@ user code (3.5M of 4.8M).
 PGO, d41e9acf: Laravel PHPUnit 1,131.5M (31622135: 1,131.6M), route:list
 644.4M (644.5M). Laravel hardly creates dynamic properties; the change
 helps code building `stdClass` objects, not this app.
+
+#### Compiling is level with C under PGO; the gap is execution (3 Dec 2026)
+
+Laravel PHPUnit, PGO d41e9acf, collected inside `compile_source_default`:
+861M (C `compile_file` 847M). Outside it: ~270M against C's 136M. Of
+that, our interpreter loops (`Vm::run`, `run_tape`, `step_ext`) ~40M and
+the call/return functions (`push_simple_ucall`, `call_plain`, `run_call`,
+`return_plain`, `return_simple`) ~26M (~500 instructions a call and
+return), against ~18M for C's whole executor (handlers + `execute_ex`).
+Class linking ~15M (C ~6M); path resolution even (ours 7M, C 7M).
+
+Tried: tape threshold 6x the op count instead of 3x: Laravel +1.3M,
+cold.php unchanged; kept 3x.
+
+c28b5cb1 (variance shortcut for repeated class names, compile-time
+lower-case method names): Laravel -1.4M. 2be2449c (one-walk
+`compute_call_shape`, address hasher for `bound_decls`, no `TypeDecl`
+clone in `coerce_prop_with`): Laravel -1.3M, cold.php -2.2M.
