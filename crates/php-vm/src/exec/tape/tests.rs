@@ -2556,9 +2556,10 @@ echo sum2($r, 3000, 2999), "\n";
 /// A builtin with a direct function called with one computed argument
 /// (`array_keys($o->d ?? [])`: computed into a temporary, then sent)
 /// starts as a [`calls::CALL_DIRECT1`] call, whose last `Send` makes the
-/// call, also with literals beside it; a call whose arguments are all at
-/// hand (`array_keys($a)`) or that passes a variable among computed ones
-/// is none.
+/// call, also with literals beside it, or with variables after the last
+/// computed argument; a call whose arguments are all at hand
+/// (`array_keys($a)`) or that passes a variable before a computed one is
+/// none.
 #[test]
 fn direct_builtin_with_one_computed_argument() {
     let arrays = op_arrays(
@@ -2569,12 +2570,13 @@ fn direct_builtin_with_one_computed_argument() {
             $u = array_keys($a['k'] ?? []);
             $v = str_repeat($o->s ?? '', 2);
             $w = str_repeat($x, $o->n ?? 1);
-            return [$r, $s, $t, $u, $v, $w];
+            $y = str_repeat($o->s ?? '', $x);
+            return [$r, $s, $t, $u, $v, $w, $y];
         }",
     );
     let code = arrays
         .iter()
-        .find(|c| c.ops.iter().any(|op| matches!(op, Op::Return { .. })) && c.cv_names.len() == 9)
+        .find(|c| c.ops.iter().any(|op| matches!(op, Op::Return { .. })) && c.cv_names.len() == 10)
         .expect("w's code");
     let tape = check(code);
     // The `k` of the `CallInit` at each `InitFCall` of `name`, in order.
@@ -2616,4 +2618,54 @@ fn direct_builtin_with_one_computed_argument() {
         calls::CALL_DIRECT1,
         "a variable is read when sent"
     );
+    assert_eq!(
+        repeat[2],
+        calls::CALL_DIRECT1,
+        "a variable after the computed argument"
+    );
+}
+
+/// A direct builtin's variable argument after a computed one reads as the
+/// generic `Send` would: its value at the call, a reference's value, and
+/// an undefined variable's warning and null.
+#[test]
+fn direct_builtin_variable_after_computed_argument() {
+    crate::exec::tape::set_loops_at_once(true);
+    let out = run(r#"<?php
+function f($o, $n) {
+    $r = '';
+    for ($i = 0; $i < 3; $i++) {
+        $r .= str_repeat($o->s ?? '-', $n) . '|';
+    }
+    return $r;
+}
+function g($o) {
+    $r = '';
+    for ($i = 0; $i < 3; $i++) {
+        $n = $i;
+        $m = &$n;
+        $m = $i + 1;
+        $r .= str_repeat($o->s ?? 'x', $n) . '|';
+        unset($m);
+    }
+    return $r;
+}
+function h($o) {
+    $r = [];
+    for ($i = 0; $i < 2; $i++) {
+        $r[] = str_repeat($o->s ?? 'y', $undef);
+    }
+    return $r;
+}
+class O { public $s = 'ab'; }
+echo f(new O, 2), "\n", f(null, 3), "\n", g(null), "\n";
+var_dump(h(null));
+"#);
+    crate::exec::tape::set_loops_at_once(false);
+    assert!(
+        out.starts_with("abab|abab|abab|\n---|---|---|\nx|xx|xxx|\n"),
+        "{out}"
+    );
+    assert_eq!(out.matches("Undefined variable $undef").count(), 2, "{out}");
+    assert!(out.contains("string(0) \"\""), "{out}");
 }

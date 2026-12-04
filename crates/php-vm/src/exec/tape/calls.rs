@@ -2681,23 +2681,38 @@ const DIRECT_SCAN: usize = 64;
 /// Whether the call `InitFCall` at `i` started passes at most
 /// [`LEAF_ARGS`] arguments, each a literal or a temporary (computed by
 /// its own ops, no other call among them; at least one), with a `Send`
-/// right before the `DoCall`. A variable is none of them: an argument
-/// computed after it may run code (`__get`) that changes it, and the call
-/// reads its arguments at its last `Send`.
+/// right before the `DoCall`. A variable only comes after the last
+/// computed one, with nothing but `Send`s of literals and variables
+/// between it and the `DoCall`: an argument computed after it may run
+/// code (`__get`) that changes it, and the call reads its arguments at its
+/// last `Send`.
 fn direct_args_shape(code: &OpArray, i: usize) -> bool {
     let mut sends = 0;
     let mut tmps = 0;
+    // A variable was sent: only `Send`s of literals and variables follow.
+    let mut tail = false;
     for j in i + 1..(i + 1 + DIRECT_SCAN).min(code.ops.len()) {
-        match &code.ops[j] {
+        let op = &code.ops[j];
+        if tail && !matches!(op, Op::Send { .. } | Op::DoCall { .. }) {
+            return false;
+        }
+        match op {
             Op::Send {
                 src: ArgSrc::Val(Operand::Tmp(_)) | ArgSrc::CallResult(Operand::Tmp(_)),
             } => {
+                if tail {
+                    return false;
+                }
                 sends += 1;
                 tmps += 1;
             }
             Op::Send {
                 src: ArgSrc::Val(Operand::Lit(_)),
             } => sends += 1,
+            Op::Send { src } if tmps > 0 && direct_var(code, src).is_some() => {
+                sends += 1;
+                tail = true;
+            }
             Op::DoCall { .. } => {
                 return tmps > 0
                     && sends <= LEAF_ARGS
@@ -2790,6 +2805,15 @@ pub(super) fn direct_send(
         if prep.n + 1 >= LEAF_ARGS {
             return None;
         }
+        // A variable counted now is read at the last `Send` (nothing runs
+        // in between: `direct_args_shape`), or sent by `materialize`
+        // (`call::send_in`): it must be one both read as this `Send` would.
+        if let Some(Op::Send { src }) = ops.get(at) {
+            let caller = vm.frames.last()?;
+            if direct_var(caller.code(), src).is_some() && direct_var_value(caller, src).is_none() {
+                return None;
+            }
+        }
         prep.n += 1;
         return Some(at + 1);
     };
@@ -2815,7 +2839,7 @@ pub(super) fn direct_send(
                     }
                     arg
                 }
-                _ => return None,
+                ref src => direct_var_value(caller, src)?,
             };
             n += 1;
         }
@@ -2949,6 +2973,31 @@ pub(crate) fn place_cv(code: &OpArray, pid: u32) -> Option<u32> {
     match (&p.base, p.segs.is_empty()) {
         (PlaceBase::Cv(cv), true) => Some(*cv),
         _ => None,
+    }
+}
+
+/// The variable a `Send` of a [`direct1_call`] passes by value: a
+/// compiled variable, or a place that is one.
+fn direct_var(code: &OpArray, src: &ArgSrc) -> Option<u32> {
+    match *src {
+        ArgSrc::Val(Operand::Cv(cv)) => Some(cv),
+        ArgSrc::Place(pid) => place_cv(code, pid),
+        _ => None,
+    }
+}
+
+/// The value of the variable [`direct_var`] finds in `src`, when the frame
+/// has no attached symbol table and it is defined and no reference (the
+/// generic `Send` warns of an undefined one, and passes a reference's
+/// value).
+fn direct_var_value<'f>(caller: &'f crate::vm::Frame, src: &ArgSrc) -> Option<&'f Value> {
+    if caller.symtab_attached() {
+        return None;
+    }
+    let cv = direct_var(caller.code(), src)?;
+    match caller.slots.cvs().get(cv as usize)?.get()? {
+        Value::Reference(_) => None,
+        v => Some(v),
     }
 }
 
