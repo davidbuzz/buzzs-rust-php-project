@@ -248,7 +248,12 @@ fn lower_call(code: &OpArray, i: usize) -> Option<Inst> {
             if direct_src(code, src)
                 && call_start_at(code, i).is_some_and(|s| {
                     preparable(&code.ops[s])
-                        && (matches!(code.ops[s], Op::New { .. }) || stays_prepared(code, s))
+                        && (matches!(code.ops[s], Op::New { .. })
+                            || stays_prepared(code, s)
+                            // A direct builtin's call ([`direct1_call`]):
+                            // its argument ops may run with the VM; the
+                            // prepared call holds nothing meanwhile.
+                            || direct1_call(code, s))
                 }) =>
         {
             Some(plain(TOp::CallSend))
