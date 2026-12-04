@@ -1283,6 +1283,26 @@ pub(crate) fn check_class(vm: &Vm, cls: &Rc<Class>, out: &mut ClassCheck, scan: 
     // The class's own methods, in `method_order`; once all were seen, the
     // rest (inherited ones) would only be looked up to be skipped.
     let (own, from_interface) = (scan.own, scan.from_interface);
+    // The prototypes `others` hold for the class's own methods, found from
+    // the interfaces' side when that takes fewer lookups than one per own
+    // method and interface (a class of many methods implementing several
+    // small interfaces): each own method's matches, in `others` order, are
+    // then picked out by the method's address below.
+    let iface_methods: usize = others.iter().map(|i| i.methods.len()).sum();
+    let found: Option<Vec<(*const Method, &Rc<Method>)>> =
+        (others.len() > 1 && iface_methods < own * others.len()).then(|| {
+            let mut found = Vec::new();
+            for i in &others {
+                for (lc, im) in &i.methods {
+                    if let Some(m) = cls.methods.get(lc) {
+                        if m.is_scope(cls) {
+                            found.push((Rc::as_ptr(m), im));
+                        }
+                    }
+                }
+            }
+            found
+        });
     let mut seen = 0;
     for lc in &cls.method_order {
         if seen == own {
@@ -1302,8 +1322,18 @@ pub(crate) fn check_class(vm: &Vm, cls: &Rc<Class>, out: &mut ClassCheck, scan: 
         }
         // A constructor keeps the full list: its prototype may be an
         // interface only the parent names (see `others`).
+        let is_ctor = lc.as_bytes() == b"__construct";
+        if let (Some(found), false) = (&found, is_ctor) {
+            let mp = Rc::as_ptr(m);
+            for &(_, im) in found.iter().filter(|(p, _)| *p == mp) {
+                if !protos.iter().any(|(_, p)| Rc::ptr_eq(p, im)) {
+                    protos.push((m.clone(), im.clone()));
+                }
+            }
+            continue;
+        }
         let ifaces: Vec<&Rc<Class>>;
-        let ifaces: &[&Rc<Class>] = if lc.as_bytes() == b"__construct" {
+        let ifaces: &[&Rc<Class>] = if is_ctor {
             ifaces = cls.interfaces.iter().collect();
             &ifaces
         } else {
