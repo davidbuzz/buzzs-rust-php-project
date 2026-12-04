@@ -499,7 +499,15 @@ impl Vm {
             ct_constants: Some(self.ct_constants()),
             stack_limit: self.compile_stack_limit(),
             user_opcodes: self.user_opcodes(),
-            optimization_level: self.optimization_level(),
+            // opcache optimizes the scripts it caches (`zend_optimize_script`
+            // from `persistent_compile_file`); eval'd code goes through
+            // `compile_string`, which opcache does not hook, so it is never
+            // optimized.
+            optimization_level: if is_eval {
+                0
+            } else {
+                self.optimization_level()
+            },
         };
         let anon_base = self.anon_counter;
         let halt_compiler_offset = program.halt_compiler_offset;
