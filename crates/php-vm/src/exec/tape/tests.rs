@@ -5,7 +5,7 @@
 //! `t.php`.
 #![allow(clippy::needless_raw_string_hashes)]
 
-use super::{lower, Inst, TOp};
+use super::{calls, lower, Inst, TOp};
 use crate::compiler::{compile, CompileOptions};
 use crate::exec::hot;
 use crate::opcode::Code;
@@ -2551,4 +2551,62 @@ $r = [[1, 2, 3], &$row, [7, 8, 9]];
 echo sum2($r, 3000, 2999), "\n";
 "#);
     assert_eq!(out, "135006\n135000\n135006\n");
+}
+
+/// A builtin with a direct function called with one computed argument
+/// (`array_keys($o->d ?? [])`: computed into a temporary, then sent)
+/// starts as a [`calls::CALL_DIRECT1`] call, whose `Send` makes the call;
+/// a call whose arguments are all at hand (`array_keys($a)`) or that
+/// passes two of them is none.
+#[test]
+fn direct_builtin_with_one_computed_argument() {
+    let arrays = op_arrays(
+        "<?php function w($o, $a, $x) {
+            $r = array_keys($o->d ?? []);
+            $s = array_keys($a);
+            $t = $x;
+            $u = array_keys($a['k'] ?? []);
+            $v = str_repeat($o->s ?? '', 2);
+            return [$r, $s, $t, $u, $v];
+        }",
+    );
+    let code = arrays
+        .iter()
+        .find(|c| c.ops.iter().any(|op| matches!(op, Op::Return { .. })) && c.cv_names.len() == 8)
+        .expect("w's code");
+    let tape = check(code);
+    // The `k` of the `CallInit` at each `InitFCall` of `name`, in order.
+    let kinds = |name: &str| -> Vec<u8> {
+        code.ops
+            .iter()
+            .zip(tape.iter())
+            .filter(|(op, _)| {
+                matches!(op, Op::InitFCall { name: n, .. }
+                    if matches!(&code.literals[*n as usize],
+                        php_runtime::Value::Str(lc) if lc.as_bytes() == name.as_bytes()))
+            })
+            .map(|(_, inst)| {
+                if inst.op == TOp::CallInit {
+                    inst.k
+                } else {
+                    u8::MAX
+                }
+            })
+            .collect()
+    };
+    let keys = kinds("array_keys");
+    assert_eq!(keys.len(), 3, "three array_keys calls");
+    assert_eq!(keys[0], calls::CALL_DIRECT1, "array_keys($o->d ?? [])");
+    assert_ne!(
+        keys[1],
+        calls::CALL_DIRECT1,
+        "array_keys($a): its arguments are at hand"
+    );
+    assert_eq!(keys[2], calls::CALL_DIRECT1, "array_keys($a['k'] ?? [])");
+    assert!(
+        kinds("str_repeat")
+            .iter()
+            .all(|&k| k != calls::CALL_DIRECT1),
+        "two arguments"
+    );
 }

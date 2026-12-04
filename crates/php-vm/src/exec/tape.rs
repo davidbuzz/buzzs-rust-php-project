@@ -3112,6 +3112,14 @@ fn run_call(
                     return at + 1;
                 }
             }
+            // `f(<expression>)` of a builtin with a direct function: its
+            // `Send` makes the call (`calls::direct1_send`).
+            if inst.k == calls::CALL_DIRECT1 {
+                if let Some(call) = calls::prepare_direct1(vm, name, at) {
+                    *prep = Some(call);
+                    return at + 1;
+                }
+            }
             // A by-reference array function of a variable
             // (`sort($a)`, `array_pop($a)`): done in place, with no call
             // readied (`CALL_IN_PLACE`, set where the tape was built).
@@ -3323,6 +3331,12 @@ fn run_call(
                 if let Some(id) = call.quick_id() {
                     // The argument and the call at once, past the `DoCall`.
                     if let Some(next) = calls::quick_send(vm, id, src, ops, at) {
+                        *prep = None;
+                        return next;
+                    }
+                } else if let Some(id) = call.direct1_id() {
+                    // Likewise, the direct function's result.
+                    if let Some(next) = calls::direct1_send(vm, id, src, ops, at, CALLED) {
                         *prep = None;
                         return next;
                     }
