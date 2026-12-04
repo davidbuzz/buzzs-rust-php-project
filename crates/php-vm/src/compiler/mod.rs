@@ -1949,7 +1949,7 @@ mod lower_into_tests {
         let out = super::take_exact(&mut v);
         assert_eq!(out, [1, 2, 3]);
         assert_eq!(out.capacity(), 3);
-        assert!(v.is_empty());
+        assert_eq!(v, []);
         assert_eq!(v.capacity(), 16);
         let mut exact = vec![7u32; 4];
         let ptr = exact.as_ptr();

@@ -4111,7 +4111,7 @@ impl Compiler<'_> {
                                         drop(k);
                                         php_runtime::ArrayKey::Str(s.into_interned())
                                     }
-                                    php_runtime::ArrayKey::Int(i) => php_runtime::ArrayKey::Int(i),
+                                    int @ php_runtime::ArrayKey::Int(_) => int,
                                 };
                                 t.insert(key, v);
                             }

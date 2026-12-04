@@ -2296,7 +2296,7 @@ fn has_backward_jump(code: &OpArray) -> bool {
     })
 }
 
-/// Whether `Vm::run enters the tape at the op at `at` of `code` at once
+/// Whether `Vm::run` enters the tape at the op at `at` of `code` at once
 /// (the tape is decoded on first use): it has a specialised instruction
 /// and so has the op that most likely follows it ([`lower`] works that
 /// out). Any other hot op `Vm::run` runs itself first (`hot::step`), and
