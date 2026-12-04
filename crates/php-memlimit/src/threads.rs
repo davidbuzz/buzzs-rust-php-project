@@ -297,6 +297,25 @@ fn owns(cur: &CountingAlloc<MiHeap>, p: *mut u8, layout: Layout) -> bool {
     cur.inner().holds(h)
 }
 
+/// [`ThreadAlloc`]'s free of a block its fast path does not take: the
+/// block goes to the allocator that served it. Out of line, so that the
+/// fast path, the commonest free, saves no registers for this one.
+///
+/// # Safety
+///
+/// `GlobalAlloc::dealloc`'s contract; `cur` is [`current`].
+#[cold]
+#[inline(never)]
+unsafe fn dealloc_routed(cur: &'static CountingAlloc<MiHeap>, ptr: *mut u8, layout: Layout) {
+    let owner = if owns(cur, ptr, layout) {
+        cur
+    } else {
+        owner_of(ptr, layout)
+    };
+    // SAFETY: `owner` served the block.
+    unsafe { owner.dealloc(ptr, layout) }
+}
+
 /// The program's global allocator ([`install_global_allocator!`]): the
 /// calling thread's allocator ([`current`]) serves each allocation; frees
 /// and reallocations go to the block's owner.
@@ -339,7 +358,8 @@ unsafe impl GlobalAlloc for ThreadAlloc {
             // SAFETY: every block is `GLOBAL`'s while no thread attached.
             return unsafe { GLOBAL.dealloc(ptr, layout) };
         }
-        let cur = current();
+        // `current`, without testing `THREADED` again.
+        let cur = attached().unwrap_or(&GLOBAL);
         // The commonest free of a PHP thread: a small block of its own
         // heap. The chunk's header names the heap, so one layout lookup,
         // one chunk test and one owner test decide it (`owns` and then
@@ -355,13 +375,8 @@ unsafe impl GlobalAlloc for ThreadAlloc {
                 return;
             }
         }
-        let owner = if owns(cur, ptr, layout) {
-            cur
-        } else {
-            owner_of(ptr, layout)
-        };
-        // SAFETY: `owner` served the block.
-        unsafe { owner.dealloc(ptr, layout) }
+        // SAFETY: forwarded contract.
+        unsafe { dealloc_routed(cur, ptr, layout) }
     }
 
     #[inline]
