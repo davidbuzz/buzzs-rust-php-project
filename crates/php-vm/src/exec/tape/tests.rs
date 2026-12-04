@@ -2555,9 +2555,10 @@ echo sum2($r, 3000, 2999), "\n";
 
 /// A builtin with a direct function called with one computed argument
 /// (`array_keys($o->d ?? [])`: computed into a temporary, then sent)
-/// starts as a [`calls::CALL_DIRECT1`] call, whose `Send` makes the call;
-/// a call whose arguments are all at hand (`array_keys($a)`) or that
-/// passes two of them is none.
+/// starts as a [`calls::CALL_DIRECT1`] call, whose last `Send` makes the
+/// call, also with literals beside it; a call whose arguments are all at
+/// hand (`array_keys($a)`) or that passes a variable among computed ones
+/// is none.
 #[test]
 fn direct_builtin_with_one_computed_argument() {
     let arrays = op_arrays(
@@ -2567,12 +2568,13 @@ fn direct_builtin_with_one_computed_argument() {
             $t = $x;
             $u = array_keys($a['k'] ?? []);
             $v = str_repeat($o->s ?? '', 2);
-            return [$r, $s, $t, $u, $v];
+            $w = str_repeat($x, $o->n ?? 1);
+            return [$r, $s, $t, $u, $v, $w];
         }",
     );
     let code = arrays
         .iter()
-        .find(|c| c.ops.iter().any(|op| matches!(op, Op::Return { .. })) && c.cv_names.len() == 8)
+        .find(|c| c.ops.iter().any(|op| matches!(op, Op::Return { .. })) && c.cv_names.len() == 9)
         .expect("w's code");
     let tape = check(code);
     // The `k` of the `CallInit` at each `InitFCall` of `name`, in order.
@@ -2603,10 +2605,15 @@ fn direct_builtin_with_one_computed_argument() {
         "array_keys($a): its arguments are at hand"
     );
     assert_eq!(keys[2], calls::CALL_DIRECT1, "array_keys($a['k'] ?? [])");
-    assert!(
-        kinds("str_repeat")
-            .iter()
-            .all(|&k| k != calls::CALL_DIRECT1),
-        "two arguments"
+    let repeat = kinds("str_repeat");
+    assert_eq!(
+        repeat[0],
+        calls::CALL_DIRECT1,
+        "a computed argument and a literal"
+    );
+    assert_ne!(
+        repeat[1],
+        calls::CALL_DIRECT1,
+        "a variable is read when sent"
     );
 }

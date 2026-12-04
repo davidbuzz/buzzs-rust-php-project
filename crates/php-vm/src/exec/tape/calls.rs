@@ -2667,7 +2667,57 @@ fn direct1_call(code: &OpArray, i: usize) -> bool {
     };
     crate::special::quick_id(lc.as_bytes()).is_none()
         && crate::special::leaf_id(lc.as_bytes()) >= crate::direct::BASE
-        && one_computed_arg(code, i)
+        && direct_args_shape(code, i)
+}
+
+/// Ops scanned at most for a [`direct1_call`]'s arguments.
+const DIRECT_SCAN: usize = 64;
+
+/// Whether the call `InitFCall` at `i` started passes at most
+/// [`LEAF_ARGS`] arguments, each a literal or a temporary (computed by
+/// its own ops, no other call among them; at least one), with a `Send`
+/// right before the `DoCall`. A variable is none of them: an argument
+/// computed after it may run code (`__get`) that changes it, and the call
+/// reads its arguments at its last `Send`.
+fn direct_args_shape(code: &OpArray, i: usize) -> bool {
+    let mut sends = 0;
+    let mut tmps = 0;
+    for j in i + 1..(i + 1 + DIRECT_SCAN).min(code.ops.len()) {
+        match &code.ops[j] {
+            Op::Send {
+                src: ArgSrc::Val(Operand::Tmp(_)) | ArgSrc::CallResult(Operand::Tmp(_)),
+            } => {
+                sends += 1;
+                tmps += 1;
+            }
+            Op::Send {
+                src: ArgSrc::Val(Operand::Lit(_)),
+            } => sends += 1,
+            Op::DoCall { .. } => {
+                return tmps > 0
+                    && sends <= LEAF_ARGS
+                    && matches!(code.ops.get(j - 1), Some(Op::Send { .. }));
+            }
+            Op::Send { .. }
+            | Op::SendNamed { .. }
+            | Op::SendUnpack { .. }
+            | Op::SendPlaceholder { .. }
+            | Op::CallableConvert { .. }
+            | Op::CallablePartial { .. }
+            | Op::FramelessICall(_)
+            | Op::InitFCall { .. }
+            | Op::InitDynCall { .. }
+            | Op::InitUserCall { .. }
+            | Op::SendUser { .. }
+            | Op::SendArray { .. }
+            | Op::InitMethodCall { .. }
+            | Op::InitStaticCall { .. }
+            | Op::InitParentHook { .. }
+            | Op::New { .. } => return false,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Prepares the call [`direct1_call`] marked at `at` when the site's cache
@@ -2690,7 +2740,7 @@ pub(super) fn prepare_direct1(vm: &mut Vm, name: u32, at: usize) -> Option<Prepa
         if id < crate::direct::BASE
             || b.flags & (flags::DEPRECATED | flags::NODISCARD) != 0
             || b.plain_call_known().0 != PlainCall::Named
-            || b.sends_ref_within(1)
+            || b.sends_ref_within(LEAF_ARGS)
         {
             return None;
         }
@@ -2699,7 +2749,7 @@ pub(super) fn prepare_direct1(vm: &mut Vm, name: u32, at: usize) -> Option<Prepa
     Some(Prepared {
         callee: Callee::Direct(id, u32::try_from(at).ok()?),
         n: 0,
-        limit: 1,
+        limit: LEAF_ARGS,
         calls_len: caller.calls().len(),
         fcall: true,
         by_name: true,
@@ -2709,38 +2759,71 @@ pub(super) fn prepare_direct1(vm: &mut Vm, name: u32, at: usize) -> Option<Prepa
     })
 }
 
-/// The `Send` of a call [`prepare_direct1`] prepared (at `at`, the
-/// `DoCall` right after it): the direct function of leaf class `id` on
-/// the temporary, as [`direct_now`] calls it. The temporary is consumed,
-/// the result stored in the `DoCall`'s temporary and the caller's resume
-/// point saved. Returns the `DoCall`'s index with `done_flag`. `None`,
-/// nothing changed, when the function does not answer this argument: the
-/// call becomes the pending call and the generic `Send` and `DoCall` run.
-pub(super) fn direct1_send(
+/// A `Send` (at `at`) of a call [`prepare_direct1`] prepared: one before
+/// the last is only counted (`n`; a literal or a temporary, read at the
+/// last). The last one, right before the `DoCall`, calls the direct
+/// function of leaf class `id` on the arguments, as [`direct_now`] does:
+/// the temporaries are consumed, the result stored in the `DoCall`'s
+/// temporary and the caller's resume point saved; it returns the
+/// `DoCall`'s index with `done_flag`. `None`, nothing changed, when the
+/// function does not answer these arguments: the call becomes the pending
+/// call with the counted arguments sent ([`materialize`]) and the generic
+/// `Send` and `DoCall` run.
+pub(super) fn direct_send(
     vm: &mut Vm,
+    prep: &mut Prepared,
     id: u16,
-    src: &ArgSrc,
     ops: &[Op],
     at: usize,
     done_flag: usize,
 ) -> Option<usize> {
-    let (ArgSrc::Val(Operand::Tmp(t)) | ArgSrc::CallResult(Operand::Tmp(t))) = *src else {
+    let Callee::Direct(_, init) = prep.callee else {
         return None;
     };
+    let init = init as usize;
     let Some(&Op::DoCall { dst }) = ops.get(at + 1) else {
-        return None;
-    };
-    let v = {
-        let caller = vm.frames.last()?;
-        let arg = caller.slots.tmps().get(t as usize)?;
-        if matches!(arg, Value::Reference(_)) {
+        if prep.n + 1 >= LEAF_ARGS {
             return None;
         }
-        crate::direct::eval(vm, id, &[arg])?
+        prep.n += 1;
+        return Some(at + 1);
+    };
+    let mut tmps: [Option<u32>; LEAF_ARGS] = [None; LEAF_ARGS];
+    let v = {
+        let caller = vm.frames.last()?;
+        let mut sent: [&Value; LEAF_ARGS] = [&Value::Null; LEAF_ARGS];
+        let mut n = 0;
+        for op in ops.get(init + 1..=at)? {
+            let Op::Send { src } = op else {
+                continue;
+            };
+            if n >= LEAF_ARGS {
+                return None;
+            }
+            sent[n] = match *src {
+                ArgSrc::Val(Operand::Lit(l)) => caller.code().literals.get(l as usize)?,
+                ArgSrc::Val(Operand::Tmp(t)) | ArgSrc::CallResult(Operand::Tmp(t)) => {
+                    tmps[n] = Some(t);
+                    let arg = caller.slots.tmps().get(t as usize)?;
+                    if matches!(arg, Value::Reference(_)) {
+                        return None;
+                    }
+                    arg
+                }
+                _ => return None,
+            };
+            n += 1;
+        }
+        if n != prep.n + 1 {
+            return None;
+        }
+        crate::direct::eval(vm, id, &sent[..n])?
     };
     let caller = vm.frames.last_mut()?;
-    if let Some(slot) = caller.slots.tmps_mut().get_mut(t as usize) {
-        drop(std::mem::take(slot));
+    for t in tmps.iter().flatten() {
+        if let Some(slot) = caller.slots.tmps_mut().get_mut(*t as usize) {
+            drop(std::mem::take(slot));
+        }
     }
     caller.set_ip(at + 2);
     vm.put_call_result(dst, v);
@@ -7397,6 +7480,26 @@ pub(super) fn materialize(vm: &mut Vm, prep: Prepared) {
         if !crate::call::init_fcall_in(caller, name) {
             let made = vm.op_init_fcall(name, None, display);
             debug_assert!(made.is_ok(), "a builtin's call site resolves");
+        }
+        // A direct call's arguments counted so far (`direct_send`): sent
+        // now, as the generic `Send`s would have sent them.
+        if prep.n > 0 {
+            if let Some(caller) = vm.frames.last_mut() {
+                let code = caller.code().clone();
+                let sends = code
+                    .ops
+                    .iter()
+                    .skip(init_at as usize + 1)
+                    .filter_map(|op| match op {
+                        Op::Send { src } => Some(src),
+                        _ => None,
+                    })
+                    .take(prep.n);
+                for src in sends {
+                    let sent = crate::call::send_in(caller, src);
+                    debug_assert!(sent, "a direct call's literal or temporary is sent");
+                }
+            }
         }
         return;
     }

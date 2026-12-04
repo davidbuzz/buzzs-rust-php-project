@@ -3335,9 +3335,11 @@ fn run_call(
                         return next;
                     }
                 } else if let Some(id) = call.direct1_id() {
-                    // Likewise, the direct function's result.
-                    if let Some(next) = calls::direct1_send(vm, id, src, ops, at, CALLED) {
-                        *prep = None;
+                    // Counted, or (the last) the direct function's result.
+                    if let Some(next) = calls::direct_send(vm, call, id, ops, at, CALLED) {
+                        if next & CALLED != 0 {
+                            *prep = None;
+                        }
                         return next;
                     }
                 } else if calls::send(vm, call, src) || calls::send_ref(vm, call, src) {
