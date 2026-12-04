@@ -108,12 +108,36 @@ impl ThreadSignals {
     }
 }
 
+/// The thread's [`ThreadSignals`], which clears [`SAFE_POINT_FLAG`] when
+/// the thread drops it.
+#[cfg(feature = "zts")]
+struct Signals(std::sync::Arc<ThreadSignals>);
+
+#[cfg(feature = "zts")]
+impl std::ops::Deref for Signals {
+    type Target = std::sync::Arc<ThreadSignals>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[cfg(feature = "zts")]
+impl Drop for Signals {
+    fn drop(&mut self) {
+        let _ = SAFE_POINT_FLAG.try_with(|p| p.set(std::ptr::null()));
+    }
+}
+
 #[cfg(feature = "zts")]
 thread_local! {
     /// Per-thread `EG(vm_interrupt)`, `EG(timed_out)`, safe-point flag and
     /// execution timer under ZTS.
-    static THREAD_SIGNALS: std::sync::Arc<ThreadSignals> =
-        std::sync::Arc::new(ThreadSignals::new());
+    static THREAD_SIGNALS: Signals = Signals(std::sync::Arc::new(ThreadSignals::new()));
+    /// The address of this thread's `THREAD_SIGNALS.safe_point` once looked
+    /// up (null before, and again once `THREAD_SIGNALS` is dropped): the
+    /// per-instruction poll ([`safe_point_due`]) reads it without the lazy
+    /// thread-local's state check and the `Arc`'s indirection.
+    static SAFE_POINT_FLAG: Cell<*const AtomicBool> = const { Cell::new(std::ptr::null()) };
 }
 
 #[cfg(feature = "zts")]
@@ -247,8 +271,27 @@ pub(crate) fn safe_point_due() -> bool {
     }
     #[cfg(feature = "zts")]
     {
-        THREAD_SIGNALS.with(|s| s.safe_point.load(Ordering::Relaxed))
+        let p = SAFE_POINT_FLAG.with(Cell::get);
+        if p.is_null() {
+            return safe_point_due_slow();
+        }
+        // SAFETY: `p` is the address of this thread's
+        // `THREAD_SIGNALS.safe_point`, inside the `Arc` that thread-local
+        // holds; `Signals::drop` nulls it before that `Arc` is released.
+        unsafe { (*p).load(Ordering::Relaxed) }
     }
+}
+
+/// [`safe_point_due`] on a thread that has not looked its flag up yet:
+/// looks it up and records its address.
+#[cfg(feature = "zts")]
+#[cold]
+#[inline(never)]
+fn safe_point_due_slow() -> bool {
+    THREAD_SIGNALS.with(|s| {
+        SAFE_POINT_FLAG.with(|p| p.set(&raw const s.safe_point));
+        s.safe_point.load(Ordering::Relaxed)
+    })
 }
 
 /// Asks for a safe point after the current instruction: called by whoever
@@ -508,7 +551,7 @@ pub(crate) fn arm_timer(seconds: i64, hard: i64) {
     }
     #[cfg(feature = "zts")]
     {
-        let signals = THREAD_SIGNALS.with(std::sync::Arc::clone);
+        let signals = THREAD_SIGNALS.with(|s| std::sync::Arc::clone(s));
         signals.timed_out.store(false, Ordering::Release);
         if seconds <= 0 || seconds > 999_999_999 {
             signals.timer.deadline.store(0, Ordering::Release);
