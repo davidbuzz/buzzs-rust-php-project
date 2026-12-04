@@ -66,8 +66,10 @@ mod weakref;
 pub use auto_globals::{AutoGlobalCallback, AUTO_GLOBAL_NAMES};
 #[doc(hidden)]
 pub use exec::tape::set_loops_at_once;
-pub use exec::{oom_pending, try_reserve_memory};
-pub use persistence::{PersistentDeclarations, PreloadInfo};
+pub use exec::{oom_pending, set_thread_stack_hint, try_reserve_memory};
+pub use persistence::{
+    publish_shared_preload, set_shared_preload, PersistentDeclarations, PreloadInfo, SharedPreload,
+};
 pub use vm::{ClassLoader, Throw, Vm, VmResult};
 
 use php_runtime::{InternScope, Value, ZArray, ZStr};
@@ -263,7 +265,7 @@ impl Vm {
             exception_handlers: Vec::new(),
             included: Vec::new(),
             included_set: HashSet::default(),
-            script_cache: HashMap::default(),
+            script_cache: std::collections::HashMap::default(),
             autoloaders: Vec::new(),
             autoloading: HashSet::default(),
             attribute_call_sites: Vec::new(),

@@ -2,7 +2,7 @@
 // Licensed under the BSD-3-Clause, the license PHP master uses; see LICENSE.
 //! Function, closure and class declarations; parameters and types.
 
-use super::{CResult, ClassCtx, Compiler, FnCtx, FnKind};
+use super::{CResult, ClassCtx, Compiler, FnKind};
 use crate::ast::{self, ClassMemberKind, Expr, Stmt, StmtKind, TypeKind};
 use crate::class::{
     cflags, AttributeInfo, ClassDecl, ClassKind, ConstDecl, ConstExpr, MethodDecl, PropDecl,

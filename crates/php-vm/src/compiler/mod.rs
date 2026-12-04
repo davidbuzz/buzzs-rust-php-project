@@ -1340,12 +1340,7 @@ impl Compiler<'_> {
             filename: self.filename.clone(),
             strict_types: self.strict_types,
             decls: f.decls.unwrap_or_else(|| self.empty_decls.clone()),
-            fcall_cache: std::cell::RefCell::default(),
-            class_cache: std::cell::RefCell::default(),
-            rt_cache: crate::rtcache::RuntimeCache::default(),
-            prop_cache: std::cell::RefCell::default(),
-            method_cache: std::cell::RefCell::default(),
-            tape: crate::exec::tape::Tape::compiled(back_jump),
+            lowered: crate::exec::tape::Lowered::compiled(back_jump),
             cv_index: std::cell::OnceCell::new(),
         };
         // Optimizer passes run when opcache.optimization_level is nonzero

@@ -9,7 +9,7 @@
 //! times so the cache fill and the hits both run. Expected output from
 //! `/usr/bin/php8.5 -n`.
 
-mod common;
+use super::common;
 
 use php_vm::VmOptions;
 use std::cell::RefCell;

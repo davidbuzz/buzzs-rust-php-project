@@ -98,7 +98,7 @@ const _: () = {
     assert!(std::mem::size_of::<Inst>() == 32);
 };
 
-/// [`Tape::loop_known`]: not known, no loop, a loop.
+/// [`Lowered::loop_known`]: not known, no loop, a loop.
 const LOOP_UNKNOWN: u8 = 0;
 const LOOP_NO: u8 = 1;
 const LOOP_YES: u8 = 2;
@@ -113,9 +113,23 @@ const LOOP_YES: u8 = 2;
 #[derive(Default)]
 pub(crate) struct Lowered {
     insts: OnceCell<Box<[Inst]>>,
+    /// Whether the op array has a loop (a backward jump), as the compiler
+    /// knew it ([`Lowered::compiled`]): `LOOP_UNKNOWN` for an op array made
+    /// elsewhere, which [`Tape::ready`] then scans on its first count.
+    loop_known: std::cell::Cell<u8>,
 }
 
 impl Lowered {
+    /// The instructions of an op array the compiler just made, which knows
+    /// whether it emitted a backward jump (a loop or a `goto` back): the
+    /// first run then skips the scan for one (~12 instructions an op).
+    pub(crate) fn compiled(has_loop: bool) -> Self {
+        Self {
+            insts: OnceCell::new(),
+            loop_known: std::cell::Cell::new(if has_loop { LOOP_YES } else { LOOP_NO }),
+        }
+    }
+
     /// The instructions of `code` (whose they are), decoded on first use.
     #[inline]
     pub(crate) fn insts<'a>(&'a self, code: &OpArray) -> &'a [Inst] {
@@ -185,10 +199,6 @@ pub(crate) struct Tape {
     untaped_runs: std::cell::Cell<u32>,
     /// Whether the op array was looked at for a loop.
     loop_checked: std::cell::Cell<bool>,
-    /// Whether the op array has a loop (a backward jump), as the compiler
-    /// knew it ([`Tape::compiled`]): `LOOP_UNKNOWN` for an op array made
-    /// elsewhere, which [`Tape::ready`] then scans on its first count.
-    loop_known: std::cell::Cell<u8>,
 }
 
 /// How many times its op count in hot ops an op array without a loop runs
@@ -242,7 +252,7 @@ impl Tape {
         // once, for which building the tape (~340 instructions an op) cost
         // more than it saved. (Laravel PHPUnit -3.9M, a cold-code workload
         // of 1,500 classes -7% of its run time.)
-        if !self.loop_checked.replace(true) && self.has_loop(code) {
+        if !self.loop_checked.replace(true) && Self::has_loop(code) {
             let ahead = if LOOPS_AT_ONCE.get() {
                 u32::MAX
             } else {
@@ -255,20 +265,10 @@ impl Tape {
         n as usize > TAPE_AFTER * code.ops.len()
     }
 
-    /// The tape of an op array the compiler just made, which knows
-    /// whether it emitted a backward jump (a loop or a `goto` back): the
-    /// first run then skips the scan for one (~12 instructions an op).
-    pub(crate) fn compiled(has_loop: bool) -> Self {
-        let tape = Tape::default();
-        tape.loop_known
-            .set(if has_loop { LOOP_YES } else { LOOP_NO });
-        tape
-    }
-
     /// Whether `code` has a backward jump: as the compiler said, else
     /// scanned.
-    fn has_loop(&self, code: &OpArray) -> bool {
-        match self.loop_known.get() {
+    fn has_loop(code: &OpArray) -> bool {
+        match code.lowered.loop_known.get() {
             LOOP_UNKNOWN => has_backward_jump(code),
             known => {
                 // (The optimizer may drop a loop, never add one.)
@@ -284,10 +284,12 @@ impl Tape {
     /// Whether the instructions are decoded.
     #[inline]
     pub(crate) fn is_built(&self) -> bool {
-        self.insts.get().is_some()
+        self.prepared.get().is_some()
     }
 
-    /// The instructions, decoded from `code` on first use.
+    /// The instructions, decoded from `code` on first use (by whichever
+    /// thread runs it first), with this thread's plan slots and JIT tables
+    /// made the first time this thread runs them.
     #[inline]
     pub(crate) fn get<'a>(&self, code: &'a OpArray) -> &'a [Inst] {
         let tape: &'a [Inst] = code.lowered.insts(code);
@@ -2294,13 +2296,13 @@ fn has_backward_jump(code: &OpArray) -> bool {
     })
 }
 
-/// Whether `Vm::run` enters the tape at the op at `at` of `code` at once
+/// Whether `Vm::run enters the tape at the op at `at` of `code` at once
 /// (the tape is decoded on first use): it has a specialised instruction
 /// and so has the op that most likely follows it ([`lower`] works that
 /// out). Any other hot op `Vm::run` runs itself first (`hot::step`), and
 /// it enters the tape when the op after that one is a hot op too.
 #[inline]
-pub(super) fn worth_entering(code: &OpArray, at: usize) -> bool {
+pub(super) fn worth_entering(code: &Code, at: usize) -> bool {
     code.tape.ready(code) && code.tape.get(code).get(at).is_some_and(|inst| inst.enter)
 }
 

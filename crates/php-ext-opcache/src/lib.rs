@@ -1611,36 +1611,21 @@ fn key_string(path: &std::path::Path) -> String {
     }
 }
 
-/// `persistent_compile_file`'s checks: whether opcache handles `filename`
-/// at all, and under which key. `None` when it is compiled without the
-/// cache (opcache off or blacklisted). The script is not stat'ed here;
-/// see [`Probe::mtime`].
-fn probe(vm: &mut Vm, filename: &ZStr) -> Option<Probe> {
-    use std::os::unix::ffi::OsStrExt;
-    let dirs = Directives::current(vm);
-    let file_cache_only = dirs.file_cache_only;
-    // `accel_startup()` gives up before it looks at the file cache when
-    // the SAPI is the CLI and `opcache.enable_cli` is off ("Opcode Caching
-    // is disabled for CLI"): `opcache.file_cache_only` does not turn the
-    // cache on for it. (It did here: a script that rewrote its include got
-    // the first copy back from the file cache with `enable_cli=0`.)
-    if !dirs.enable || !dirs.for_sapi {
-        return None;
+/// `validate_timestamp_and_record` (`ZendAccelerator.c:1327`): checks if
+/// `script` is still up to date at `request_time`, updating its `revalidate`
+/// timestamp on success.
+fn validate_timestamp_and_record(
+    script: &SharedScript,
+    check_path: &std::path::Path,
+    request_time: i64,
+    revalidate_freq: i64,
+) -> bool {
+    let stored_ts = script.timestamp();
+    if stored_ts == 0 {
+        return true; // preloaded script
     }
-    // (After the check: hashing every builtin function's name cost ~1.5M
-    // instructions once per request where the cache is off, the CLI's
-    // default, and php-src finalizes it only in an enabled accelerator.)
-    ensure_system_id(vm);
-    // The index the processes forked from this one share (opened before
-    // the script that may fork runs: its own compile comes first).
-    php_opcache::shared_index::init();
-    let realpath = script_key_path(filename);
-    // A blacklisted script is compiled, never cached (`persistent_compile_file`).
-    if !dirs.blacklist_filename.is_empty()
-        && blacklist_from(vm, &dirs.blacklist_filename)
-            .is_some_and(|l| l.is_blacklisted(realpath.as_os_str().as_bytes()))
-    {
-        return None;
+    if revalidate_freq > 0 && script.revalidate() >= request_time {
+        return true;
     }
     let ok = if script_timestamp(check_path) == Some(stored_ts) {
         true
@@ -1900,11 +1885,14 @@ fn lookup_shm_or_file_cache(
 /// serves the include without reading the file from disk.
 fn opcache_precompiled_hook(vm: &mut Vm, filename: &ZStr) -> VmResult<Option<Rc<CompiledUnit>>> {
     sync_preload_stats();
-    ensure_system_id(vm);
     let dirs = Directives::current(vm);
     if !ACCEL_STARTUP_OK.load(Ordering::Acquire) || !dirs.enable || !dirs.for_sapi {
         return Ok(None);
     }
+    // (After the check: hashing every builtin function's name cost ~1.5M
+    // instructions once per request where the cache is off, the CLI's
+    // default, and php-src finalizes it only in an enabled accelerator.)
+    ensure_system_id(vm);
     let unit = lookup_shm_or_file_cache(vm, &dirs, filename)?;
     if unit.is_none() {
         let is_hydrating = ZCG.with(|g| g.borrow().hydrate_hit.is_some());

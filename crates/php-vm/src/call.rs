@@ -7093,15 +7093,8 @@ fn variadic_extras(args: &mut Vec<Option<Value>>, extra: &mut [Option<Value>]) {
 }
 
 /// Whether a value is returned as it is from a function with return type
-/// `rt` (`verify_return`'s fast path, [`Vm::return_simple`]): no class
-/// context, so an object is accepted only by a class the type names.
-#[inline(always)]
-#[allow(clippy::inline_always)] // once per return, in three places
-fn return_accepts(rt: Option<&crate::types::TypeDecl>, v: &Value) -> bool {
-    return_accepts_in(rt, v, None, None)
-}
-
-/// [`return_accepts`] in the returning frame's class context: `scope` is
+/// `rt` (`verify_return`'s fast path, [`Vm::return_simple`]), in the
+/// returning frame's class context: `scope` is
 /// its class (`self`, `parent`) and `called` its called class (`static`).
 /// An object is accepted, as `zend_check_type_slow` accepts it, when its
 /// class is `called` or extends or implements it (`: static`), or is an

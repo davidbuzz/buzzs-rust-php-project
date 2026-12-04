@@ -110,12 +110,12 @@ pub struct PersistentDeclarations {
     pub(crate) classes: Vec<Rc<ClassDecl>>,
     /// The indices of `classes` in an order that declares each after its
     /// parent, interfaces and traits; empty when `classes` already is one.
-    install_order: Vec<u32>,
-    aliases: Vec<(ZStr, ZStr)>,
-    units: Vec<Rc<CompiledUnit>>,
-    halt_offsets: HashMap<ZStr, i64, php_runtime::ZStrBuildHasher>,
-    parsed_sources: HashMap<ZStr, Rc<php_parser::Program>, php_runtime::ZStrBuildHasher>,
-    info: Rc<PreloadInfo>,
+    pub(crate) install_order: Vec<u32>,
+    pub(crate) aliases: Vec<(ZStr, ZStr)>,
+    pub(crate) units: Vec<Rc<CompiledUnit>>,
+    pub(crate) halt_offsets: HashMap<ZStr, i64, php_runtime::ZStrBuildHasher>,
+    pub(crate) parsed_sources: HashMap<ZStr, Rc<php_parser::Program>, php_runtime::ZStrBuildHasher>,
+    pub(crate) info: Rc<PreloadInfo>,
 }
 
 impl std::fmt::Debug for PersistentDeclarations {

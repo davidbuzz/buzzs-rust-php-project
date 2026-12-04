@@ -1322,7 +1322,7 @@ impl FrameStack {
     /// when there is one ([`Frame::reinit_with_vars`]).
     pub(crate) fn push_with_vars(
         &mut self,
-        code: &Rc<OpArray>,
+        code: &Rc<Code>,
         kind: FrameKind,
         vars: Rc<RefCell<VarStore>>,
     ) -> &mut Frame {
@@ -2519,7 +2519,7 @@ thread_local! {
 /// builds.
 #[inline(always)]
 #[allow(clippy::inline_always)] // nothing in a release build
-fn note_borrow(code: &Rc<OpArray>, taken: bool) {
+fn note_borrow(code: &Rc<Code>, taken: bool) {
     // (Persistent memory: the table's growth is no request's, and counted
     // it showed in a debug build's `memory_get_usage()`.)
     #[cfg(debug_assertions)]
@@ -3577,7 +3577,7 @@ impl Frame {
     /// kind of frame.
     pub(crate) fn reinit_with_vars(
         &mut self,
-        code: &Rc<OpArray>,
+        code: &Rc<Code>,
         kind: FrameKind,
         vars: &Rc<RefCell<VarStore>>,
     ) -> bool {
@@ -5110,6 +5110,12 @@ pub struct Vm {
     ///
     /// [`FxHasher`]: rustc_hash::FxHasher
     pub included_set: HashSet<ZStr, php_runtime::ZStrBuildHasher>,
+    /// The VM's own script cache, used when no script-cache extension
+    /// hooks includes: every file included while it was compiled is kept
+    /// with the file's stat stamp, so re-including it (same request, or
+    /// a later one on a persistent VM) skips the open, read, lex and
+    /// compile until the file changes.
+    pub(crate) script_cache: HashMap<ZStr, crate::include::CachedScript, rustc_hash::FxBuildHasher>,
     /// Registered class loaders, in call order
     /// (`zend_class_autoload_functions`).
     pub autoloaders: Vec<ClassLoader>,
@@ -5698,12 +5704,17 @@ impl Vm {
     #[inline(always)]
     #[allow(clippy::inline_always)] // the `global` statement's fast path
     fn scope_top_in(root: &FrameStack, globals: *const RefCell<VarStore>) -> Option<usize> {
-        root.iter()
-            .take_while(|f| {
-                f.kind == FrameKind::Main || std::ptr::eq(Rc::as_ptr(&f.vars_store), globals)
-            })
-            .count()
-            .checked_sub(1)
+        let global = |f: &Frame| {
+            f.kind == FrameKind::Main || std::ptr::eq(Rc::as_ptr(&f.vars_store), globals)
+        };
+        // The commonest stack: a function's frame right above the main
+        // script's (two tests, where the walk below set up an iterator).
+        if let (Some(main), Some(next)) = (root.get(0), root.get(1)) {
+            if global(main) && !global(next) {
+                return Some(0);
+            }
+        }
+        root.iter().take_while(|f| global(f)).count().checked_sub(1)
     }
 
     /// Attaches the global symbol table to the newest frame of the global
@@ -5790,20 +5801,9 @@ impl Vm {
     /// it first. `false`, nothing changed, otherwise: the generic bind
     /// runs.
     pub(crate) fn bind_global_cached(&mut self, cv: u32, lit: u32) -> bool {
-        // (A `global` statement runs in a function: the global scope's
-        // frame is below it, on the root stack.)
-        if self.resumers.is_empty() && self.frames.len() < 2 {
-            return false;
-        }
+        let mut remember = None;
         let r = {
-            // The frame the generic bind would synchronise.
-            // `root_frames()`, by the fields, as a borrow apart from
-            // `global_main_cv`, written below.
-            let root = self.resumers.first().unwrap_or(&self.frames);
-            let Some(top) = Self::scope_top_in(root, Rc::as_ptr(&self.globals)) else {
-                return false;
-            };
-            let (Some(main), Some(cur)) = (root.get(top), self.frames.last()) else {
+            let Some(cur) = self.frames.last() else {
                 return false;
             };
             let Some(lit_value @ Value::Str(name)) = cur.code.literals.get(lit as usize) else {
@@ -5839,14 +5839,18 @@ impl Vm {
             ) {
                 return true;
             }
-            if self.frames.len() < 2 {
+            // (A `global` statement runs in a function: the global scope's
+            // frame is below it, on the root stack.)
+            if self.resumers.is_empty() && self.frames.len() < 2 {
                 return false;
             }
-            let Some(top) = self.global_scope_top() else {
+            // The frame the generic bind would synchronise, on the root
+            // stack (by the fields: a borrow apart from `global_main_cv`).
+            let root = self.resumers.first().unwrap_or(&self.frames);
+            let Some(top) = Self::scope_top_in(root, Rc::as_ptr(&self.globals)) else {
                 return false;
             };
-            // The frame the generic bind would synchronise.
-            let Some(main) = self.frames.get(top) else {
+            let Some(main) = root.get(top) else {
                 return false;
             };
             // A `global` statement does not attach the main frame's

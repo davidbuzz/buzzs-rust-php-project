@@ -499,7 +499,7 @@ impl<'r, 'a> Decoder<'r, 'a> {
             units.push(Rc::new(self.unit()?));
         }
         let n = self.r.count()?;
-        let mut halt_offsets = HashMap::new();
+        let mut halt_offsets = HashMap::default();
         for _ in 0..n {
             let file = self.r.zstr()?;
             halt_offsets.insert(file, self.r.i64()?);
@@ -517,7 +517,7 @@ impl<'r, 'a> Decoder<'r, 'a> {
             aliases,
             units,
             halt_offsets,
-            parsed_sources: HashMap::new(),
+            parsed_sources: HashMap::default(),
             info: Rc::new(info),
         })
     }

@@ -1553,6 +1553,7 @@ impl Vm {
     ) {
         self.frame_mut().attach_symbol_table();
         self.frame_mut().sync_cvs_to_symtab();
+        let code = unit.main_code_to_run();
         let cur = self.frame();
         let vars = cur.vars().clone();
         let (this, scope, called) = (
@@ -1561,7 +1562,7 @@ impl Vm {
             cur.called().cloned(),
         );
         // (The pooled frame at this depth readied in place.)
-        let f = self.frames.push_with_vars(&unit.main.code, kind, vars);
+        let f = self.frames.push_with_vars(&code, kind, vars);
         *f.this_mut() = this;
         *f.scope_mut() = scope;
         *f.called_mut() = called;
@@ -1909,9 +1910,14 @@ impl CompiledUnit {
 
 /// [`CompiledUnit::clear_runtime_caches`] of a function: its code, its
 /// static variables, its parameters' defaults and attributes and its own.
-fn clear_function(f: &crate::func::UserFunction) {
-    f.code.clear_runtime_caches();
-    f.statics.borrow_mut().clear();
+fn clear_function(f: &crate::func::UserFunction, keep: bool) {
+    // Static variables are set only while the function runs (or through
+    // `Code::mark_used`): without a run since the last clear they are
+    // empty, and borrowing them would write to the function's page.
+    if f.code.was_used() {
+        f.statics.borrow_mut().clear();
+    }
+    f.code.clear_caches(keep);
     for p in f.params.iter() {
         if let Some(e) = &p.default_expr {
             clear_expr(e, keep);

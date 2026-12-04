@@ -6,7 +6,7 @@
 //! object argument released after the call's compiled variables at the
 //! return. Expected output from `/usr/bin/php8.5 -n`.
 
-mod common;
+use super::common;
 
 use php_vm::VmOptions;
 use std::cell::RefCell;

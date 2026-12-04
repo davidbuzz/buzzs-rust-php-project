@@ -2374,6 +2374,43 @@ fn functions_that_cannot_run_natively_are_settled_at_once() {
     assert_eq!(twice, Some(jit::NATIVE_REFUSED), "a method call");
 }
 
+/// `$a = $b` inside loops the trace JIT compiles (`TOp::AssignC` as a
+/// handler row): floats, strings, arrays and objects with destructors
+/// copied over each other. Expected output from `php8.5 -n`.
+#[test]
+fn variable_copies_in_compiled_loops() {
+    assert_eq!(
+        run(r#"<?php
+class D { public $n; function __construct($n) { $this->n = $n; } function __destruct() { echo "d{$this->n} "; } }
+function f() {
+    $z = 0.5; $t = 0.0; $s = 0;
+    for ($k = 0; $k < 3000; $k++) { $t = $z * 1.0001 + 0.25; $z = $t; $s = $k; }
+    echo round($z, 6), " ", $s, "\n";
+    $a = 1; $b = 'x';
+    for ($k = 0; $k < 2000; $k++) { $b = $k % 3 ? "s$k" : $k; $a = $b; }
+    echo $a, "\n";
+    $arr = [1]; $q = null;
+    for ($k = 0; $k < 2000; $k++) { $q = $arr; $arr = [$k]; $arr = $q; }
+    echo count($q), $q[0], "\n";
+    $o = null; $p = null;
+    for ($k = 0; $k < 1500; $k++) { $p = ($k % 500 == 0) ? new D($k) : $k; $o = $p; $p = 0; }
+    echo "\n", $o, "\n";
+    $x = 1; for ($k = 0; $k < 2000; $k++) { $x = $x; $x = $x + 1; } echo $x, "\n";
+}
+f();
+echo "end\n";
+"#),
+        r#"875.271322 2999
+s1999
+11
+d0 d500 d1000 
+1499
+2001
+end
+"#
+    );
+}
+
 /// Getter calls (`return $this->name;`) through a call site's getter plan,
 /// read without a frame (`calls::getter_call`), and every case it leaves
 /// to the call: unset (`__get()`) and uninitialized typed properties,
