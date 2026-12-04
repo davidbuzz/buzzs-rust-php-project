@@ -195,8 +195,8 @@ it off).
 python3 perf/bench/timing.py     # builds the release php if needed, then compares it with /usr/bin/php8.5
 ```
 
-`perf/bench/timing.py` builds the profile-guided release `php` of the checkout (`scripts/pgo-build.sh`,
-see below; `--plain-build` for a plain `cargo build --release -p php-cli`), so `target/release/php`,
+`perf/bench/timing.py` builds the release `php` of the checkout (`cargo build --release -p php-cli`;
+`--pgo` for the profile-guided build, see below), so `target/release/php`,
 the binary `scripts/acceptance.sh` measures too; give a binary as the
 argument to measure that one instead), then runs Zend/bench.php, Zend/micro_bench.php, `perf/bench/suite/*.php`
 and the `perf/bench/<op>.php` loops under both binaries, alternately on the same cores, takes
@@ -205,8 +205,8 @@ the fastest of 5 rounds per input and compares the totals. **Met** (release buil
 1.637 s against C's 3.330 s, **0.49x** wall-clock (0.49x CPU time). Every one of the 31 inputs
 is faster, from 0.33x (`suite/calls.php`) to 0.95x (`suite/builtins.php`).
 
-`scripts/acceptance.sh` is the per-workload guide: it builds the profile-guided release binary
-(`ACCEPTANCE_BUILD=plain` for a plain one) and counts the
+`scripts/acceptance.sh` is the per-workload guide: it builds the release binary
+(`ACCEPTANCE_BUILD=pgo` for the profile-guided one) and counts the
 user-space instructions of 82 workloads against the counts recorded for C in
 `perf/bench/goal.tsv` (each may cost at most 1.10x), recorded from `/usr/bin/php8.5`
 (PHP 8.5.12) on 22 Nov 2026. 80 of the 82 are within it with the JIT on; `suite:builtins`
@@ -215,8 +215,8 @@ the earlier goal came from. `perf/README.md` explains the instruction-count meth
 
 ### Profile-guided build
 
-The profile-guided build is the project's standard release build: the binaries the performance
-numbers are measured on and the ones to ship. `scripts/pgo-build.sh` builds the release binaries twice. The first build is instrumented and
+The profile-guided build is optional (`timing.py --pgo`, `ACCEPTANCE_BUILD=pgo`); the
+performance numbers are measured on plain release builds. `scripts/pgo-build.sh` builds the release binaries twice. The first build is instrumented and
 runs the benchmarks above and eight php-src test folders (Zend, tests, ext/standard, spl, pcre,
 json, date, mbstring), with the JIT on and off, plus Doctrine DBAL's test suite when
 `app-tests/run-all-app-tests.sh --fetch-only doctrine-dbal` has fetched it (about 1% more on
