@@ -45,9 +45,14 @@ fn is_url(p: &[u8]) -> bool {
 }
 
 fn opener(vm: &mut Vm, name: &[u8], kind: &str) -> VmResult<IncludeOpen> {
-    let wrapped_path = vm
-        .ini_string("include_path")
-        .is_some_and(|ip| php_streams::util::find_bytes(&ip, b"://").is_some());
+    // (Read in place, and only at its colons: a Composer autoloader puts a
+    // path of several hundred bytes there, read on every include.)
+    let wrapped_path = vm.ini.get("include_path").is_some_and(|ip| {
+        ip.iter()
+            .enumerate()
+            .filter(|&(_, &b)| b == b':')
+            .any(|(i, _)| ip[i + 1..].starts_with(b"//"))
+    });
     // A plain path is the `file` wrapper's, and a script can put a class of
     // its own in that wrapper's place (`stream_wrapper_unregister('file')`,
     // `stream_wrapper_register('file', ...)`) or leave it removed: the
