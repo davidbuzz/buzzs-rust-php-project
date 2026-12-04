@@ -264,6 +264,89 @@ def main():
     return 0 if ok else 1
 
 
+def app_callstats(cand, filt):
+    """perf/bench/callstats.sh on our server for each app the apps table
+    timed: the pages --filter selects, two requests each (uncached, then
+    cached), under the apps run lock this process holds. Pages sent with
+    POST data or a logged-in session are left out (the statistics run
+    makes plain GET requests on a server of its own)."""
+    if timing_apps.unavailable() or not timing_apps.holds_run_lock():
+        return
+    script = os.path.join(HERE, 'callstats.sh')
+    env = dict(os.environ, SERVER=timing_apps.server_binary(cand), APPS_LOCK_HELD='1',
+               REQUESTS='2')
+    for app, pages in (('wordpress', timing_apps.WORDPRESS),
+                       ('mediawiki', timing_apps.MEDIAWIKI)):
+        paths = [path for label, path, post, login in pages
+                 if post is None and not login
+                 and (not filt or filt.search(f'apps/{app}/{label}'))]
+        if not paths:
+            continue
+        print(f'\n# callstats: {app}, {len(paths)} page(s) x 2 requests '
+              f'(BUZZS_CALL_STATS=1, perf/bench/callstats.sh)', flush=True)
+        r = subprocess.run([script, app, *paths], env=env)
+        if r.returncode != 0:
+            print(f'# callstats: {app} failed (exit {r.returncode})', flush=True)
+
+
+def time_apps(cand, ref, cores, rounds, filt):
+    """The apps table and its verdict; whether it is met (or skipped)."""
+    why = timing_apps.unavailable()
+    if why:
+        print(f'\n# apps skipped: {why}')
+        return True
+    ours_server = timing_apps.server_binary(cand)
+    print(f"\n# apps: two requests per page on a fresh server each round: the first (uncached)\n"
+          f"# and the one right after it (cached); fastest of {rounds} rounds per column\n"
+          f"# servers: C {ref} -S, ours {ours_server}; withjit: C with "
+          f"{' '.join(timing_apps.C_JIT)}, ours as built (trace JIT on);\n"
+          f"# nojit: C as installed (opcache.jit=disable), ours with BUZZS_JIT=0\n")
+    cols = ['uncached-C-withjit', 'uncached-ours-withjit', 'uncached-C-nojit',
+            'uncached-ours-nojit', 'cached-C-withjit', 'cached-ours-withjit',
+            'ratio-uncached-withjit', 'ratio-cached-withjit']
+    widths = [len(c) for c in cols]
+    print(f"{'page':<36} " + ' '.join(f'{c:>{w}}' for c, w in zip(cols, widths)))
+
+    def row(name, vals, tail=''):
+        print(f'{name:<36} ' + ' '.join(f'{v:>{w}}' for v, w in zip(vals, widths)) + tail,
+              flush=True)
+
+    keys = [('cj', 0), ('oj', 0), ('cn', 0), ('on', 0), ('cj', 1), ('oj', 1)]
+    tot = {k: 0.0 for k in keys}
+    wrong = []
+    for name, times, note in timing_apps.measure(cand, ref, cores, rounds, filt):
+        if times is None or any(times[k][i] == float('inf') for k, i in keys):
+            wrong.append(name)
+            row(name, [''] * len(cols), f'  # {note}')
+            continue
+        ms = [f'{times[k][i] * 1000:.1f}' for k, i in keys]
+        if note:
+            # A page answered differently (an error, a redirect) in any of
+            # the four servers is no result: not counted, and the run fails.
+            wrong.append(name)
+            row(name, ms + ['--', '--'], f'  # {note}, not counted')
+            continue
+        for k, i in keys:
+            tot[(k, i)] += times[k][i]
+        row(name, ms + [f"{times['oj'][0] / times['cj'][0]:.2f}",
+                        f"{times['oj'][1] / times['cj'][1]:.2f}"])
+    if not tot[('cj', 0)]:
+        print('\n# apps: nothing timed')
+        return False
+    r1 = tot[('oj', 0)] / tot[('cj', 0)]
+    r2 = tot[('oj', 1)] / tot[('cj', 1)]
+    rn = tot[('on', 0)] / tot[('cn', 0)]
+    print()
+    row('APPS TOTAL', [f'{tot[k] * 1000:.1f}' for k in keys] + [f'{r1:.2f}', f'{r2:.2f}'])
+    ok = r1 <= FLOOR and r2 <= FLOOR and not wrong
+    print(f'\n# uncached with no JIT on either side: {rn:.2f} x C')
+    print(f'# criterion: apps uncached and cached totals with JIT on both sides <= {FLOOR:.2f} x C '
+          f'and every page answered as C does: {"MET" if ok else "NOT MET"} '
+          f'({r1:.3f} uncached, {r2:.3f} cached wall'
+          + (f'; {len(wrong)} page(s) answered differently' if wrong else '') + ')')
+    return ok
+
+
 def time_webservers(cand, ref, filt):
     """The web-server sweeps and their verdict; whether it is met (or skipped)."""
     w = timing_webservers
