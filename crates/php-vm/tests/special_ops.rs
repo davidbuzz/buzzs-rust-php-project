@@ -222,7 +222,7 @@ fn ops(src: &str, special_builtins: u32) -> Vec<Op> {
         .main
         .code
         .ops
-        .clone()
+        .to_vec()
 }
 
 /// The compile error of `src`, if any.

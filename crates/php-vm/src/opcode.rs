@@ -1580,6 +1580,14 @@ pub struct StaticVarDecl {
 /// code reads it as before.
 #[derive(Debug, Default)]
 pub struct Code {
+    /// The op array's instructions, read in place ([`SliceView`]): a
+    /// field of the code itself, so a handler reaches them with the two
+    /// loads it took before the op array was shared behind `data` (the
+    /// frame's code, then the vector), not three. `code.ops` resolves to
+    /// this field before the `Deref` to the op array.
+    pub ops: SliceView<Op>,
+    /// The op array's literals, read in place as [`Code::ops`].
+    pub literals: SliceView<Literal>,
     /// The compiled code.
     data: Rc<OpArray>,
     /// Per-call-site cache of `InitFCall` resolutions, indexed by the
@@ -1629,6 +1637,8 @@ impl Code {
     #[must_use]
     pub fn shared(data: Rc<OpArray>) -> Rc<Self> {
         Rc::new(Self {
+            ops: SliceView::of(&data.ops),
+            literals: SliceView::of(&data.literals),
             data,
             fcall_cache: RefCell::default(),
             class_cache: RefCell::default(),
@@ -1688,8 +1698,93 @@ impl Code {
 
     /// The compiled code to change, while nothing else holds it (the
     /// optimizer on a freshly compiled unit).
-    pub fn data_mut(&mut self) -> Option<&mut OpArray> {
-        Rc::get_mut(&mut self.data)
+    pub fn data_mut(&mut self) -> Option<CodeMut<'_>> {
+        Rc::get_mut(&mut self.data)?;
+        Some(CodeMut(self))
+    }
+}
+
+/// A slice of the shared op array's vectors held by its [`Code`]: the
+/// vector's buffer and length, as they are while the code lives (the op
+/// array behind `Code::data` is not changed while shared; a change through
+/// [`Code::data_mut`] takes the views again when it ends).
+pub struct SliceView<T> {
+    ptr: *const T,
+    len: usize,
+}
+
+impl<T> SliceView<T> {
+    fn of(v: &[T]) -> Self {
+        Self {
+            ptr: v.as_ptr(),
+            len: v.len(),
+        }
+    }
+}
+
+impl<T> Default for SliceView<T> {
+    /// An empty view (of a default op array's empty vectors).
+    fn default() -> Self {
+        Self {
+            ptr: std::ptr::NonNull::dangling().as_ptr(),
+            len: 0,
+        }
+    }
+}
+
+impl<T> std::ops::Deref for SliceView<T> {
+    type Target = [T];
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // two field reads
+    fn deref(&self) -> &[T] {
+        // SAFETY: the view was taken of a vector of the op array its code
+        // holds (`Code::data`), which no one changes while the code lives
+        // but through `Code::data_mut`, whose guard takes the views again.
+        // An empty vector's dangling pointer is valid for a slice of 0.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl<'a, T> IntoIterator for &'a SliceView<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        (**self).iter()
+    }
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for SliceView<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
+/// The op array of a [`Code`] no one else holds, writable
+/// ([`Code::data_mut`]); the code's views of it are taken again when it is
+/// dropped.
+#[derive(Debug)]
+pub struct CodeMut<'a>(&'a mut Code);
+
+impl std::ops::Deref for CodeMut<'_> {
+    type Target = OpArray;
+    fn deref(&self) -> &OpArray {
+        &self.0.data
+    }
+}
+
+impl std::ops::DerefMut for CodeMut<'_> {
+    fn deref_mut(&mut self) -> &mut OpArray {
+        // The guard exists only while `data` is unshared (`data_mut`).
+        Rc::get_mut(&mut self.0.data).expect("unshared op array")
+    }
+}
+
+impl Drop for CodeMut<'_> {
+    fn drop(&mut self) {
+        self.0.ops = SliceView::of(&self.0.data.ops);
+        self.0.literals = SliceView::of(&self.0.data.literals);
     }
 }
 
@@ -2067,5 +2162,37 @@ mod match_table_tests {
         }
         assert_eq!(t.target(&Value::Int(1)), 4);
         assert_eq!(t.default, 10);
+    }
+}
+
+#[cfg(test)]
+mod code_view_tests {
+    use super::{Code, Op, OpArray};
+    use php_runtime::Value;
+    use std::rc::Rc;
+
+    /// `Code::ops` and `Code::literals` are views of the op array's
+    /// vectors; a change through `Code::data_mut` (which may reallocate
+    /// them) takes the views again.
+    #[test]
+    fn views_follow_a_change_through_data_mut() {
+        let mut code = Code::new(OpArray {
+            ops: vec![Op::Nop],
+            literals: vec![Value::Int(1)],
+            ..OpArray::default()
+        });
+        assert_eq!(code.ops.len(), 1);
+        assert!(matches!(code.literals.first(), Some(Value::Int(1))));
+        {
+            let c = Rc::get_mut(&mut code).expect("unshared code");
+            let mut d = c.data_mut().expect("unshared op array");
+            d.ops.extend(std::iter::repeat_n(Op::Nop, 1000));
+            d.literals.push(Value::Int(2));
+        }
+        assert_eq!(code.ops.len(), 1001);
+        assert_eq!(code.literals.len(), 2);
+        assert!(matches!(code.literals.get(1), Some(Value::Int(2))));
+        // A default code's views are empty.
+        assert!(Code::default().ops.is_empty());
     }
 }

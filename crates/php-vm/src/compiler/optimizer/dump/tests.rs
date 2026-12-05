@@ -364,7 +364,7 @@ fn guaranteed_this_is_an_unused_method_call_operand() {
             .methods
             .iter()
             .find(|m| m.name.as_bytes() == name.as_bytes())
-            .map(|m| m.func.code.ops.clone())
+            .map(|m| m.func.code.ops.to_vec())
             .expect("method")
     };
     for name in ["m", "n"] {

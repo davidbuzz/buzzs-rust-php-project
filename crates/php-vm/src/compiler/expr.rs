@@ -4640,7 +4640,7 @@ mod special_call_tests {
             ..CompileOptions::default()
         };
         let unit = compile(&program, Rc::from(src.as_bytes()), opts).expect("compile");
-        let found = unit.decls.functions.borrow()[0].code.ops.clone();
+        let found = unit.decls.functions.borrow()[0].code.ops.to_vec();
         found
     }
 
@@ -4690,7 +4690,7 @@ mod special_call_tests {
             ..CompileOptions::default()
         };
         let unit = compile(&program, Rc::from(src.as_bytes()), opts).expect("compile");
-        let ops = unit.decls.functions.borrow()[0].code.ops.clone();
+        let ops = unit.decls.functions.borrow()[0].code.ops.to_vec();
         ops.iter()
             .filter_map(|op| match op {
                 Op::InitFCall { .. } => Some("InitFCall"),
@@ -4793,7 +4793,7 @@ mod pipe_tests {
             ..CompileOptions::default()
         };
         let unit = compile(&program, Rc::from(src.as_bytes()), opts).expect("compile");
-        let ops = unit.decls.functions.borrow()[0].code.ops.clone();
+        let ops = unit.decls.functions.borrow()[0].code.ops.to_vec();
         ops.iter()
             .filter_map(|op| match op {
                 Op::Move {

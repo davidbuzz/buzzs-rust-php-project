@@ -196,9 +196,9 @@ impl ImageBuilder {
             return code.clone();
         }
         let code = crate::opcode::Code::new(OpArray {
-            ops: original.ops.clone(),
+            ops: original.ops.to_vec(),
             lines: original.lines.clone(),
-            literals: original.literals.clone(),
+            literals: original.literals.to_vec(),
             places: original.places.clone(),
             cv_names: original.cv_names.clone(),
             num_tmps: original.num_tmps,
