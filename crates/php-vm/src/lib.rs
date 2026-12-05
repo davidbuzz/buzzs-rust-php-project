@@ -332,6 +332,7 @@ impl Vm {
             native_stack_size: 8 << 20,
             stack_limit_ini: None,
             stack_budget: None,
+            stack_trip_depth: None,
             stack_size_inis: std::cell::Cell::new(None),
             os_thread_stack: std::cell::Cell::new(None),
             method_name_cache: Vec::new(),
