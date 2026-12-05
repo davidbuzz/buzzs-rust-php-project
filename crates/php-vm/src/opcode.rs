@@ -1844,8 +1844,9 @@ pub struct PropCacheEntry {
     /// Builtin type bits (`types::mask`) a written value may have to be
     /// stored without coercion; `u32::MAX` for an untyped property.
     pub accept: u32,
-    /// The lower-case class a typed property names (exactly one, not
-    /// `self`/`parent`/`static`): instances of it are stored as-is too.
+    /// The class a typed property names (exactly one, not
+    /// `self`/`parent`/`static`), as the type writes it: instances of it
+    /// are stored as-is too.
     pub class_lc: Option<ZStr>,
     /// Address of the class of the last object stored because it is an
     /// instance of `class_lc` (pinned by `ok_class`; 0: none yet): later

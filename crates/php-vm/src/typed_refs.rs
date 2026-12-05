@@ -1172,7 +1172,10 @@ pub(crate) fn static_accept(cell: &Rc<RefCell<Value>>) -> (u32, Option<ZStr>) {
     } else {
         ty.mask & !mask::NULL
     };
-    (bits, crate::place::propcache::single_class_name(ty))
+    (
+        bits,
+        crate::place::propcache::single_class_name(ty).map(|n| n.to_ascii_lowercase()),
+    )
 }
 
 impl StaticInfo {

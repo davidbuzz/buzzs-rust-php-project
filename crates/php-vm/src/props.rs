@@ -201,7 +201,7 @@ impl Vm {
             }
             _ => {
                 // `is_protected_compatible_scope(prototype->ce, scope)`.
-                let ok = scope.is_some_and(|s| match self.prop_proto_class(pi) {
+                let ok = scope.is_some_and(|s| match self.prop_proto_class_from(cls, pi) {
                     Some(root) => s.is_subclass_of(&root) || root.is_subclass_of(s),
                     None => true,
                 });
@@ -217,7 +217,29 @@ impl Vm {
     /// `prop_info->prototype->ce`: the class of the topmost non-private
     /// declaration of an instance property.
     fn prop_proto_class(&self, pi: &PropInfo) -> Option<Rc<Class>> {
-        let mut root = self.class_by_name(&pi.class)?;
+        self.class_by_name(&pi.class)
+            .map(|root| Self::prop_proto_above(root, pi))
+    }
+
+    /// [`Vm::prop_proto_class`] of a property of class `cls` (`pi` from
+    /// its property table): the declaring class is `cls` or one of its
+    /// ancestors, found by walking up from `cls` instead of by name in the
+    /// class table (a lower-casing and a lookup on every miss of the
+    /// property cache); by name when the walk does not meet it.
+    fn prop_proto_class_from(&self, cls: &Rc<Class>, pi: &PropInfo) -> Option<Rc<Class>> {
+        let mut c = cls;
+        while !c.name.eq_ignore_ascii_case(pi.class.as_bytes()) {
+            match &c.parent {
+                Some(p) => c = p,
+                None => return self.prop_proto_class(pi),
+            }
+        }
+        Some(Self::prop_proto_above(c.clone(), pi))
+    }
+
+    /// The topmost class from `root` up whose declaration of `pi`'s
+    /// property is an instance property that is not private.
+    fn prop_proto_above(mut root: Rc<Class>, pi: &PropInfo) -> Rc<Class> {
         while let Some(p) = root.parent.clone() {
             if p.prop_map
                 .get(&pi.name)
@@ -228,7 +250,7 @@ impl Vm {
                 break;
             }
         }
-        Some(root)
+        root
     }
 
     fn guard_active(&self, o: &Obj, name: &ZStr, kind: u8) -> bool {

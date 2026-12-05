@@ -2669,3 +2669,33 @@ var_dump(h(null));
     assert_eq!(out.matches("Undefined variable $undef").count(), 2, "{out}");
     assert!(out.contains("string(0) \"\""), "{out}");
 }
+
+/// Property-cache fills: a protected property read from a sibling class
+/// (its prototype's class found by walking up from the object's class),
+/// refused outside the hierarchy, and a class-typed property whose type
+/// names its class in another case, as `php8.5` answers.
+#[test]
+fn property_cache_fills_check_scope_and_class_types() {
+    let out = run(r#"<?php
+class Base { protected $p = 'base'; protected int $n = 1; }
+class Mid extends Base { protected $p = 'mid'; }
+class Leaf extends Mid { function get(Base $o) { return $o->p; } }
+class Sib extends Base { function get(Base $o) { return $o->p . $o->n; } }
+class Other { function get($o) { return $o->p; } }
+class Holder { public ?Thing $t = null; public ?THING $u = null; }
+class Thing {}
+class SubThing extends Thing {}
+for ($i = 0; $i < 2; $i++) {
+    echo (new Leaf)->get(new Mid), ' ', (new Sib)->get(new Leaf), ' ', (new Leaf)->get(new Sib), "\n";
+    try { echo (new Other)->get(new Leaf); } catch (Error $e) { echo $e->getMessage(), "\n"; }
+    $h = new Holder;
+    $h->t = new SubThing;
+    $h->u = new Thing;
+    try { $h->u = new Holder; } catch (TypeError $e) { echo $e->getMessage(), "\n"; }
+    echo get_class($h->t), get_class($h->u), "\n";
+}
+"#);
+    let round = "mid mid1 base\nCannot access protected property Leaf::$p\n\
+                 Cannot assign Holder to property Holder::$u of type ?THING\nSubThingThing\n";
+    assert_eq!(out, format!("{round}{round}"));
+}

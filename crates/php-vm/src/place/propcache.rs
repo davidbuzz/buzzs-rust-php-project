@@ -234,15 +234,14 @@ fn store_entry(code: &crate::opcode::Code, idx: usize, len: usize, entry: PropCa
     }
     let stored = match cache.get_mut(idx) {
         Some(slot) => {
-            let mut entry = entry;
-            let mut old = std::mem::replace(slot, PropCacheEntry::default());
+            let mut old = std::mem::replace(slot, entry);
             // The replaced entry, for another class, becomes the first
             // alternate, before the others it had (at most `MAX_ALTS`: a
             // base class's method running for several subclasses). The
             // last one's box is reused for it when the chain is full, so
             // a site cycling through more classes does not allocate per
             // refill.
-            if old.class_addr != 0 && old.class_addr != entry.class_addr {
+            if old.class_addr != 0 && old.class_addr != slot.class_addr {
                 // The last alternate leaves the chain when it is full; its
                 // box takes the old first entry.
                 let spare = last_alt(&mut old);
@@ -255,9 +254,8 @@ fn store_entry(code: &crate::opcode::Code, idx: usize, len: usize, entry: PropCa
                     None => Box::new(old),
                 };
                 boxed.alt = rest;
-                entry.alt = Some(boxed);
+                slot.alt = Some(boxed);
             }
-            *slot = entry;
             true
         }
         None => false,
@@ -354,17 +352,23 @@ pub(crate) fn accepts(accept: u32, value: &Value) -> bool {
     accept & bit != 0
 }
 
-/// The lower-case class name of a property type naming exactly one class
-/// (`Foo`, `?Foo`, `Foo|int`), other than `self`/`parent`/`static`.
+/// The class name of a property type naming exactly one class (`Foo`,
+/// `?Foo`, `Foo|int`), other than `self`/`parent`/`static`, as the type
+/// writes it (lower-cased where it is compared: [`class_accepts_slow`]; a
+/// copy made on every fill of the cache cost an allocation).
 pub(crate) fn single_class_name(ty: &TypeDecl) -> Option<ZStr> {
     if !ty.intersections.is_empty() || ty.classes.len() != 1 {
         return None;
     }
-    let lc = ty.classes[0].to_ascii_lowercase();
-    if matches!(lc.as_bytes(), b"self" | b"parent" | b"static") {
+    let name = &ty.classes[0];
+    let b = name.as_bytes();
+    if b.eq_ignore_ascii_case(b"self")
+        || b.eq_ignore_ascii_case(b"parent")
+        || b.eq_ignore_ascii_case(b"static")
+    {
         return None;
     }
-    Some(lc)
+    Some(name.clone())
 }
 
 /// Whether object `value` may be stored as-is in the class-typed property
@@ -410,10 +414,10 @@ fn class_accepts_slow(
         .try_borrow()
         .ok()
         .and_then(|cache| cache.get(idx).and_then(|e| e.class_lc.clone()));
-    let Some(lc) = named else {
+    let Some(name) = named else {
         return false;
     };
-    if !cls.instance_of_name(lc.as_bytes()) {
+    if !crate::classlink::with_lc(name.as_bytes(), |lc| cls.instance_of_name(lc)) {
         return false;
     }
     if let Ok(mut cache) = code.prop_cache.try_borrow_mut() {
