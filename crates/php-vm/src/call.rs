@@ -8052,7 +8052,18 @@ enum DefaultResolution {
 
 /// Finds `::` in a callable string.
 pub(crate) fn find_double_colon(s: &[u8]) -> Option<usize> {
-    s.windows(2).position(|w| w == b"::")
+    // A search for the first `:` (one byte test each), then the byte after
+    // it: the two-byte window compare cost ~6 instructions a byte on every
+    // callback name `call_user_func` and the hooks resolve.
+    let mut from = 0;
+    while let Some(p) = s.get(from..)?.iter().position(|&b| b == b':') {
+        let at = from + p;
+        if s.get(at + 1) == Some(&b':') {
+            return Some(at);
+        }
+        from = at + 1;
+    }
+    None
 }
 
 /// Whether a user function's parameter of type `ty` takes `v` as it is
@@ -9515,5 +9526,22 @@ end
 dtor a
 "###;
         assert_eq!(run(src), expected);
+    }
+}
+
+#[cfg(test)]
+mod double_colon_tests {
+    use super::find_double_colon;
+
+    #[test]
+    fn finds_the_first_double_colon() {
+        assert_eq!(find_double_colon(b""), None);
+        assert_eq!(find_double_colon(b":"), None);
+        assert_eq!(find_double_colon(b"a:b:c"), None);
+        assert_eq!(find_double_colon(b"::"), Some(0));
+        assert_eq!(find_double_colon(b"A::b"), Some(1));
+        assert_eq!(find_double_colon(b"a:b::c::d"), Some(3));
+        assert_eq!(find_double_colon(b"abc:"), None);
+        assert_eq!(find_double_colon(b":::"), Some(0));
     }
 }

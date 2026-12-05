@@ -7750,7 +7750,7 @@ fn lower_into<'b>(buf: &'b mut [u8; 64], name: &[u8]) -> Option<&'b [u8]> {
 /// (`zend_is_callable`'s first lookup).
 fn quick_function(functions: &crate::class::NameMap<Func>, name: &[u8]) -> Option<PendingCall> {
     let name = name.strip_prefix(b"\\").unwrap_or(name);
-    if name.windows(2).any(|w| w == b"::") {
+    if crate::call::find_double_colon(name).is_some() {
         return None;
     }
     let mut buf = [0u8; 64];
@@ -7773,7 +7773,7 @@ fn quick_method(f: &crate::vm::Frame, a: &php_runtime::ZArray) -> Option<Pending
         return None;
     };
     let name = m.as_bytes();
-    if name.windows(2).any(|w| w == b"::") {
+    if crate::call::find_double_colon(name).is_some() {
         return None;
     }
     let cls = crate::object::class_of(o);
