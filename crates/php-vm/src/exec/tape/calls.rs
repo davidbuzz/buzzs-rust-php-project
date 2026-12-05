@@ -2801,6 +2801,31 @@ pub(super) fn direct_send(
         return None;
     };
     let init = init as usize;
+    // The arguments after this one up to the `DoCall` that are literals or
+    // variables are taken with it: nothing runs before the call, so a
+    // variable is read now as its `Send` would read it, and the call is
+    // made at once, where each such `Send` left the core to be counted
+    // (`implode(', ', $a)`'s first, `number_format($x, 2)`'s last).
+    let (at, taken) = {
+        let caller = vm.frames.last()?;
+        let mut last = at;
+        while let Some(Op::Send { src }) = ops.get(last + 1) {
+            let plain = matches!(src, ArgSrc::Val(Operand::Lit(_)))
+                || (direct_var(caller.code(), src).is_some()
+                    && direct_var_value(caller, src).is_some());
+            if !plain {
+                break;
+            }
+            last += 1;
+        }
+        // (Not counted into `prep.n`, which `materialize` sends if the
+        // call declines: their own `Send`s run then.)
+        if last > at && matches!(ops.get(last + 1), Some(Op::DoCall { .. })) {
+            (last, last - at)
+        } else {
+            (at, 0)
+        }
+    };
     let Some(&Op::DoCall { dst }) = ops.get(at + 1) else {
         if prep.n + 1 >= LEAF_ARGS {
             return None;
@@ -2843,7 +2868,7 @@ pub(super) fn direct_send(
             };
             n += 1;
         }
-        if n != prep.n + 1 {
+        if n != prep.n + 1 + taken {
             return None;
         }
         crate::direct::eval(vm, id, &sent[..n])?

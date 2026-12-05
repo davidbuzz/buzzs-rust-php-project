@@ -37,3 +37,13 @@ fn extra_group_matches_php() {
     let out = sink.0.borrow().clone();
     assert_eq!(out, include_bytes!("direct_extra.out"));
 }
+
+#[test]
+fn arguments_beside_a_computed_one_match_php() {
+    let sink = Sink::default();
+    let mut vm = common::vm_with_stdlib(&VmOptions::default(), Box::new(sink.clone()));
+    vm.run_script(include_bytes!("direct_tail_args.php"), "t.php");
+    drop(vm);
+    let out = sink.0.borrow().clone();
+    assert_eq!(out, include_bytes!("direct_tail_args.out"));
+}
