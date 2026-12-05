@@ -2699,3 +2699,24 @@ for ($i = 0; $i < 2; $i++) {
                  Cannot assign Holder to property Holder::$u of type ?THING\nSubThingThing\n";
     assert_eq!(out, format!("{round}{round}"));
 }
+
+/// Many `global` statements (more sites than the global slot cache has
+/// entries, several sharing an entry): each binds its own variable, also
+/// after another site's bind took its cache entry, and writes through it
+/// reach the global scope.
+#[test]
+fn many_global_sites_bind_their_own_variables() {
+    let mut src = String::from("<?php\n");
+    for i in 0..700 {
+        src.push_str(&format!(
+            "$g{i} = {i};\nfunction f{i}() {{ global $g{i}, $total; $total += $g{i}; $g{i} = -1; }}\n"
+        ));
+    }
+    src.push_str("$total = 0;\nfor ($r = 0; $r < 2; $r++) {\n");
+    for i in 0..700 {
+        src.push_str(&format!("f{i}();\n"));
+    }
+    src.push_str("}\necho $total, ' ', $g0, ' ', $g699, \"\\n\";\n");
+    // First round: 0 + 1 + ... + 699; second: -1 each.
+    assert_eq!(run(&src), format!("{} -1 -1\n", 699 * 700 / 2 - 700));
+}

@@ -46,7 +46,7 @@ pub(crate) enum RBase {
 }
 
 /// Entries of [`Vm::global_slot_cache`] (a power of two).
-pub(crate) const GLOBAL_SLOT_CACHE: usize = 64;
+pub(crate) const GLOBAL_SLOT_CACHE: usize = 512;
 
 /// The key [`Vm::global_slot_cache`] remembers a `global $name`
 /// statement's slot by: the address of the name's literal in its op array.
