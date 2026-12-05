@@ -1997,3 +1997,53 @@ at once in a core of its own on the entered frame (`frame_leaf_run`:
 extra core setup is paid on top of the tape's own switch. What would pay
 is the return: 231 of the 913 go to `return_plain` and `release_plain`
 for a frame the call itself just readied.
+
+#### Design: the call frame split into a hot header and a cold rest (6 Dec 2026)
+
+State: `Frame` (vm.rs) is one pooled `Box<Frame>` per depth with ~30
+fields: the slots (`FrameSlots`, raw pointers into the frame's own
+buffers), `this`/`closure`/`scope`/`called`/`func`/`ufn`/`code`, nine
+flags (`direct`, `plain`, `released_direct`, `is_ctor`, `caller_strict`,
+`called_from_internal`, `scopes_borrowed`, `code_borrowed`, `observed`,
+...), and the rarely used parts (`iters`, `fins`, `calls`, `args`,
+`vars_store`, `statics`, `cold`, `builtin_name`, `magic_name`). Every
+call readies it field by field and every return checks and resets it
+field by field (`release_plain`, `plain_releasable`, `clear_scopes`,
+`pop_cleared_top`), and every row takes `&Frame` for `$this`, the op
+array and the slots. Measured: no step costs more than ~10, the call
+path is ~800 instructions of a non-leaf method call against C's ~260,
+and in WordPress returns alone average ~660 inclusive.
+
+Target, in phases, each measured on its own (micro `fcall`, `mcall`,
+`mcallp`; WordPress, MediaWiki, DBAL; acceptance), each kept only if the
+applications do not get slower:
+
+1. **Call state in one word.** `direct`, `plain`, `released_direct`,
+   `is_ctor`, `caller_strict`, `called_from_internal`, `scopes_borrowed`
+   and `direct_argc` packed into a `u64` with accessors of the same names:
+   the planned call sets it with one store, `release_plain` clears it
+   with one, `plain_releasable` tests one mask. Alone ~5-10 per call;
+   it is the base for 3.
+2. **Rows read `$this` and the op array through `St`.** Add `this:
+   *const Obj` and `code: *const Code` to `St`, filled where `St` is
+   built (`run_tape`'s reload, `light_run`); change the property rows'
+   lean paths (`plain_key_lean`, `plain_obj`, `fetch_prop_lean`,
+   `assign_plain`) to take them instead of `&Frame`. Then the light
+   frame can take methods that touch `$this`'s properties (the reverted
+   "frame leaf" without its extra core setup): `mcallp`-shaped methods
+   (getters with arithmetic, setters, `$this->n++`) skip the frame
+   entirely.
+3. **The planned return inside `run_tape`.** For a frame entered by a
+   planned call (state word says so) whose `Return` the tape reaches:
+   the result moved, the slots released by the frame's own counts, the
+   handles released, the state word cleared, `live -= 1`, `St` reloaded
+   for the caller, without `return_plain`'s re-derivation of what the
+   call already established (`placed`, `plain_releasable`, the result
+   slot test, `return_parts_mut`).
+4. **Check each call site once.** The plan already records the callee;
+   the per-call tests that cannot change while the plan stands
+   (`observer` is a VM-wide switch: invalidate plans when it flips;
+   `getter`, `fetches`, `typed`, `uf_addr`) move to plan validation.
+
+Dead ends so far: the frame-leaf nested core (above), packing alone
+without 3, a hand-inlined method-table probe (~1.5M on Laravel).
