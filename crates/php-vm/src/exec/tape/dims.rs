@@ -946,7 +946,7 @@ fn fetch_ref_lean(f: &mut Frame, inst: &Inst) -> Option<Br> {
             Some(i) => arr.lean_get_int(i),
             None => arr.lean_find(key, key.hash_now()),
         };
-        elem_copy(el?)?
+        elem_copy_deref(el?)?
     };
     let br = store_into_tmp(f, inst.p, v)?;
     release_key(f, kind, inst.b);
@@ -1008,7 +1008,7 @@ fn fetch_to_lean(f: &mut Frame, inst: &Inst) -> Option<Br> {
             Some(i) => arr.lean_get_int(i),
             None => arr.lean_find(key, key.hash_now()),
         };
-        elem_copy(el?)?
+        elem_copy_deref(el?)?
     };
     let br = store_plain_into(f, inst.d, v)?;
     release_key(f, kind, inst.b);
@@ -1340,6 +1340,22 @@ fn elem_copy(v: &Value) -> Option<Value> {
         Value::Reference(_) => return None,
         v => v.clone(),
     })
+}
+
+/// [`elem_copy`] after `ZVAL_DEREF` (`ZEND_FETCH_DIM_R`'s
+/// `ZVAL_COPY_DEREF`): an element that is a reference (an array built
+/// with `&`, `$GLOBALS`-like tables) gives a copy of the value it refers
+/// to. `None` when that value is borrowed for a write.
+#[inline(always)]
+#[allow(clippy::inline_always)] // part of the second step's body
+fn elem_copy_deref(v: &Value) -> Option<Value> {
+    match v {
+        Value::Reference(r) => {
+            let inner = r.try_borrow()?;
+            elem_copy(&inner)
+        }
+        v => elem_copy(v),
+    }
 }
 
 /// The store of the paths that read into a temporary: `v` into the
