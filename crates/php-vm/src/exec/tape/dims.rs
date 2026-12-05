@@ -2125,7 +2125,7 @@ fn assign_key(f: &mut Frame, inst: &Inst) -> Option<()> {
     // One more handle of the key: the array's variable is written while it
     // is used.
     let key = key_str(f, kind, inst.b)?.clone();
-    let v = plain_value(f, inst)?;
+    let v = assign_value(f, inst)?;
     let written = match f
         .slots
         .cvs_mut()
@@ -2204,6 +2204,34 @@ fn plain_value(f: &mut Frame, inst: &Inst) -> Option<Value> {
         KIND_TMP => {
             let t = f.slots.tmps_mut().get_mut(inst.p)?;
             if !t.is_plain() {
+                return None;
+            }
+            Some(std::mem::take(t))
+        }
+        _ => None,
+    }
+}
+
+/// The value operand of a write that [`assign_key`] stores: anything but
+/// a reference (`ZEND_ASSIGN_DIM`'s `OP_DATA`, whose reference the general
+/// path dereferences). A counted value gets one more handle
+/// (`ZVAL_COPY`), or is moved out of a consumed temporary (which
+/// [`give_back`] restores when the write does not happen). An array given
+/// as its own element's value is then shared, which the store declines
+/// (`get_mut_unshared`): the general path separates it.
+#[inline(always)]
+#[allow(clippy::inline_always)] // part of `assign_key`
+fn assign_value(f: &mut Frame, inst: &Inst) -> Option<Value> {
+    fn copy(v: &Value) -> Option<Value> {
+        (!matches!(v, Value::Reference(_))).then(|| v.clone())
+    }
+    match val_kind(inst) {
+        KIND_CV => copy(f.slots.cvs().get(inst.p)?.get()?),
+        KIND_LIT => copy(f.code().literals.get(inst.p)?),
+        KIND_TMPKEEP => copy(f.slots.tmps().get(inst.p)?),
+        KIND_TMP => {
+            let t = f.slots.tmps_mut().get_mut(inst.p)?;
+            if matches!(t, Value::Reference(_)) {
                 return None;
             }
             Some(std::mem::take(t))

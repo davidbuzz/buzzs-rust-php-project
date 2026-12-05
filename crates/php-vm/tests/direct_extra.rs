@@ -119,3 +119,22 @@ fn named_callbacks_match_php() {
         String::from_utf8_lossy(include_bytes!("named_callbacks.out"))
     );
 }
+
+/// `$cv[$key] = v` with an array, an object or a temporary array as the
+/// value (the tape's string-key write takes them since it stores any value
+/// but a reference): an array stored into itself is separated, a stored
+/// array keeps its own copy, an object its handle, a reference's value is
+/// copied. Expected output from `/usr/bin/php8.5`.
+#[test]
+fn assign_key_values_match_php() {
+    let sink = Sink::default();
+    php_vm::set_loops_at_once(true);
+    let mut vm = common::vm_with_stdlib(&VmOptions::default(), Box::new(sink.clone()));
+    vm.run_script(include_bytes!("assign_key_values.php"), "t.php");
+    drop(vm);
+    let out = sink.0.borrow().clone();
+    assert_eq!(
+        String::from_utf8_lossy(&out),
+        include_str!("assign_key_values.out")
+    );
+}
