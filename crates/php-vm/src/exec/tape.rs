@@ -490,6 +490,10 @@ struct St {
     /// frame's own (a light run, a thin handler, the JIT's planning): those
     /// rows then leave the core as before.
     vm: *mut Vm,
+    /// The safe-point flag ([`crate::interrupt::safe_point_flag`]) the
+    /// core's polls read: one load each. Null where no core runs on this
+    /// state (a thin handler's slot bases, the JIT's planning).
+    poll: *const std::sync::atomic::AtomicBool,
 }
 
 /// The compiled-variable slot at byte offset `off`.
@@ -531,6 +535,7 @@ unsafe fn frame_st(f: *mut Frame) -> St {
         lits: fr.code().literals.as_ptr().cast(),
         f,
         vm: std::ptr::null_mut(),
+        poll: std::ptr::null(),
     }
 }
 
@@ -728,7 +733,7 @@ macro_rules! take_jump {
         {
             $ip = $ip.byte_offset($inst.c as i32 as isize);
         }
-        if crate::interrupt::safe_point_due() {
+        if crate::interrupt::safe_point_due_at($st.poll) {
             return Out {
                 ip: $ip,
                 at,
@@ -761,7 +766,7 @@ macro_rules! take_jump {
             // that allocates): it is serviced before the next instruction
             // runs, as the check above does for an interpreted jump, and
             // reported at the row the trace named.
-            if crate::interrupt::safe_point_due() {
+            if crate::interrupt::safe_point_due_at($st.poll) {
                 return Out {
                     ip: $ip,
                     at: (&*$ctx).poll_at(at),
@@ -817,7 +822,7 @@ macro_rules! fam_arm {
         }
         let at = $ip;
         $ip = $ip.add($n);
-        if crate::interrupt::safe_point_due() {
+        if crate::interrupt::safe_point_due_at($st.poll) {
             return Out {
                 ip: $ip,
                 at,
@@ -837,7 +842,7 @@ macro_rules! fam_arm {
         }
         let at = $ip;
         $ip = $ip.add($n);
-        if crate::interrupt::safe_point_due() {
+        if crate::interrupt::safe_point_due_at($st.poll) {
             return Out {
                 ip: $ip,
                 at,
@@ -858,7 +863,7 @@ macro_rules! fam_arm {
             Br::Fall => {
                 let at = $ip;
                 $ip = $ip.add($n);
-                if crate::interrupt::safe_point_due() {
+                if crate::interrupt::safe_point_due_at($st.poll) {
                     return Out {
                         ip: $ip,
                         at,
@@ -880,7 +885,7 @@ macro_rules! fam_arm {
         }
         let at = $ip;
         $ip = $ip.byte_offset(off);
-        if crate::interrupt::safe_point_due() {
+        if crate::interrupt::safe_point_due_at($st.poll) {
             return Out {
                 ip: $ip,
                 at,
@@ -900,7 +905,7 @@ macro_rules! fam_arm {
         }
         let at = $ip;
         $ip = $ip.add($n);
-        if crate::interrupt::safe_point_due() {
+        if crate::interrupt::safe_point_due_at($st.poll) {
             return Out {
                 ip: $ip,
                 at,
@@ -921,7 +926,7 @@ macro_rules! fam_arm {
             Br::Fall => {
                 let at = $ip;
                 $ip = $ip.add($n);
-                if crate::interrupt::safe_point_due() {
+                if crate::interrupt::safe_point_due_at($st.poll) {
                     return Out {
                         ip: $ip,
                         at,
@@ -1168,7 +1173,7 @@ macro_rules! tape_ops {
                                 {
                                     ip = ip.byte_offset(inst.c as i32 as isize).add(1);
                                 }
-                                if crate::interrupt::safe_point_due() {
+                                if crate::interrupt::safe_point_due_at(st.poll) {
                                     return Out { ip, at, why: WHY_POLL };
                                 }
                             }
@@ -1183,7 +1188,7 @@ macro_rules! tape_ops {
                         let at = ip;
                         ip = ip.add(1);
                         // The VM row's safe point after the op.
-                        if crate::interrupt::safe_point_due() {
+                        if crate::interrupt::safe_point_due_at(st.poll) {
                             return Out { ip, at, why: WHY_POLL };
                         }
                     }
@@ -1325,7 +1330,7 @@ macro_rules! tape_ops {
                             }
                             let at = ip;
                             ip = ip.add(1);
-                            if crate::interrupt::safe_point_due() {
+                            if crate::interrupt::safe_point_due_at(st.poll) {
                                 return Out { ip, at, why: WHY_POLL };
                             }
                             continue;
@@ -1361,7 +1366,7 @@ macro_rules! tape_ops {
                             }
                             let at = ip;
                             ip = ip.add(1);
-                            if crate::interrupt::safe_point_due() {
+                            if crate::interrupt::safe_point_due_at(st.poll) {
                                 return Out { ip, at, why: WHY_POLL };
                             }
                             continue;
@@ -2404,6 +2409,9 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
     // handed to the generic code that passes an argument, and every way
     // out of this function.
     let mut prep: Option<calls::Prepared> = None;
+    // The safe-point flag, looked up once for all of this run's polls (the
+    // core's through `St::poll`).
+    let poll = crate::interrupt::safe_point_flag();
     // Whether the current frame was just pushed by a call made below: its
     // slots are sized for its code and no symbol table is attached
     // (`usable` holds without the test).
@@ -2485,6 +2493,7 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                     f: std::ptr::from_mut(f),
                     // Not used again until the core returns.
                     vm: std::ptr::from_mut(vm),
+                    poll,
                 };
                 // SAFETY: the frame is `usable` for this tape (tested
                 // above; a hot op that attaches a symbol table sends the
@@ -2549,7 +2558,7 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                             // below (sized for its code, no symbol table).
                             fresh = true;
                             switched = SWITCHED;
-                            if crate::interrupt::safe_point_due() {
+                            if unsafe { crate::interrupt::safe_point_due_at(poll) } {
                                 return (0, LEFT);
                             }
                             reload = true;
@@ -2572,7 +2581,7 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                             // afresh: the handler may have attached its
                             // symbol table).
                             let d = next & !CALLED;
-                            if crate::interrupt::safe_point_due() {
+                            if unsafe { crate::interrupt::safe_point_due_at(poll) } {
                                 return ((d + 1) | switched, d);
                             }
                             d + 1
@@ -2674,7 +2683,7 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                             p = np;
                             continue;
                         }
-                        if crate::interrupt::safe_point_due() {
+                        if unsafe { crate::interrupt::safe_point_due_at(poll) } {
                             return (0, LEFT);
                         }
                         reload = true;
@@ -2709,7 +2718,7 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                 } else {
                     next
                 };
-                if crate::interrupt::safe_point_due() {
+                if unsafe { crate::interrupt::safe_point_due_at(poll) } {
                     flush(vm, &mut prep);
                     return (next | switched, at);
                 }
@@ -2741,7 +2750,7 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                 match vm.frameless_icall_op(fc, next + 1) {
                     Some(Ok(())) => {
                         let after = next + 1 + fc.tail();
-                        if crate::interrupt::safe_point_due() {
+                        if unsafe { crate::interrupt::safe_point_due_at(poll) } {
                             return (after | switched, next);
                         }
                         ip = after;
@@ -2776,7 +2785,7 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                         fresh = false;
                         match calls::call_native(vm, call, dst, at + 1) {
                             Ok(Ok(())) => {
-                                if crate::interrupt::safe_point_due() {
+                                if unsafe { crate::interrupt::safe_point_due_at(poll) } {
                                     return ((at + 1) | switched, at);
                                 }
                                 ip = at + 1;
@@ -2796,7 +2805,7 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                     // machine code and is done, as the builtin's above.
                     Some(call) if calls::compiled(vm, &call, dst) => {
                         fresh = false;
-                        if crate::interrupt::safe_point_due() {
+                        if unsafe { crate::interrupt::safe_point_due_at(poll) } {
                             return ((at + 1) | switched, at);
                         }
                         ip = at + 1;
@@ -2817,7 +2826,7 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                     None => match frameless_pending(vm, dst, at + 1) {
                         Some(Ok(())) => {
                             fresh = false;
-                            if crate::interrupt::safe_point_due() {
+                            if unsafe { crate::interrupt::safe_point_due_at(poll) } {
                                 return ((at + 1) | switched, at);
                             }
                             ip = at + 1;
@@ -2842,7 +2851,7 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                                 }
                                 match vm.op_do_call(dst) {
                                     Ok(false) => {
-                                        if crate::interrupt::safe_point_due() {
+                                        if unsafe { crate::interrupt::safe_point_due_at(poll) } {
                                             return ((at + 1) | switched, at);
                                         }
                                         ip = at + 1;
@@ -2890,7 +2899,7 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
         // The frame's op array may be freed with it: `ops`, `lits` and
         // the op are not read again before they are reloaded above.
         switched = SWITCHED;
-        if crate::interrupt::safe_point_due() {
+        if unsafe { crate::interrupt::safe_point_due_at(poll) } {
             return (0, LEFT);
         }
         // `LOAD_OPLINE()` of the new current frame, as `Vm::run` does: at
@@ -2984,6 +2993,7 @@ unsafe fn light_run(vm: &mut Vm, code: &OpArray, plan: &calls::Plan) -> usize {
         // (Not read by the instructions a leaf has: `leaf_safe`.)
         f: std::ptr::from_mut(f),
         vm: std::ptr::null_mut(),
+        poll: crate::interrupt::safe_point_flag(),
     };
     // SAFETY: the callee's tape, from its first op; the light slots are
     // sized for its code.

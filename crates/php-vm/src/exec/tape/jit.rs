@@ -6221,6 +6221,7 @@ fn plan_call(st: &St, code: &crate::opcode::Code, init: usize) -> Option<CallPla
         lits: uf.code.literals.as_ptr().cast(),
         f: std::ptr::null_mut(),
         vm: std::ptr::null_mut(),
+        poll: std::ptr::null(),
     };
     let ncvs = uf.code.cv_names.len();
     let nt = uf.code.num_tmps as usize;
@@ -10055,6 +10056,7 @@ fn plan_native_in(
         lits: code.literals.as_ptr().cast(),
         f: std::ptr::null_mut(),
         vm: std::ptr::null_mut(),
+        poll: std::ptr::null(),
     };
     // Decode every op the function can reach from its first op after the
     // `RECV`s of its parameters (all of them are passed).

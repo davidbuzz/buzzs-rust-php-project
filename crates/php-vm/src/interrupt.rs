@@ -282,6 +282,40 @@ pub(crate) fn safe_point_due() -> bool {
     }
 }
 
+/// The address of the flag [`safe_point_due`] reads, for an executor loop
+/// that polls it after many instructions: looked up once, each poll is
+/// then one load ([`safe_point_due_at`]), where a threaded build's
+/// [`safe_point_due`] looks the thread's flag up again every time. Valid
+/// while the calling thread executes PHP code.
+#[inline]
+pub(crate) fn safe_point_flag() -> *const AtomicBool {
+    #[cfg(not(feature = "zts"))]
+    {
+        &raw const SAFE_POINT.due
+    }
+    #[cfg(feature = "zts")]
+    {
+        let p = SAFE_POINT_FLAG.with(Cell::get);
+        if !p.is_null() {
+            return p;
+        }
+        let _ = safe_point_due_slow();
+        SAFE_POINT_FLAG.with(Cell::get)
+    }
+}
+
+/// [`safe_point_due`] through the flag's address ([`safe_point_flag`]).
+///
+/// # Safety
+/// `flag` is what [`safe_point_flag`] gave on this thread, which is still
+/// executing PHP code.
+#[inline(always)]
+#[allow(clippy::inline_always)] // the executor's per-instruction poll
+pub(crate) unsafe fn safe_point_due_at(flag: *const AtomicBool) -> bool {
+    // SAFETY: the caller's contract.
+    unsafe { (*flag).load(Ordering::Relaxed) }
+}
+
 /// [`safe_point_due`] on a thread that has not looked its flag up yet:
 /// looks it up and records its address.
 #[cfg(feature = "zts")]
