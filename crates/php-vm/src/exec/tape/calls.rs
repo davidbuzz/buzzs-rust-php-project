@@ -8663,7 +8663,10 @@ fn light_settle(plan: &Plan) -> bool {
         2 => return false,
         _ => {}
     }
-    if !matches!(plan.kind, PlanKind::Function | PlanKind::Static)
+    if !matches!(
+        plan.kind,
+        PlanKind::Function | PlanKind::Static | PlanKind::Method(Operand::Cv(_) | Operand::Unused)
+    ) || plan.getter != NO_GETTER
         || plan.typed
         || plan.defaults
         || plan.fetches
@@ -8679,8 +8682,9 @@ fn light_settle(plan: &Plan) -> bool {
 /// made on a light frame: the callee's compiled variables and temporaries
 /// in `slots` (`run_tape`'s buffer: variables first, then temporaries), its
 /// arguments copied or moved there, and nothing else readied, pushed or
-/// written but the caller's resume point. A plain function or static
-/// method (`C::name()`) whose body is a leaf ([`leaf_of`]) only. `None`, nothing changed, for any other call.
+/// written but the caller's resume point. A plain function, static method
+/// (`C::name()`) or method of a variable's object or `$this` whose body is
+/// a leaf ([`leaf_of`]) only. `None`, nothing changed, for any other call.
 ///
 /// # Safety
 /// `slots` points to [`LIGHT_SLOTS`] writable slots not in use.
@@ -8706,14 +8710,35 @@ pub(super) unsafe fn light_call(
     // `C::name()`: the class and the method's scope still there, as
     // `plan_static_handles` finds them (a leaf's body reads neither; a
     // real frame made for it gets them, `light_materialize`).
-    if matches!(plan.kind, PlanKind::Static)
-        && (plan
-            .method_scope
-            .as_ref()
-            .is_some_and(|w| w.strong_count() == 0)
-            || plan.called.as_ref().is_some_and(|w| w.strong_count() == 0))
-    {
-        return false;
+    match &plan.kind {
+        PlanKind::Function => {}
+        PlanKind::Static => {
+            if plan
+                .method_scope
+                .as_ref()
+                .is_some_and(|w| w.strong_count() == 0)
+                || plan.called.as_ref().is_some_and(|w| w.strong_count() == 0)
+            {
+                return false;
+            }
+        }
+        // `$obj->name()` / `$this->name()`: an object of the plan's class
+        // itself, called from the plan's scope, as `call_planned` tests it
+        // (a class only `plan_takes_class` takes is the planned call's).
+        PlanKind::Method(obj) => {
+            let Some(o) = light_receiver(caller, *obj) else {
+                return false;
+            };
+            let cls = crate::object::class_of(o);
+            let scope_addr = caller.scope().map_or(0, |s| Rc::as_ptr(s) as usize);
+            if plan.scope_addr != scope_addr
+                || plan.class_addr != Rc::as_ptr(cls) as usize
+                || cls.hooks.as_ref().and_then(|h| h.get_method).is_some()
+            {
+                return false;
+            }
+        }
+        PlanKind::Relative(_) => return false,
     }
     let n = plan.n as usize;
     let (_, _, _, ncv, ntmp) = plan.leaf_at.get();
@@ -8757,6 +8782,27 @@ pub(super) unsafe fn light_call(
     }
     caller.set_ip(plan.done);
     true
+}
+
+/// The receiver of a light method call ([`light_call`]): the object in
+/// variable `obj`, or the caller's `$this` (`Operand::Unused`). `None`
+/// for anything else.
+#[inline(always)]
+#[allow(clippy::inline_always)] // part of `light_call`
+fn light_receiver(caller: &crate::vm::Frame, obj: Operand) -> Option<&Obj> {
+    match obj {
+        Operand::Cv(cv) => match caller
+            .slots
+            .cvs()
+            .get(cv as usize)
+            .and_then(crate::vm::CvSlot::get)
+        {
+            Some(Value::Object(o)) => Some(o),
+            _ => None,
+        },
+        Operand::Unused => caller.this(),
+        _ => None,
+    }
 }
 
 /// Undoes the first `k` argument writes of [`light_call`] when a later
@@ -8907,11 +8953,32 @@ pub(super) unsafe fn light_materialize(vm: &mut Vm, plan: &Plan, slots: *mut Val
     let live = vm.frames.len();
     vm.frames.ensure_pooled(&vm.empty_code, &vm.empty_vars);
     let strict = vm.frames.last().is_some_and(|f| f.code().strict_types);
+    // A method's `$this`, from the caller as `light_call` found it (a
+    // leaf's body changes nothing of the caller's).
+    let this = match &plan.kind {
+        PlanKind::Method(obj) => vm
+            .frames
+            .last()
+            .and_then(|c| light_receiver(c, *obj))
+            .cloned(),
+        _ => None,
+    };
     let frame = vm.frames.pooled_at_mut(live);
     if frame.released_direct() && frame.ufn_addr() == plan.uf_addr {
         frame.set_released_direct(false);
     } else if let Some(uf) = plan.uf.upgrade() {
         ready_frame_slow(frame, &uf);
+    }
+    // A method's `$this`, scope and called class, as `call_planned` fills
+    // them when it takes handles.
+    if let Some(o) = this {
+        let called = Rc::clone(crate::object::class_of(&o));
+        fill(frame.this_mut(), Some(o));
+        fill(
+            frame.scope_mut(),
+            plan.method_scope.as_ref().and_then(std::rc::Weak::upgrade),
+        );
+        fill(frame.called_mut(), Some(called));
     }
     // A static method's scope and called class (`plan_static_handles`).
     if matches!(plan.kind, PlanKind::Static) {
