@@ -3891,6 +3891,20 @@ impl Vm {
         }
         let class = (b.flags & flags::FRAMELESS) >> flags::FRAMELESS_SHIFT;
         if class != 0 && crate::special::frameless_values(class, args) {
+            // A one-argument frameless function its handler need not run
+            // for (`array_map('strtoupper', ...)`: ~1,270 instructions a
+            // callback through the framed call, ~150 so): the value the
+            // frameless call op gives (`special::frameless_inline`).
+            if n == 1 {
+                let res = crate::special::frameless_inline(b.name.as_bytes(), class, args.first());
+                if let Some(res) = res {
+                    if let Err(e) = self.check_interrupt() {
+                        return Some(Err(e));
+                    }
+                    args[0] = Value::Null;
+                    return Some(Ok(res));
+                }
+            }
             return None;
         }
         let table = b.accepts();

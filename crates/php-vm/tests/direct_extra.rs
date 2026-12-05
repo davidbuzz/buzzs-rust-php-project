@@ -191,3 +191,19 @@ fn str_relational_match_php() {
         include_str!("str_relational.out")
     );
 }
+
+/// Builtins as callbacks (`array_map('strtoupper', ...)`): the frameless
+/// functions' inline results, and the framed call for the other values.
+#[test]
+fn builtin_callbacks_match_php() {
+    let sink = Sink::default();
+    php_vm::set_loops_at_once(true);
+    let mut vm = common::vm_with_stdlib(&VmOptions::default(), Box::new(sink.clone()));
+    vm.run_script(include_bytes!("builtin_callbacks.php"), "t.php");
+    drop(vm);
+    let out = sink.0.borrow().clone();
+    assert_eq!(
+        String::from_utf8_lossy(&out),
+        include_str!("builtin_callbacks.out")
+    );
+}
