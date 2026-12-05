@@ -5005,6 +5005,24 @@ fn plan_scan(
         ));
     }
 
+    // A loop whose every row calls the tape's own handler (a `foreach`
+    // step, a row with no code of its own) or is an element write whose key
+    // variable holds a string now (the int code hands such a key to its
+    // helper on every pass) gains nothing compiled: each row is the
+    // handler's call with the trace's register saves around it. Zend
+    // bench's hash2 (`foreach ($h1 as $k => $v) $h2[$k] += $v;`) ran 91.5M
+    // instructions compiled against 88.6M on the tape.
+    let helper_only = (0..len).all(|j| match class[j] {
+        0 | C_JMP | C_ROW | C_ROWBR => true,
+        C_DIMOP => {
+            meta[j].kb == KC && matches!(cv_now(st, meta[j].slot), Some(php_runtime::Value::Str(_)))
+        }
+        _ => false,
+    });
+    if helper_only {
+        rej!("only helper rows");
+    }
+
     // Every mid-region jump must land on the head, on a region
     // instruction (which gets a label), or beyond the region (an exit
     // that resumes there). Backward jumps to before the head and landings
