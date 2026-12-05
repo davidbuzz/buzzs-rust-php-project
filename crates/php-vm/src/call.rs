@@ -3756,7 +3756,9 @@ impl Vm {
                     return prefer && !matches!(v, Value::Reference(_));
                 }
             }
-            crate::func::accepted_param(v, table.get(i).copied().unwrap_or(last), &b, i)
+            let bits = table.get(i).copied().unwrap_or(last);
+            crate::func::accepted_param(v, bits, &b, i)
+                || (bits & crate::types::mask::CALLABLE != 0 && names_function(&self.functions, v))
         });
         if !taken {
             return None;
@@ -6194,6 +6196,42 @@ impl Vm {
             Value::Object(o) => self.closure_plain_call(o),
             _ => None,
         }
+    }
+
+    /// The [`PlainClosure`] form of a call template that resolved to a
+    /// plain user function (`"f"`, `[$obj, "m"]`, `"C::m"` from
+    /// [`Vm::prepare_call_value`] or [`Vm::resolve_callable`]): what
+    /// [`Vm::call_plain`] calls, as for a closure of such a function.
+    /// `None` for anything [`Vm::call_prepared`] treats specially: a
+    /// builtin, `__call`, a partial application, bound or named arguments,
+    /// a constructor, strict or dynamic calls.
+    ///
+    /// [`Vm::resolve_callable`]: crate::Vm::resolve_callable
+    #[must_use]
+    pub fn plain_of_prepared(call: &PendingCall) -> Option<PlainClosure> {
+        let Func::User(uf) = &call.func else {
+            return None;
+        };
+        if call.magic_name.is_some()
+            || call.pfa.is_some()
+            || call.has_named
+            || call.is_ctor
+            || call.strict
+            || call.dynamic
+            || call.inline_count != 0
+            || !call.args.is_empty()
+            || !call.named.is_empty()
+            || uf.call_shape() <= crate::func::CallShape::NOT_PLAIN
+        {
+            return None;
+        }
+        Some(PlainClosure {
+            uf: Rc::clone(uf),
+            this: call.this.clone(),
+            scope: call.scope.clone(),
+            called: call.called.clone(),
+            closure: call.closure.clone(),
+        })
     }
 
     /// [`Vm::call_prepared`] of a [`PlainClosure`].
@@ -9545,5 +9583,22 @@ mod double_colon_tests {
         assert_eq!(find_double_colon(b"a:b::c::d"), Some(3));
         assert_eq!(find_double_colon(b"abc:"), None);
         assert_eq!(find_double_colon(b":::"), Some(0));
+    }
+}
+
+/// Whether `v` is a string naming a declared function as it is (no leading
+/// backslash, lowercase): a callable argument `zend_is_callable` resolves
+/// from the function table alone, without scope, autoload or deprecation,
+/// so a builtin call can take it without the generic call's argument check
+/// (`array_map('trim', $a)`).
+pub(crate) fn names_function(functions: &crate::class::NameMap<Func>, v: &Value) -> bool {
+    match v {
+        Value::Str(s) => {
+            let name = s.as_bytes();
+            name.first().is_some_and(|c| *c != b'\\')
+                && !name.iter().any(u8::is_ascii_uppercase)
+                && functions.get(name).is_some()
+        }
+        _ => false,
     }
 }

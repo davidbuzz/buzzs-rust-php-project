@@ -4431,7 +4431,10 @@ pub(super) fn generic_now(
                     let v = generic_arg(caller, src)?;
                     if let Some(last) = last {
                         let bits = table.get(n).copied().unwrap_or(last);
-                        if !crate::func::accepted_param(v, bits, &b, n) {
+                        if !crate::func::accepted_param(v, bits, &b, n)
+                            && !(bits & crate::types::mask::CALLABLE != 0
+                                && crate::call::names_function(&vm.functions, v))
+                        {
                             return None;
                         }
                     }

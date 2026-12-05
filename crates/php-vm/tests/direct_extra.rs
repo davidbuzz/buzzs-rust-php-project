@@ -97,3 +97,25 @@ fn explode_limits_match_php() {
     let out = sink.0.borrow().clone();
     assert_eq!(out, include_bytes!("direct_explode.out"));
 }
+
+/// Callbacks given by name (`array_map('f', $a)`, `'strtoupper'`,
+/// `[$obj, 'm']`, `'C::s'`): a lowercase name of a declared function takes
+/// the builtin call's fast path without the generic argument check, and a
+/// resolved plain user function is called like a closure of it. Uppercase,
+/// `\`-prefixed and unknown names, by-reference callbacks, throws,
+/// backtraces, `static::`, generators and type errors as php8.5 gives
+/// them.
+#[test]
+fn named_callbacks_match_php() {
+    let sink = Sink::default();
+    // Short loops: taped at once, so that the tape's call paths run.
+    php_vm::set_loops_at_once(true);
+    let mut vm = common::vm_with_stdlib(&VmOptions::default(), Box::new(sink.clone()));
+    vm.run_script(include_bytes!("named_callbacks.php"), "t.php");
+    drop(vm);
+    let out = sink.0.borrow().clone();
+    assert_eq!(
+        String::from_utf8_lossy(&out),
+        String::from_utf8_lossy(include_bytes!("named_callbacks.out"))
+    );
+}
