@@ -238,3 +238,20 @@ fn ctor_many_args_match_php() {
         include_str!("ctor_many_args.out")
     );
 }
+
+/// `new self(...)` and `new C` inside `C` into a private or protected
+/// constructor that is not a plain call (variadic, unpacked arguments),
+/// and the same constructors from other scopes (errors).
+#[test]
+fn new_own_ctor_matches_php() {
+    let sink = Sink::default();
+    php_vm::set_loops_at_once(true);
+    let mut vm = common::vm_with_stdlib(&VmOptions::default(), Box::new(sink.clone()));
+    vm.run_script(include_bytes!("new_own_ctor.php"), "t.php");
+    drop(vm);
+    let out = sink.0.borrow().clone();
+    assert_eq!(
+        String::from_utf8_lossy(&out),
+        include_str!("new_own_ctor.out")
+    );
+}

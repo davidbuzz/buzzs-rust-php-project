@@ -6035,7 +6035,11 @@ fn new_object_of(vm: &mut Vm, lit: Option<u32>, dst: u32, skip: u32) -> Option<N
         crate::exec::spec::put_tmp(&mut caller.slots.tmps_mut()[dst as usize], Value::Object(o));
         return Some(NewDone::Skip(skip as usize));
     }
-    let direct = match (crate::props::ctor_call_in(&cls, lit.is_none()), pool) {
+    // The calling code's scope is the class (`new self`, or `new C` in a
+    // method of `C`): its own private or protected constructor is
+    // accessible.
+    let own_scope = lit.is_none() || caller.scope().is_some_and(|s| Rc::ptr_eq(s, &cls));
+    let direct = match (crate::props::ctor_call_in(&cls, own_scope), pool) {
         (Some((Func::User(uf), scope)), Some(frame))
             if !observed && live <= 50_000 && uf.call_shape() != CallShape::NOT_PLAIN =>
         {
@@ -6044,7 +6048,7 @@ fn new_object_of(vm: &mut Vm, lit: Option<u32>, dst: u32, skip: u32) -> Option<N
         _ => None,
     };
     let Some((uf, scope, frame)) = direct else {
-        let o = crate::props::new_with_ctor(cls, caller.calls_mut())?;
+        let o = crate::props::new_with_ctor_in(cls, caller.calls_mut(), own_scope)?;
         crate::exec::spec::put_tmp(&mut caller.slots.tmps_mut()[dst as usize], Value::Object(o));
         return Some(NewDone::Pending);
     };

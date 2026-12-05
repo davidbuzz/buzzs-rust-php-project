@@ -81,7 +81,17 @@ pub(crate) fn new_with_ctor(
     cls: Rc<Class>,
     calls: &mut Vec<crate::vm::PendingCall>,
 ) -> Option<Obj> {
-    let (func, scope) = ctor_call(&cls)?;
+    new_with_ctor_in(cls, calls, false)
+}
+
+/// [`new_with_ctor`] from code whose scope is `cls` itself when
+/// `own_scope` is set ([`ctor_call_in`]).
+pub(crate) fn new_with_ctor_in(
+    cls: Rc<Class>,
+    calls: &mut Vec<crate::vm::PendingCall>,
+    own_scope: bool,
+) -> Option<Obj> {
+    let (func, scope) = ctor_call_in(&cls, own_scope)?;
     let o = new_for_ctor(&cls)?;
     let this = o.clone();
     calls.extend(std::iter::once_with(move || crate::vm::PendingCall {
@@ -98,16 +108,11 @@ pub(crate) fn new_with_ctor(
 /// `scope`: a constructor inherited from a parent is scoped to it) when
 /// [`new_with_ctor`] applies to the class: an instantiable class (not
 /// `Generator`) without internal hooks, not a `Throwable`, whose
-/// constructor is public and not static. Nothing is created.
-#[inline]
-pub(crate) fn ctor_call(cls: &Rc<Class>) -> Option<(crate::func::Func, Rc<Class>)> {
-    ctor_call_in(cls, false)
-}
-
-/// [`ctor_call`] from code whose scope is `cls` itself (`new self` in a
-/// method of `cls`) when `own_scope` is set: a private or protected
-/// constructor declared in `cls` is then accessible too
-/// (`zend_std_get_constructor`: the scope is the constructor's class).
+/// constructor is public and not static. Nothing is created. With
+/// `own_scope` (code whose scope is `cls` itself: `new self` in a method
+/// of `cls`), a private or protected constructor declared in `cls` is
+/// accessible too (`zend_std_get_constructor`: the scope is the
+/// constructor's class).
 pub(crate) fn ctor_call_in(
     cls: &Rc<Class>,
     own_scope: bool,
@@ -132,7 +137,7 @@ pub(crate) fn ctor_call_in(
     Some((ctor.func.clone(), scope))
 }
 
-/// [`ctor_call`] without the handles, for a caller that makes no call (a
+/// [`ctor_call_in`] without the handles, for a caller that makes no call (a
 /// constructor run as stores, `exec/tape/calls.rs`): the constructor's
 /// function and the address of its declaring class (the scope its frame
 /// would have), under the same conditions.
@@ -152,7 +157,7 @@ pub(crate) fn ctor_ref(cls: &Rc<Class>) -> Option<(&crate::func::Func, usize)> {
     Some((&ctor.func, std::rc::Weak::as_ptr(&ctor.scope) as usize))
 }
 
-/// The object [`new_with_ctor`] creates for a class [`ctor_call`]
+/// The object [`new_with_ctor`] creates for a class [`ctor_call_in`]
 /// accepted: its slots copied from `default_properties_table`. `None`,
 /// having created nothing, when the defaults are not evaluated yet.
 #[inline]
