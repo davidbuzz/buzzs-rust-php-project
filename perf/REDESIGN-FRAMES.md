@@ -1933,3 +1933,28 @@ helper's word. A multiplication: 9.29M -> 8.25M (C 8.82M); acceptance
 `zend:matrix` 1.06 -> 0.94. Left above 1.0x C: `micro:x_eq_str_0`
 1.05 (`$str[1]`: the JIT's plan refuses string offsets), `ops:new_obj`
 1.03, `suite:builtins` 1.02.
+
+#### Doctrine DBAL `tests/Platforms`: what left the tape (5 Dec 2026)
+
+A PHPUnit run of 1,644 tests (`app-tests/apps/doctrine-dbal`, profiling
+build under callgrind): ours 7,846M, C 2,583M. Five commits took it to
+7,235M (-7.8%), WordPress unchanged (2,278.8M -> 2,277.9M):
+
+| commit | what | DBAL |
+|---|---|---|
+| aeb25b78 | `<`/`<=` of two strings (`rel_strings_in`): 753k character-class tests of a SQL tokenizer went through `bin_slow` | -383M |
+| 51a3626e | a one-argument frameless builtin as a callback (`array_map('strtoupper', ...)`) answered by `frameless_inline`: ~1,270 -> ~150 a callback | -77M |
+| b2713128 | `new self(...)` prepared on the tape (`new_self_object`); `declined_vm_step` may now enter a frame (`ENTERED`, tested inside the rare `CALL_THREW` branch: a separate branch cost WordPress +1.5M by layout alone) | -53M |
+| 8b6454dd | constructors of up to 16 arguments prepared (`MAX_CTOR_ARGS`; `materialize` puts more than 6 in `call.args`): PHPUnit's 12-argument `GarbageCollectorStatus` on every test event | -80M |
+| b34f3d17 | the calling scope's own private/protected constructor in the pending-call path too (`new_with_ctor_in`): `new self(...$m)` into a variadic constructor | -18M |
+
+How they were found: an `eprintln!` probe (behind an environment
+variable) at the entry of `declined_vm_step` and `step_slow` printing the
+op's `Debug` and the frame's scope class, counted with `sort | uniq -c`
+over a native (not valgrind) run. The same probe on WordPress (after
+b34f3d17) finds ~135k declined or slow steps per measured round, spread
+over dozens of shapes (nested `isset` ~5k, `Send` of a dimension ~4k,
+`===`/`!==` of temporaries ~3k each): ~1.8% of the run if every one were
+removed. Small fixes are exhausted there too; what remains of DBAL's gap
+is the call path itself (see "The interpreted call is the target"), plus
+autoloading and compiling.
