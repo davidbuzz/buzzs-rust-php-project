@@ -292,3 +292,46 @@ int(3)
 "#
     );
 }
+
+/// `global $v` from functions called at changing depths of top-level
+/// includes, and from an include inside a function (whose frame is not
+/// the global scope's): each binds the one global, whichever include
+/// frame is the newest of the global scope (`Vm::scope_top_in` tries the
+/// index it found last first). Expected output from PHP 8.5.
+#[test]
+fn global_statements_bind_across_include_depths() {
+    let out = run_with(
+        "globaldepth",
+        &[
+            (
+                "a.php",
+                "<?php\ng('a'); $v .= '+a'; g('a');\ninclude 'DIR/b.php';\ng('a2');\n",
+            ),
+            ("b.php", "<?php\n$v .= '+b'; g('b');\n"),
+            (
+                "c.php",
+                "<?php\n$v = 'local'; g('c'); echo \"c sees $v\\n\";\n",
+            ),
+        ],
+        r#"<?php
+function g($w) { global $v; $v .= ".$w"; echo "$w: $v\n"; }
+function h() { include 'DIR/c.php'; }
+$v = 'm'; g('m');
+include 'DIR/a.php';
+g('m2'); h(); g('m3');
+include 'DIR/b.php';
+$f = function () { g('cl'); include 'DIR/b.php'; };
+$f();
+echo "end $v\n";
+"#,
+    );
+    assert_eq!(
+        out,
+        "m: m.m\na: m.m.a\na: m.m.a+a.a\nb: m.m.a+a.a+b.b\na2: m.m.a+a.a+b.b.a2\n\
+         m2: m.m.a+a.a+b.b.a2.m2\nc: m.m.a+a.a+b.b.a2.m2.c\nc sees local\n\
+         m3: m.m.a+a.a+b.b.a2.m2.c.m3\nb: m.m.a+a.a+b.b.a2.m2.c.m3+b.b\n\
+         cl: m.m.a+a.a+b.b.a2.m2.c.m3+b.b.cl\n\
+         \nWarning: Undefined variable $v in DIR/b.php on line 2\n\
+         b: m.m.a+a.a+b.b.a2.m2.c.m3+b.b.cl.b\nend m.m.a+a.a+b.b.a2.m2.c.m3+b.b.cl.b\n"
+    );
+}

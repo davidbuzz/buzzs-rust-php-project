@@ -5383,6 +5383,11 @@ pub struct Vm {
     /// op array can take its address while the entry names it.
     pub(crate) global_main_cv:
         Box<[(usize, std::rc::Weak<Code>, u32); crate::place::GLOBAL_SLOT_CACHE]>,
+    /// The index [`Vm::scope_top_in`] found last: tried first, as a
+    /// guess its check settles (a WordPress page runs its functions above
+    /// several top-level `include` frames, and walked them on each
+    /// `global` statement).
+    pub(crate) global_top_hint: std::cell::Cell<usize>,
     /// Source filter hook.
     pub source_filter: Option<crate::ext::SourceFilterFn>,
     /// Which scripts the source filter may rewrite.
@@ -5697,24 +5702,37 @@ impl Vm {
     /// [`Vm::sync_global_frames`]). `None` when there is none.
     #[inline]
     pub(crate) fn global_scope_top(&self) -> Option<usize> {
-        Self::scope_top_in(self.root_frames(), Rc::as_ptr(&self.globals))
+        Self::scope_top_in(
+            self.root_frames(),
+            Rc::as_ptr(&self.globals),
+            &self.global_top_hint,
+        )
     }
 
     /// [`Vm::global_scope_top`] of `root`, the root stack.
     #[inline(always)]
     #[allow(clippy::inline_always)] // the `global` statement's fast path
-    fn scope_top_in(root: &FrameStack, globals: *const RefCell<VarStore>) -> Option<usize> {
+    fn scope_top_in(
+        root: &FrameStack,
+        globals: *const RefCell<VarStore>,
+        hint: &std::cell::Cell<usize>,
+    ) -> Option<usize> {
         let global = |f: &Frame| {
             f.kind == FrameKind::Main || std::ptr::eq(Rc::as_ptr(&f.vars_store), globals)
         };
-        // The commonest stack: a function's frame right above the main
-        // script's (two tests, where the walk below set up an iterator).
-        if let (Some(main), Some(next)) = (root.get(0), root.get(1)) {
-            if global(main) && !global(next) {
-                return Some(0);
-            }
+        // The global scope's frames are the bottom of the stack, so the
+        // frame at `h` is the newest of them when it is one and the frame
+        // above it (if any) is not: two tests for the last answer, where
+        // the walk below set up an iterator and tested each frame.
+        let h = hint.get();
+        if root.get(h).is_some_and(global) && root.get(h + 1).is_none_or(|f| !global(f)) {
+            return Some(h);
         }
-        root.iter().take_while(|f| global(f)).count().checked_sub(1)
+        let top = root.iter().take_while(|f| global(f)).count().checked_sub(1);
+        if let Some(t) = top {
+            hint.set(t);
+        }
+        top
     }
 
     /// Attaches the global symbol table to the newest frame of the global
@@ -5847,7 +5865,9 @@ impl Vm {
             // The frame the generic bind would synchronise, on the root
             // stack (by the fields: a borrow apart from `global_main_cv`).
             let root = self.resumers.first().unwrap_or(&self.frames);
-            let Some(top) = Self::scope_top_in(root, Rc::as_ptr(&self.globals)) else {
+            let Some(top) =
+                Self::scope_top_in(root, Rc::as_ptr(&self.globals), &self.global_top_hint)
+            else {
                 return false;
             };
             let Some(main) = root.get(top) else {
