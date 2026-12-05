@@ -4782,7 +4782,28 @@ impl Frame {
         self.vars_used.set(true);
         let valid = std::ptr::eq(symtab_slots_of, Rc::as_ptr(&self.vars_store));
         let mut st = self.vars_store.borrow_mut();
-        for (i, name) in self.code.cv_names.iter().enumerate() {
+        // As in `sync_cvs_to_symtab`: the slots from the map while it is
+        // the table's, the rest by name.
+        let mut done = 0;
+        if valid {
+            let n = self.code.cv_names.len();
+            for (&slot, cv) in symtab_slots.iter().zip(self.slots.cvs_mut()).take(n) {
+                let Some(t) = st.slots.get(slot as usize) else {
+                    break;
+                };
+                done += 1;
+                let table = t.as_ref();
+                match (cv.get(), table) {
+                    (None, None) => continue,
+                    (Some(a), Some(b)) if same_handle(a, b) => continue,
+                    _ => {}
+                }
+                if let Some(old) = cv.set(table.cloned()) {
+                    crate::gc::release_duplicate(old);
+                }
+            }
+        }
+        for (i, name) in self.code.cv_names.iter().enumerate().skip(done) {
             if let Some(slot) = mapped_slot(symtab_slots, valid, &mut st, i, name) {
                 let Some(cv) = self.slots.cvs_mut().get_mut(i) else {
                     continue;
@@ -4809,7 +4830,30 @@ impl Frame {
         self.vars_used.set(true);
         let valid = std::ptr::eq(symtab_slots_of, Rc::as_ptr(&self.vars_store));
         let mut st = self.vars_store.borrow_mut();
-        for (i, name) in self.code.cv_names.iter().enumerate() {
+        // While the map is the table's, each variable's slot is read from
+        // it, without the name: `$GLOBALS` reads and writes sync the whole
+        // global frame, so this runs once per variable of it. The first
+        // slot out of the table's range goes on in the loop below.
+        let cvs = self.slots.cvs();
+        let mut done = 0;
+        if valid {
+            for (&slot, cv) in symtab_slots.iter().zip(cvs).take(self.code.cv_names.len()) {
+                let Some(t) = st.slots.get_mut(slot as usize) else {
+                    break;
+                };
+                done += 1;
+                let Some(cv) = cv.get() else {
+                    continue;
+                };
+                if t.as_ref().is_some_and(|t| same_handle(t, cv)) {
+                    continue;
+                }
+                if let Some(old) = t.replace(cv.clone()) {
+                    crate::gc::release_duplicate(old);
+                }
+            }
+        }
+        for (i, name) in self.code.cv_names.iter().enumerate().skip(done) {
             if let Some(slot) = mapped_slot(symtab_slots, valid, &mut st, i, name) {
                 let slot = slot as usize;
                 if slot < st.slots.len() {
