@@ -175,3 +175,19 @@ fn isset_dyn_props_match_php() {
         include_str!("isset_dyn_props.out")
     );
 }
+
+/// `<`, `<=`, `>`, `>=` of two strings (the generic interpreter's string
+/// fast path): bytes, or numbers when both strings are numeric.
+#[test]
+fn str_relational_match_php() {
+    let sink = Sink::default();
+    php_vm::set_loops_at_once(true);
+    let mut vm = common::vm_with_stdlib(&VmOptions::default(), Box::new(sink.clone()));
+    vm.run_script(include_bytes!("str_relational.php"), "t.php");
+    drop(vm);
+    let out = sink.0.borrow().clone();
+    assert_eq!(
+        String::from_utf8_lossy(&out),
+        include_str!("str_relational.out")
+    );
+}

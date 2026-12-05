@@ -136,7 +136,8 @@ impl Vm {
     }
 
     /// [`Vm::cmp_simple_fast`] for the operators it decides (`==`, `!=`,
-    /// `===`, `!==`), and `None` at once for any other. The call is out of
+    /// `===`, `!==`, and `<`, `<=` of two strings), and `None` at once for
+    /// any other. The call is out of
     /// line: in the release build of 4e1c2df8 its own early `None` still
     /// cost the call and a full prologue and epilogue (about 30
     /// instructions) on every `Bin` that missed the numeric form (`.`,
@@ -146,7 +147,12 @@ impl Vm {
     fn equality_fast(&mut self, op: BinKind, a: Operand, b: Operand) -> Option<bool> {
         if matches!(
             op,
-            BinKind::Equal | BinKind::NotEqual | BinKind::Identical | BinKind::NotIdentical
+            BinKind::Equal
+                | BinKind::NotEqual
+                | BinKind::Identical
+                | BinKind::NotIdentical
+                | BinKind::Less
+                | BinKind::LessEqual
         ) {
             self.cmp_simple_fast(op, a, b)
         } else {

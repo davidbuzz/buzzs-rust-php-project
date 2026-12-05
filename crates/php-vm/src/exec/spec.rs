@@ -849,6 +849,7 @@ pub(super) fn cmp_simple_in(f: &mut Frame, op: BinKind, a: Operand, b: Operand) 
     let identity = match op {
         BinKind::Identical | BinKind::NotIdentical => true,
         BinKind::Equal | BinKind::NotEqual => false,
+        BinKind::Less | BinKind::LessEqual => return rel_strings_in(f, op, a, b),
         _ => return None,
     };
     let negate = matches!(op, BinKind::NotIdentical | BinKind::NotEqual);
@@ -887,6 +888,23 @@ pub(super) fn cmp_simple_in(f: &mut Frame, op: BinKind, a: Operand, b: Operand) 
     release_cmp_tmp(f, a);
     release_cmp_tmp(f, b);
     Some(same != negate)
+}
+
+/// `<` and `<=` (`>` and `>=` with their operands swapped) of two strings:
+/// `zendi_smart_strcmp`, numeric strings compared as numbers, which needs
+/// no diagnostic (`ZEND_IS_SMALLER` on two strings). `None`, nothing
+/// changed, for any other pair of operands.
+#[inline(never)]
+fn rel_strings_in(f: &mut Frame, op: BinKind, a: Operand, b: Operand) -> Option<bool> {
+    let r = {
+        let (Value::Str(s), Value::Str(t)) = (operand_simple(f, a)?, operand_simple(f, b)?) else {
+            return None;
+        };
+        php_runtime::ops::smart_strcmp(s.as_bytes(), t.as_bytes())
+    };
+    release_cmp_tmp(f, a);
+    release_cmp_tmp(f, b);
+    Some(if op == BinKind::Less { r < 0 } else { r <= 0 })
 }
 
 /// [`operand_simple`] for [`cmp_simple_in`], which also takes a consumed

@@ -1903,14 +1903,20 @@ pub(super) fn jump_of(x: Num, y: Num, mask: u8) -> bool {
     (mask & num_outcome(x, y, identity)) != 0
 }
 
-/// `Vm::equality_fast` on frame `f`: `==`, `!=`, `===`, `!==` decided
-/// without conversions (out of line); `None` at once for other operators.
+/// `Vm::equality_fast` on frame `f`: `==`, `!=`, `===`, `!==` (and `<`,
+/// `<=` of two strings) decided without conversions (out of line); `None`
+/// at once for other operators.
 #[inline(always)]
 #[allow(clippy::inline_always)]
 fn equality(f: &mut Frame, op: BinKind, a: Operand, b: Operand) -> Option<bool> {
     if matches!(
         op,
-        BinKind::Equal | BinKind::NotEqual | BinKind::Identical | BinKind::NotIdentical
+        BinKind::Equal
+            | BinKind::NotEqual
+            | BinKind::Identical
+            | BinKind::NotIdentical
+            | BinKind::Less
+            | BinKind::LessEqual
     ) {
         cmp_simple_in(f, op, a, b)
     } else {
