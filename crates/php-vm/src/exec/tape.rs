@@ -3146,9 +3146,9 @@ fn run_call(
             // `f(<expression>)` of a builtin with a direct function: its
             // `Send` makes the call (`calls::direct1_send`).
             if inst.k == calls::CALL_DIRECT1 {
-                if let Some(call) = calls::prepare_direct1(vm, name, at) {
+                if let Some((call, next)) = calls::prepare_direct1_at(vm, name, ops, at) {
                     *prep = Some(call);
-                    return at + 1;
+                    return next;
                 }
             }
             // A by-reference array function of a variable

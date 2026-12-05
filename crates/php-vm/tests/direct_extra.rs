@@ -55,9 +55,28 @@ fn arguments_beside_a_computed_one_match_php() {
 #[test]
 fn htmlspecialchars_fast_path_matches_php() {
     let sink = Sink::default();
+    // Short loops: taped at once, so that the tape's call paths run.
+    php_vm::set_loops_at_once(true);
     let mut vm = common::vm_with_stdlib(&VmOptions::default(), Box::new(sink.clone()));
     vm.run_script(include_bytes!("direct_htmlspecialchars.php"), "t.php");
     drop(vm);
     let out = sink.0.borrow().clone();
     assert_eq!(out, include_bytes!("direct_htmlspecialchars.out"));
+}
+
+/// Direct builtin calls whose leading literal arguments are counted when
+/// the call is prepared (`implode(', ', ...)`): the result when the
+/// direct function answers, and the generic call (with the literal sent)
+/// when it does not (an object piece, a nested array's warning, a
+/// TypeError), as php8.5 gives them.
+#[test]
+fn leading_literal_arguments_match_php() {
+    let sink = Sink::default();
+    // Short loops: taped at once, so that the tape's call paths run.
+    php_vm::set_loops_at_once(true);
+    let mut vm = common::vm_with_stdlib(&VmOptions::default(), Box::new(sink.clone()));
+    vm.run_script(include_bytes!("direct_lead_lits.php"), "t.php");
+    drop(vm);
+    let out = sink.0.borrow().clone();
+    assert_eq!(out, include_bytes!("direct_lead_lits.out"));
 }

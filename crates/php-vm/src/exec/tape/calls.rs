@@ -2779,6 +2779,36 @@ pub(super) fn prepare_direct1(vm: &mut Vm, name: u32, at: usize) -> Option<Prepa
     })
 }
 
+/// [`prepare_direct1`], and the literal arguments right after the
+/// `InitFCall` at `at` counted at once (`implode(', ', $a)`'s glue): a
+/// literal reads the same whenever it is read, and each of their `Send`s
+/// left the core only to be counted ([`direct_send`]); [`materialize`]
+/// sends them from the ops as it sends counted ones. At least one `Send`
+/// is left before the `DoCall` (the one that makes the call). Returns the
+/// prepared call and the op to continue at, past the counted `Send`s.
+pub(super) fn prepare_direct1_at(
+    vm: &mut Vm,
+    name: u32,
+    ops: &[Op],
+    at: usize,
+) -> Option<(Prepared, usize)> {
+    let mut call = prepare_direct1(vm, name, at)?;
+    let mut k = 0;
+    while k + 1 < LEAF_ARGS
+        && matches!(
+            ops.get(at + 1 + k),
+            Some(Op::Send {
+                src: ArgSrc::Val(Operand::Lit(_))
+            })
+        )
+        && !matches!(ops.get(at + 2 + k), Some(Op::DoCall { .. }))
+    {
+        k += 1;
+    }
+    call.n = k;
+    Some((call, at + 1 + k))
+}
+
 /// A `Send` (at `at`) of a call [`prepare_direct1`] prepared: one before
 /// the last is only counted (`n`; a literal or a temporary, read at the
 /// last). The last one, right before the `DoCall`, calls the direct
