@@ -47,3 +47,17 @@ fn arguments_beside_a_computed_one_match_php() {
     let out = sink.0.borrow().clone();
     assert_eq!(out, include_bytes!("direct_tail_args.out"));
 }
+
+/// `htmlspecialchars()` of ASCII text with the default flags takes the
+/// two-pass fast path; other flags, non-ASCII bytes, invalid UTF-8, an
+/// unsupported `default_charset` (its warning on every call) and a
+/// single-byte one still give what php8.5 gives.
+#[test]
+fn htmlspecialchars_fast_path_matches_php() {
+    let sink = Sink::default();
+    let mut vm = common::vm_with_stdlib(&VmOptions::default(), Box::new(sink.clone()));
+    vm.run_script(include_bytes!("direct_htmlspecialchars.php"), "t.php");
+    drop(vm);
+    let out = sink.0.borrow().clone();
+    assert_eq!(out, include_bytes!("direct_htmlspecialchars.out"));
+}

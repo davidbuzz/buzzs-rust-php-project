@@ -35,6 +35,27 @@ pub(super) const fn zstr_size(len: usize) -> usize {
 /// The size of a packed array element holding an empty string.
 pub(super) const ELEM_EMPTY: usize = 16 + zstr_size(0);
 
+/// Whether the charset of a call without `$encoding` resolves without
+/// `determine_charset`'s "not supported" warning, worked out once per INI
+/// generation (the fast paths that do not look at the charset need it).
+pub(super) fn default_charset_clean(vm: &Vm) -> bool {
+    thread_local! {
+        static CLEAN: std::cell::Cell<(u64, bool)> = const { std::cell::Cell::new((u64::MAX, false)) };
+    }
+    let generation = vm.ini.generation();
+    let (g, clean) = CLEAN.get();
+    if g == generation {
+        return clean;
+    }
+    let clean = with_default_charset(vm, |hint| {
+        let mut notices = Notices::new();
+        html::determine_charset(hint, false, "htmlspecialchars", &mut notices);
+        notices.is_empty()
+    });
+    CLEAN.set((generation, clean));
+    clean
+}
+
 /// Runs `f` with the charset hint of the INI settings (`get_default_charset()`).
 pub(super) fn with_default_charset<R>(vm: &Vm, f: impl FnOnce(Option<&[u8]>) -> R) -> R {
     let generation = vm.ini.generation();

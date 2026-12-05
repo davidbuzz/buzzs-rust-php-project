@@ -1463,6 +1463,70 @@ pub fn htmlspecialchars_into<S: ByteSink>(
     )
 }
 
+/// How many bytes `htmlspecialchars()` with [`DEFAULT_FLAGS`] adds to
+/// each byte: `&` -> `&amp;`, `"` -> `&quot;`, `'` -> `&#039;`, `<` ->
+/// `&lt;`, `>` -> `&gt;`, every other ASCII byte as it is.
+const BASIC_GROWTH: [u8; 256] = {
+    let mut t = [0u8; 256];
+    t[b'&' as usize] = 4;
+    t[b'"' as usize] = 5;
+    t[b'\'' as usize] = 5;
+    t[b'<' as usize] = 3;
+    t[b'>' as usize] = 3;
+    t
+};
+
+/// `htmlspecialchars($s)` with [`DEFAULT_FLAGS`] and `double_encode` on,
+/// for a string of ASCII bytes only: the bytes the result adds (0: the
+/// result is `s` itself), or `None` when `s` has a byte above 0x7F (left
+/// to [`htmlspecialchars_into`], which decodes and validates it). Every
+/// charset `determine_charset` knows reads a byte below 0x80 as that
+/// character, so the result does not depend on it; the caller makes sure
+/// the charset resolves without a warning. [`write_basic_ascii`] writes
+/// the result.
+#[must_use]
+#[inline]
+pub fn basic_ascii_growth(s: &[u8]) -> Option<usize> {
+    // One pass, no early exit: the strings are short, and a branch per
+    // byte cost more than the table load and the two operations.
+    let mut grow = 0usize;
+    let mut high = 0u8;
+    for &b in s {
+        grow += usize::from(BASIC_GROWTH[usize::from(b)]);
+        high |= b;
+    }
+    (high < 0x80).then_some(grow)
+}
+
+/// Writes the result [`basic_ascii_growth`] measured into `out`, which is
+/// exactly `s.len()` plus that growth long. Byte by byte (a `memcpy`
+/// call per run, or an iterator over `out`, cost more on the short
+/// strings this is for).
+#[inline]
+pub fn write_basic_ascii(s: &[u8], out: &mut [u8]) {
+    let mut o = 0;
+    for &b in s {
+        let ent: &[u8] = match b {
+            b'&' => b"&amp;",
+            b'"' => b"&quot;",
+            b'\'' => b"&#039;",
+            b'<' => b"&lt;",
+            b'>' => b"&gt;",
+            _ => {
+                if let Some(slot) = out.get_mut(o) {
+                    *slot = b;
+                }
+                o += 1;
+                continue;
+            }
+        };
+        if let Some(dst) = out.get_mut(o..o + ent.len()) {
+            dst.copy_from_slice(ent);
+        }
+        o += ent.len();
+    }
+}
+
 /// [`htmlentities`] writing the result to `out` (see [`Escaped`]).
 pub fn htmlentities_into<S: ByteSink>(
     s: &[u8],
@@ -1619,6 +1683,36 @@ mod tests {
 
     fn hsc(s: &[u8], flags: i64) -> Vec<u8> {
         htmlspecialchars(s, flags, None, true, &mut Notices::new())
+    }
+
+    /// The ASCII fast path gives what the general encoder gives with the
+    /// default flags, at every position of a special byte around the
+    /// 8-byte chunks, and declines any byte above 0x7F.
+    #[test]
+    fn basic_ascii_matches_the_general_path() {
+        let specials = [b'&', b'"', b'\'', b'<', b'>', b'a', b'\0', b'#', b';'];
+        for len in 0..20 {
+            for at in 0..len.max(1) {
+                for &sp in &specials {
+                    let mut s: Vec<u8> = (0..len).map(|i| b'a' + (i % 26) as u8).collect();
+                    if at < len {
+                        s[at] = sp;
+                    }
+                    if len > 3 {
+                        s[len - 1] = b'<';
+                    }
+                    let grow = basic_ascii_growth(&s).expect("ASCII");
+                    let mut out = vec![0u8; s.len() + grow];
+                    write_basic_ascii(&s, &mut out);
+                    assert_eq!(out, hsc(&s, DEFAULT_FLAGS), "{s:?}");
+                    let mut high = s.clone();
+                    if at < len {
+                        high[at] = 0xC3;
+                        assert_eq!(basic_ascii_growth(&high), None, "{high:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

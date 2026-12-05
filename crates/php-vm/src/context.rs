@@ -40,6 +40,44 @@ impl Vm {
     /// ([`php_support::output::write_quiet`]): `false` leaves the operand
     /// and the output as they were, for the generic op.
     pub(crate) fn echo_op_fast(&mut self, a: Operand) -> bool {
+        // A string into the top output buffer, read where it is: no count
+        // taken on it, no host write path (`append_quiet`).
+        {
+            let Vm { frames, output, .. } = self;
+            let Some(f) = frames.last_mut() else {
+                return false;
+            };
+            let appended = match a {
+                Operand::Cv(cv) => f.peek_cv(cv, |v| match v {
+                    Some(Value::Str(s)) => php_support::output::append_quiet(output, s.as_bytes()),
+                    _ => false,
+                }),
+                Operand::Lit(i) => match f.code().literals.get(i as usize) {
+                    Some(Value::Str(s)) => php_support::output::append_quiet(output, s.as_bytes()),
+                    _ => false,
+                },
+                Operand::Tmp(t) => match f.slots.tmps_mut().get_mut(t as usize) {
+                    Some(slot @ Value::Str(_)) => {
+                        let Value::Str(s) = &*slot else {
+                            return false;
+                        };
+                        let done = php_support::output::append_quiet(output, s.as_bytes());
+                        if done {
+                            // The temporary is consumed, as below.
+                            if let Value::Str(s) = std::mem::take(slot) {
+                                drop(s);
+                            }
+                        }
+                        done
+                    }
+                    _ => false,
+                },
+                _ => false,
+            };
+            if appended {
+                return true;
+            }
+        }
         let headers_sent = self.headers_sent;
         let operand = match a {
             Operand::Cv(cv) => self.frame().peek_cv(cv, |s| match s {
