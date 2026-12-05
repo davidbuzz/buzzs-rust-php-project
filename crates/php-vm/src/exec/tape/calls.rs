@@ -256,7 +256,14 @@ fn lower_call(code: &OpArray, i: usize) -> Option<Inst> {
                             || direct1_call(code, s))
                 }) =>
         {
-            Some(plain(TOp::CallSend))
+            // A direct builtin's argument is marked as its `InitFCall` is
+            // ([`CALL_DIRECT1`]): the core makes such calls in place
+            // (`tape::direct_in_core`).
+            let direct = call_start_at(code, i).is_some_and(|s| direct1_call(code, s));
+            Some(Inst {
+                k: if direct { CALL_DIRECT1 } else { 0 },
+                ..plain(TOp::CallSend)
+            })
         }
         _ => None,
     }

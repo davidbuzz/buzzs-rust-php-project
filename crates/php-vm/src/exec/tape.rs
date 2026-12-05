@@ -494,6 +494,12 @@ struct St {
     /// core's polls read: one load each. Null where no core runs on this
     /// state (a thin handler's slot bases, the JIT's planning).
     poll: *const std::sync::atomic::AtomicBool,
+    /// `run_tape`'s prepared call, for the direct builtin calls the core
+    /// makes in place ([`direct_in_core`]); null where no `run_tape` runs
+    /// this core (those rows then leave the core as before).
+    prep: *mut Option<calls::Prepared>,
+    /// The tape's first row (op index 0), with `prep`.
+    tbase: *const Inst,
 }
 
 /// The compiled-variable slot at byte offset `off`.
@@ -536,6 +542,8 @@ unsafe fn frame_st(f: *mut Frame) -> St {
         f,
         vm: std::ptr::null_mut(),
         poll: std::ptr::null(),
+        prep: std::ptr::null_mut(),
+        tbase: std::ptr::null(),
     }
 }
 
@@ -1153,6 +1161,32 @@ macro_rules! tape_ops {
                     TOp::Step => return step_out(ip),
                     TOp::Ext => {
                         return Out { ip, at: ip, why: WHY_EXT };
+                    }
+                    // A direct builtin's call (`htmlspecialchars($a['k'])`):
+                    // prepared, its arguments counted and the call made
+                    // here, as `run_call` makes them, without leaving the
+                    // core; a decline leaves as below, nothing changed.
+                    TOp::CallInit | TOp::CallSend
+                        if inst.k == calls::CALL_DIRECT1 && !st.prep.is_null() =>
+                    {
+                        // (The fields by value: a reference to `st` kept
+                        // it in memory for every row of the core.)
+                        let next = direct_in_core(st.vm, st.prep, st.f, st.tbase, ip);
+                        if next == DECLINED {
+                            return Out { ip, at: ip, why: WHY_CALL };
+                        }
+                        if next & CALLED == 0 {
+                            ip = st.tbase.add(next);
+                        } else {
+                            // The safe point after the call, as `run_tape`
+                            // has it after a call made there.
+                            let d = next & !CALLED;
+                            let at = st.tbase.add(d);
+                            ip = st.tbase.add(d + 1);
+                            if crate::interrupt::safe_point_due_at(st.poll) {
+                                return Out { ip, at, why: WHY_POLL };
+                            }
+                        }
                     }
                     TOp::CallInit | TOp::CallSend => {
                         // `new C` of a class without a constructor is no
@@ -2494,6 +2528,8 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                     // Not used again until the core returns.
                     vm: std::ptr::from_mut(vm),
                     poll,
+                    prep: std::ptr::from_mut(&mut prep),
+                    tbase,
                 };
                 // SAFETY: the frame is `usable` for this tape (tested
                 // above; a hot op that attaches a symbol table sends the
@@ -2994,6 +3030,8 @@ unsafe fn light_run(vm: &mut Vm, code: &OpArray, plan: &calls::Plan) -> usize {
         f: std::ptr::from_mut(f),
         vm: std::ptr::null_mut(),
         poll: crate::interrupt::safe_point_flag(),
+        prep: std::ptr::null_mut(),
+        tbase: std::ptr::null(),
     };
     // SAFETY: the callee's tape, from its first op; the light slots are
     // sized for its code.
@@ -3090,6 +3128,66 @@ fn flush_cold(vm: &mut Vm, prep: &mut Option<calls::Prepared>) {
     if let Some(call) = prep.take() {
         calls::materialize(vm, call);
     }
+}
+
+/// The direct builtin call rows ([`calls::CALL_DIRECT1`]) the core runs in
+/// place: the `InitFCall` prepares the call ([`calls::prepare_direct1_at`])
+/// and a `Send` counts its argument or makes the call
+/// ([`calls::direct_send`]), exactly as [`run_call`] does them after a
+/// way out of the core (~70 instructions of `run_call` and the exit's own
+/// each time). Returns where execution continues (with [`CALLED`] for a
+/// call made), or [`DECLINED`], nothing changed: the row then leaves the
+/// core for `run_call`, which tries the same and the rest. A direct
+/// function runs no user code and throws nothing (it declines instead).
+///
+/// # Safety
+/// `vm`, `prep`, `f` and `tbase` are those of the state `run_tape` made for
+/// the core ([`St`]; none borrowed elsewhere while the core runs) and `ip`
+/// a row of that tape.
+#[inline(never)]
+unsafe fn direct_in_core(
+    vm: *mut Vm,
+    prep: *mut Option<calls::Prepared>,
+    f: *mut Frame,
+    tbase: *const Inst,
+    ip: *const Inst,
+) -> usize {
+    // SAFETY: the caller's contract.
+    let (vm, prep) = unsafe { (&mut *vm, &mut *prep) };
+    // SAFETY: as above; both point into the same tape.
+    #[allow(clippy::cast_sign_loss)]
+    let at = unsafe { ip.offset_from(tbase) } as usize;
+    // SAFETY: the op array is held by the frame (its `Rc`), which a direct
+    // call neither pops nor replaces (as `run_call`'s `code`).
+    let code: &Code = unsafe { &*Rc::as_ptr((*f).code()) };
+    let ops = &code.ops;
+    match (prep.as_mut(), ops.get(at)) {
+        (Some(call), Some(Op::Send { .. })) => {
+            if let Some(id) = call.direct1_id() {
+                if let Some(next) = calls::direct_send(vm, call, id, ops, at, CALLED) {
+                    if next & CALLED != 0 {
+                        *prep = None;
+                    }
+                    return next;
+                }
+            }
+        }
+        (
+            None,
+            Some(&Op::InitFCall {
+                name,
+                fallback: None,
+                ..
+            }),
+        ) => {
+            if let Some((call, next)) = calls::prepare_direct1_at(vm, name, ops, at) {
+                *prep = Some(call);
+                return next;
+            }
+        }
+        _ => {}
+    }
+    DECLINED
 }
 
 /// Runs the call instruction at `at` ([`WHY_CALL`]) with the VM:
