@@ -171,13 +171,18 @@ thread_local! {
     /// Const-initialised and without a destructor, so the allocator can
     /// read it at any time without allocating.
     static SLOT: Cell<usize> = const { Cell::new(0) };
+    /// [`SLOT`]'s allocator itself (null for [`GLOBAL`]), set and cleared
+    /// with it: every allocation and free of an attached thread reads it,
+    /// without the slot's decrement, bounds test and index.
+    static ATTACHED: Cell<*const CountingAlloc<MiHeap>> = const { Cell::new(ptr::null()) };
 }
 
 /// The pool allocator the calling thread is attached to, if any.
 #[inline]
 fn attached() -> Option<&'static CountingAlloc<MiHeap>> {
-    let slot = SLOT.try_with(Cell::get).ok()?;
-    slot.checked_sub(1).and_then(|i| POOL.get(i))
+    let p = ATTACHED.try_with(Cell::get).ok()?;
+    // SAFETY: null, or an element of the static `POOL` (set beside `SLOT`).
+    unsafe { p.as_ref() }
 }
 
 /// The calling thread's allocator: its pool allocator once
@@ -186,10 +191,8 @@ fn attached() -> Option<&'static CountingAlloc<MiHeap>> {
 #[inline]
 pub fn current() -> &'static CountingAlloc<MiHeap> {
     if THREADED.load(Relaxed) {
-        if let Ok(slot) = SLOT.try_with(Cell::get) {
-            if let Some(a) = slot.checked_sub(1).and_then(|i| POOL.get(i)) {
-                return a;
-            }
+        if let Some(a) = attached() {
+            return a;
         }
     }
     &GLOBAL
@@ -239,6 +242,7 @@ pub fn attach_thread() -> Option<Attached> {
             return None;
         }
         SLOT.with(|s| s.set(slot + 1));
+        ATTACHED.with(|a| a.set(ptr::from_ref(alloc)));
         THREADED.store(true, Release);
         return Some(Attached {
             slot,
@@ -257,6 +261,7 @@ impl Drop for Attached {
         // `GLOBAL`, so none takes `alloc_attached`'s owner-free path on an
         // allocator being unbound.
         SLOT.with(|s| s.set(0));
+        ATTACHED.with(|a| a.set(ptr::null()));
         alloc.unbind_current_thread();
         TAKEN[self.slot].store(false, Release);
     }
