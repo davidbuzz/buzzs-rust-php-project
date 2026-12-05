@@ -80,3 +80,20 @@ fn leading_literal_arguments_match_php() {
     let out = sink.0.borrow().clone();
     assert_eq!(out, include_bytes!("direct_lead_lits.out"));
 }
+
+/// `explode()` with every kind of limit (none, 0, 1, below, at and above
+/// the number of pieces, negative), a separator that does not occur, an
+/// empty string and multi-byte separators: the direct function's list
+/// built to size, the string itself when nothing splits, as php8.5 gives
+/// them.
+#[test]
+fn explode_limits_match_php() {
+    let sink = Sink::default();
+    // Short loops: taped at once, so that the tape's call paths run.
+    php_vm::set_loops_at_once(true);
+    let mut vm = common::vm_with_stdlib(&VmOptions::default(), Box::new(sink.clone()));
+    vm.run_script(include_bytes!("direct_explode.php"), "t.php");
+    drop(vm);
+    let out = sink.0.borrow().clone();
+    assert_eq!(out, include_bytes!("direct_explode.out"));
+}
