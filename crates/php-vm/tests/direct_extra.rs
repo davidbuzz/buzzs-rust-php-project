@@ -221,3 +221,20 @@ fn new_self_matches_php() {
     let out = sink.0.borrow().clone();
     assert_eq!(String::from_utf8_lossy(&out), include_str!("new_self.out"));
 }
+
+/// Constructors of more than six arguments prepared on the tape, and
+/// given back to the generic call (a typed parameter rejecting a value,
+/// extra arguments) with all of them.
+#[test]
+fn ctor_many_args_match_php() {
+    let sink = Sink::default();
+    php_vm::set_loops_at_once(true);
+    let mut vm = common::vm_with_stdlib(&VmOptions::default(), Box::new(sink.clone()));
+    vm.run_script(include_bytes!("ctor_many_args.php"), "t.php");
+    drop(vm);
+    let out = sink.0.borrow().clone();
+    assert_eq!(
+        String::from_utf8_lossy(&out),
+        include_str!("ctor_many_args.out")
+    );
+}

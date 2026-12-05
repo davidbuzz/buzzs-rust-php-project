@@ -60,6 +60,13 @@ use std::rc::Rc;
 /// first ops of [`UserFunction::plain_first_op`].
 const MAX_ARGS: usize = 6;
 
+/// The most arguments a constructor's prepared call takes
+/// ([`new_object`]): its arguments go into the frame's compiled variables
+/// one by one (`send_in`), and only a call given back
+/// ([`materialize`]) needs them elsewhere, in the argument vector past
+/// [`MAX_ARGS`] (PHPUnit's `GarbageCollectorStatus` takes 12).
+const MAX_CTOR_ARGS: usize = 16;
+
 /// The `e` of a `CallInit` instruction whose call is of a by-reference
 /// leaf function done in place ([`in_place_site`], [`in_place_now`]).
 pub(super) const CALL_IN_PLACE: u8 = 1;
@@ -6048,7 +6055,7 @@ fn new_object_of(vm: &mut Vm, lit: Option<u32>, dst: u32, skip: u32) -> Option<N
     fill(frame.called_mut(), Some(cls));
     crate::exec::spec::put_tmp(&mut caller.slots.tmps_mut()[dst as usize], Value::Object(o));
     Some(NewDone::Prepared(Prepared {
-        limit: uf.params.len().min(MAX_ARGS),
+        limit: uf.params.len().min(MAX_CTOR_ARGS),
         callee: Callee::User(uf),
         n: 0,
         calls_len: caller.calls().len(),
@@ -7691,6 +7698,21 @@ pub(super) fn materialize(vm: &mut Vm, prep: Prepared) {
         ..PendingCall::new(Func::User(uf))
     };
     let in_cvs = prep.n.min(frame.slots.cvs().len());
+    if prep.n > call.inline_args.len() {
+        // More than the inline buffer holds (a constructor's,
+        // [`MAX_CTOR_ARGS`]): all in the argument vector, as the generic
+        // `Send`s leave them (`Vm::op_send_val`).
+        call.args.reserve(prep.n);
+        for slot in &mut frame.slots.cvs_mut()[..in_cvs] {
+            call.args.push(slot.as_mut().take());
+        }
+        let extra = prep.n - in_cvs;
+        call.args.extend(frame.args_mut().drain(..).take(extra));
+        let at = prep.calls_len.min(caller.calls().len());
+        caller.calls_mut().insert(at, call);
+        frame.release_unentered(&vm.empty_code);
+        return;
+    }
     for (arg, slot) in call
         .inline_args
         .iter_mut()
