@@ -3181,99 +3181,24 @@ pub(super) unsafe fn fe_fetch(frame: *mut Frame, inst: &Inst) -> Br {
 }
 
 /// `TOp::FeFetchV`: a `foreach`'s step with the assignment of the value to
-/// its variable ([`fe_fetch_into`]).
+/// its variable ([`fe_fetch_into`]): the plain step (a list of scalars
+/// among its cases) and the counted one in this body, after one lookup of
+/// the iterator each, then the general step out of line. (A packed step
+/// of its own ahead of them, with the rest out of line, made the common
+/// step over a hash or over objects pay two calls and two lookups.)
 ///
 /// # Safety
 /// As [`fetch_dim`].
 #[inline(never)]
 pub(super) unsafe fn fe_fetch_v(frame: *mut Frame, inst: &Inst) -> Br {
     // SAFETY: as in `fetch_dim`.
-    if fe_step_packed(unsafe { &mut *frame }, inst) {
-        return Br::Fall;
-    }
-    // SAFETY: the caller's contract, passed on; the packed step's borrow
-    // of the frame has ended.
-    unsafe { fe_fetch_v_rest(frame, inst) }
-}
-
-/// [`fe_fetch_v`] past its packed step: the plain and counted steps, then
-/// the general one. Out of line, so that their saved registers are not
-/// the packed step's.
-///
-/// # Safety
-/// As [`fetch_dim`].
-#[inline(never)]
-unsafe fn fe_fetch_v_rest(frame: *mut Frame, inst: &Inst) -> Br {
-    // SAFETY: as in `fetch_dim`.
     let f = unsafe { &mut *frame };
-    // The counted step in the same body: past the plain step's decline its
-    // tests are the same loads, and no second prologue or call is paid.
     if fe_step_plain(f, inst, false) || fe_step_counted(f, inst, false) {
         return Br::Fall;
     }
     // SAFETY: the caller's contract, passed on; the lean paths' borrow of
     // the frame has ended.
     unsafe { fe_fetch_v_any(frame, inst) }
-}
-
-/// The step of a `foreach ($list as $v)` over a list of scalars
-/// (`ZEND_FE_FETCH_R` of a packed array, `ZEND_HASH_FOREACH`'s packed
-/// branch): the scalar at exactly the iterator's position copied into a
-/// loop variable that holds nothing or a scalar, so that nothing is
-/// released. Anything else (a hole, the end, an element or a variable
-/// that owns something, a table that is no list) is left to
-/// [`fe_step_plain`] and the steps after it, with nothing changed.
-#[inline(always)]
-#[allow(clippy::inline_always)] // once, the hot half of `fe_fetch_v`
-fn fe_step_packed(f: &mut Frame, inst: &Inst) -> bool {
-    #[inline(always)]
-    #[allow(clippy::inline_always)] // a tag test
-    fn scalar(v: &Value) -> bool {
-        matches!(
-            v,
-            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-        )
-    }
-    if f.symtab_attached() {
-        return false;
-    }
-    let (slots, iters) = f.slots_iters_mut();
-    // The table first: a hash leaves at once for the plain step.
-    let Some(Some(ForeachIter::Array { arr, pos })) = iters.get_mut(inst.a as usize) else {
-        return false;
-    };
-    if !arr.is_packed() {
-        return false;
-    }
-    let Some(to) = slots.cvs_mut().get_mut(inst.b as usize) else {
-        return false;
-    };
-    let to = to.as_mut();
-    if to.as_ref().is_some_and(|old| !scalar(old)) {
-        return false;
-    }
-    let at = *pos;
-    let Some(v) = arr.get_packed(i64::from(at)) else {
-        return false;
-    };
-    if !scalar(v) {
-        return false;
-    }
-    *pos = at + 1;
-    // SAFETY: as in `fe_step_plain`'s scalar case: `v` is a scalar in the
-    // iterator's table and `to` a variable of the frame holding nothing or
-    // a scalar, so neither owns anything; both are valid for a value's 16
-    // bytes and distinct, and a `Some` has its value's layout (the trace
-    // JIT's `value_layout` test pins it). The old bytes are overwritten
-    // without a release: they own nothing.
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            std::ptr::from_ref(v).cast::<u8>(),
-            std::ptr::from_mut(to).cast::<u8>(),
-            std::mem::size_of::<Value>(),
-        );
-    }
-    true
 }
 
 /// [`fe_fetch_v`] past its lean path.
@@ -3408,11 +3333,32 @@ fn fe_step_plain(f: &mut Frame, inst: &Inst, with_key: bool) -> bool {
     // to release. Taken here, after the one iterator lookup: tried ahead
     // of this function, its own lookup cost every step over a hash ~12
     // instructions (Zend/bench.php hash2).
+    // `foreach ($list as $v)` likewise: the scalar copied by its bytes over
+    // a variable that owns nothing.
+    if key_to.is_none() && arr.is_packed() && to.as_ref().is_none_or(scalar) {
+        if let Some(v) = arr.get_packed(i64::from(at)).filter(|v| scalar(v)) {
+            *pos = at + 1;
+            // SAFETY: `v` is a scalar in the iterator's table and `to` a
+            // variable of the frame holding nothing or a scalar, so neither
+            // owns anything; both are valid for a value's 16 bytes and
+            // distinct, and a `Some` has its value's layout (the trace
+            // JIT's `value_layout` test pins it). The old bytes are
+            // overwritten without a release: they own nothing.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    std::ptr::from_ref(v).cast::<u8>(),
+                    std::ptr::from_mut(to).cast::<u8>(),
+                    std::mem::size_of::<Value>(),
+                );
+            }
+            return true;
+        }
+    }
     if let Some(key_to) = key_to.as_deref_mut() {
         if arr.is_packed() && to.as_ref().is_none_or(scalar) && key_to.as_ref().is_none_or(scalar) {
             if let Some(v) = arr.get_packed(i64::from(at)).filter(|v| scalar(v)) {
                 *pos = at + 1;
-                // SAFETY: as in `fe_step_packed`: a scalar copied by its
+                // SAFETY: as in the value-only case above: a scalar copied by its
                 // bytes over a variable that owns nothing.
                 unsafe {
                     std::ptr::copy_nonoverlapping(
