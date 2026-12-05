@@ -1432,8 +1432,8 @@ fn debug_print_backtrace(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     let opts = i(a, 0);
     let limit = usize::try_from(i(a, 1).max(0)).unwrap_or(0);
     let t = vm.backtrace(true, opts & 2 != 0, false, limit);
-    let s = vm.trace_to_string(&t, false);
-    vm.echo(s.as_bytes());
+    let s = vm.trace_to_bytes(&t, false);
+    vm.echo(&s);
     Ok(Value::Null)
 }
 

@@ -710,6 +710,7 @@ mod php_vm_tests {
     mod tape_string_assign;
     mod tape_value_rows;
     mod tentative_return_named_interfaces;
+    mod trace_strings;
     mod type_decl_size;
     mod typed_calls;
     mod typed_prop_failed_assign_op;
