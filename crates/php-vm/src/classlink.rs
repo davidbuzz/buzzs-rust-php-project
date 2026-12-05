@@ -1047,10 +1047,12 @@ impl Vm {
             self.report_compile_error(&msg, &file, decl.line_start, false);
             return Err(Throw::Fatal);
         }
+        let prefetched = self.fetch_link_dependencies(decl, is_anon)?;
         let (cls, recorded) = match self.reuse_linked_class(decl, is_anon)? {
             Some(cls) => (cls, Vec::new()),
             None => self.link_class_cached(decl, is_anon)?,
         };
+        drop(prefetched);
         self.bound_decls.insert(key, cls.clone());
         // (Already declared if it waited for variance dependencies.)
         if !self.classes.get(&lc).is_some_and(|c| Rc::ptr_eq(c, &cls)) {
@@ -1579,6 +1581,69 @@ impl Vm {
             }
             result => result,
         }
+    }
+
+    /// `zend_do_link_class`'s fetches of the parent, the traits and the
+    /// interfaces, autoloading them, before it consults the inheritance
+    /// cache: a kept link ([`Vm::reuse_linked_class`]) is found by the
+    /// classes behind those names, and a link that ran an autoloader is
+    /// not kept. Fetched here (in php-src's order), the link finds them
+    /// declared: a class whose parent an autoloader declares in every
+    /// request (each MediaWiki class) was linked afresh in each, and so
+    /// was the parent. Nothing is fetched without an autoloader (the link
+    /// reports a missing class), nor inside another class's link.
+    ///
+    /// While they load, the class is being linked, as in php-src (not
+    /// found by name, not autoloaded, and a variance check may wait for
+    /// it): the returned guard keeps the linking state, and the links
+    /// that run inside it (an autoloaded parent's) count as top-level ones
+    /// ([`top_level_link`]); the class leaves the list of classes being
+    /// linked once its dependencies are there, and the guard is dropped
+    /// once it is linked.
+    fn fetch_link_dependencies(
+        &mut self,
+        decl: &Rc<ClassDecl>,
+        is_anon: bool,
+    ) -> VmResult<Option<PrefetchGuard>> {
+        if is_anon
+            || self.autoloaders.is_empty()
+            || (decl.parent.is_none() && decl.traits.is_empty() && decl.interfaces.is_empty())
+            || !top_level_link()
+        {
+            return Ok(None);
+        }
+        let guard = PrefetchGuard::enter(decl);
+        if let Some(p) = &decl.parent {
+            if self.lookup_class_for_inheritance(p, decl)?.is_none() {
+                let kind = if decl.kind == ClassKind::Interface {
+                    "Interface"
+                } else {
+                    "Class"
+                };
+                return Err(self.make_throw(
+                    "Error",
+                    &format!("{kind} \"{}\" not found", p.to_string_lossy()),
+                ));
+            }
+        }
+        for tn in &decl.traits {
+            if self.lookup_class(tn)?.is_none() {
+                return Err(self.make_throw(
+                    "Error",
+                    &format!("Trait \"{}\" not found", tn.to_string_lossy()),
+                ));
+            }
+        }
+        for iname in &decl.interfaces {
+            if self.lookup_class_for_inheritance(iname, decl)?.is_none() {
+                return Err(self.make_throw(
+                    "Error",
+                    &format!("Interface \"{}\" not found", iname.to_string_lossy()),
+                ));
+            }
+        }
+        guard.0.declared();
+        Ok(Some(guard))
     }
 
     #[allow(clippy::too_many_lines)]
@@ -2169,8 +2234,12 @@ impl Vm {
 /// top-level declarations.)
 #[derive(Default)]
 struct LinkState {
-    /// Number of `link_class` calls in progress.
+    /// Number of `link_class` calls in progress (and of
+    /// [`PrefetchGuard`]s).
     depth: usize,
+    /// Number of [`PrefetchGuard`]s: links inside nothing else are
+    /// top-level ([`top_level_link`]).
+    prefetch: usize,
     linking: Vec<Rc<ClassDecl>>,
     unlinked_uses: Vec<Rc<ClassDecl>>,
     delayed: Vec<ZStr>,
@@ -2354,6 +2423,7 @@ impl LinkingGuard {
                 st.unlinked_uses.clear();
                 st.delayed.clear();
                 st.pending.clear();
+                st.prefetch = 0;
             }
             st.depth += 1;
             st.linking.push(decl.clone());
@@ -2368,6 +2438,37 @@ impl LinkingGuard {
             if let Some(i) = st.linking.iter().rposition(|d| Rc::ptr_eq(d, &self.0)) {
                 st.linking.remove(i);
             }
+        });
+    }
+}
+
+/// Whether no class is being linked but those whose dependencies are
+/// being fetched ([`Vm::fetch_link_dependencies`]): a link here may be
+/// kept and a kept one reused.
+fn top_level_link() -> bool {
+    LINK_STATE.with(|st| {
+        let st = st.borrow();
+        st.depth == st.prefetch
+    })
+}
+
+/// A [`LinkingGuard`] held while a class's dependencies are fetched and
+/// until it is linked ([`Vm::fetch_link_dependencies`]).
+struct PrefetchGuard(LinkingGuard);
+
+impl PrefetchGuard {
+    fn enter(decl: &Rc<ClassDecl>) -> Self {
+        let g = LinkingGuard::enter(decl);
+        LINK_STATE.with(|st| st.borrow_mut().prefetch += 1);
+        PrefetchGuard(g)
+    }
+}
+
+impl Drop for PrefetchGuard {
+    fn drop(&mut self) {
+        LINK_STATE.with(|st| {
+            let mut st = st.borrow_mut();
+            st.prefetch = st.prefetch.saturating_sub(1);
         });
     }
 }
@@ -4214,7 +4315,7 @@ impl Vm {
         decl: &Rc<ClassDecl>,
         is_anon: bool,
     ) -> VmResult<Option<Rc<Class>>> {
-        if is_anon || LINK_STATE.with(|st| st.borrow().depth) != 0 {
+        if is_anon || !top_level_link() {
             return Ok(None);
         }
         let key = Rc::as_ptr(decl) as usize;
@@ -4273,7 +4374,7 @@ impl Vm {
     ) -> VmResult<(Rc<Class>, Recorded)> {
         let eligible = !is_anon
             && decl.kind != ClassKind::Enum
-            && LINK_STATE.with(|st| st.borrow().depth) == 0
+            && top_level_link()
             && !LOGGING.with(Cell::get);
         if !eligible {
             return self.link_class(decl, is_anon);

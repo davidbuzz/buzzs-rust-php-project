@@ -276,3 +276,52 @@ fn a_compiled_loops_builtin_call_resolves_again_every_request() {
         vm.request_reset();
     }
 }
+
+/// A class whose parent, trait and interface an autoloader declares in
+/// every request (as MediaWiki's are) is kept like any other: they are
+/// fetched before the kept link is looked up, as `zend_do_link_class`
+/// fetches them before it consults the inheritance cache, in its order
+/// (parent, traits, interfaces), so the link runs no autoloader itself.
+/// Before, the parent and the subclass were linked afresh in each request.
+#[test]
+fn classes_with_autoloaded_dependencies_are_kept() {
+    Vm::set_compile_hook(compile_and_keep);
+    Vm::set_precompiled_hook(kept_unit);
+    let t = tree(
+        "autoload",
+        &[
+            (
+                "P.php",
+                "<?php\nclass P { function m(): string { return 'p'; } }\n",
+            ),
+            (
+                "T.php",
+                "<?php\ntrait T { function t(): string { return 't'; } }\n",
+            ),
+            ("I.php", "<?php\ninterface I { function m(): string; }\n"),
+            (
+                "A.php",
+                "<?php\nclass A extends P implements I { use T; public static $n = 0; }\n",
+            ),
+        ],
+    );
+    let main = format!(
+        "<?php\nspl_autoload_register(function ($c) {{ echo \"load $c \"; require '{}/' . $c . '.php'; }});\n$a = new A; echo A::$n++, A::$n, ' ', $a->m(), $a->t(), \"\\n\";\n",
+        t.0.display()
+    );
+    let sink = Sink::default();
+    let mut vm = Vm::new(&VmOptions::default(), Box::new(sink.clone()));
+    let mut addrs = Vec::new();
+    for _ in 0..3 {
+        sink.0.borrow_mut().clear();
+        vm.run_script(main.as_bytes(), "index.php");
+        assert_eq!(
+            String::from_utf8_lossy(&sink.0.borrow()),
+            "load A load P load T load I 01 pt\n"
+        );
+        addrs.push((class_addr(&vm, "p"), class_addr(&vm, "a")));
+        vm.request_reset();
+    }
+    assert_ne!(addrs[0].1, 0);
+    assert_eq!(addrs[1], addrs[2]);
+}
