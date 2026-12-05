@@ -1080,7 +1080,14 @@ impl Vm {
     pub fn execute(&mut self, base: usize) -> VmResult<Value> {
         // `zend_call_stack_overflowed()`: nested executions (callbacks,
         // destructors, __clone, ...) use the native stack.
-        if self.native_stack_exhausted() {
+        let tripped = match self.stack_trip_depth {
+            Some(d) => self.depth >= d,
+            None => false,
+        };
+        if tripped || self.native_stack_exhausted() {
+            if !tripped {
+                self.stack_trip_depth = Some(self.depth);
+            }
             // Made while the callee's frame is still pushed: php-src's
             // error has it on top of the trace (`#0 [internal function]:
             // {closure}(...)`), though none of its code ran.
@@ -1109,6 +1116,11 @@ impl Vm {
         let r = self.execute_inner(base);
         drop(guard);
         self.depth -= 1;
+        if let Some(d) = self.stack_trip_depth {
+            if self.depth + 1 < d {
+                self.stack_trip_depth = None;
+            }
+        }
         r
     }
 

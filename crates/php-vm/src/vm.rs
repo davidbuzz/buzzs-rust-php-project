@@ -5049,6 +5049,12 @@ pub struct Vm {
     /// The native stack budget worked out for a stack size
     /// (`Vm::native_stack_exhausted`): `(size, budget)`.
     pub(crate) stack_budget: Option<(usize, usize)>,
+    /// The nested-execution depth at which the native stack check last
+    /// tripped, kept while unwinding from it: a later nested execution at
+    /// that depth or deeper fails too, whatever native stack its own path
+    /// uses (C's frames cost the same at every level, ours differ between
+    /// the tape and `Vm::run`). Cleared once the executions unwind below it.
+    pub(crate) stack_trip_depth: Option<u32>,
     /// `zend.max_allowed_stack_size` and `zend.reserved_stack_size` as set
     /// ([`Vm::stack_size_inis`]), read once.
     pub(crate) stack_size_inis: std::cell::Cell<Option<(i64, i64)>>,
