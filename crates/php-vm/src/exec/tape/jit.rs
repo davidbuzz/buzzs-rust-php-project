@@ -2673,6 +2673,54 @@ fn plan_row(code: &crate::opcode::Code, i: usize, inst: &Inst) -> Option<(u16, J
     Some((class, m, step))
 }
 
+/// `$v = $str[$i]` (a `TOp::FetchDimIC` with a folded variable, over a
+/// variable that holds a string right now) as a handler row: the tape's
+/// fast path ([`jit_row_fetch_dim_int`]) covers the read and the folded
+/// `AssignCv`, so the loop around it still runs as a trace. A string's
+/// offsets have no code of the trace's own, and its array rows would
+/// leave at the string in every iteration. `None` for any other shape.
+fn plan_str_offset_row(code: &crate::opcode::Code, inst: &Inst) -> Option<(u16, JitMeta, usize)> {
+    if inst.op != TOp::FetchDimIC
+        || inst.d == u32::MAX
+        || inst.d as usize >= code.cv_names.len()
+        || inst.d >= super::SLOT_LIMIT
+    {
+        return None;
+    }
+    let handler = jit_row_fetch_dim_int as *const ();
+    let m = JitMeta {
+        class: C_ROW,
+        ka: KI,
+        kb: KI,
+        db: NO_DST,
+        sb: NO_DST,
+        slot: NO_DST,
+        sw: NO_DST,
+        // The folded variable is written; an old array or object it
+        // releases may queue a destructor, run by the poll after the row.
+        lit_c: i64::from(inst.d << SLOT_SHIFT),
+        inc: true,
+        lit_a: i64::try_from(handler as usize).ok()?,
+        ..JitMeta::default()
+    };
+    Some((C_ROW, m, 2))
+}
+
+/// The tape's `$v = $cv[$i]` fast path as a trace calls it
+/// ([`plan_str_offset_row`]): `dims::fetch_dim_int_row` behind the helper
+/// convention (`false`: declined, nothing changed).
+///
+/// # Safety
+/// `frame` is the running frame and `inst` a `TOp::FetchDimIC` row of its
+/// tape with a folded variable.
+unsafe extern "C" fn jit_row_fetch_dim_int(
+    frame: *mut crate::vm::Frame,
+    inst: *const Inst,
+) -> bool {
+    // SAFETY: the caller's contract.
+    unsafe { super::dims::fetch_dim_int_row(frame, &*inst) }
+}
+
 /// Whether the compiled variable at byte offset `off` of the frame a plan
 /// is made in holds an array right now: the rows that read it then take an
 /// array too (a loop's variables keep their types from one iteration to
@@ -4019,7 +4067,7 @@ fn plan_dim(st: &St, code: &crate::opcode::Code, inst: &Inst) -> Option<(u16, Ji
             // off, its compile wasted (`read_str_offset` in
             // Zend/micro_bench.php).
             if matches!(cv_now(st, sb), Some(php_runtime::Value::Str(_))) {
-                return None;
+                return plan_str_offset_row(code, inst);
             }
             let (kb, slot, lit_b, _) = operand(dk, inst.b, true)?;
             // The destination: the variable of the folded `AssignCv`

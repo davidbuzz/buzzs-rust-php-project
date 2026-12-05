@@ -715,6 +715,22 @@ pub(super) unsafe fn fetch_dim_int(frame: *mut Frame, inst: &Inst) -> Br {
     unsafe { fetch_int_any(frame, inst) }
 }
 
+/// [`fetch_dim_int`]'s fast path alone, as a trace's row calls it
+/// (`jit::plan_dim`, for a variable that holds a string): `true` once the
+/// element (a string's byte, or an array's scalar or string) is in the
+/// folded variable, `false`, nothing changed, for anything else (the
+/// interpreter then runs the row).
+///
+/// # Safety
+/// As [`fetch_dim`], for a `TOp::FetchDimIC` row with a folded variable.
+pub(super) unsafe fn fetch_dim_int_row(frame: *mut Frame, inst: &Inst) -> bool {
+    // SAFETY: the caller's contract; `frame` is the current frame.
+    let f = unsafe { &mut *frame };
+    int_dim(f, inst)
+        .and_then(|i| fetch_packed_into_cv(f, inst, i))
+        .is_some()
+}
+
 /// `TOp::FetchDimIT`: the offset, then [`fetch_packed_into_tmp`], else
 /// the wider read ([`fetch_int_any`]), as [`fetch_dim_int`].
 ///
