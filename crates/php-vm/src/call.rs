@@ -9586,11 +9586,12 @@ mod double_colon_tests {
     }
 }
 
-/// Whether `v` is a string naming a declared function as it is (no leading
-/// backslash, lowercase): a callable argument `zend_is_callable` resolves
-/// from the function table alone, without scope, autoload or deprecation,
-/// so a builtin call can take it without the generic call's argument check
-/// (`array_map('trim', $a)`).
+/// Whether `v` is a callable `zend_is_callable` resolves without the
+/// calling scope, autoload or a deprecation, so a builtin call can take it
+/// without the generic call's argument check (`array_map('trim', $a)`,
+/// `array_map([$obj, 'm'], $a)`): a lowercase name of a declared function
+/// (no leading backslash), or `[$object, 'method']` of a public method of
+/// the object's class (any case, no `::` in it; not a `Closure`).
 pub(crate) fn names_function(functions: &crate::class::NameMap<Func>, v: &Value) -> bool {
     match v {
         Value::Str(s) => {
@@ -9598,6 +9599,25 @@ pub(crate) fn names_function(functions: &crate::class::NameMap<Func>, v: &Value)
             name.first().is_some_and(|c| *c != b'\\')
                 && !name.iter().any(u8::is_ascii_uppercase)
                 && functions.get(name).is_some()
+        }
+        Value::Array(a) => {
+            if a.len() != 2 {
+                return false;
+            }
+            let (Some(Value::Object(o)), Some(Value::Str(m))) =
+                (a.get(&ArrayKey::Int(0)), a.get(&ArrayKey::Int(1)))
+            else {
+                return false;
+            };
+            let name = m.as_bytes();
+            let class = crate::object::class_of(o);
+            !name.is_empty()
+                && !name.contains(&b':')
+                && !crate::typecheck::is_closure_class(class)
+                && class.find_method(name).is_some_and(|me| {
+                    me.flags & crate::func::flags::PUBLIC != 0
+                        && me.flags & crate::func::flags::ABSTRACT == 0
+                })
         }
         _ => false,
     }

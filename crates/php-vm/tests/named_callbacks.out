@@ -228,3 +228,102 @@ string(7) "k:5:7:2"
 int(3)
 e1 e2 e3 
 int(50)
+array(2) {
+  [0]=>
+  string(2) "R1"
+  [1]=>
+  string(2) "R2"
+}
+array(2) {
+  [0]=>
+  string(2) "R1"
+  [1]=>
+  string(2) "R2"
+}
+array(2) {
+  [0]=>
+  string(10) "call:pro:1"
+  [1]=>
+  string(10) "call:pro:2"
+}
+array(2) {
+  [0]=>
+  string(11) "call:priv:1"
+  [1]=>
+  string(11) "call:priv:2"
+}
+array(2) {
+  [0]=>
+  string(14) "call:missing:1"
+  [1]=>
+  string(14) "call:missing:2"
+}
+
+Deprecated: Callables of the form ["R", "parent::m"] are deprecated in t.php on line 33
+array(2) {
+  [0]=>
+  string(2) "R1"
+  [1]=>
+  string(2) "R2"
+}
+
+Deprecated: Callables of the form ["R", "P::m"] are deprecated in t.php on line 33
+array(2) {
+  [0]=>
+  string(2) "R1"
+  [1]=>
+  string(2) "R2"
+}
+array(2) {
+  [0]=>
+  string(4) "stR1"
+  [1]=>
+  string(4) "stR2"
+}
+array(2) {
+  [0]=>
+  string(4) "stR1"
+  [1]=>
+  string(4) "stR2"
+}
+array(2) {
+  [0]=>
+  string(4) "inv1"
+  [1]=>
+  string(4) "inv2"
+}
+array(2) {
+  [0]=>
+  string(7) "call::1"
+  [1]=>
+  string(7) "call::2"
+}
+array(2) {
+  [0]=>
+  array(1) {
+    [0]=>
+    string(4) "pro7"
+  }
+  [1]=>
+  array(1) {
+    [0]=>
+    string(11) "call:priv:7"
+  }
+}
+array(1) {
+  [0]=>
+  string(4) "inv3"
+}
+array(3) {
+  [0]=>
+  int(1)
+  [1]=>
+  int(0)
+  [2]=>
+  int(2)
+}
+array(1) {
+  [0]=>
+  string(4) "stR4"
+}
+TypeError: Closure::call(): Argument #1 ($newThis) must be of type object, int given
