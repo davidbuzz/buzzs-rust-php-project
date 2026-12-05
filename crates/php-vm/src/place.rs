@@ -5829,7 +5829,57 @@ impl Vm {
 
     /// `isset(place)` / `empty(place)` (returns the isset or empty result).
     #[allow(clippy::too_many_lines)]
+    /// The object and the property name of place `pid` when it is
+    /// `$cv->$name` or `$this->$name` with an object at the base (held
+    /// directly or through a reference) and a string name in a variable or
+    /// a temporary; a consumed temporary is taken, as `read` takes it.
+    /// `None`, nothing changed, for any other place or value: the walk of
+    /// [`Vm::place_isset`] decides it (literal names have the property
+    /// cache's paths).
+    fn isset_dyn_prop_operands(&mut self, pid: PlaceId) -> Option<(Obj, ZStr)> {
+        let (o, name, op) = {
+            let f = self.frames.last()?;
+            let p = f.code().places.get(pid as usize)?;
+            let [Seg::Prop(op)] = p.segs.as_slice() else {
+                return None;
+            };
+            let op = *op;
+            let o = match p.base {
+                PlaceBase::Cv(c) => match f.slots.cvs().get(c as usize)?.get()? {
+                    Value::Object(o) => o.clone(),
+                    Value::Reference(r) => match &*r.try_borrow()? {
+                        Value::Object(o) => o.clone(),
+                        _ => return None,
+                    },
+                    _ => return None,
+                },
+                PlaceBase::This => f.this()?.clone(),
+                _ => return None,
+            };
+            let name = match op {
+                Operand::Cv(c) => f.slots.cvs().get(c as usize)?.get()?,
+                Operand::Tmp(t) | Operand::TmpKeep(t) => f.slots.tmps().get(t as usize)?,
+                _ => return None,
+            };
+            let Value::Str(name) = name else {
+                return None;
+            };
+            (o, name.clone(), op)
+        };
+        if let Operand::Tmp(t) = op {
+            self.set_tmp(t, Value::Null);
+        }
+        Some((o, name))
+    }
+
     pub(crate) fn place_isset(&mut self, pid: PlaceId, empty: bool) -> VmResult<bool> {
+        // `isset($o->$name)` / `isset($this->$name)`: the object and the
+        // name at hand, straight to the property test (the walk below
+        // reaches the same `has_property` after resolving the base and
+        // reading the name generically).
+        if let Some((o, name)) = self.isset_dyn_prop_operands(pid) {
+            return self.has_property(&o, &name, empty);
+        }
         // `isset($this->p[$k][$j])` & co. on an array property: no walk.
         if let Some(r) = self.isset_prop_dims_fast(pid, empty) {
             return Ok(r);

@@ -156,3 +156,22 @@ fn prop_str_offsets_match_php() {
         include_str!("prop_str_offsets.out")
     );
 }
+
+/// `isset($o->$name)` / `empty($o->$name)` / `isset($this->$name)` with
+/// the name in a variable or a temporary (the place walk's short path to
+/// the property test): visibility from inside and outside, `__isset()` and
+/// `__get()`, dynamic and numeric names, a reference base, an undefined
+/// name variable's warning. Expected output from `/usr/bin/php8.5`.
+#[test]
+fn isset_dyn_props_match_php() {
+    let sink = Sink::default();
+    php_vm::set_loops_at_once(true);
+    let mut vm = common::vm_with_stdlib(&VmOptions::default(), Box::new(sink.clone()));
+    vm.run_script(include_bytes!("isset_dyn_props.php"), "t.php");
+    drop(vm);
+    let out = sink.0.borrow().clone();
+    assert_eq!(
+        String::from_utf8_lossy(&out),
+        include_str!("isset_dyn_props.out")
+    );
+}
