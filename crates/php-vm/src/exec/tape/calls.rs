@@ -8663,7 +8663,7 @@ fn light_settle(plan: &Plan) -> bool {
         2 => return false,
         _ => {}
     }
-    if !matches!(plan.kind, PlanKind::Function)
+    if !matches!(plan.kind, PlanKind::Function | PlanKind::Static)
         || plan.typed
         || plan.defaults
         || plan.fetches
@@ -8679,12 +8679,13 @@ fn light_settle(plan: &Plan) -> bool {
 /// made on a light frame: the callee's compiled variables and temporaries
 /// in `slots` (`run_tape`'s buffer: variables first, then temporaries), its
 /// arguments copied or moved there, and nothing else readied, pushed or
-/// written but the caller's resume point. A plain function whose body is a
-/// leaf ([`leaf_of`]) only. `None`, nothing changed, for any other call.
+/// written but the caller's resume point. A plain function or static
+/// method (`C::name()`) whose body is a leaf ([`leaf_of`]) only. `None`, nothing changed, for any other call.
 ///
 /// # Safety
 /// `slots` points to [`LIGHT_SLOTS`] writable slots not in use.
-#[inline(never)]
+#[inline(always)]
+#[allow(clippy::inline_always)] // called once, from `light_run`
 pub(super) unsafe fn light_call(
     vm: &mut Vm,
     code: &OpArray,
@@ -8702,6 +8703,18 @@ pub(super) unsafe fn light_call(
     let Some(caller) = vm.frames.last_mut() else {
         return false;
     };
+    // `C::name()`: the class and the method's scope still there, as
+    // `plan_static_handles` finds them (a leaf's body reads neither; a
+    // real frame made for it gets them, `light_materialize`).
+    if matches!(plan.kind, PlanKind::Static)
+        && (plan
+            .method_scope
+            .as_ref()
+            .is_some_and(|w| w.strong_count() == 0)
+            || plan.called.as_ref().is_some_and(|w| w.strong_count() == 0))
+    {
+        return false;
+    }
     let n = plan.n as usize;
     let (_, _, _, ncv, ntmp) = plan.leaf_at.get();
     let (ncv, ntmp) = (ncv as usize, ntmp as usize);
@@ -8781,7 +8794,8 @@ unsafe fn light_undo(
 ///
 /// # Safety
 /// `slots` holds the light frame of `l`.
-#[inline(never)]
+#[inline(always)]
+#[allow(clippy::inline_always)] // called once, from `light_run`
 pub(super) unsafe fn light_return(
     vm: &mut Vm,
     plan: &Plan,
@@ -8898,6 +8912,17 @@ pub(super) unsafe fn light_materialize(vm: &mut Vm, plan: &Plan, slots: *mut Val
         frame.set_released_direct(false);
     } else if let Some(uf) = plan.uf.upgrade() {
         ready_frame_slow(frame, &uf);
+    }
+    // A static method's scope and called class (`plan_static_handles`).
+    if matches!(plan.kind, PlanKind::Static) {
+        fill(
+            frame.scope_mut(),
+            plan.method_scope.as_ref().and_then(std::rc::Weak::upgrade),
+        );
+        fill(
+            frame.called_mut(),
+            plan.called.as_ref().and_then(std::rc::Weak::upgrade),
+        );
     }
     // SAFETY: the light frame's slots, each moved out once.
     unsafe {

@@ -255,3 +255,20 @@ fn new_own_ctor_matches_php() {
         include_str!("new_own_ctor.out")
     );
 }
+
+/// Leaf static methods (`C::name()`) on light frames, and the real frame
+/// made for one that warns or throws: its class and method in messages
+/// and traces.
+#[test]
+fn static_leaf_matches_php() {
+    let sink = Sink::default();
+    php_vm::set_loops_at_once(true);
+    let mut vm = common::vm_with_stdlib(&VmOptions::default(), Box::new(sink.clone()));
+    vm.run_script(include_bytes!("static_leaf.php"), "t.php");
+    drop(vm);
+    let out = sink.0.borrow().clone();
+    assert_eq!(
+        String::from_utf8_lossy(&out),
+        include_str!("static_leaf.out")
+    );
+}
