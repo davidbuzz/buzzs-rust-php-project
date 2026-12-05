@@ -780,6 +780,13 @@ pub(super) unsafe fn fetch_dim_key(frame: *mut Frame, inst: &Inst) -> Br {
         // SAFETY: the caller's contract, passed on.
         return unsafe { fetch_dim_is(frame, inst) };
     }
+    // `$v = $cv[$key]`: the folded read's own path at once (the lean head
+    // and the reference path below decline it on their first test, a call
+    // each).
+    if inst.d != NO_TO {
+        // SAFETY: the caller's contract, passed on.
+        return unsafe { fetch_dim_to(frame, inst) };
+    }
     // SAFETY: the caller's contract; `frame` is the current frame.
     if fetch_str_lean(unsafe { &mut *frame }, inst) {
         return Br::Fall;
@@ -982,8 +989,20 @@ fn fetch_to_lean(f: &mut Frame, inst: &Inst) -> Option<Br> {
     let kind = dim_kind(inst);
     let v = {
         let key = key_str(f, kind, inst.b)?;
-        let Value::Array(arr) = f.slots.cvs().get(inst.a as usize)?.get()? else {
-            return None;
+        // The array the variable holds, or the one a reference it holds
+        // refers to (`global $x`, a by-reference parameter), read under a
+        // shared borrow that ends with this block, before the store.
+        let held;
+        let arr = match f.slots.cvs().get(inst.a as usize)?.get()? {
+            Value::Array(arr) => arr,
+            Value::Reference(r) => {
+                held = r.try_borrow()?;
+                match &*held {
+                    Value::Array(arr) => arr,
+                    _ => return None,
+                }
+            }
+            _ => return None,
         };
         let el = match ArrayKey::small_int(key.as_bytes()) {
             Some(i) => arr.lean_get_int(i),
@@ -1669,8 +1688,20 @@ pub(super) unsafe fn isset_dim_lean(frame: *mut Frame, inst: &Inst) -> bool {
 #[inline(always)]
 #[allow(clippy::inline_always)] // the body of `isset_dim_lean`
 fn isset_lean(f: &Frame, inst: &Inst) -> Option<bool> {
-    let Some(Value::Array(arr)) = f.slots.cvs().get(inst.a as usize).and_then(CvSlot::get) else {
-        return None;
+    // The array the variable holds, or the one a reference it holds
+    // refers to (`global $x`, a by-reference parameter): `isset` only
+    // reads it, and nothing runs while the reference is borrowed.
+    let held;
+    let arr = match f.slots.cvs().get(inst.a as usize).and_then(CvSlot::get)? {
+        Value::Array(arr) => arr,
+        Value::Reference(r) => {
+            held = r.try_borrow()?;
+            match &*held {
+                Value::Array(arr) => arr,
+                _ => return None,
+            }
+        }
+        _ => return None,
     };
     let kind = dim_kind(inst);
     let key = match kind {
