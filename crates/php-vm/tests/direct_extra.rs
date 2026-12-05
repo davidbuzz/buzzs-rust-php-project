@@ -207,3 +207,17 @@ fn builtin_callbacks_match_php() {
         include_str!("builtin_callbacks.out")
     );
 }
+
+/// `new self(...)` on the tape: the scope's own private and protected
+/// constructors, and the errors of an inherited private constructor, an
+/// abstract class and a missing scope.
+#[test]
+fn new_self_matches_php() {
+    let sink = Sink::default();
+    php_vm::set_loops_at_once(true);
+    let mut vm = common::vm_with_stdlib(&VmOptions::default(), Box::new(sink.clone()));
+    vm.run_script(include_bytes!("new_self.php"), "t.php");
+    drop(vm);
+    let out = sink.0.borrow().clone();
+    assert_eq!(String::from_utf8_lossy(&out), include_str!("new_self.out"));
+}

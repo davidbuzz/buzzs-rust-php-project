@@ -101,6 +101,17 @@ pub(crate) fn new_with_ctor(
 /// constructor is public and not static. Nothing is created.
 #[inline]
 pub(crate) fn ctor_call(cls: &Rc<Class>) -> Option<(crate::func::Func, Rc<Class>)> {
+    ctor_call_in(cls, false)
+}
+
+/// [`ctor_call`] from code whose scope is `cls` itself (`new self` in a
+/// method of `cls`) when `own_scope` is set: a private or protected
+/// constructor declared in `cls` is then accessible too
+/// (`zend_std_get_constructor`: the scope is the constructor's class).
+pub(crate) fn ctor_call_in(
+    cls: &Rc<Class>,
+    own_scope: bool,
+) -> Option<(crate::func::Func, Rc<Class>)> {
     if cls.flags & NOT_INSTANTIABLE != 0
         || cls.hooks.is_some()
         || cls.internal == InternalKind::Throwable
@@ -109,10 +120,11 @@ pub(crate) fn ctor_call(cls: &Rc<Class>) -> Option<(crate::func::Func, Rc<Class>
         return None;
     }
     let ctor = cls.magic.construct.as_ref()?;
-    if ctor.visibility() != flags::PUBLIC || ctor.is_static() {
+    let declared_here = std::rc::Weak::as_ptr(&ctor.scope) == Rc::as_ptr(cls);
+    if (ctor.visibility() != flags::PUBLIC && !(own_scope && declared_here)) || ctor.is_static() {
         return None;
     }
-    let scope = if std::rc::Weak::as_ptr(&ctor.scope) == Rc::as_ptr(cls) {
+    let scope = if declared_here {
         cls.clone()
     } else {
         ctor.scope.upgrade()?

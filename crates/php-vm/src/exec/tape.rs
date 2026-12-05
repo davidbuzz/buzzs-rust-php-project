@@ -2743,13 +2743,28 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                     if alt == DECLINED {
                         break at;
                     }
+                    // (`ENTERED` has the `CALL_THREW` bit: tested inside.)
+                    if alt & CALL_THREW != 0 {
+                        if alt == ENTERED {
+                            // `new self(...)`'s constructor was entered: as
+                            // after `run_call`'s entered call above.
+                            fresh = true;
+                            switched = SWITCHED;
+                            if unsafe { crate::interrupt::safe_point_due_at(poll) } {
+                                return (0, LEFT);
+                            }
+                            reload = true;
+                            continue 'frames;
+                        }
+                        if vm.frames.last_mut().is_none() {
+                            return (0, NO_SAFE_POINT);
+                        }
+                        return ((alt & !CALL_THREW) | switched, hot::THREW);
+                    }
                     let Some(f) = vm.frames.last_mut() else {
                         return (0, NO_SAFE_POINT);
                     };
                     fp = f;
-                    if alt & CALL_THREW != 0 {
-                        return ((alt & !CALL_THREW) | switched, hot::THREW);
-                    }
                     alt
                 } else {
                     next
@@ -3771,6 +3786,18 @@ fn declined_vm_step(
         }
         let (dst, skip) = (*dst, *skip);
         flush(vm, prep);
+        // `new self(...)`: as `run_call`'s `new C(...)`, the object and its
+        // constructor's frame prepared on the tape (`calls::new_self_object`).
+        if matches!(class, ClassSpec::SelfClass) {
+            match calls::new_self_object(vm, dst, skip) {
+                Some(calls::NewDone::Skip(target)) => return target,
+                Some(calls::NewDone::Prepared(call)) => {
+                    return send_and_enter(vm, prep, call, ops, at);
+                }
+                Some(calls::NewDone::Pending) => return at + 1,
+                None => {}
+            }
+        }
         vm.frame_mut().set_ip(at + 1);
         return match vm.op_new(class, dst) {
             Ok(has_ctor) if !has_ctor && skip != 0 => skip as usize,
@@ -4446,6 +4473,7 @@ fn fetch_global_slow(
 /// [`run_call`]'s answer when it entered the call it prepared: the
 /// callee's frame is the current one.
 const ENTERED: usize = usize::MAX - 1;
+const _: () = assert!(ENTERED & CALL_THREW != 0);
 
 /// Set in [`run_call`]'s answer (with the `DoCall`'s index) when it made
 /// the builtin call it prepared ([`calls::call_native`]): the caller goes

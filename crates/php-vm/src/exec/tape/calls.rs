@@ -5979,6 +5979,24 @@ pub(super) enum NewDone {
 /// as `$this`); any other constructor, the generic pending call. `None`,
 /// having changed nothing, when none of that applies (the generic `New`).
 pub(super) fn new_object(vm: &mut Vm, lit: u32, dst: u32, skip: u32) -> Option<NewDone> {
+    new_object_of(vm, Some(lit), dst, skip)
+}
+
+/// [`new_object`] of `Op::New { class: SelfClass, .. }`: the class is the
+/// calling frame's scope (`Vm::resolve_class_spec`; on the tape the
+/// caller is the innermost user frame), whose own private or protected
+/// constructor is accessible to it (`Identifier::quoted()`'s
+/// `new self($value, true)`). `None`, having changed nothing, without a
+/// scope or for what [`new_object`] leaves to the generic `New`.
+pub(super) fn new_self_object(vm: &mut Vm, dst: u32, skip: u32) -> Option<NewDone> {
+    new_object_of(vm, None, dst, skip)
+}
+
+/// [`new_object`] (`lit`: the class literal's cache slot) and
+/// [`new_self_object`] (`None`).
+#[inline(always)]
+#[allow(clippy::inline_always)] // two thin entry points
+fn new_object_of(vm: &mut Vm, lit: Option<u32>, dst: u32, skip: u32) -> Option<NewDone> {
     let live = vm.frames.len();
     if live == 0 {
         return None;
@@ -5990,13 +6008,16 @@ pub(super) fn new_object(vm: &mut Vm, lit: u32, dst: u32, skip: u32) -> Option<N
     if dst as usize >= caller.slots.tmps().len() {
         return None;
     }
-    let cls = caller
-        .code()
-        .class_cache
-        .try_borrow()
-        .ok()?
-        .get(lit as usize)
-        .and_then(std::rc::Weak::upgrade)?;
+    let cls = match lit {
+        Some(lit) => caller
+            .code()
+            .class_cache
+            .try_borrow()
+            .ok()?
+            .get(lit as usize)
+            .and_then(std::rc::Weak::upgrade)?,
+        None => caller.scope()?.clone(),
+    };
     if cls.magic.construct.is_none() {
         // Without a `skip` target (arguments being evaluated), the generic
         // op starts the placeholder call that evaluates them.
@@ -6007,7 +6028,7 @@ pub(super) fn new_object(vm: &mut Vm, lit: u32, dst: u32, skip: u32) -> Option<N
         crate::exec::spec::put_tmp(&mut caller.slots.tmps_mut()[dst as usize], Value::Object(o));
         return Some(NewDone::Skip(skip as usize));
     }
-    let direct = match (crate::props::ctor_call(&cls), pool) {
+    let direct = match (crate::props::ctor_call_in(&cls, lit.is_none()), pool) {
         (Some((Func::User(uf), scope)), Some(frame))
             if !observed && live <= 50_000 && uf.call_shape() != CallShape::NOT_PLAIN =>
         {
