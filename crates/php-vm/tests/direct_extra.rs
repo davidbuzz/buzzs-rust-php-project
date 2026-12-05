@@ -289,3 +289,21 @@ fn method_leaf_matches_php() {
         include_str!("method_leaf.out")
     );
 }
+
+/// Methods whose body reads and writes `$this`'s properties (frame
+/// leaves, run on their frame at the call): hits, and the rows that
+/// leave the body mid-way (undefined property, `__get`, a typed or
+/// readonly property, an offset of null).
+#[test]
+fn frame_leaf_matches_php() {
+    let sink = Sink::default();
+    php_vm::set_loops_at_once(true);
+    let mut vm = common::vm_with_stdlib(&VmOptions::default(), Box::new(sink.clone()));
+    vm.run_script(include_bytes!("frame_leaf.php"), "t.php");
+    drop(vm);
+    let out = sink.0.borrow().clone();
+    assert_eq!(
+        String::from_utf8_lossy(&out),
+        include_str!("frame_leaf.out")
+    );
+}

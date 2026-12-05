@@ -1985,3 +1985,15 @@ code through `St` instead of the frame: the frame-layout part of the
 redesign. In WordPress the call path is large (`return_plain` inclusive
 ~660 per return over 355k returns, `run_call` 281M), so that is where a
 real gain is.
+
+Tried and reverted (6 Dec 2026): "frame leaves". A body of leaf rows plus
+the frame-only property rows (`FetchObjProp`, `AssignObjProp`, ... which
+take `(frame, inst)` alone) made its planned call as usual and then ran
+at once in a core of its own on the entered frame (`frame_leaf_run`:
+`St` from the frame, `vm`/`prep` null), returning through
+`return_plain`. mcallp 933 -> 913 (`run_tape` 285 -> 152, the new run
+104, `return_plain` unchanged at 231), but WordPress +1.6M and MediaWiki
++1.5M: application methods leave such a body early often enough that the
+extra core setup is paid on top of the tape's own switch. What would pay
+is the return: 231 of the 913 go to `return_plain` and `release_plain`
+for a frame the call itself just readied.
