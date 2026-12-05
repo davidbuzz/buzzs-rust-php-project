@@ -7749,10 +7749,9 @@ fn lower_into<'b>(buf: &'b mut [u8; 64], name: &[u8]) -> Option<&'b [u8]> {
 /// function table holds under its lowercase name, without a leading `\`
 /// (`zend_is_callable`'s first lookup).
 fn quick_function(functions: &crate::class::NameMap<Func>, name: &[u8]) -> Option<PendingCall> {
+    // (A name with `::` names no function: the lookup misses, and the
+    // generic resolution takes it.)
     let name = name.strip_prefix(b"\\").unwrap_or(name);
-    if crate::call::find_double_colon(name).is_some() {
-        return None;
-    }
     let mut buf = [0u8; 64];
     let func = functions.get(lower_into(&mut buf, name)?)?.clone();
     let mut call = PendingCall::new(func);
@@ -7772,10 +7771,8 @@ fn quick_method(f: &crate::vm::Frame, a: &php_runtime::ZArray) -> Option<Pending
     else {
         return None;
     };
+    // (A name with `::` names no method: the lookup below misses.)
     let name = m.as_bytes();
-    if crate::call::find_double_colon(name).is_some() {
-        return None;
-    }
     let cls = crate::object::class_of(o);
     if cls.hooks.as_ref().is_some_and(|h| h.get_method.is_some()) {
         return None;

@@ -8389,17 +8389,19 @@ impl Vm {
         let f = self.frame();
         match cb {
             Value::Str(s) => {
-                let name = s.as_bytes();
-                if let Some(p) = find_double_colon(name) {
-                    self.remember_user_call_static(&name[..p], &name[p + 2..], call);
-                    return;
-                }
-                let name = name.strip_prefix(b"\\").unwrap_or(name);
+                let full = s.as_bytes();
+                let name = full.strip_prefix(b"\\").unwrap_or(full);
+                // A function found by its own name first: such a name has
+                // no `::` (a method's call has a called class), so the
+                // scan for one is only made for the others.
                 if call.this.is_some()
                     || call.scope.is_some()
                     || call.called.is_some()
                     || !call.func.name().as_bytes().eq_ignore_ascii_case(name)
                 {
+                    if let Some(p) = find_double_colon(full) {
+                        self.remember_user_call_static(&full[..p], &full[p + 2..], call);
+                    }
                     return;
                 }
                 let code = &f.code();
