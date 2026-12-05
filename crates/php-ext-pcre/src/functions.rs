@@ -4,7 +4,9 @@
 
 use std::cell::Cell;
 
-use php_pcre::{limit_from_php, MatchConfig, MatchFailure, PregError, Regex, Replacement};
+use php_pcre::{
+    limit_from_php, MatchConfig, MatchFailure, PregError, Regex, Replacement, PREG_OFFSET_CAPTURE,
+};
 use php_runtime::{ArrayKey, HashTable, Value, ZArray, ZStr};
 use php_vm::ext::{Args, ModuleBuilder, Throw, VmResult};
 use php_vm::vm::PendingCall;
@@ -158,14 +160,27 @@ fn do_match(vm: &mut Vm, a: &Args, global: bool) -> VmResult<Value> {
     // built straight from the offsets; everything else goes through
     // `php-pcre`'s general array model.
     let (result, last_error, warning, valid_utf8, matches) =
-        if !global && (!capture || re.name_count() == 0) {
-            // Read in place: no array (`$matches` not passed) or an
-            // unnamed single match built straight from its offsets.
+        if !global && (!capture || re.name_count() == 0 || flags & !PREG_OFFSET_CAPTURE == 0) {
+            // Read in place: no array (`$matches` not passed), or a single
+            // match built straight from its offsets (named groups with no
+            // flag but `PREG_OFFSET_CAPTURE`, as `named_subpats_table`
+            // builds them).
             let result = spans.result();
             let matches = (capture && result != Err(MatchFailure::InvalidOffset)).then(|| {
                 spans.matches().next().map_or_else(
                     || ZArray::from(HashTable::new()),
-                    |m| unnamed_subpats(m, re.capture_count() + 1, flags, re.is_utf()),
+                    |m| {
+                        if re.name_count() == 0 {
+                            unnamed_subpats(m, re.capture_count() + 1, flags, re.is_utf())
+                        } else {
+                            ZArray::from(named_subpats_table(
+                                m,
+                                re.group_names(),
+                                flags & PREG_OFFSET_CAPTURE != 0,
+                                re.is_utf(),
+                            ))
+                        }
+                    },
                 )
             });
             (
@@ -193,6 +208,22 @@ fn do_match(vm: &mut Vm, a: &Args, global: bool) -> VmResult<Value> {
                 spans.warning(),
                 spans.subject_valid_utf8(),
                 matches,
+            )
+        } else if flags == 0 && spans.is_recorded() && !spans.has_marks() {
+            // Named groups in pattern order: each set also under its name.
+            let matches = ZArray::from(match_all_named_table(
+                &spans,
+                subject.as_bytes(),
+                re.group_names(),
+                re.capture_count() + 1,
+                re.is_utf(),
+            ));
+            (
+                spans.result(),
+                spans.last_error(),
+                spans.warning(),
+                spans.subject_valid_utf8(),
+                Some(matches),
             )
         } else {
             let out = spans.into_outcome();
@@ -303,7 +334,7 @@ fn in_place_first(re: &Regex, cfg: &MatchConfig, subject: &ZStr) -> Option<InPla
     let found = php_pcre::match_first(re, cfg, subject.as_bytes(), true, |m| {
         if memory::try_check(memory::match_size(&m, re, 0)) {
             Some(match names {
-                Some(names) => named_subpats_table(m, names, utf),
+                Some(names) => named_subpats_table(m, names, false, utf),
                 None => unnamed_subpats_table(m, num_subpats, 0, utf),
             })
         } else {
