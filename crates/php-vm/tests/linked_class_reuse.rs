@@ -325,3 +325,52 @@ fn classes_with_autoloaded_dependencies_are_kept() {
     assert_ne!(addrs[0].1, 0);
     assert_eq!(addrs[1], addrs[2]);
 }
+
+/// Anonymous classes of a cached script keep the names they were compiled
+/// with in every request, whatever order the scripts are included in, and
+/// the counter in their names counts the process's compiles, as with
+/// php-src's opcache (`CG(rtd_key_counter)`). Before, a script compiled
+/// from another counter value than the request's was compiled again.
+/// Expected names from `/usr/bin/php8.5 -d opcache.enable=1 -S`, one
+/// request after another.
+#[test]
+fn anonymous_classes_of_cached_scripts_keep_their_names() {
+    Vm::set_compile_hook(compile_and_keep);
+    Vm::set_precompiled_hook(kept_unit);
+    let show = "echo str_replace(\"\\0\", '|', get_class($x) . ' ' . get_class($y)), \"\\n\";\n$z = new class {}; echo str_replace(\"\\0\", '|', get_class($z)), \"\\n\";\n";
+    let r1 =
+        format!("<?php\n$x = require __DIR__ . '/a.php'; $y = require __DIR__ . '/b.php';\n{show}");
+    let r2 =
+        format!("<?php\n$y = require __DIR__ . '/b.php'; $x = require __DIR__ . '/a.php';\n{show}");
+    let t = tree(
+        "anon",
+        &[
+            ("a.php", "<?php\nreturn new class { public $v = 'a'; };\n"),
+            ("b.php", "<?php\nreturn new class { public $v = 'b'; };\n"),
+            ("r1.php", &r1),
+            ("r2.php", &r2),
+        ],
+    );
+    let d = t.0.display().to_string();
+    let sink = Sink::default();
+    let mut vm = Vm::new(&VmOptions::default(), Box::new(sink.clone()));
+    for r in ["r1", "r2", "r1", "r2"] {
+        sink.0.borrow_mut().clear();
+        vm.run_script(
+            format!("<?php\nrequire '{d}/{r}.php';\n").as_bytes(),
+            "index.php",
+        );
+        let own = if r == "r1" {
+            "r1.php:4$0"
+        } else {
+            "r2.php:4$3"
+        };
+        assert_eq!(
+            String::from_utf8_lossy(&sink.0.borrow()),
+            format!(
+                "class@anonymous|{d}/a.php:2$1 class@anonymous|{d}/b.php:2$2\nclass@anonymous|{d}/{own}\n"
+            )
+        );
+        vm.request_reset();
+    }
+}

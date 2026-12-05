@@ -281,17 +281,20 @@ impl Vm {
     /// Makes a unit from the script cache current, repeating what
     /// compiling it did ([`compiler::UnitMeta`]): the anonymous class
     /// counter, `__COMPILER_HALT_OFFSET__`, the auto-globals it names and
-    /// the registration of its declarations. Returns `false` (the caller
-    /// then compiles the file) when the unit declares anonymous classes
-    /// named for a different counter than the current one.
+    /// the registration of its declarations. Always `true` (the caller
+    /// would compile the file otherwise).
+    ///
+    /// Anonymous classes keep the names they were compiled with, whatever
+    /// the counter is now, as a script opcache holds keeps php-src's
+    /// (`CG(rtd_key_counter)` counts compiles, per process, and a cache hit
+    /// compiles nothing). The counter moves past the unit's names, so no
+    /// later compile of this request reuses one. (Refusing a unit compiled
+    /// from another counter recompiled each MediaWiki file with an
+    /// anonymous class in every request: ~35M instructions of 3 pages.)
     pub fn install_cached_unit(&mut self, unit: &Rc<CompiledUnit>, filename: &ZStr) -> bool {
         let meta = &unit.meta;
-        let declares_anon = unit.anon_end != meta.anon_base;
-        if declares_anon && meta.anon_base != self.anon_counter {
-            return false;
-        }
-        if declares_anon {
-            self.anon_counter = unit.anon_end;
+        if unit.anon_end != meta.anon_base {
+            self.anon_counter = self.anon_counter.max(unit.anon_end);
         }
         for &i in &meta.auto_globals {
             crate::auto_globals::note_compiled_index(i);
@@ -416,6 +419,11 @@ impl Vm {
         is_eval: bool,
         skip_shebang: bool,
     ) -> VmResult<CompileOutcome> {
+        // `BUZZS_CALL_STATS`: which files are compiled, and how often (a
+        // script the opcache should hold, compiled on every request).
+        if crate::callstats::enabled() && !is_eval {
+            crate::callstats::note(format!("compile:{}", filename.to_string_lossy()));
+        }
         if NUMBER_ON_COMPILE.with(|c| c.replace(false)) && !is_eval {
             let _ = php_runtime::Resource::take_number();
         }
