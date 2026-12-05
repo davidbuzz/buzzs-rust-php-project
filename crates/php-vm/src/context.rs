@@ -40,7 +40,6 @@ impl Vm {
     /// ([`php_support::output::write_quiet`]): `false` leaves the operand
     /// and the output as they were, for the generic op.
     pub(crate) fn echo_op_fast(&mut self, a: Operand) -> bool {
-        let mut buf = [0u8; php_runtime::string::LONG_MAX_LEN];
         let headers_sent = self.headers_sent;
         let operand = match a {
             Operand::Cv(cv) => self.frame().peek_cv(cv, |s| match s {
@@ -71,11 +70,16 @@ impl Vm {
             return false;
         };
         let done = match &operand {
-            Err(i) => php_support::output::write_quiet(
-                self,
-                php_runtime::string::format_long(*i, &mut buf),
-                headers_sent,
-            ),
+            // The digits' buffer only for an int: zeroing it cost every
+            // string's echo too.
+            Err(i) => {
+                let mut buf = [0u8; php_runtime::string::LONG_MAX_LEN];
+                php_support::output::write_quiet(
+                    self,
+                    php_runtime::string::format_long(*i, &mut buf),
+                    headers_sent,
+                )
+            }
             Ok(s) => php_support::output::write_quiet(self, s.as_bytes(), headers_sent),
         };
         if !done {

@@ -485,6 +485,11 @@ struct St {
     /// The frame itself, for what is not a slot (`$this`, the op array).
     #[allow(dead_code)] // for the family modules
     f: *mut Frame,
+    /// The VM whose newest frame `f` is, for the rows the core runs with it
+    /// in place ([`echo_in_core`]); null where the slots are not the
+    /// frame's own (a light run, a thin handler, the JIT's planning): those
+    /// rows then leave the core as before.
+    vm: *mut Vm,
 }
 
 /// The compiled-variable slot at byte offset `off`.
@@ -525,6 +530,7 @@ unsafe fn frame_st(f: *mut Frame) -> St {
         tmps: fr.slots.tmps_mut().as_mut_ptr().cast(),
         lits: fr.code().literals.as_ptr().cast(),
         f,
+        vm: std::ptr::null_mut(),
     }
 }
 
@@ -1167,6 +1173,18 @@ macro_rules! tape_ops {
                                 }
                             }
                             _ => return Out { ip, at: ip, why: WHY_CALL },
+                        }
+                    }
+                    // `echo` of a string or an int, written in place: no
+                    // round out of the core and back for it (a template's
+                    // loop echoes far more than it calls). Anything else
+                    // leaves with the VM row, nothing changed.
+                    TOp::EchoV if !st.vm.is_null() && echo_in_core(st.vm, inst) => {
+                        let at = ip;
+                        ip = ip.add(1);
+                        // The VM row's safe point after the op.
+                        if crate::interrupt::safe_point_due() {
+                            return Out { ip, at, why: WHY_POLL };
                         }
                     }
                     TOp::VmOp | TOp::BindGlobalV | TOp::BindStaticV | TOp::EchoV => {
@@ -2465,6 +2483,8 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                     tmps: f.slots.tmps_mut().as_mut_ptr().cast(),
                     lits: lits.as_ptr().cast(),
                     f: std::ptr::from_mut(f),
+                    // Not used again until the core returns.
+                    vm: std::ptr::from_mut(vm),
                 };
                 // SAFETY: the frame is `usable` for this tape (tested
                 // above; a hot op that attaches a symbol table sends the
@@ -2521,7 +2541,11 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                             ENTERED
                         } else {
                             // SAFETY: as above.
-                            run_call(vm, &mut prep, c, ops, lits, at, unsafe { &*out.ip })
+                            let inst = unsafe { &*out.ip };
+                            match builtin_call_step(vm, &mut prep, ops, at, inst) {
+                                Some(next) => next,
+                                None => run_call(vm, &mut prep, c, ops, lits, at, inst),
+                            }
                         };
                         if next == ENTERED {
                             // The call was entered: the tape goes on in the
@@ -2963,6 +2987,7 @@ unsafe fn light_run(vm: &mut Vm, code: &OpArray, plan: &calls::Plan) -> usize {
         lits,
         // (Not read by the instructions a leaf has: `leaf_safe`.)
         f: std::ptr::from_mut(f),
+        vm: std::ptr::null_mut(),
     };
     // SAFETY: the callee's tape, from its first op; the light slots are
     // sized for its code.
@@ -3058,6 +3083,60 @@ fn flush(vm: &mut Vm, prep: &mut Option<calls::Prepared>) {
 fn flush_cold(vm: &mut Vm, prep: &mut Option<calls::Prepared>) {
     if let Some(call) = prep.take() {
         calls::materialize(vm, call);
+    }
+}
+
+/// The commonest call instructions of builtins, ahead of [`run_call`]
+/// (whose entry and exit, saving the registers its many arms need, cost
+/// more than these steps): a `CALL_QUICK` or `CALL_DIRECT1` `InitFCall`
+/// without a namespace fallback, which only prepares the call, and a `Send`
+/// to such a prepared call. The same functions as `run_call`'s arms, in
+/// the same order; `None`, nothing changed but a prepared call flushed
+/// (which `run_call` does first anyway), for anything else.
+#[inline(never)]
+fn builtin_call_step(
+    vm: &mut Vm,
+    prep: &mut Option<calls::Prepared>,
+    ops: &[Op],
+    at: usize,
+    inst: &Inst,
+) -> Option<usize> {
+    match ops.get(at)? {
+        &Op::InitFCall {
+            name,
+            fallback: None,
+            ..
+        } => {
+            let call = match inst.k {
+                calls::CALL_QUICK => {
+                    flush(vm, prep);
+                    calls::prepare_quick(vm, name, inst.e, inst.d, at)?
+                }
+                calls::CALL_DIRECT1 => {
+                    flush(vm, prep);
+                    calls::prepare_direct1(vm, name, at)?
+                }
+                _ => return None,
+            };
+            *prep = Some(call);
+            Some(at + 1)
+        }
+        Op::Send { src } => {
+            let call = prep.as_mut()?;
+            if let Some(id) = call.quick_id() {
+                let next = calls::quick_send(vm, id, src, ops, at)?;
+                *prep = None;
+                Some(next)
+            } else {
+                let id = call.direct1_id()?;
+                let next = calls::direct_send(vm, call, id, ops, at, CALLED)?;
+                if next & CALLED != 0 {
+                    *prep = None;
+                }
+                Some(next)
+            }
+        }
+        _ => None,
     }
 }
 
@@ -4149,6 +4228,25 @@ fn echo_row(vm: &mut Vm, inst: &Inst, at: usize) -> usize {
     } else {
         DECLINED
     }
+}
+
+/// [`TOp::EchoV`] inside the core ([`St::vm`]): [`echo_row`]'s fast path,
+/// `false` with the operand and the output as they were.
+///
+/// # Safety
+/// `vm` is the VM whose newest frame the core runs on, not otherwise
+/// borrowed while the core runs; the echo leaves the frame's slot vectors
+/// where they are (it takes a temporary's value at most, and runs no user
+/// code: `echo_op_fast`).
+#[inline(never)]
+unsafe fn echo_in_core(vm: *mut Vm, inst: &Inst) -> bool {
+    let a = match inst.k {
+        ECHO_CV => Operand::Cv(inst.a),
+        ECHO_LIT => Operand::Lit(inst.a),
+        _ => Operand::Tmp(inst.a),
+    };
+    // SAFETY: the caller's contract.
+    unsafe { (*vm).echo_op_fast(a) }
 }
 
 /// [`TOp::BindGlobalV`]: [`bind_global`] of the row's operands.
