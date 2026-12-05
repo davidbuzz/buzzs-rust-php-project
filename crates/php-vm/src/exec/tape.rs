@@ -3180,8 +3180,7 @@ unsafe fn direct_in_core(
                 ..
             }),
         ) => {
-            if let Some((call, next)) = calls::prepare_direct1_at(vm, name, ops, at) {
-                *prep = Some(call);
+            if let Some(next) = calls::prepare_direct1_at(vm, name, ops, at, prep) {
                 return next;
             }
         }
@@ -3244,8 +3243,7 @@ fn run_call(
             // `f(<expression>)` of a builtin with a direct function: its
             // `Send` makes the call (`calls::direct1_send`).
             if inst.k == calls::CALL_DIRECT1 {
-                if let Some((call, next)) = calls::prepare_direct1_at(vm, name, ops, at) {
-                    *prep = Some(call);
+                if let Some(next) = calls::prepare_direct1_at(vm, name, ops, at, prep) {
                     return next;
                 }
             }

@@ -2747,12 +2747,14 @@ fn direct_args_shape(code: &OpArray, i: usize) -> bool {
     false
 }
 
-/// Prepares the call [`direct1_call`] marked at `at` when the site's cache
+/// Prepares the call [`direct1_call`] marked at `at` (`n` of its arguments
+/// already counted) when the site's cache
 /// holds a builtin with a direct function that takes its first argument
 /// by value: nothing is readied ([`Callee::Direct`]); the argument's
 /// `Send` makes the call ([`direct1_send`]), or the call becomes the
 /// generic pending call ([`materialize`]).
-pub(super) fn prepare_direct1(vm: &mut Vm, name: u32, at: usize) -> Option<Prepared> {
+#[inline]
+pub(super) fn prepare_direct1(vm: &mut Vm, name: u32, at: usize, n: usize) -> Option<Prepared> {
     if vm.observer.enabled {
         return None;
     }
@@ -2775,7 +2777,7 @@ pub(super) fn prepare_direct1(vm: &mut Vm, name: u32, at: usize) -> Option<Prepa
     };
     Some(Prepared {
         callee: Callee::Direct(id, u32::try_from(at).ok()?),
-        n: 0,
+        n,
         limit: LEAF_ARGS,
         calls_len: caller.calls().len(),
         fcall: true,
@@ -2798,8 +2800,8 @@ pub(super) fn prepare_direct1_at(
     name: u32,
     ops: &[Op],
     at: usize,
-) -> Option<(Prepared, usize)> {
-    let mut call = prepare_direct1(vm, name, at)?;
+    prep: &mut Option<Prepared>,
+) -> Option<usize> {
     let mut k = 0;
     while k + 1 < LEAF_ARGS
         && matches!(
@@ -2812,8 +2814,10 @@ pub(super) fn prepare_direct1_at(
     {
         k += 1;
     }
-    call.n = k;
-    Some((call, at + 1 + k))
+    // Made where it is kept: returned and moved twice, the call's fields
+    // were copied ~20 instructions a call.
+    *prep = Some(prepare_direct1(vm, name, at, k)?);
+    Some(at + 1 + k)
 }
 
 /// A `Send` (at `at`) of a call [`prepare_direct1`] prepared: one before
