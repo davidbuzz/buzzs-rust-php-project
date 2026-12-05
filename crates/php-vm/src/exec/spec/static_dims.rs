@@ -17,7 +17,7 @@
 //! Zend/zend_execute.c `zend_fetch_static_property_address`.
 
 use super::dims::{is_dims_value, plain_dims};
-use super::{assign_dims, dims_value_of, release_place_str_tmps, write_keys_in};
+use super::{assign_dims, dims_value_of, release_place_str_tmps, write_keys_in, NO_KEYS};
 use crate::opcode::{ClassSpec, Operand, PlaceBase, PlaceId, Seg};
 use crate::vm::Frame;
 use php_runtime::Value;
@@ -129,7 +129,8 @@ pub(in crate::exec) fn assign_static_dims_in(
     if !is_static_dims(f, pid) {
         return Err(v);
     }
-    let Some((mut keys, n)) = write_keys_in(f, pid) else {
+    let mut keys = NO_KEYS;
+    let Some(n) = write_keys_in(f, pid, &mut keys) else {
         return Err(v);
     };
     let Some((cell, _)) = crate::rtcache::static_place_cell_in(f, pid) else {

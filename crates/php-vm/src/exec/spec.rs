@@ -644,21 +644,34 @@ const MAX_WRITE_DIMS: usize = 4;
 /// The keys of the dimension chain `place` of frame `f` (and how many):
 /// every segment a dimension whose offset peeks as an int or a string
 /// ([`dim_key_in`]), at most [`MAX_WRITE_DIMS`] of them. All are computed
-/// before a write walk changes anything.
-fn write_keys_in(f: &Frame, place: PlaceId) -> Option<([Option<ArrayKey>; MAX_WRITE_DIMS], usize)> {
+/// before a write walk changes anything. The keys go to `keys` (all
+/// `None` on entry: [`NO_KEYS`]); the count comes back.
+#[inline]
+fn write_keys_in(
+    f: &Frame,
+    place: PlaceId,
+    keys: &mut [Option<ArrayKey>; MAX_WRITE_DIMS],
+) -> Option<usize> {
     let segs = &f.code().places.get(place as usize)?.segs;
-    if segs.len() > MAX_WRITE_DIMS {
+    let n = segs.len();
+    if n > MAX_WRITE_DIMS {
         return None;
     }
-    let mut keys: [Option<ArrayKey>; MAX_WRITE_DIMS] = Default::default();
-    for (key, seg) in keys.iter_mut().zip(segs) {
-        let Seg::Dim(dim) = seg else {
+    for (i, seg) in segs.iter().enumerate() {
+        let Seg::Dim(dim) = *seg else {
             return None;
         };
-        *key = Some(dim_key_in(f, *dim)?);
+        let key = dim_key_in(f, dim)?;
+        // `i < n <= MAX_WRITE_DIMS`; the slot is still `None`.
+        if let Some(slot) = keys.get_mut(i) {
+            *slot = Some(key);
+        }
     }
-    Some((keys, segs.len()))
+    Some(n)
 }
+
+/// A fresh key buffer for [`write_keys_in`].
+const NO_KEYS: [Option<ArrayKey>; MAX_WRITE_DIMS] = [None, None, None, None];
 
 /// Releases the consumed string temporaries among the offsets of `place`
 /// of frame `f` (see [`release_str_tmp_in`]).
@@ -1366,7 +1379,8 @@ impl Vm {
         if p.segs.is_empty() {
             return false;
         }
-        let Some((keys, n)) = write_keys_in(f, place) else {
+        let mut keys = NO_KEYS;
+        let Some(n) = write_keys_in(f, place, &mut keys) else {
             return false;
         };
         let add = match plain_value_in(f, val) {
