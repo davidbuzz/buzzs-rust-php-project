@@ -201,7 +201,7 @@ impl Vm {
             }
             _ => {
                 // `is_protected_compatible_scope(prototype->ce, scope)`.
-                let ok = scope.is_some_and(|s| match self.prop_proto_class(pi) {
+                let ok = scope.is_some_and(|s| match self.prop_proto_class_from(cls, pi) {
                     Some(root) => s.is_subclass_of(&root) || root.is_subclass_of(s),
                     None => true,
                 });
@@ -217,7 +217,29 @@ impl Vm {
     /// `prop_info->prototype->ce`: the class of the topmost non-private
     /// declaration of an instance property.
     fn prop_proto_class(&self, pi: &PropInfo) -> Option<Rc<Class>> {
-        let mut root = self.class_by_name(&pi.class)?;
+        self.class_by_name(&pi.class)
+            .map(|root| Self::prop_proto_above(root, pi))
+    }
+
+    /// [`Vm::prop_proto_class`] of a property of class `cls` (`pi` from
+    /// its property table): the declaring class is `cls` or one of its
+    /// ancestors, found by walking up from `cls` instead of by name in the
+    /// class table (a lower-casing and a lookup on every miss of the
+    /// property cache); by name when the walk does not meet it.
+    fn prop_proto_class_from(&self, cls: &Rc<Class>, pi: &PropInfo) -> Option<Rc<Class>> {
+        let mut c = cls;
+        while !c.name.eq_ignore_ascii_case(pi.class.as_bytes()) {
+            match &c.parent {
+                Some(p) => c = p,
+                None => return self.prop_proto_class(pi),
+            }
+        }
+        Some(Self::prop_proto_above(c.clone(), pi))
+    }
+
+    /// The topmost class from `root` up whose declaration of `pi`'s
+    /// property is an instance property that is not private.
+    fn prop_proto_above(mut root: Rc<Class>, pi: &PropInfo) -> Rc<Class> {
         while let Some(p) = root.parent.clone() {
             if p.prop_map
                 .get(&pi.name)
@@ -228,7 +250,7 @@ impl Vm {
                 break;
             }
         }
-        Some(root)
+        root
     }
 
     fn guard_active(&self, o: &Obj, name: &ZStr, kind: u8) -> bool {
@@ -246,9 +268,7 @@ impl Vm {
             // A proxy's guard covers its instance: the frames' `$this` are
             // tested for being the proxy first, which nearly none is, and
             // only then looked up in the set.
-            || self
-                .frames
-                .iter()
+            || self.walk_frames()
                 .filter_map(|f| f.this())
                 .any(|this| {
                     object::data(this)
@@ -334,9 +354,7 @@ impl Vm {
     /// Whether the current code is a hook of property `pi` on `o`.
     fn in_hook(&self, pi: &PropInfo, o: &Obj) -> bool {
         let Some(f) = self
-            .frames
-            .iter()
-            .rev()
+            .walk_frames()
             .find(|f| f.kind() != crate::vm::FrameKind::Builtin)
         else {
             return false;
@@ -968,9 +986,7 @@ impl Vm {
     /// (`zend_get_called_scope`).
     fn asym_error_scope(&self) -> String {
         let called = self
-            .frames
-            .iter()
-            .rev()
+            .walk_frames()
             .find(|f| f.kind() != crate::vm::FrameKind::Builtin)
             .and_then(|f| f.called().cloned().or_else(|| f.scope().cloned()));
         scope_display(called.as_ref())
@@ -1116,9 +1132,7 @@ impl Vm {
             return Ok(v);
         }
         let strict = self
-            .frames
-            .iter()
-            .rev()
+            .walk_frames()
             .find(|f| f.kind() != crate::vm::FrameKind::Builtin)
             .is_some_and(|f| f.code().strict_types);
         self.coerce_prop_with(o, pi, v, strict)
@@ -1144,8 +1158,9 @@ impl Vm {
             strict,
             internal_arg: None,
         };
-        let ty = ty.clone();
-        if self.verify_type(&ty, &mut v, &ctx)? {
+        // (The declaration itself, not a copy: its lazily filled class
+        // lookups and learned class stay for the next write.)
+        if self.verify_type(ty, &mut v, &ctx)? {
             return Ok(v);
         }
         let tyname = ty.display(None, None, None);
@@ -1926,7 +1941,7 @@ impl Vm {
         }
         let lazy_target = self.lazy_object_for_write(o, name)?;
         let o = &lazy_target;
-        if crate::place::take_nonvar_ref(self.frames.len()) {
+        if crate::place::take_nonvar_ref(self.frame_key()) {
             return self.assign_property_nonvar_ref(o, name, r.deref());
         }
         if let Some(r) = self.assign_uninit_typed_prop_ref(o, name, &r)? {

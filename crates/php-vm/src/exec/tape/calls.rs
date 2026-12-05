@@ -70,7 +70,11 @@ pub(super) const CALL_IN_PLACE: u8 = 1;
 /// call.)
 pub(super) fn lower(code: &OpArray, i: usize) -> Option<Inst> {
     let mut inst = lower_call(code, i)?;
-    if inst.op == TOp::CallInit && inst.k != CALL_QUICK && inst.k != CALL_NEW {
+    if inst.op == TOp::CallInit
+        && inst.k != CALL_QUICK
+        && inst.k != CALL_NEW
+        && inst.k != CALL_DIRECT1
+    {
         if in_place_site(code, i) {
             inst.e = CALL_IN_PLACE;
         } else if direct_site(code, i) {
@@ -95,6 +99,14 @@ fn lower_call(code: &OpArray, i: usize) -> Option<Inst> {
                 ..plain(TOp::CallInit)
             })
         }
+        // A builtin with a direct function called with one computed
+        // argument (`array_keys($this->map)`, `strtolower($a['k'])`): the
+        // argument's ops run on the tape, its `Send` makes the call
+        // ([`prepare_direct1`], [`direct1_send`]).
+        Op::InitFCall { .. } if direct1_call(code, i) => Some(Inst {
+            k: CALL_DIRECT1,
+            ..plain(TOp::CallInit)
+        }),
         // `new C` with nothing to evaluate before its constructor call
         // (`skip`: the op after that call): the class literal in `a`, the
         // result temporary in `b` and the jump to `skip` in `c`, for the
@@ -236,10 +248,22 @@ fn lower_call(code: &OpArray, i: usize) -> Option<Inst> {
             if direct_src(code, src)
                 && call_start_at(code, i).is_some_and(|s| {
                     preparable(&code.ops[s])
-                        && (matches!(code.ops[s], Op::New { .. }) || stays_prepared(code, s))
+                        && (matches!(code.ops[s], Op::New { .. })
+                            || stays_prepared(code, s)
+                            // A direct builtin's call ([`direct1_call`]):
+                            // its argument ops may run with the VM; the
+                            // prepared call holds nothing meanwhile.
+                            || direct1_call(code, s))
                 }) =>
         {
-            Some(plain(TOp::CallSend))
+            // A direct builtin's argument is marked as its `InitFCall` is
+            // ([`CALL_DIRECT1`]): the core makes such calls in place
+            // (`tape::direct_in_core`).
+            let direct = call_start_at(code, i).is_some_and(|s| direct1_call(code, s));
+            Some(Inst {
+                k: if direct { CALL_DIRECT1 } else { 0 },
+                ..plain(TOp::CallSend)
+            })
         }
         _ => None,
     }
@@ -417,6 +441,9 @@ pub(super) const CALL_NEW: u8 = 2;
 /// The mark of a `CallInit` instruction whose call site may have a call
 /// plan ([`Plan`], [`call_plain`]).
 pub(super) const CALL_PLAN: u8 = 3;
+/// The `k` of a `CallInit` instruction of a direct builtin's call with one
+/// computed argument ([`direct1_call`]).
+pub(super) const CALL_DIRECT1: u8 = 4;
 
 /// The most arguments a call plan passes.
 const PLAN_ARGS: usize = 6;
@@ -2267,7 +2294,7 @@ fn new_checked(
     };
     site.params.fill(u32::MAX);
     if uf.call_shape() == CallShape::TYPED {
-        for (mask, p) in site.params.iter_mut().zip(&uf.params) {
+        for (mask, p) in site.params.iter_mut().zip(uf.params.iter()) {
             if let Some(ty) = p.ty.as_ref().filter(|ty| !ty.is_mixed()) {
                 *mask = ty.mask;
                 site.typed = true;
@@ -2594,13 +2621,23 @@ fn quick_call(code: &OpArray, i: usize) -> Option<(u8, u32)> {
         return None;
     };
     let quick = crate::special::quick_id(lc.as_bytes())?;
+    one_computed_arg(code, i).then_some(quick)
+}
+
+/// Whether the call `InitFCall` at `i` started passes one argument, a
+/// temporary its own ops compute (no other call among them), sent right
+/// before the `DoCall`.
+fn one_computed_arg(code: &OpArray, i: usize) -> bool {
     let mut j = i + 1;
     loop {
-        match code.ops.get(j)? {
+        let Some(op) = code.ops.get(j) else {
+            return false;
+        };
+        match op {
             Op::Send {
                 src: ArgSrc::Val(Operand::Tmp(_)) | ArgSrc::CallResult(Operand::Tmp(_)),
             } => {
-                return matches!(code.ops.get(j + 1)?, Op::DoCall { .. }).then_some(quick);
+                return matches!(code.ops.get(j + 1), Some(Op::DoCall { .. }));
             }
             // Another argument, or another call: not this shape.
             Op::Send { .. }
@@ -2619,10 +2656,273 @@ fn quick_call(code: &OpArray, i: usize) -> Option<(u8, u32)> {
             | Op::InitMethodCall { .. }
             | Op::InitStaticCall { .. }
             | Op::InitParentHook { .. }
-            | Op::New { .. } => return None,
+            | Op::New { .. } => return false,
             _ => j += 1,
         }
     }
+}
+
+/// Whether `InitFCall` at `i` calls a builtin with a direct function by
+/// its name (no namespace fallback) with one computed argument
+/// ([`one_computed_arg`]), and is no quick call.
+fn direct1_call(code: &OpArray, i: usize) -> bool {
+    let Some(Op::InitFCall {
+        name,
+        fallback: None,
+        ..
+    }) = code.ops.get(i)
+    else {
+        return false;
+    };
+    let Some(Value::Str(lc)) = code.literals.get(*name as usize) else {
+        return false;
+    };
+    crate::special::quick_id(lc.as_bytes()).is_none()
+        && crate::special::leaf_id(lc.as_bytes()) >= crate::direct::BASE
+        && direct_args_shape(code, i)
+}
+
+/// Ops scanned at most for a [`direct1_call`]'s arguments.
+const DIRECT_SCAN: usize = 64;
+
+/// Whether the call `InitFCall` at `i` started passes at most
+/// [`LEAF_ARGS`] arguments, each a literal or a temporary (computed by
+/// its own ops, no other call among them; at least one), with a `Send`
+/// right before the `DoCall`. A variable only comes after the last
+/// computed one, with nothing but `Send`s of literals and variables
+/// between it and the `DoCall`: an argument computed after it may run
+/// code (`__get`) that changes it, and the call reads its arguments at its
+/// last `Send`.
+fn direct_args_shape(code: &OpArray, i: usize) -> bool {
+    let mut sends = 0;
+    let mut tmps = 0;
+    // A variable was sent: only `Send`s of literals and variables follow.
+    let mut tail = false;
+    for j in i + 1..(i + 1 + DIRECT_SCAN).min(code.ops.len()) {
+        let op = &code.ops[j];
+        if tail && !matches!(op, Op::Send { .. } | Op::DoCall { .. }) {
+            return false;
+        }
+        match op {
+            Op::Send {
+                src: ArgSrc::Val(Operand::Tmp(_)) | ArgSrc::CallResult(Operand::Tmp(_)),
+            } => {
+                if tail {
+                    return false;
+                }
+                sends += 1;
+                tmps += 1;
+            }
+            Op::Send {
+                src: ArgSrc::Val(Operand::Lit(_)),
+            } => sends += 1,
+            Op::Send { src } if tmps > 0 && direct_var(code, src).is_some() => {
+                sends += 1;
+                tail = true;
+            }
+            Op::DoCall { .. } => {
+                return tmps > 0
+                    && sends <= LEAF_ARGS
+                    && matches!(code.ops.get(j - 1), Some(Op::Send { .. }));
+            }
+            Op::Send { .. }
+            | Op::SendNamed { .. }
+            | Op::SendUnpack { .. }
+            | Op::SendPlaceholder { .. }
+            | Op::CallableConvert { .. }
+            | Op::CallablePartial { .. }
+            | Op::FramelessICall(_)
+            | Op::InitFCall { .. }
+            | Op::InitDynCall { .. }
+            | Op::InitUserCall { .. }
+            | Op::SendUser { .. }
+            | Op::SendArray { .. }
+            | Op::InitMethodCall { .. }
+            | Op::InitStaticCall { .. }
+            | Op::InitParentHook { .. }
+            | Op::New { .. } => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Prepares the call [`direct1_call`] marked at `at` (`n` of its arguments
+/// already counted) when the site's cache
+/// holds a builtin with a direct function that takes its first argument
+/// by value: nothing is readied ([`Callee::Direct`]); the argument's
+/// `Send` makes the call ([`direct1_send`]), or the call becomes the
+/// generic pending call ([`materialize`]).
+#[inline]
+pub(super) fn prepare_direct1(vm: &mut Vm, name: u32, at: usize, n: usize) -> Option<Prepared> {
+    if vm.observer.enabled {
+        return None;
+    }
+    let caller = vm.frames.last()?;
+    let id = {
+        let cache = caller.code().fcall_cache.try_borrow().ok()?;
+        let entry = cache.get(name as usize)?.as_ref()?;
+        let crate::opcode::CachedFuncKind::Builtin(b) = &entry.func else {
+            return None;
+        };
+        let id = b.leaf_id();
+        if id < crate::direct::BASE
+            || b.flags & (flags::DEPRECATED | flags::NODISCARD) != 0
+            || b.plain_call_known().0 != PlainCall::Named
+            || b.sends_ref_within(LEAF_ARGS)
+        {
+            return None;
+        }
+        id
+    };
+    Some(Prepared {
+        callee: Callee::Direct(id, u32::try_from(at).ok()?),
+        n,
+        limit: LEAF_ARGS,
+        calls_len: caller.calls().len(),
+        fcall: true,
+        by_name: true,
+        closure: false,
+        binds: false,
+        ctor: false,
+    })
+}
+
+/// [`prepare_direct1`], and the literal arguments right after the
+/// `InitFCall` at `at` counted at once (`implode(', ', $a)`'s glue): a
+/// literal reads the same whenever it is read, and each of their `Send`s
+/// left the core only to be counted ([`direct_send`]); [`materialize`]
+/// sends them from the ops as it sends counted ones. At least one `Send`
+/// is left before the `DoCall` (the one that makes the call). Returns the
+/// prepared call and the op to continue at, past the counted `Send`s.
+pub(super) fn prepare_direct1_at(
+    vm: &mut Vm,
+    name: u32,
+    ops: &[Op],
+    at: usize,
+    prep: &mut Option<Prepared>,
+) -> Option<usize> {
+    let mut k = 0;
+    while k + 1 < LEAF_ARGS
+        && matches!(
+            ops.get(at + 1 + k),
+            Some(Op::Send {
+                src: ArgSrc::Val(Operand::Lit(_))
+            })
+        )
+        && !matches!(ops.get(at + 2 + k), Some(Op::DoCall { .. }))
+    {
+        k += 1;
+    }
+    // Made where it is kept: returned and moved twice, the call's fields
+    // were copied ~20 instructions a call.
+    *prep = Some(prepare_direct1(vm, name, at, k)?);
+    Some(at + 1 + k)
+}
+
+/// A `Send` (at `at`) of a call [`prepare_direct1`] prepared: one before
+/// the last is only counted (`n`; a literal or a temporary, read at the
+/// last). The last one, right before the `DoCall`, calls the direct
+/// function of leaf class `id` on the arguments, as [`direct_now`] does:
+/// the temporaries are consumed, the result stored in the `DoCall`'s
+/// temporary and the caller's resume point saved; it returns the
+/// `DoCall`'s index with `done_flag`. `None`, nothing changed, when the
+/// function does not answer these arguments: the call becomes the pending
+/// call with the counted arguments sent ([`materialize`]) and the generic
+/// `Send` and `DoCall` run.
+pub(super) fn direct_send(
+    vm: &mut Vm,
+    prep: &mut Prepared,
+    id: u16,
+    ops: &[Op],
+    at: usize,
+    done_flag: usize,
+) -> Option<usize> {
+    let Callee::Direct(_, init) = prep.callee else {
+        return None;
+    };
+    let init = init as usize;
+    // The arguments after this one up to the `DoCall` that are literals or
+    // variables are taken with it: nothing runs before the call, so a
+    // variable is read now as its `Send` would read it, and the call is
+    // made at once, where each such `Send` left the core to be counted
+    // (`implode(', ', $a)`'s first, `number_format($x, 2)`'s last).
+    let (at, taken) = {
+        let caller = vm.frames.last()?;
+        let mut last = at;
+        while let Some(Op::Send { src }) = ops.get(last + 1) {
+            let plain = matches!(src, ArgSrc::Val(Operand::Lit(_)))
+                || (direct_var(caller.code(), src).is_some()
+                    && direct_var_value(caller, src).is_some());
+            if !plain {
+                break;
+            }
+            last += 1;
+        }
+        // (Not counted into `prep.n`, which `materialize` sends if the
+        // call declines: their own `Send`s run then.)
+        if last > at && matches!(ops.get(last + 1), Some(Op::DoCall { .. })) {
+            (last, last - at)
+        } else {
+            (at, 0)
+        }
+    };
+    let Some(&Op::DoCall { dst }) = ops.get(at + 1) else {
+        if prep.n + 1 >= LEAF_ARGS {
+            return None;
+        }
+        // A variable counted now is read at the last `Send` (nothing runs
+        // in between: `direct_args_shape`), or sent by `materialize`
+        // (`call::send_in`): it must be one both read as this `Send` would.
+        if let Some(Op::Send { src }) = ops.get(at) {
+            let caller = vm.frames.last()?;
+            if direct_var(caller.code(), src).is_some() && direct_var_value(caller, src).is_none() {
+                return None;
+            }
+        }
+        prep.n += 1;
+        return Some(at + 1);
+    };
+    let mut tmps: [Option<u32>; LEAF_ARGS] = [None; LEAF_ARGS];
+    let v = {
+        let caller = vm.frames.last()?;
+        let mut sent: [&Value; LEAF_ARGS] = [&Value::Null; LEAF_ARGS];
+        let mut n = 0;
+        for op in ops.get(init + 1..=at)? {
+            let Op::Send { src } = op else {
+                continue;
+            };
+            if n >= LEAF_ARGS {
+                return None;
+            }
+            sent[n] = match *src {
+                ArgSrc::Val(Operand::Lit(l)) => caller.code().literals.get(l as usize)?,
+                ArgSrc::Val(Operand::Tmp(t)) | ArgSrc::CallResult(Operand::Tmp(t)) => {
+                    tmps[n] = Some(t);
+                    let arg = caller.slots.tmps().get(t as usize)?;
+                    if matches!(arg, Value::Reference(_)) {
+                        return None;
+                    }
+                    arg
+                }
+                ref src => direct_var_value(caller, src)?,
+            };
+            n += 1;
+        }
+        if n != prep.n + 1 + taken {
+            return None;
+        }
+        crate::direct::eval(vm, id, &sent[..n])?
+    };
+    let caller = vm.frames.last_mut()?;
+    for t in tmps.iter().flatten() {
+        if let Some(slot) = caller.slots.tmps_mut().get_mut(*t as usize) {
+            drop(std::mem::take(slot));
+        }
+    }
+    caller.set_ip(at + 2);
+    vm.put_call_result(dst, v);
+    Some((at + 1) | done_flag)
 }
 
 /// Whether a call started by `op` may be prepared ([`prepare`],
@@ -2742,6 +3042,31 @@ pub(crate) fn place_cv(code: &OpArray, pid: u32) -> Option<u32> {
     }
 }
 
+/// The variable a `Send` of a [`direct1_call`] passes by value: a
+/// compiled variable, or a place that is one.
+fn direct_var(code: &OpArray, src: &ArgSrc) -> Option<u32> {
+    match *src {
+        ArgSrc::Val(Operand::Cv(cv)) => Some(cv),
+        ArgSrc::Place(pid) => place_cv(code, pid),
+        _ => None,
+    }
+}
+
+/// The value of the variable [`direct_var`] finds in `src`, when the frame
+/// has no attached symbol table and it is defined and no reference (the
+/// generic `Send` warns of an undefined one, and passes a reference's
+/// value).
+fn direct_var_value<'f>(caller: &'f crate::vm::Frame, src: &ArgSrc) -> Option<&'f Value> {
+    if caller.symtab_attached() {
+        return None;
+    }
+    let cv = direct_var(caller.code(), src)?;
+    match caller.slots.cvs().get(cv as usize)?.get()? {
+        Value::Reference(_) => None,
+        v => Some(v),
+    }
+}
+
 /// What a prepared call calls.
 enum Callee {
     /// A user function, method or closure: its frame is readied, and the
@@ -2755,6 +3080,10 @@ enum Callee {
     /// its `InitFCall`. Nothing is readied: the `Send` computes the result
     /// ([`quick_send`]), or the call becomes the generic pending call.
     Quick(u8, u32),
+    /// A builtin with a direct function and one computed argument
+    /// ([`prepare_direct1`]): its leaf class and the index of its
+    /// `InitFCall`; readied as a quick call is.
+    Direct(u16, u32),
 }
 
 /// A call prepared by [`prepare`]: the function, how many arguments
@@ -4102,7 +4431,10 @@ pub(super) fn generic_now(
                     let v = generic_arg(caller, src)?;
                     if let Some(last) = last {
                         let bits = table.get(n).copied().unwrap_or(last);
-                        if !crate::func::accepted_param(v, bits, &b, n) {
+                        if !crate::func::accepted_param(v, bits, &b, n)
+                            && !(bits & crate::types::mask::CALLABLE != 0
+                                && crate::call::names_function(&vm.functions, v))
+                        {
                             return None;
                         }
                     }
@@ -5847,7 +6179,7 @@ fn send_in(
         // slot.
         Callee::Native(..) => frame.args_mut().push(Some(v)),
         // (Its `Send` is `quick_send`'s.)
-        Callee::Quick(..) => return false,
+        Callee::Quick(..) | Callee::Direct(..) => return false,
     }
     prep.n = n + 1;
     true
@@ -6008,7 +6340,7 @@ fn place_arg(
             }
         }
         Callee::Native(..) => {}
-        Callee::Quick(..) => return None,
+        Callee::Quick(..) | Callee::Direct(..) => return None,
     }
     caller.send_place_hit(pid)
 }
@@ -6021,7 +6353,7 @@ pub(super) fn send_ref(vm: &mut Vm, prep: &mut Prepared, src: &ArgSrc) -> bool {
     match prep.callee {
         Callee::User(_) => send_ref_user(vm, prep, src),
         Callee::Native(..) => send_ref_native(vm, prep, src),
-        Callee::Quick(..) => false,
+        Callee::Quick(..) | Callee::Direct(..) => false,
     }
 }
 
@@ -6630,6 +6962,14 @@ impl Prepared {
     pub(super) fn quick_id(&self) -> Option<u8> {
         match self.callee {
             Callee::Quick(id, _) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// The leaf class of a [`Callee::Direct`] call.
+    pub(super) fn direct1_id(&self) -> Option<u16> {
+        match self.callee {
+            Callee::Direct(id, _) => Some(id),
             _ => None,
         }
     }
@@ -7252,7 +7592,7 @@ pub(super) fn materialize(vm: &mut Vm, prep: Prepared) {
     // was cleared while the argument was computed: the builtin is still
     // there). Nothing newer is pending: a call started since would have
     // materialized this one first.
-    if let Callee::Quick(_, init_at) = prep.callee {
+    if let Callee::Quick(_, init_at) | Callee::Direct(_, init_at) = prep.callee {
         let Some(caller) = vm.frames.last_mut() else {
             return;
         };
@@ -7264,6 +7604,26 @@ pub(super) fn materialize(vm: &mut Vm, prep: Prepared) {
             let made = vm.op_init_fcall(name, None, display);
             debug_assert!(made.is_ok(), "a builtin's call site resolves");
         }
+        // A direct call's arguments counted so far (`direct_send`): sent
+        // now, as the generic `Send`s would have sent them.
+        if prep.n > 0 {
+            if let Some(caller) = vm.frames.last_mut() {
+                let code = caller.code().clone();
+                let sends = code
+                    .ops
+                    .iter()
+                    .skip(init_at as usize + 1)
+                    .filter_map(|op| match op {
+                        Op::Send { src } => Some(src),
+                        _ => None,
+                    })
+                    .take(prep.n);
+                for src in sends {
+                    let sent = crate::call::send_in(caller, src);
+                    debug_assert!(sent, "a direct call's literal or temporary is sent");
+                }
+            }
+        }
         return;
     }
     let live = vm.frames.len();
@@ -7273,7 +7633,7 @@ pub(super) fn materialize(vm: &mut Vm, prep: Prepared) {
     let uf = match prep.callee {
         Callee::User(uf) => uf,
         // (Returned above.)
-        Callee::Quick(..) => return,
+        Callee::Quick(..) | Callee::Direct(..) => return,
         Callee::Native(b, _) => {
             // `InitFCall` (or `InitMethodCall`) and the `Send`s of the
             // generic protocol: a direct call (a method's: with `$this`
@@ -7458,10 +7818,9 @@ fn lower_into<'b>(buf: &'b mut [u8; 64], name: &[u8]) -> Option<&'b [u8]> {
 /// function table holds under its lowercase name, without a leading `\`
 /// (`zend_is_callable`'s first lookup).
 fn quick_function(functions: &crate::class::NameMap<Func>, name: &[u8]) -> Option<PendingCall> {
+    // (A name with `::` names no function: the lookup misses, and the
+    // generic resolution takes it.)
     let name = name.strip_prefix(b"\\").unwrap_or(name);
-    if name.windows(2).any(|w| w == b"::") {
-        return None;
-    }
     let mut buf = [0u8; 64];
     let func = functions.get(lower_into(&mut buf, name)?)?.clone();
     let mut call = PendingCall::new(func);
@@ -7481,10 +7840,8 @@ fn quick_method(f: &crate::vm::Frame, a: &php_runtime::ZArray) -> Option<Pending
     else {
         return None;
     };
+    // (A name with `::` names no method: the lookup below misses.)
     let name = m.as_bytes();
-    if name.windows(2).any(|w| w == b"::") {
-        return None;
-    }
     let cls = crate::object::class_of(o);
     if cls.hooks.as_ref().is_some_and(|h| h.get_method.is_some()) {
         return None;
@@ -7923,7 +8280,7 @@ pub(super) fn send_array(vm: &mut Vm, prep: &mut Prepared, src: Operand) -> bool
         let fits = match &prep.callee {
             Callee::User(uf) => n >= uf.required as usize && n <= prep.limit,
             Callee::Native(..) => n <= prep.limit,
-            Callee::Quick(..) => false,
+            Callee::Quick(..) | Callee::Direct(..) => false,
         };
         if !fits {
             return false;
@@ -7951,7 +8308,7 @@ pub(super) fn send_array(vm: &mut Vm, prep: &mut Prepared, src: Operand) -> bool
                     frame.args_mut().push(Some(clone_value(v)));
                 }
             }
-            Callee::Quick(..) => return false,
+            Callee::Quick(..) | Callee::Direct(..) => return false,
         }
         n
     };
@@ -8015,7 +8372,7 @@ pub(super) fn send_array_slice(
         let fits = match &prep.callee {
             Callee::User(uf) => n >= uf.required as usize && n <= prep.limit,
             Callee::Native(..) => n <= prep.limit,
-            Callee::Quick(..) => false,
+            Callee::Quick(..) | Callee::Direct(..) => false,
         };
         if !fits || ht.iter().skip(start).take(n).any(|(_, v)| v.is_reference()) {
             return false;
@@ -8037,7 +8394,7 @@ pub(super) fn send_array_slice(
                     frame.args_mut().push(Some(clone_value(v)));
                 }
             }
-            Callee::Quick(..) => return false,
+            Callee::Quick(..) | Callee::Direct(..) => return false,
         }
         n
     };

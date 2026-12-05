@@ -2458,7 +2458,26 @@ impl Vm {
             return None;
         }
         let frame = self.frames.last_mut()?;
-        if frame.symtab_attached() {
+        // A frame with a symbol table (file-level code, `compact()`,
+        // `$$name`) keeps its variables there too, but a variable's own
+        // slot is what ordinary reads take (`Vm::read_cv`) and what the
+        // table is brought up to date from (`Frame::sync_cvs_to_symtab`).
+        // Only an empty slot may stand for a value held in the table
+        // alone (`clear_cv_for_symtab_slot`): with every variable argument
+        // defined in its slot, the in-place call reads what the generic
+        // `SEND`s would, and its result goes to a temporary.
+        if frame.symtab_attached()
+            && !fc.vals[..usize::from(fc.argc).min(3)]
+                .iter()
+                .all(|v| match *v {
+                    Operand::Cv(cv) => frame
+                        .slots
+                        .cvs()
+                        .get(cv as usize)
+                        .is_some_and(|s| s.get().is_some()),
+                    _ => true,
+                })
+        {
             return None;
         }
         // The builtin's handle straight from its cache entry, tested

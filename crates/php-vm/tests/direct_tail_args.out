@@ -1,0 +1,42 @@
+500
+52dba260b7105f1d504eb7dfe7c4fe76
+a, b3
+4.50
+4,50
+----------n3
+a|b3
+3
+n3n3
+ValueError: str_repeat(): Argument #2 ($times) must be greater than or equal to 0
+TypeError: implode(): Argument #2 ($array) must be of type ?array, string given
+3.3
+a, b4
+6.00
+6,00
+----------n4
+a|b4
+4
+n4n4
+n4
+TypeError: implode(): Argument #2 ($array) must be of type ?array, string given
+number_format(): Argument #1 ($num) must be of type int|float, string given
+a, b5
+7.50
+7,50
+----------n5
+a|b5
+5
+n5n5
+n5
+TypeError: implode(): Argument #2 ($array) must be of type ?array, string given
+5.3
+a, b6
+9.00
+9,00
+----------n6
+a|b6
+6
+n6n6
+n6
+TypeError: implode(): Argument #2 ($array) must be of type ?array, string given
+6.3

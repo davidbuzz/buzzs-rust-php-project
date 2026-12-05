@@ -38,7 +38,7 @@ use super::{
     assign_dims, assign_op_dims, copy_value, cv_dim_hit_in, dim_int_in, dim_key_in, dim_ref_in,
     dim_value_in, dims_value_in, dims_value_of, discard_plain, isset_dim_in, plain_value_in,
     put_tmp, release_place_str_tmps, release_str_tmp_in, store_fetched_in, string_offset_char,
-    table_dim, table_dim_mut, write_keys_in, DimRef,
+    table_dim, table_dim_mut, write_keys_in, DimRef, NO_KEYS,
 };
 use crate::opcode::{BinKind, IncDecKind, Op, Operand, PlaceBase, PlaceId, Seg};
 use crate::vm::{CvSlot, ForeachIter, Frame, FrameKind, Vm};
@@ -662,7 +662,8 @@ pub(in crate::exec) fn assign_dims_cv_in(
 #[inline(always)]
 #[allow(clippy::inline_always)] // the body of `assign_dims_cv_in`
 fn assign_dims_plain_in(f: &mut Frame, cv: u32, place: PlaceId, val: Operand) -> bool {
-    let Some((mut keys, n)) = write_keys_in(f, place) else {
+    let mut keys = NO_KEYS;
+    let Some(n) = write_keys_in(f, place, &mut keys) else {
         return false;
     };
     let Some(v) = plain_value_in(f, val) else {
@@ -714,7 +715,8 @@ fn assign_dims_wide_in(f: &mut Frame, cv: u32, place: PlaceId, val: Operand) -> 
     if f.symtab_attached() {
         return false;
     }
-    let Some((mut keys, n)) = write_keys_in(f, place) else {
+    let mut keys = NO_KEYS;
+    let Some(n) = write_keys_in(f, place, &mut keys) else {
         return false;
     };
     let Some(v) = dim_value_in(f, val) else {
@@ -802,7 +804,8 @@ pub(in crate::exec) fn assign_op_dims_cv_in(
     place: PlaceId,
     val: Operand,
 ) -> bool {
-    let Some((keys, n)) = write_keys_in(f, place) else {
+    let mut keys = NO_KEYS;
+    let Some(n) = write_keys_in(f, place, &mut keys) else {
         return false;
     };
     let Some(y) = Vm::peek_num(f, val) else {
@@ -1044,7 +1047,8 @@ pub(in crate::exec) fn unset_dims_cv_in(f: &mut Frame, cv: u32, place: PlaceId) 
     if f.symtab_attached() {
         return false;
     }
-    let Some((keys, n)) = write_keys_in(f, place) else {
+    let mut keys = NO_KEYS;
+    let Some(n) = write_keys_in(f, place, &mut keys) else {
         return false;
     };
     let Some(keys) = keys.get(..n).filter(|k| !k.is_empty()) else {

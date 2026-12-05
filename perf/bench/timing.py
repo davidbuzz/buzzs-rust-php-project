@@ -39,12 +39,14 @@ and Caddy. Its verdict: php-server's peak requests per second >= the best
 other server stack's / 1.10, and it copes with as many users.
 
 usage: python3 perf/bench/timing.py [<candidate-php>] [--ref PHP (default /usr/bin/php8.5)] [--filter RX] [--rounds N]
-                                    [--no-build] [--apps | --apps-only | --no-apps] [--no-funcs | --funcs-only]
+                                    [--no-build | --pgo] [--apps | --apps-only | --no-apps] [--no-funcs | --funcs-only]
                                     [--webservers | --webservers-only] [--func-threshold F (default 1.10)]
   Without <candidate-php>, it first builds the release `php` from this checkout
   (`cargo build --release -p php-cli`, so target/release/php, or CARGO_TARGET_DIR
   when set; a few seconds when nothing changed, up to ~15 minutes after source
-  changes) and measures that. --no-build measures the binary already there.
+  changes) and measures that. --pgo builds the profile-guided release instead
+  (scripts/pgo-build.sh, about 35 minutes). --no-build measures the binary
+  already there.
   Apps (WordPress / MediaWiki) are disabled by default; pass --apps to include
   them, or --apps-only to time only them (--no-apps is accepted as a no-op).
   After the apps table, perf/bench/callstats.sh runs on the same pages (GET
@@ -118,10 +120,14 @@ def release_php():
     return os.path.join(os.path.abspath(target), 'release', 'php')
 
 
-def build_release():
-    """Builds the release `php` of this checkout; its path, or None."""
-    print(f'# building {release_php()} (cargo build --release -p php-cli)', flush=True)
-    r = subprocess.run(['cargo', 'build', '--release', '-p', 'php-cli'], cwd=ROOT)
+def build_release(pgo=False):
+    """Builds the release `php` of this checkout (profile-guided with `pgo`); its path, or None."""
+    if pgo:
+        cmd = [os.path.join(ROOT, 'scripts', 'pgo-build.sh')]
+    else:
+        cmd = ['cargo', 'build', '--release', '-p', 'php-cli']
+    print(f'# building {release_php()} ({" ".join(cmd)})', flush=True)
+    r = subprocess.run(cmd, cwd=ROOT)
     if r.returncode != 0:
         print('timing.py: the release build failed', file=sys.stderr)
         return None
@@ -152,6 +158,8 @@ def main():
             rounds = int(args.pop(0))
         elif a == '--no-build':
             build = False
+        elif a == '--pgo':
+            build = 'pgo'
         elif a == '--apps':
             apps = 'yes'
         elif a == '--no-apps':
@@ -176,7 +184,7 @@ def main():
             return 2
     if cand is None:
         if build:
-            cand = build_release()
+            cand = build_release(pgo=build == 'pgo')
             if cand is None:
                 return 2
         else:
@@ -254,6 +262,89 @@ def main():
     if web != 'no':
         ok = time_webservers(cand, ref, filt) and ok
     return 0 if ok else 1
+
+
+def app_callstats(cand, filt):
+    """perf/bench/callstats.sh on our server for each app the apps table
+    timed: the pages --filter selects, two requests each (uncached, then
+    cached), under the apps run lock this process holds. Pages sent with
+    POST data or a logged-in session are left out (the statistics run
+    makes plain GET requests on a server of its own)."""
+    if timing_apps.unavailable() or not timing_apps.holds_run_lock():
+        return
+    script = os.path.join(HERE, 'callstats.sh')
+    env = dict(os.environ, SERVER=timing_apps.server_binary(cand), APPS_LOCK_HELD='1',
+               REQUESTS='2')
+    for app, pages in (('wordpress', timing_apps.WORDPRESS),
+                       ('mediawiki', timing_apps.MEDIAWIKI)):
+        paths = [path for label, path, post, login in pages
+                 if post is None and not login
+                 and (not filt or filt.search(f'apps/{app}/{label}'))]
+        if not paths:
+            continue
+        print(f'\n# callstats: {app}, {len(paths)} page(s) x 2 requests '
+              f'(BUZZS_CALL_STATS=1, perf/bench/callstats.sh)', flush=True)
+        r = subprocess.run([script, app, *paths], env=env)
+        if r.returncode != 0:
+            print(f'# callstats: {app} failed (exit {r.returncode})', flush=True)
+
+
+def time_apps(cand, ref, cores, rounds, filt):
+    """The apps table and its verdict; whether it is met (or skipped)."""
+    why = timing_apps.unavailable()
+    if why:
+        print(f'\n# apps skipped: {why}')
+        return True
+    ours_server = timing_apps.server_binary(cand)
+    print(f"\n# apps: two requests per page on a fresh server each round: the first (uncached)\n"
+          f"# and the one right after it (cached); fastest of {rounds} rounds per column\n"
+          f"# servers: C {ref} -S, ours {ours_server}; withjit: C with "
+          f"{' '.join(timing_apps.C_JIT)}, ours as built (trace JIT on);\n"
+          f"# nojit: C as installed (opcache.jit=disable), ours with BUZZS_JIT=0\n")
+    cols = ['uncached-C-withjit', 'uncached-ours-withjit', 'uncached-C-nojit',
+            'uncached-ours-nojit', 'cached-C-withjit', 'cached-ours-withjit',
+            'ratio-uncached-withjit', 'ratio-cached-withjit']
+    widths = [len(c) for c in cols]
+    print(f"{'page':<36} " + ' '.join(f'{c:>{w}}' for c, w in zip(cols, widths)))
+
+    def row(name, vals, tail=''):
+        print(f'{name:<36} ' + ' '.join(f'{v:>{w}}' for v, w in zip(vals, widths)) + tail,
+              flush=True)
+
+    keys = [('cj', 0), ('oj', 0), ('cn', 0), ('on', 0), ('cj', 1), ('oj', 1)]
+    tot = {k: 0.0 for k in keys}
+    wrong = []
+    for name, times, note in timing_apps.measure(cand, ref, cores, rounds, filt):
+        if times is None or any(times[k][i] == float('inf') for k, i in keys):
+            wrong.append(name)
+            row(name, [''] * len(cols), f'  # {note}')
+            continue
+        ms = [f'{times[k][i] * 1000:.1f}' for k, i in keys]
+        if note:
+            # A page answered differently (an error, a redirect) in any of
+            # the four servers is no result: not counted, and the run fails.
+            wrong.append(name)
+            row(name, ms + ['--', '--'], f'  # {note}, not counted')
+            continue
+        for k, i in keys:
+            tot[(k, i)] += times[k][i]
+        row(name, ms + [f"{times['oj'][0] / times['cj'][0]:.2f}",
+                        f"{times['oj'][1] / times['cj'][1]:.2f}"])
+    if not tot[('cj', 0)]:
+        print('\n# apps: nothing timed')
+        return False
+    r1 = tot[('oj', 0)] / tot[('cj', 0)]
+    r2 = tot[('oj', 1)] / tot[('cj', 1)]
+    rn = tot[('on', 0)] / tot[('cn', 0)]
+    print()
+    row('APPS TOTAL', [f'{tot[k] * 1000:.1f}' for k in keys] + [f'{r1:.2f}', f'{r2:.2f}'])
+    ok = r1 <= FLOOR and r2 <= FLOOR and not wrong
+    print(f'\n# uncached with no JIT on either side: {rn:.2f} x C')
+    print(f'# criterion: apps uncached and cached totals with JIT on both sides <= {FLOOR:.2f} x C '
+          f'and every page answered as C does: {"MET" if ok else "NOT MET"} '
+          f'({r1:.3f} uncached, {r2:.3f} cached wall'
+          + (f'; {len(wrong)} page(s) answered differently' if wrong else '') + ')')
+    return ok
 
 
 def time_webservers(cand, ref, filt):

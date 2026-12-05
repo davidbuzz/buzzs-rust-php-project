@@ -37,3 +37,85 @@ fn extra_group_matches_php() {
     let out = sink.0.borrow().clone();
     assert_eq!(out, include_bytes!("direct_extra.out"));
 }
+
+#[test]
+fn arguments_beside_a_computed_one_match_php() {
+    let sink = Sink::default();
+    let mut vm = common::vm_with_stdlib(&VmOptions::default(), Box::new(sink.clone()));
+    vm.run_script(include_bytes!("direct_tail_args.php"), "t.php");
+    drop(vm);
+    let out = sink.0.borrow().clone();
+    assert_eq!(out, include_bytes!("direct_tail_args.out"));
+}
+
+/// `htmlspecialchars()` of ASCII text with the default flags takes the
+/// two-pass fast path; other flags, non-ASCII bytes, invalid UTF-8, an
+/// unsupported `default_charset` (its warning on every call) and a
+/// single-byte one still give what php8.5 gives.
+#[test]
+fn htmlspecialchars_fast_path_matches_php() {
+    let sink = Sink::default();
+    // Short loops: taped at once, so that the tape's call paths run.
+    php_vm::set_loops_at_once(true);
+    let mut vm = common::vm_with_stdlib(&VmOptions::default(), Box::new(sink.clone()));
+    vm.run_script(include_bytes!("direct_htmlspecialchars.php"), "t.php");
+    drop(vm);
+    let out = sink.0.borrow().clone();
+    assert_eq!(out, include_bytes!("direct_htmlspecialchars.out"));
+}
+
+/// Direct builtin calls whose leading literal arguments are counted when
+/// the call is prepared (`implode(', ', ...)`): the result when the
+/// direct function answers, and the generic call (with the literal sent)
+/// when it does not (an object piece, a nested array's warning, a
+/// TypeError), as php8.5 gives them.
+#[test]
+fn leading_literal_arguments_match_php() {
+    let sink = Sink::default();
+    // Short loops: taped at once, so that the tape's call paths run.
+    php_vm::set_loops_at_once(true);
+    let mut vm = common::vm_with_stdlib(&VmOptions::default(), Box::new(sink.clone()));
+    vm.run_script(include_bytes!("direct_lead_lits.php"), "t.php");
+    drop(vm);
+    let out = sink.0.borrow().clone();
+    assert_eq!(out, include_bytes!("direct_lead_lits.out"));
+}
+
+/// `explode()` with every kind of limit (none, 0, 1, below, at and above
+/// the number of pieces, negative), a separator that does not occur, an
+/// empty string and multi-byte separators: the direct function's list
+/// built to size, the string itself when nothing splits, as php8.5 gives
+/// them.
+#[test]
+fn explode_limits_match_php() {
+    let sink = Sink::default();
+    // Short loops: taped at once, so that the tape's call paths run.
+    php_vm::set_loops_at_once(true);
+    let mut vm = common::vm_with_stdlib(&VmOptions::default(), Box::new(sink.clone()));
+    vm.run_script(include_bytes!("direct_explode.php"), "t.php");
+    drop(vm);
+    let out = sink.0.borrow().clone();
+    assert_eq!(out, include_bytes!("direct_explode.out"));
+}
+
+/// Callbacks given by name (`array_map('f', $a)`, `'strtoupper'`,
+/// `[$obj, 'm']`, `'C::s'`): a lowercase name of a declared function takes
+/// the builtin call's fast path without the generic argument check, and a
+/// resolved plain user function is called like a closure of it. Uppercase,
+/// `\`-prefixed and unknown names, by-reference callbacks, throws,
+/// backtraces, `static::`, generators and type errors as php8.5 gives
+/// them.
+#[test]
+fn named_callbacks_match_php() {
+    let sink = Sink::default();
+    // Short loops: taped at once, so that the tape's call paths run.
+    php_vm::set_loops_at_once(true);
+    let mut vm = common::vm_with_stdlib(&VmOptions::default(), Box::new(sink.clone()));
+    vm.run_script(include_bytes!("named_callbacks.php"), "t.php");
+    drop(vm);
+    let out = sink.0.borrow().clone();
+    assert_eq!(
+        String::from_utf8_lossy(&out),
+        String::from_utf8_lossy(include_bytes!("named_callbacks.out"))
+    );
+}

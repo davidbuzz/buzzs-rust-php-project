@@ -47,11 +47,7 @@ fn instance_of(a: &Rc<Class>, b: &Rc<Class>) -> bool {
 
 impl Vm {
     fn callable_frame_ctx(&self) -> FrameCtx {
-        let f = self
-            .frames
-            .iter()
-            .rev()
-            .find(|f| f.kind() != FrameKind::Builtin);
+        let f = self.walk_frames().find(|f| f.kind() != FrameKind::Builtin);
         FrameCtx {
             scope: f.and_then(|f| f.scope().cloned()),
             this: f.and_then(|f| f.this().cloned()),

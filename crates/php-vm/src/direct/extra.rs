@@ -6,7 +6,9 @@
 //! This is the last group: its class ids end at 254 (255 is not a leaf
 //! class), so it holds at most `GROUP_SIZE - 1` entries.
 
-use super::strings::{fits, trim_args, with_default_charset, zstr_size, ELEM_EMPTY};
+use super::strings::{
+    default_charset_clean, fits, trim_args, with_default_charset, zstr_size, ELEM_EMPTY,
+};
 use super::Entry;
 use crate::vm::Vm;
 use php_runtime::string::ZStrBuilder;
@@ -84,6 +86,22 @@ fn htmlspecialchars(vm: &Vm, args: &[&Value]) -> Option<Value> {
     };
     if s.is_empty() {
         return Some(Value::Str(ZStr::empty()));
+    }
+    // The default flags on ASCII text: the five replacements, measured
+    // and written in two passes over the bytes.
+    if flags == html::DEFAULT_FLAGS && double && default_charset_clean(vm) {
+        if let Some(grow) = html::basic_ascii_growth(s.as_bytes()) {
+            if grow == 0 {
+                return Some(Value::Str(s.clone()));
+            }
+            let len = s.len() + grow;
+            if !fits(zstr_size(len)) {
+                return None;
+            }
+            return Some(Value::Str(ZStr::build(len, |out| {
+                html::write_basic_ascii(s.as_bytes(), out);
+            })));
+        }
     }
     warm_tables();
     let mut notices = Notices::new();

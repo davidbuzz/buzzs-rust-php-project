@@ -144,9 +144,7 @@ pub fn set_previous(exc: &Obj, prev: &Obj) {
 
 /// `get_active_function_or_method_name()`: the innermost native frame.
 pub fn active_function_name(vm: &Vm) -> String {
-    vm.frames
-        .iter()
-        .rev()
+    vm.walk_frames()
         .find(|f| f.kind() == FrameKind::Builtin)
         .and_then(|f| {
             let n = f.builtin_name().cloned()?;

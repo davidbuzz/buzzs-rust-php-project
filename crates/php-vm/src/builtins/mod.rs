@@ -8,7 +8,7 @@ pub(crate) use core::assert_ini;
 pub(crate) mod dump;
 pub(crate) mod headers;
 pub(crate) mod info;
-mod serial;
+pub(crate) mod serial;
 pub(crate) use self::core::enum_methods;
 pub(crate) use self::core::plain_frame_args;
 mod array;
@@ -30,7 +30,7 @@ use std::rc::Rc;
 #[derive(Debug, Default)]
 pub struct ExtState {
     /// `__COMPILER_HALT_OFFSET__` per file.
-    pub halt_offsets: HashMap<ZStr, i64>,
+    pub halt_offsets: HashMap<ZStr, i64, php_runtime::ZStrBuildHasher>,
     /// Random number generator globals (`mt_rand`, `rand`, `lcg_value`).
     pub random: Option<php_random::RandomGlobals>,
     /// `ASSERTG(callback)` (`ext/standard/assert.c`): the callback set by

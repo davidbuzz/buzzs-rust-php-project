@@ -195,7 +195,7 @@ impl Vm {
     /// (see [`super::root_live_value`]).
     fn root_live_temporaries(&self) {
         use crate::vm::ForeachIter;
-        for f in &self.frames {
+        for f in self.walk_frames() {
             for v in f.slots.tmps() {
                 super::root_live_value(v);
             }

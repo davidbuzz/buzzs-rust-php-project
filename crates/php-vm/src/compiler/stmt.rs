@@ -5,7 +5,7 @@
 use super::{CResult, Cleanup, Compiler, FnKind, GotoUnwind, LoopInfo, LoopKind, PendingGoto};
 use crate::ast::{self, Expr, ExprKind, Stmt, StmtKind, VarName};
 use crate::opcode::{ArgSrc, BinKind, ForeachKind, Op, Operand, Place, PlaceBase, TryEntry};
-use php_runtime::{Value, ZStr};
+use php_runtime::Value;
 
 /// `ZEND_SYMBOL_CLASS` (`FC(seen_symbols)` kinds, `Zend/zend_compile.h`).
 pub(crate) const SYMBOL_CLASS: u8 = 1 << 0;
@@ -147,7 +147,7 @@ impl Compiler<'_> {
             }
             StmtKind::InlineHtml(h) => {
                 if !h.is_empty() {
-                    let l = self.lit(Value::Str(ZStr::from(h.as_slice())));
+                    let l = self.lit_bytes(h.as_slice());
                     self.emit(Op::Echo(l));
                 }
             }
@@ -292,7 +292,7 @@ impl Compiler<'_> {
         self.patch(to_cond, cond_at);
         self.f().line = cond.span.line;
         let c = self.compile_expr(cond)?;
-        self.emit(Op::JmpNz(c, start));
+        self.emit_back_jump(Op::JmpNz(c, start));
         self.finish_loop(info, cond_at);
         Ok(())
     }
@@ -307,7 +307,7 @@ impl Compiler<'_> {
         let cont = self.here();
         self.f().line = cond.span.line;
         let c = self.compile_expr(cond)?;
-        self.emit(Op::JmpNz(c, start));
+        self.emit_back_jump(Op::JmpNz(c, start));
         self.finish_loop(info, cont);
         Ok(())
     }
@@ -346,8 +346,8 @@ impl Compiler<'_> {
             }
         }
         match c {
-            Some(c) => self.emit(Op::JmpNz(c, start)),
-            None => self.emit(Op::Jmp(start)),
+            Some(c) => self.emit_back_jump(Op::JmpNz(c, start)),
+            None => self.emit_back_jump(Op::Jmp(start)),
         };
         self.finish_loop(info, cont);
         Ok(())
@@ -1153,7 +1153,7 @@ impl Compiler<'_> {
         self.push_loop(LoopKind::Loop, Cleanup::FeFree(iter));
         self.compile_stmt(body)?;
         let info = self.pop_loop();
-        self.emit(Op::Jmp(fetch_at));
+        self.emit_back_jump(Op::Jmp(fetch_at));
         self.patch_here(reset);
         self.patch_here(fetch);
         self.emit(Op::FeFree { iter });

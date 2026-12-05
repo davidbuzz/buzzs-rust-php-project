@@ -251,3 +251,78 @@ h();
         "#0 [internal function]: {closure:g():3}()\n#1 {main}\n"
     );
 }
+
+/// A fiber's callable is called from the fiber's bottom frame, an internal
+/// one without a scope (`zend_fiber_function`): a builtin callable is not
+/// under the file's strict types, and the scope lookups pass over it to
+/// the `Fiber->start()` frame (`zend_get_called_scope`,
+/// `zend_get_executed_scope`). Expected output from `php8.5 -n`.
+#[test]
+fn builtin_callables_of_fibers_see_the_bottom_frame() {
+    let (status, output) = run(r#"<?php
+declare(strict_types=1);
+set_error_handler(function ($n, $s) { echo "dep: $s\n"; return true; });
+function show($e) { echo get_class($e), ": ", $e->getMessage(), "\n"; }
+try { (new Fiber('intdiv'))->start(1, 0); } catch (Throwable $e) { show($e); }
+$f = new Fiber('strlen'); $f->start(5); var_dump($f->getReturn());
+foreach (['get_called_class', 'get_class', 'get_parent_class', 'func_get_args', 'compact'] as $fn) {
+    $f = new Fiber($fn); try { $f->start(); var_dump($f->getReturn()); } catch (Throwable $e) { show($e); }
+}
+class A { static function m() { return [static::class, get_called_class(), func_get_args()]; } }
+class B extends A {}
+$f = new Fiber([B::class, 'm']); $f->start(7); $r = $f->getReturn(); echo $r[0], $r[1], implode(",", $r[2]), "\n";
+$f = new Fiber(function (...$a) { $g = new Fiber(fn() => Fiber::suspend(count(debug_backtrace())));
+    echo $g->start(), "\n"; return Fiber::suspend(func_get_args()) * 2; });
+echo implode(",", $f->start(1, 2)), "\n"; $f->resume(21); var_dump($f->getReturn());
+"#);
+    assert_eq!(status, 0);
+    assert_eq!(
+        output,
+        r#"DivisionByZeroError: Division by zero
+int(1)
+string(5) "Fiber"
+dep: Calling get_class() without arguments is deprecated
+string(5) "Fiber"
+dep: Calling get_parent_class() without arguments is deprecated
+bool(false)
+Error: Cannot call func_get_args() dynamically
+ArgumentCountError: compact() expects at least 1 argument, 0 given
+BB7
+4
+1,2
+int(42)
+"#
+    );
+}
+
+/// A fiber runs on a frame stack of its own, chained to whichever stack
+/// resumed it last: errors of a builtin callable take the resumer's
+/// location, and backtraces continue into the resumer's frames however
+/// deep it is (expected output from `/usr/bin/php8.5`).
+#[test]
+fn fiber_stacks_chain_to_their_latest_resumer() {
+    let (status, output) = run(r#"<?php
+function show($e) { echo get_class($e), ": ", $e->getMessage(), " @", $e->getLine(), "\n"; }
+try { (new Fiber('intdiv'))->start(1, 0); } catch (Throwable $e) { show($e); }
+function names() { return implode(",", array_map(fn($x) => $x['function'], debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS))); }
+$f = new Fiber(function () { while (true) { echo names(), "\n"; Fiber::suspend(); } });
+function deep($f, $n) { return $n ? deep($f, $n - 1) : $f->resume(); }
+$f->start();
+deep($f, 3);
+$r = new ReflectionFiber($f);
+echo count($r->getTrace()), " ", $r->getExecutingLine(), "\n";
+deep($f, 1);
+echo "end\n";
+"#);
+    assert_eq!(status, 0);
+    assert_eq!(
+        output,
+        "DivisionByZeroError: Division by zero @3
+names,{closure:t.php:5},start
+names,{closure:t.php:5},resume,deep,deep,deep,deep
+2 5
+names,{closure:t.php:5},resume,deep,deep
+end
+"
+    );
+}

@@ -631,15 +631,11 @@ fn singleton_array(_vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
 fn set_local_var(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     let name = a.str(0);
     let value = a.at(1);
-    let Some(idx) = vm
-        .frames
-        .iter()
-        .rposition(|f| f.kind() != FrameKind::Builtin && f.kind() != FrameKind::ConstExpr)
-    else {
+    let Some(idx) = vm.nearest_code_frame() else {
         return Ok(Value::Bool(false));
     };
-    let has_table = vm.frames[idx].kind() != FrameKind::Function;
-    let Some(vars) = vm.rebuild_symbol_table(idx) else {
+    let has_table = vm.chain_frame(idx).kind() != FrameKind::Function;
+    let Some(vars) = vm.rebuild_chain_symbol_table(idx) else {
         return Ok(Value::Bool(false));
     };
     let old = {

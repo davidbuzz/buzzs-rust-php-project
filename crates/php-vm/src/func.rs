@@ -173,8 +173,9 @@ pub struct ClosureUse {
 pub struct UserFunction {
     /// Name as declared (namespaced for functions; `{closure}` for closures).
     pub name: ZStr,
-    /// Parameters.
-    pub params: Vec<ParamInfo>,
+    /// Parameters; shared by the copies a trait's method gets in each
+    /// class using it.
+    pub params: Rc<Vec<ParamInfo>>,
     /// Number of required parameters.
     pub required: u32,
     /// Return type.
@@ -724,8 +725,21 @@ impl UserFunction {
         if u32::try_from(self.params.len()).is_err() {
             return CallShape::NOT_PLAIN;
         }
+        // `first_op_after_recv` for each count, in one walk: slot `n` holds
+        // where the walk stood after the first `n` receives.
+        let mut first_op: u32 = 0;
+        let mut walking = true;
         for (n, slot) in self.call_shape.first_ops.iter().enumerate() {
-            slot.set(first_op_after_recv(&self.code, n));
+            slot.set(first_op);
+            if walking {
+                match self.code.ops.get(first_op as usize) {
+                    Some(crate::opcode::Op::Recv { n: k, .. }) if *k as usize == n => first_op += 1,
+                    Some(crate::opcode::Op::RecvInit { n: k, skip, .. }) if *k as usize == n => {
+                        first_op = *skip;
+                    }
+                    _ => walking = false,
+                }
+            }
         }
         if self
             .params

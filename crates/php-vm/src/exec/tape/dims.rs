@@ -715,6 +715,22 @@ pub(super) unsafe fn fetch_dim_int(frame: *mut Frame, inst: &Inst) -> Br {
     unsafe { fetch_int_any(frame, inst) }
 }
 
+/// [`fetch_dim_int`]'s fast path alone, as a trace's row calls it
+/// (`jit::plan_dim`, for a variable that holds a string): `true` once the
+/// element (a string's byte, or an array's scalar or string) is in the
+/// folded variable, `false`, nothing changed, for anything else (the
+/// interpreter then runs the row).
+///
+/// # Safety
+/// As [`fetch_dim`], for a `TOp::FetchDimIC` row with a folded variable.
+pub(super) unsafe fn fetch_dim_int_row(frame: *mut Frame, inst: &Inst) -> bool {
+    // SAFETY: the caller's contract; `frame` is the current frame.
+    let f = unsafe { &mut *frame };
+    int_dim(f, inst)
+        .and_then(|i| fetch_packed_into_cv(f, inst, i))
+        .is_some()
+}
+
 /// `TOp::FetchDimIT`: the offset, then [`fetch_packed_into_tmp`], else
 /// the wider read ([`fetch_int_any`]), as [`fetch_dim_int`].
 ///
@@ -1209,6 +1225,32 @@ pub(super) fn fetch_packed_two(f: &mut Frame, inst: &Inst) -> Option<Br> {
     } else {
         store_plain_into(f, inst.b, v)
     }
+}
+
+/// [`fetch_packed_two`] into the row's temporary for a place of two
+/// offsets that are the compiled variables `ci` and `ck` (the trace's
+/// helper knows them from its plan): the same reads and the same result,
+/// without decoding the place. `None`, nothing changed, where that would
+/// decline.
+#[inline(always)]
+#[allow(clippy::inline_always)] // the head of the trace's helper
+pub(super) fn fetch_two_cv_ints(f: &mut Frame, inst: &Inst, ci: u32, ck: u32) -> Option<Br> {
+    let v = {
+        let cvs = f.slots.cvs();
+        let (Value::Int(i), Value::Int(k)) =
+            (cvs.get(ci as usize)?.get()?, cvs.get(ck as usize)?.get()?)
+        else {
+            return None;
+        };
+        let Value::Array(arr) = cvs.get(inst.a as usize)?.get()? else {
+            return None;
+        };
+        let Value::Array(row) = arr.get_packed(*i)? else {
+            return None;
+        };
+        plain_copy(row.get_packed(*k)?)?
+    };
+    store_into_tmp(f, inst.p, v)
 }
 
 /// The int an offset operand of a place holds directly (a temporary keeps
@@ -3174,64 +3216,6 @@ unsafe fn fe_fetch_v_rest(frame: *mut Frame, inst: &Inst) -> Br {
     unsafe { fe_fetch_v_any(frame, inst) }
 }
 
-/// [`fe_step_packed`] with the key: `foreach ($list as $k => $v)` over a
-/// list of scalars, the position stored as the key (a list's key is its
-/// position), both loop variables holding nothing or a scalar.
-#[inline(always)]
-#[allow(clippy::inline_always)] // once, the hot half of `fe_fetch_kv`
-fn fe_step_packed_kv(f: &mut Frame, inst: &Inst) -> bool {
-    #[inline(always)]
-    #[allow(clippy::inline_always)] // a tag test
-    fn scalar(v: &Value) -> bool {
-        matches!(
-            v,
-            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-        )
-    }
-    if f.symtab_attached() {
-        return false;
-    }
-    let (slots, iters) = f.slots_iters_mut();
-    // The table first: a hash (the commonest `foreach` with a key) leaves
-    // at once for the plain step, with the loop variables untouched.
-    let Some(Some(ForeachIter::Array { arr, pos })) = iters.get_mut(inst.a as usize) else {
-        return false;
-    };
-    if !arr.is_packed() {
-        return false;
-    }
-    let Some((to, key_to)) = two_slots_mut(slots.cvs_mut(), inst.b as usize, inst.d as usize)
-    else {
-        return false;
-    };
-    let (to, key_to) = (to.as_mut(), key_to.as_mut());
-    if to.as_ref().is_some_and(|old| !scalar(old))
-        || key_to.as_ref().is_some_and(|old| !scalar(old))
-    {
-        return false;
-    }
-    let at = *pos;
-    let Some(v) = arr.get_packed(i64::from(at)) else {
-        return false;
-    };
-    if !scalar(v) {
-        return false;
-    }
-    *pos = at + 1;
-    // SAFETY: as in `fe_step_packed`: a scalar copied by its bytes over a
-    // variable that owns nothing.
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            std::ptr::from_ref(v).cast::<u8>(),
-            std::ptr::from_mut(to).cast::<u8>(),
-            std::mem::size_of::<Value>(),
-        );
-    }
-    // (The old key owns nothing: a scalar or nothing.)
-    std::mem::forget(key_to.replace(Value::Int(i64::from(at))));
-    true
-}
-
 /// The step of a `foreach ($list as $v)` over a list of scalars
 /// (`ZEND_FE_FETCH_R` of a packed array, `ZEND_HASH_FOREACH`'s packed
 /// branch): the scalar at exactly the iterator's position copied into a
@@ -3313,10 +3297,6 @@ unsafe fn fe_fetch_v_any(frame: *mut Frame, inst: &Inst) -> Br {
 #[inline(never)]
 pub(super) unsafe fn fe_fetch_kv(frame: *mut Frame, inst: &Inst) -> Br {
     // SAFETY: as in `fetch_dim`.
-    if fe_step_packed_kv(unsafe { &mut *frame }, inst) {
-        return Br::Fall;
-    }
-    // SAFETY: as in `fetch_dim`.
     // (Not the counted step here as in `fe_fetch_v`: with the key's
     // stores it needs six more saved registers, which the plain step,
     // over strings, paid: 116 an element to 121.)
@@ -3370,6 +3350,15 @@ fn fe_at_end(f: &Frame, iter: u32) -> bool {
 #[inline(always)]
 #[allow(clippy::inline_always)] // the head of the two handlers
 fn fe_step_plain(f: &mut Frame, inst: &Inst, with_key: bool) -> bool {
+    /// Whether a value owns nothing (null, a boolean or a number).
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a tag test
+    fn scalar(v: &Value) -> bool {
+        matches!(
+            v,
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+        )
+    }
     /// Whether a loop variable holds nothing or a plain value: what the
     /// step replaces with no more than the release of a string.
     #[inline(always)]
@@ -3397,7 +3386,7 @@ fn fe_step_plain(f: &mut Frame, inst: &Inst, with_key: bool) -> bool {
         return false;
     }
     let (slots, iters) = f.slots_iters_mut();
-    let (to, key_to) = if with_key {
+    let (to, mut key_to) = if with_key {
         let Some((to, key_to)) = two_slots_mut(slots.cvs_mut(), inst.b as usize, inst.d as usize)
         else {
             return false;
@@ -3409,13 +3398,38 @@ fn fe_step_plain(f: &mut Frame, inst: &Inst, with_key: bool) -> bool {
         };
         (to.as_mut(), None)
     };
-    if !plain_cell(to.as_ref()) || key_to.as_ref().is_some_and(|k| !plain_cell(k.as_ref())) {
-        return false;
-    }
     let Some(Some(ForeachIter::Array { arr, pos })) = iters.get_mut(inst.a as usize) else {
         return false;
     };
     let at = *pos;
+    // `foreach ($list as $k => $v)` over a list of scalars, both variables
+    // holding nothing or a scalar: the value copied by its bytes, the
+    // position stored as the key (a list's key is its position), nothing
+    // to release. Taken here, after the one iterator lookup: tried ahead
+    // of this function, its own lookup cost every step over a hash ~12
+    // instructions (Zend/bench.php hash2).
+    if let Some(key_to) = key_to.as_deref_mut() {
+        if arr.is_packed() && to.as_ref().is_none_or(scalar) && key_to.as_ref().is_none_or(scalar) {
+            if let Some(v) = arr.get_packed(i64::from(at)).filter(|v| scalar(v)) {
+                *pos = at + 1;
+                // SAFETY: as in `fe_step_packed`: a scalar copied by its
+                // bytes over a variable that owns nothing.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        std::ptr::from_ref(v).cast::<u8>(),
+                        std::ptr::from_mut(to).cast::<u8>(),
+                        std::mem::size_of::<Value>(),
+                    );
+                }
+                // (The old key owns nothing: a scalar or nothing.)
+                std::mem::forget(key_to.replace(Value::Int(i64::from(at))));
+                return true;
+            }
+        }
+    }
+    if !plain_cell(to.as_ref()) || key_to.as_ref().is_some_and(|k| !plain_cell(k.as_ref())) {
+        return false;
+    }
     let Some((v, key)) = arr.entry_at(at) else {
         return false;
     };

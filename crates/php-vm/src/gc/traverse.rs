@@ -434,7 +434,7 @@ impl GcTraverse for FiberData {
     fn gc_traverse(&self, v: &mut GcVisitor<'_>) {
         v.value(&self.callable);
         v.value(&self.ret);
-        for f in &self.frames {
+        for f in self.stacks.iter().flat_map(crate::vm::FrameStack::iter) {
             frame(v, f);
         }
     }

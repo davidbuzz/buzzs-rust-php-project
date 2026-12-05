@@ -9,6 +9,8 @@
 #
 # Usage: scripts/acceptance.sh [acceptance.py options: --record | --filter RX]
 # Env:   PHP_BIN=<path>       skip the build and check this binary
+#        ACCEPTANCE_BUILD=pgo build the profile-guided release (scripts/pgo-build.sh,
+#                             about 35 minutes) instead of `cargo build --release -p php-cli`
 #        CARGO_TARGET_DIR     build directory (default: the workspace's target/, so the
 #                             binary is target/release/php, as `cargo build --release` makes it)
 #        ACCEPTANCE_SET       zend,micro,suite,ops (default: all)
@@ -17,7 +19,14 @@
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
 if [ -z "${PHP_BIN:-}" ]; then
-    (cd "$root" && cargo build --release -p php-cli) || exit 2
+    if [ "${ACCEPTANCE_BUILD:-plain}" = pgo ]; then
+        "$root/scripts/pgo-build.sh" || {
+            echo "acceptance: the profile-guided build failed" >&2
+            exit 2
+        }
+    else
+        (cd "$root" && cargo build --release -p php-cli) || exit 2
+    fi
     PHP_BIN=${CARGO_TARGET_DIR:-$root/target}/release/php
 fi
 [ -x "$PHP_BIN" ] || { echo "acceptance: $PHP_BIN is not executable" >&2; exit 2; }

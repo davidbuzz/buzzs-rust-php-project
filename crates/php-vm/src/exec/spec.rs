@@ -644,21 +644,34 @@ const MAX_WRITE_DIMS: usize = 4;
 /// The keys of the dimension chain `place` of frame `f` (and how many):
 /// every segment a dimension whose offset peeks as an int or a string
 /// ([`dim_key_in`]), at most [`MAX_WRITE_DIMS`] of them. All are computed
-/// before a write walk changes anything.
-fn write_keys_in(f: &Frame, place: PlaceId) -> Option<([Option<ArrayKey>; MAX_WRITE_DIMS], usize)> {
+/// before a write walk changes anything. The keys go to `keys` (all
+/// `None` on entry: [`NO_KEYS`]); the count comes back.
+#[inline]
+fn write_keys_in(
+    f: &Frame,
+    place: PlaceId,
+    keys: &mut [Option<ArrayKey>; MAX_WRITE_DIMS],
+) -> Option<usize> {
     let segs = &f.code().places.get(place as usize)?.segs;
-    if segs.len() > MAX_WRITE_DIMS {
+    let n = segs.len();
+    if n > MAX_WRITE_DIMS {
         return None;
     }
-    let mut keys: [Option<ArrayKey>; MAX_WRITE_DIMS] = Default::default();
-    for (key, seg) in keys.iter_mut().zip(segs) {
-        let Seg::Dim(dim) = seg else {
+    for (i, seg) in segs.iter().enumerate() {
+        let Seg::Dim(dim) = *seg else {
             return None;
         };
-        *key = Some(dim_key_in(f, *dim)?);
+        let key = dim_key_in(f, dim)?;
+        // `i < n <= MAX_WRITE_DIMS`; the slot is still `None`.
+        if let Some(slot) = keys.get_mut(i) {
+            *slot = Some(key);
+        }
     }
-    Some((keys, segs.len()))
+    Some(n)
 }
+
+/// A fresh key buffer for [`write_keys_in`].
+const NO_KEYS: [Option<ArrayKey>; MAX_WRITE_DIMS] = [None, None, None, None];
 
 /// Releases the consumed string temporaries among the offsets of `place`
 /// of frame `f` (see [`release_str_tmp_in`]).
@@ -1022,7 +1035,7 @@ impl Vm {
                 if !self.main_is_global_top() {
                     return None;
                 }
-                let main = self.frames.first()?;
+                let main = self.root_frames().first()?;
                 let slot = main.slots.cvs().get(cv as usize)?;
                 Some(slot.get().map_or_else(undefined, |v| Some(v.deref())))
             }
@@ -1085,7 +1098,14 @@ impl Vm {
                 if !self.main_is_global_top() {
                     return None;
                 }
-                fetched(self.frames.pooled(0)?.slots.cvs().get(cv as usize)?.get())?
+                fetched(
+                    self.root_frames()
+                        .pooled(0)?
+                        .slots
+                        .cvs()
+                        .get(cv as usize)?
+                        .get(),
+                )?
             }
             GlobalSlot::GlobalStore(idx) => {
                 let g = self.globals.try_borrow().ok()?;
@@ -1154,7 +1174,7 @@ impl Vm {
             .ok()?
             .get(idx)
             .copied();
-        let main = self.frames.first()?;
+        let main = self.root_frames().first()?;
         let cv = match cached {
             Some(GlobalSlot::GlobalCv(cv)) => cv,
             _ => {
@@ -1225,7 +1245,7 @@ impl Vm {
                 // Resolved below, from the table.
                 GlobalSlot::GlobalCv(_) if !main_top => {}
                 GlobalSlot::GlobalCv(cv) => {
-                    let main_frame = self.frames.first()?;
+                    let main_frame = self.root_frames().first()?;
                     let slot = main_frame.slots.cvs().get(cv as usize)?;
                     return match slot.get() {
                         Some(v) => Some(v.deref()),
@@ -1275,7 +1295,7 @@ impl Vm {
 
         // Try VM's global scope first:
         let mut main_cv = false;
-        if let Some(main_frame) = self.frames.first() {
+        if let Some(main_frame) = self.root_frames().first() {
             if main_frame.kind() == FrameKind::Main {
                 let cv = main_frame
                     .code()
@@ -1359,7 +1379,8 @@ impl Vm {
         if p.segs.is_empty() {
             return false;
         }
-        let Some((keys, n)) = write_keys_in(f, place) else {
+        let mut keys = NO_KEYS;
+        let Some(n) = write_keys_in(f, place, &mut keys) else {
             return false;
         };
         let add = match plain_value_in(f, val) {

@@ -2,7 +2,7 @@
 // Licensed under the BSD-3-Clause, the license PHP master uses; see LICENSE.
 //! Function, closure and class declarations; parameters and types.
 
-use super::{CResult, ClassCtx, Compiler, FnCtx, FnKind};
+use super::{CResult, ClassCtx, Compiler, FnKind};
 use crate::ast::{self, ClassMemberKind, Expr, Stmt, StmtKind, TypeKind};
 use crate::class::{
     cflags, AttributeInfo, ClassDecl, ClassKind, ConstDecl, ConstExpr, MethodDecl, PropDecl,
@@ -509,7 +509,7 @@ impl Compiler<'_> {
             }
         }
         let _ = delayed;
-        let mut f = Box::new(FnCtx::new(spec.kind));
+        let mut f = self.new_fn_ctx(spec.kind);
         f.line = spec.line_start;
         f.func_name = spec.name.clone();
         f.method_name = spec.method_name.clone();
@@ -525,6 +525,8 @@ impl Compiler<'_> {
             f.ops.reserve_exact(ops);
             f.lines.reserve_exact(ops);
             f.literals.reserve_exact((bytes / 40).clamp(2, 4096));
+            // (~1 place, a property or element path, per 40 bytes.)
+            f.places.reserve_exact((bytes / 40).clamp(1, 2048));
         }
         self.fns.push(f);
         let r = self.compile_body_inner(spec, body);
@@ -568,7 +570,7 @@ impl Compiler<'_> {
         }
         Ok(UserFunction {
             name: spec.name.clone(),
-            params,
+            params: Rc::new(params),
             required,
             return_type,
             flags: fl,
@@ -860,7 +862,7 @@ impl Compiler<'_> {
             for (i, p) in spec.params.iter().enumerate() {
                 if !p.modifiers.is_empty() || p.hooks.is_some() {
                     self.f().line = p.span.line;
-                    let name = self.lit(Value::Str(ZStr::from(p.name.name.as_ref())));
+                    let name = self.lit_bytes(p.name.name.as_ref());
                     let cv = u32::try_from(i).unwrap_or(0);
                     let place = self.place(Place {
                         base: PlaceBase::This,
@@ -2226,6 +2228,7 @@ impl Compiler<'_> {
                         uf.flags |= flags::CTOR;
                     }
                     methods.push(MethodDecl {
+                        lc_name: zname.to_ascii_lowercase(),
                         name: zname,
                         func: Rc::new(uf),
                         flags: fl,

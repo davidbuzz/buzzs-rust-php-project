@@ -28,7 +28,7 @@ fn first_function(src: &str) -> (Vec<Op>, Vec<String>) {
         .iter()
         .map(|n| String::from_utf8_lossy(n.as_bytes()).into_owned())
         .collect();
-    (f.code.ops.clone(), cvs)
+    (f.code.ops.to_vec(), cvs)
 }
 
 /// Jump sites: (index of the jump op, its target).

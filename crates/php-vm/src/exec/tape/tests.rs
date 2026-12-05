@@ -5,7 +5,7 @@
 //! `t.php`.
 #![allow(clippy::needless_raw_string_hashes)]
 
-use super::{lower, Inst, TOp};
+use super::{calls, lower, Inst, TOp};
 use crate::compiler::{compile, CompileOptions};
 use crate::exec::hot;
 use crate::opcode::Code;
@@ -2325,6 +2325,8 @@ fn functions_that_cannot_run_natively_are_settled_at_once() {
     if !jit::enabled() {
         return;
     }
+    // (Its loop of three iterations is where the sites get their plans.)
+    crate::exec::tape::set_loops_at_once(true);
     let sink = Sink::default();
     let mut vm = Vm::new(&VmOptions::default(), Box::new(sink.clone()));
     vm.run_script(
@@ -2370,6 +2372,43 @@ fn functions_that_cannot_run_natively_are_settled_at_once() {
             crate::func::Func::Builtin(_) => None,
         });
     assert_eq!(twice, Some(jit::NATIVE_REFUSED), "a method call");
+}
+
+/// `$a = $b` inside loops the trace JIT compiles (`TOp::AssignC` as a
+/// handler row): floats, strings, arrays and objects with destructors
+/// copied over each other. Expected output from `php8.5 -n`.
+#[test]
+fn variable_copies_in_compiled_loops() {
+    assert_eq!(
+        run(r#"<?php
+class D { public $n; function __construct($n) { $this->n = $n; } function __destruct() { echo "d{$this->n} "; } }
+function f() {
+    $z = 0.5; $t = 0.0; $s = 0;
+    for ($k = 0; $k < 3000; $k++) { $t = $z * 1.0001 + 0.25; $z = $t; $s = $k; }
+    echo round($z, 6), " ", $s, "\n";
+    $a = 1; $b = 'x';
+    for ($k = 0; $k < 2000; $k++) { $b = $k % 3 ? "s$k" : $k; $a = $b; }
+    echo $a, "\n";
+    $arr = [1]; $q = null;
+    for ($k = 0; $k < 2000; $k++) { $q = $arr; $arr = [$k]; $arr = $q; }
+    echo count($q), $q[0], "\n";
+    $o = null; $p = null;
+    for ($k = 0; $k < 1500; $k++) { $p = ($k % 500 == 0) ? new D($k) : $k; $o = $p; $p = 0; }
+    echo "\n", $o, "\n";
+    $x = 1; for ($k = 0; $k < 2000; $k++) { $x = $x; $x = $x + 1; } echo $x, "\n";
+}
+f();
+echo "end\n";
+"#),
+        r#"875.271322 2999
+s1999
+11
+d0 d500 d1000 
+1499
+2001
+end
+"#
+    );
 }
 
 /// Getter calls (`return $this->name;`) through a call site's getter plan,
@@ -2426,4 +2465,258 @@ end
 5,NULL,5.0,0,NULL,0.0,TypeError,NULL,TypeError,2,NULL,2.0
 "#
     );
+}
+
+/// `+`, `-` and `*` with floats in loops the trace JIT compiles
+/// (`J_ARITH_TMPS`/`J_ARITH_CVS`, float literals included): a loop compiled
+/// on floats, then run with ints, overflowing ints, numeric and other
+/// strings, null, bools, NaN/INF/-0.0, an array and an object, and with a
+/// by-reference destination that holds a string, an array element and a
+/// reference. Expected output from `php8.5 -n`.
+#[test]
+fn float_arithmetic_in_compiled_loops() {
+    assert_eq!(
+        run(r#"<?php
+function k($x, $y, $n) {
+    $s = 0; $t = 0;
+    for ($i = 0; $i < $n; $i++) { $s = $s + $x * $y; $t = $x * 0.5 - $y; $u = $i * $y + 1.25; }
+    return [$s, $t, $u ?? null];
+}
+function r(&$out, $x, $n) {
+    for ($i = 0; $i < $n; $i++) { $out = $x * 1.5 + $i; }
+}
+function show($v) { echo implode(' ', array_map(fn($x) => var_export($x, true), $v)), "\n"; }
+$cases = [[1.5, 2.5, 3000], [3, 4, 3000], [PHP_INT_MAX, 2, 5], [PHP_INT_MAX, 1.0, 5], [-PHP_INT_MAX, 3, 5],
+          ["1.5", 2, 5], ["7", "3", 5], [null, 2.0, 5], [true, 1.5, 5], [false, 2, 5],
+          [NAN, 1.0, 5], [INF, -INF, 5], [-0.0, 1, 5], [0.1, 0.2, 7], [2**53, 1.0, 3]];
+foreach ($cases as [$x, $y, $n]) { show(k($x, $y, $n)); }
+try { show(k([1], 1.0, 5)); } catch (Throwable $e) { echo get_class($e), ": ", $e->getMessage(), "\n"; }
+try { show(k(1.5, new stdClass, 5)); } catch (Throwable $e) { echo get_class($e), ": ", $e->getMessage(), "\n"; }
+try { show(k("abc", 1.5, 3)); } catch (Throwable $e) { echo get_class($e), ": ", $e->getMessage(), "\n"; }
+$o = "a string"; r($o, 2.5, 3000); var_export($o); echo "\n";
+$arr = ['k' => [1, 2]]; r($arr['k'], 1.0, 3000); show($arr);
+$o = 5; $ref = &$o; r($ref, 3, 2000); show([$o, $ref]);
+"#),
+        r#"11250.0 -1.75 7498.75
+36000 -2.5 11997.25
+9.223372036854776E+19 4.611686018427388E+18 9.25
+4.611686018427388E+19 4.611686018427388E+18 5.25
+-1.3835058055282164E+20 -4.611686018427388E+18 13.25
+15.0 -1.25 9.25
+105 0.5 13.25
+0.0 -2.0 9.25
+7.5 -1.0 7.25
+0 -2.0 9.25
+NAN NAN 5.25
+-INF INF -INF
+0.0 -1.0 5.25
+0.14 -0.15000000000000002 2.45
+27021597764222976.0 4503599627370495.0 3.25
+TypeError: Unsupported operand types: array * float
+TypeError: Unsupported operand types: float * stdClass
+TypeError: Unsupported operand types: string * float
+3002.75
+3000.5
+2003.5 2003.5
+"#
+    );
+}
+
+/// `$m[$i][$k]` with both offsets in variables, read in a loop the JIT
+/// compiles (`jit::two_cv_dims`: the slots passed with the helper's call):
+/// lists of lists, then the reads that leave the lean path (string
+/// offsets, a row that is a hash, a row held by reference), each giving
+/// php-src's result. Expected output from `/usr/bin/php8.5 -n`.
+#[test]
+fn two_variable_offsets_read_like_php() {
+    let out = run(r#"<?php
+function sum2($m, $n, $o) {
+    $s = 0;
+    for ($r = 0; $r < $n; $r++) {
+        for ($i = 0; $i < 3; $i++) {
+            for ($k = 0; $k < 3; $k++) {
+                $s += $m[$i][$k];
+            }
+        }
+        if ($r == $o) { $i = "1"; $k = "2"; $s += $m[$i][$k]; }
+    }
+    return $s;
+}
+$m = [[1, 2, 3], [4, 5, 6], [7, 8, 9]];
+echo sum2($m, 3000, 7), "\n";
+$h = [[1, 2, 3], [4, 5, 6], [2 => 9, 0 => 7, 1 => 8]];
+echo sum2($h, 3000, -1), "\n";
+$row = [4, 5, 6];
+$r = [[1, 2, 3], &$row, [7, 8, 9]];
+echo sum2($r, 3000, 2999), "\n";
+"#);
+    assert_eq!(out, "135006\n135000\n135006\n");
+}
+
+/// A builtin with a direct function called with one computed argument
+/// (`array_keys($o->d ?? [])`: computed into a temporary, then sent)
+/// starts as a [`calls::CALL_DIRECT1`] call, whose last `Send` makes the
+/// call, also with literals beside it, or with variables after the last
+/// computed argument; a call whose arguments are all at hand
+/// (`array_keys($a)`) or that passes a variable before a computed one is
+/// none.
+#[test]
+fn direct_builtin_with_one_computed_argument() {
+    let arrays = op_arrays(
+        "<?php function w($o, $a, $x) {
+            $r = array_keys($o->d ?? []);
+            $s = array_keys($a);
+            $t = $x;
+            $u = array_keys($a['k'] ?? []);
+            $v = str_repeat($o->s ?? '', 2);
+            $w = str_repeat($x, $o->n ?? 1);
+            $y = str_repeat($o->s ?? '', $x);
+            return [$r, $s, $t, $u, $v, $w, $y];
+        }",
+    );
+    let code = arrays
+        .iter()
+        .find(|c| c.ops.iter().any(|op| matches!(op, Op::Return { .. })) && c.cv_names.len() == 10)
+        .expect("w's code");
+    let tape = check(code);
+    // The `k` of the `CallInit` at each `InitFCall` of `name`, in order.
+    let kinds = |name: &str| -> Vec<u8> {
+        code.ops
+            .iter()
+            .zip(tape.iter())
+            .filter(|(op, _)| {
+                matches!(op, Op::InitFCall { name: n, .. }
+                    if matches!(&code.literals[*n as usize],
+                        php_runtime::Value::Str(lc) if lc.as_bytes() == name.as_bytes()))
+            })
+            .map(|(_, inst)| {
+                if inst.op == TOp::CallInit {
+                    inst.k
+                } else {
+                    u8::MAX
+                }
+            })
+            .collect()
+    };
+    let keys = kinds("array_keys");
+    assert_eq!(keys.len(), 3, "three array_keys calls");
+    assert_eq!(keys[0], calls::CALL_DIRECT1, "array_keys($o->d ?? [])");
+    assert_ne!(
+        keys[1],
+        calls::CALL_DIRECT1,
+        "array_keys($a): its arguments are at hand"
+    );
+    assert_eq!(keys[2], calls::CALL_DIRECT1, "array_keys($a['k'] ?? [])");
+    let repeat = kinds("str_repeat");
+    assert_eq!(
+        repeat[0],
+        calls::CALL_DIRECT1,
+        "a computed argument and a literal"
+    );
+    assert_ne!(
+        repeat[1],
+        calls::CALL_DIRECT1,
+        "a variable is read when sent"
+    );
+    assert_eq!(
+        repeat[2],
+        calls::CALL_DIRECT1,
+        "a variable after the computed argument"
+    );
+}
+
+/// A direct builtin's variable argument after a computed one reads as the
+/// generic `Send` would: its value at the call, a reference's value, and
+/// an undefined variable's warning and null.
+#[test]
+fn direct_builtin_variable_after_computed_argument() {
+    crate::exec::tape::set_loops_at_once(true);
+    let out = run(r#"<?php
+function f($o, $n) {
+    $r = '';
+    for ($i = 0; $i < 3; $i++) {
+        $r .= str_repeat($o->s ?? '-', $n) . '|';
+    }
+    return $r;
+}
+function g($o) {
+    $r = '';
+    for ($i = 0; $i < 3; $i++) {
+        $n = $i;
+        $m = &$n;
+        $m = $i + 1;
+        $r .= str_repeat($o->s ?? 'x', $n) . '|';
+        unset($m);
+    }
+    return $r;
+}
+function h($o) {
+    $r = [];
+    for ($i = 0; $i < 2; $i++) {
+        $r[] = str_repeat($o->s ?? 'y', $undef);
+    }
+    return $r;
+}
+class O { public $s = 'ab'; }
+echo f(new O, 2), "\n", f(null, 3), "\n", g(null), "\n";
+var_dump(h(null));
+"#);
+    crate::exec::tape::set_loops_at_once(false);
+    assert!(
+        out.starts_with("abab|abab|abab|\n---|---|---|\nx|xx|xxx|\n"),
+        "{out}"
+    );
+    assert_eq!(out.matches("Undefined variable $undef").count(), 2, "{out}");
+    assert!(out.contains("string(0) \"\""), "{out}");
+}
+
+/// Property-cache fills: a protected property read from a sibling class
+/// (its prototype's class found by walking up from the object's class),
+/// refused outside the hierarchy, and a class-typed property whose type
+/// names its class in another case, as `php8.5` answers.
+#[test]
+fn property_cache_fills_check_scope_and_class_types() {
+    let out = run(r#"<?php
+class Base { protected $p = 'base'; protected int $n = 1; }
+class Mid extends Base { protected $p = 'mid'; }
+class Leaf extends Mid { function get(Base $o) { return $o->p; } }
+class Sib extends Base { function get(Base $o) { return $o->p . $o->n; } }
+class Other { function get($o) { return $o->p; } }
+class Holder { public ?Thing $t = null; public ?THING $u = null; }
+class Thing {}
+class SubThing extends Thing {}
+for ($i = 0; $i < 2; $i++) {
+    echo (new Leaf)->get(new Mid), ' ', (new Sib)->get(new Leaf), ' ', (new Leaf)->get(new Sib), "\n";
+    try { echo (new Other)->get(new Leaf); } catch (Error $e) { echo $e->getMessage(), "\n"; }
+    $h = new Holder;
+    $h->t = new SubThing;
+    $h->u = new Thing;
+    try { $h->u = new Holder; } catch (TypeError $e) { echo $e->getMessage(), "\n"; }
+    echo get_class($h->t), get_class($h->u), "\n";
+}
+"#);
+    let round = "mid mid1 base\nCannot access protected property Leaf::$p\n\
+                 Cannot assign Holder to property Holder::$u of type ?THING\nSubThingThing\n";
+    assert_eq!(out, format!("{round}{round}"));
+}
+
+/// Many `global` statements (more sites than the global slot cache has
+/// entries, several sharing an entry): each binds its own variable, also
+/// after another site's bind took its cache entry, and writes through it
+/// reach the global scope.
+#[test]
+fn many_global_sites_bind_their_own_variables() {
+    let mut src = String::from("<?php\n");
+    for i in 0..700 {
+        src.push_str(&format!(
+            "$g{i} = {i};\nfunction f{i}() {{ global $g{i}, $total; $total += $g{i}; $g{i} = -1; }}\n"
+        ));
+    }
+    src.push_str("$total = 0;\nfor ($r = 0; $r < 2; $r++) {\n");
+    for i in 0..700 {
+        src.push_str(&format!("f{i}();\n"));
+    }
+    src.push_str("}\necho $total, ' ', $g0, ' ', $g699, \"\\n\";\n");
+    // First round: 0 + 1 + ... + 699; second: -1 each.
+    assert_eq!(run(&src), format!("{} -1 -1\n", 699 * 700 / 2 - 700));
 }

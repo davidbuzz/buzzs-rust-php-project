@@ -618,7 +618,7 @@ pub fn optimize_unit(unit: &mut CompiledUnit, level: u32) {
         // so `get_mut` succeeding proves nothing about frames. This runs
         // before any frame can borrow the unit's code.
         debug_assert!(!crate::vm::code_is_borrowed(Rc::as_ptr(&user_fn.code)));
-        if let Some(code) = Rc::get_mut(&mut user_fn.code).and_then(Code::data_mut) {
+        if let Some(mut code) = Rc::get_mut(&mut user_fn.code).and_then(Code::data_mut) {
             let ctx = OptContext {
                 is_main: true,
                 bound_cvs: &[],
@@ -630,7 +630,7 @@ pub fn optimize_unit(unit: &mut CompiledUnit, level: u32) {
                 inline: None,
                 plain_class: None,
             };
-            optimize_op_array_with(code, level & !PASS_13, &ctx);
+            optimize_op_array_with(&mut code, level & !PASS_13, &ctx);
         }
     }
 }
@@ -1508,7 +1508,7 @@ mod tests {
         );
         let code = find_code(&unit, named(b"foo"));
         let mut fetches = 0;
-        for op in &code.ops {
+        for op in code.ops.iter() {
             if let Op::FeFetch { val, key, .. } = op {
                 fetches += 1;
                 assert!(*val < code.num_tmps, "value tmp {val} out of range");

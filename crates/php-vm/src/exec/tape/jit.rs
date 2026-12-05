@@ -2673,6 +2673,54 @@ fn plan_row(code: &crate::opcode::Code, i: usize, inst: &Inst) -> Option<(u16, J
     Some((class, m, step))
 }
 
+/// `$v = $str[$i]` (a `TOp::FetchDimIC` with a folded variable, over a
+/// variable that holds a string right now) as a handler row: the tape's
+/// fast path ([`jit_row_fetch_dim_int`]) covers the read and the folded
+/// `AssignCv`, so the loop around it still runs as a trace. A string's
+/// offsets have no code of the trace's own, and its array rows would
+/// leave at the string in every iteration. `None` for any other shape.
+fn plan_str_offset_row(code: &crate::opcode::Code, inst: &Inst) -> Option<(u16, JitMeta, usize)> {
+    if inst.op != TOp::FetchDimIC
+        || inst.d == u32::MAX
+        || inst.d as usize >= code.cv_names.len()
+        || inst.d >= super::SLOT_LIMIT
+    {
+        return None;
+    }
+    let handler = jit_row_fetch_dim_int as *const ();
+    let m = JitMeta {
+        class: C_ROW,
+        ka: KI,
+        kb: KI,
+        db: NO_DST,
+        sb: NO_DST,
+        slot: NO_DST,
+        sw: NO_DST,
+        // The folded variable is written; an old array or object it
+        // releases may queue a destructor, run by the poll after the row.
+        lit_c: i64::from(inst.d << SLOT_SHIFT),
+        inc: true,
+        lit_a: i64::try_from(handler as usize).ok()?,
+        ..JitMeta::default()
+    };
+    Some((C_ROW, m, 2))
+}
+
+/// The tape's `$v = $cv[$i]` fast path as a trace calls it
+/// ([`plan_str_offset_row`]): `dims::fetch_dim_int_row` behind the helper
+/// convention (`false`: declined, nothing changed).
+///
+/// # Safety
+/// `frame` is the running frame and `inst` a `TOp::FetchDimIC` row of its
+/// tape with a folded variable.
+unsafe extern "C" fn jit_row_fetch_dim_int(
+    frame: *mut crate::vm::Frame,
+    inst: *const Inst,
+) -> bool {
+    // SAFETY: the caller's contract.
+    unsafe { super::dims::fetch_dim_int_row(frame, &*inst) }
+}
+
 /// Whether the compiled variable at byte offset `off` of the frame a plan
 /// is made in holds an array right now: the rows that read it then take an
 /// array too (a loop's variables keep their types from one iteration to
@@ -4019,7 +4067,7 @@ fn plan_dim(st: &St, code: &crate::opcode::Code, inst: &Inst) -> Option<(u16, Ji
             // off, its compile wasted (`read_str_offset` in
             // Zend/micro_bench.php).
             if matches!(cv_now(st, sb), Some(php_runtime::Value::Str(_))) {
-                return None;
+                return plan_str_offset_row(code, inst);
             }
             let (kb, slot, lit_b, _) = operand(dk, inst.b, true)?;
             // The destination: the variable of the folded `AssignCv`
@@ -4523,8 +4571,17 @@ unsafe extern "C" fn jit_row_fetch_dims(
     frame: *mut crate::vm::Frame,
     inst: *const Inst,
     _unused: *const u8,
-    _word: u32,
+    word: u32,
 ) -> u32 {
+    // `$cv[$i][$k]` with both offsets in variables ([`two_cv_dims`]):
+    // their slots come with the call, without the place's decoding.
+    if word != 0 {
+        // SAFETY: the caller's contract; `frame` is the running frame.
+        let (f, row) = unsafe { (&mut *frame, &*inst) };
+        if super::dims::fetch_two_cv_ints(f, row, (word & 0xffff) - 1, (word >> 16) - 1).is_some() {
+            return 0;
+        }
+    }
     // SAFETY: the caller's contract.
     let mut row = unsafe { *inst };
     row.b = super::dims::NO_TO;
@@ -4537,6 +4594,22 @@ unsafe extern "C" fn jit_row_fetch_dims(
     // the value goes.
     match unsafe { super::dims::fetch_dims_general(frame, &row) } {
         super::Br::Decline => 1,
+        _ => 0,
+    }
+}
+
+/// For a `$cv[$i][$k]` read row ([`C_DIMSR`]) whose place has exactly
+/// two offsets, each a compiled variable: both slots, each plus one, in
+/// the low and high half (`JitMeta::slot`, passed to
+/// [`jit_row_fetch_dims`] as its word); 0 for any other place.
+fn two_cv_dims(code: &crate::opcode::OpArray, place: u32) -> u32 {
+    use crate::opcode::{Operand, Seg};
+    match code.places.get(place as usize).map(|p| p.segs.as_slice()) {
+        Some([Seg::Dim(Operand::Cv(a)), Seg::Dim(Operand::Cv(b))])
+            if *a < 0xffff && *b < 0xffff =>
+        {
+            (a + 1) | ((b + 1) << 16)
+        }
         _ => 0,
     }
 }
@@ -4870,6 +4943,7 @@ fn plan_scan(
                 ka: KI,
                 kb: KI,
                 db: t << SLOT_SHIFT,
+                slot: two_cv_dims(code, tape[i].d),
                 ..JitMeta::default()
             };
             (C_DIMSR, m, 1, None)
@@ -4977,6 +5051,24 @@ fn plan_scan(
             "close jumps to {}, not the head",
             jump_target(tape, close)
         ));
+    }
+
+    // A loop whose every row calls the tape's own handler (a `foreach`
+    // step, a row with no code of its own) or is an element write whose key
+    // variable holds a string now (the int code hands such a key to its
+    // helper on every pass) gains nothing compiled: each row is the
+    // handler's call with the trace's register saves around it. Zend
+    // bench's hash2 (`foreach ($h1 as $k => $v) $h2[$k] += $v;`) ran 91.5M
+    // instructions compiled against 88.6M on the tape.
+    let helper_only = (0..len).all(|j| match class[j] {
+        0 | C_JMP | C_ROW | C_ROWBR => true,
+        C_DIMOP => {
+            meta[j].kb == KC && matches!(cv_now(st, meta[j].slot), Some(php_runtime::Value::Str(_)))
+        }
+        _ => false,
+    });
+    if helper_only {
+        rej!("only helper rows");
     }
 
     // Every mid-region jump must land on the head, on a region
@@ -6128,6 +6220,10 @@ fn plan_call(st: &St, code: &crate::opcode::Code, init: usize) -> Option<CallPla
         tmps: std::ptr::null_mut(),
         lits: uf.code.literals.as_ptr().cast(),
         f: std::ptr::null_mut(),
+        vm: std::ptr::null_mut(),
+        poll: std::ptr::null(),
+        prep: std::ptr::null_mut(),
+        tbase: std::ptr::null(),
     };
     let ncvs = uf.code.cv_names.len();
     let nt = uf.code.num_tmps as usize;
@@ -7127,7 +7223,7 @@ impl Emitter {
                 self.emit_helper(
                     jit_row_fetch_dims as *const () as usize,
                     [HArg::Frame, row, HArg::Null],
-                    0,
+                    m.slot,
                     Target::Side(i),
                 );
                 self.put(&[0x41, 0x80, 0x3B, 0x00]); // cmp byte [r11], 0
@@ -9961,6 +10057,10 @@ fn plan_native_in(
         tmps: std::ptr::null_mut(),
         lits: code.literals.as_ptr().cast(),
         f: std::ptr::null_mut(),
+        vm: std::ptr::null_mut(),
+        poll: std::ptr::null(),
+        prep: std::ptr::null_mut(),
+        tbase: std::ptr::null(),
     };
     // Decode every op the function can reach from its first op after the
     // `RECV`s of its parameters (all of them are passed).
@@ -11525,7 +11625,7 @@ mod layout_tests {
         want.put(&[0x0F, 0x85, 0, 0, 0, 0]); // jne to the poll exit
         assert_eq!(em.code, want.code);
         // The rows a handler row is planned for, by what they leave behind.
-        let code = crate::opcode::OpArray::default();
+        let code = crate::opcode::Code::new(crate::opcode::OpArray::default());
         let strlen = Inst {
             c: 0x40,
             ..Inst::plain(TOp::StrlenC)
@@ -11547,14 +11647,26 @@ mod layout_tests {
         let (_, m, _) = plan_row(&code, 0, &cmp).expect("a handler row");
         assert_eq!((m.db, m.arith), (0x50, ROW_BOOL));
         assert!(plan_row(&code, 0, &Inst::plain(TOp::Jmp)).is_none());
+        // `$cv = $cv2`: the handler writes the variable; it declines
+        // whatever a release could run a destructor for, so no poll.
+        let copy = Inst {
+            a: 0x30,
+            b: 0x10,
+            ..Inst::plain(TOp::AssignC)
+        };
+        let (class, m, step) = plan_row(&code, 0, &copy).expect("a handler row");
+        assert_eq!(
+            (class, step, m.db, m.lit_c, m.inc),
+            (C_ROW, 1, NO_DST, 0x30, false)
+        );
         // (A frameless call's row needs its op.)
         assert!(plan_row(&code, 0, &Inst::plain(TOp::FramelessQ)).is_none());
         // The generic rows: the result temporary and what it holds, a
         // consumed operand, and nothing for a temporary outside the frame.
-        let code = crate::opcode::OpArray {
+        let code = crate::opcode::Code::new(crate::opcode::OpArray {
             num_tmps: 4,
             ..crate::opcode::OpArray::default()
-        };
+        });
         let cast = Inst {
             k: 1,
             a: 2,

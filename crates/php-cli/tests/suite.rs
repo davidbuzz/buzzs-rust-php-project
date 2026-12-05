@@ -619,11 +619,13 @@ mod php_vm_tests {
     mod defined_cache;
     mod destructor_unwinding;
     mod direct_extra;
+    mod dynamic_prop_creation;
     mod dynamic_prop_names;
     mod element_refs;
     mod empty_magic_guard;
     mod error_diagnostics;
     mod error_include_args;
+    mod extra_args_plain;
     mod fiber_traces;
     mod frame_reuse;
     mod frameless_calls;
@@ -631,6 +633,7 @@ mod php_vm_tests {
     mod gc_release_roots;
     mod generator_frames;
     mod generator_release;
+    mod include_detach;
     mod include_globals;
     mod include_paths;
     mod inheritance_semantics;
@@ -689,6 +692,7 @@ mod php_vm_tests {
     mod reference_op_paths;
     mod reflection_semantics;
     mod repeated_errors;
+    mod return_static_untaped;
     mod return_types;
     mod send_place_args;
     mod serialize_output;
@@ -700,10 +704,14 @@ mod php_vm_tests {
     mod string_offset_writes;
     mod string_semantics;
     mod switch_tables;
+    mod symtab_frameless;
     mod tape_long_tail;
     mod tape_read_paths;
+    mod tape_string_assign;
     mod tape_value_rows;
     mod tentative_return_named_interfaces;
+    mod trace_strings;
+    mod type_decl_size;
     mod typed_calls;
     mod typed_prop_failed_assign_op;
     mod typed_ref_builtin_writes;

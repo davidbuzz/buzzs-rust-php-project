@@ -3478,10 +3478,27 @@ impl HashTable {
         /// `slot` is an initialised element slot, not used again.
         #[inline(always)]
         unsafe fn one(slot: *mut Option<Value>, release: &mut dyn FnMut(Value)) {
+            // The tag tested where the element is: a scalar or a hole owns
+            // nothing (no move, no drop), a string is released as a
+            // string (no generic value drop), and only what `release`
+            // takes is moved out.
             // SAFETY: the caller's.
-            match unsafe { ptr::read(slot) } {
-                Some(v @ (Value::Array(_) | Value::Object(_) | Value::Reference(_))) => release(v),
-                other => drop(other),
+            match unsafe { &*slot } {
+                None | Some(Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)) => {}
+                Some(Value::Str(_)) => {
+                    // SAFETY: as above; read once.
+                    if let Some(Value::Str(s)) = unsafe { ptr::read(slot) } {
+                        drop(s);
+                    }
+                }
+                Some(Value::Array(_) | Value::Object(_) | Value::Reference(_)) => {
+                    // SAFETY: as above; read once.
+                    if let Some(v) = unsafe { ptr::read(slot) } {
+                        release(v);
+                    }
+                }
+                // SAFETY: as above; read once.
+                Some(_) => drop(unsafe { ptr::read(slot) }),
             }
         }
         if self.cap == 0 {

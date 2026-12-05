@@ -2194,12 +2194,56 @@ impl PartialEq<&str> for ZStr {
 
 /// The bytes, as a `[u8]` hashes them: a map keyed by `ZStr` can then be
 /// looked up with `&[u8]` ([`Borrow`](std::borrow::Borrow)).
+/// Feeds the string's own hash ([`ZStr::hash_value`], `ZSTR_HASH`: cached
+/// in a block, a multiplication for an in-word string) instead of its
+/// bytes. A map keyed by `ZStr` that is also searched by `&[u8]` (through
+/// `Borrow<[u8]>`) must hash with [`ZStrBuildHasher`], which gives a byte
+/// slice the same value ([`hash_of`]); any other hasher sees different
+/// values for a string and its bytes.
 impl Hash for ZStr {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.as_bytes().hash(state);
+        state.write_u64(self.hash_value());
     }
 }
+
+/// The hasher of maps keyed by [`ZStr`] (php-src's tables, hashed with the
+/// strings' own `ZSTR_HASH`): a `ZStr` key costs a load of its cached
+/// hash, a `&[u8]` probe [`hash_of`] its bytes, and both agree. Meant for
+/// keys that are one string (`ZStr`, `[u8]`, `str`): a slice's length
+/// prefix is ignored, so composite keys would hash poorly.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct ZStrHasher(u64);
+
+impl Hasher for ZStrHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        // The hash's top bit is always set: fold low bits into the top
+        // seven, which hashbrown keeps as the entry's tag.
+        self.0 ^ (self.0 << 57)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        self.0 = self.0.rotate_left(29) ^ hash_of(bytes);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, v: u64) {
+        self.0 = self.0.rotate_left(29) ^ v;
+    }
+
+    /// A slice's length prefix: part of its hash already.
+    #[inline]
+    fn write_usize(&mut self, _len: usize) {}
+
+    /// `str`'s terminator byte (`0xff`): likewise.
+    #[inline]
+    fn write_u8(&mut self, _b: u8) {}
+}
+
+/// [`ZStrHasher`]'s builder, for `HashMap<ZStr, V, ZStrBuildHasher>`.
+pub type ZStrBuildHasher = std::hash::BuildHasherDefault<ZStrHasher>;
 
 impl std::borrow::Borrow<[u8]> for ZStr {
     #[inline(always)]
@@ -2530,16 +2574,20 @@ impl Table {
         slots[i] = e;
     }
 
+    /// Grows fourfold: an application's compile interns tens of thousands of
+    /// names, and each growth rehashes every entry (doubling took four
+    /// growths on Laravel's test run, fourfold two, to the same final size).
     #[cold]
     fn grow(&mut self) {
-        let cap = (self.slots.len() * 2).max(1024);
-        let mut slots = vec![
-            Entry {
-                hash: 0,
-                block: ptr::null_mut()
-            };
-            cap
-        ];
+        let cap = (self.slots.len() * 4).max(8192);
+        let mut slots: Vec<Entry> = Vec::with_capacity(cap);
+        // SAFETY: an all-zero `Entry` (hash 0, null block) is the empty
+        // slot, and `cap` entries were just reserved; one memset instead of
+        // a store per slot.
+        unsafe {
+            ptr::write_bytes(slots.as_mut_ptr(), 0, cap);
+            slots.set_len(cap);
+        }
         for e in &self.slots {
             if !e.block.is_null() {
                 Self::place(&mut slots, *e);
@@ -4147,6 +4195,27 @@ mod tests {
         }
         assert_eq!(m[&ZStr::intern("a key that is long enough")], 2);
         assert_eq!(m[&ZStr::new("bb")], 1);
+        // Probed by bytes and by strings of every kind under the map
+        // hasher meant for it.
+        let mut z: HashMap<ZStr, usize, super::ZStrBuildHasher> = HashMap::default();
+        let keys = [
+            "",
+            "a",
+            "bb",
+            "exactly8",
+            "a key that is long enough",
+            "Ünïcode",
+        ];
+        for (i, k) in keys.iter().enumerate() {
+            z.insert(ZStr::new(k), i);
+        }
+        for (i, k) in keys.iter().enumerate() {
+            assert_eq!(z.get(k.as_bytes()), Some(&i), "{k}");
+            assert_eq!(z.get(&ZStr::intern(k)), Some(&i), "{k}");
+            let mut owned = ZStr::new(k);
+            owned.append_str(&ZStr::new(""));
+            assert_eq!(z.get(&owned), Some(&i), "{k}");
+        }
         let set: BTreeSet<ZStr> = ["b", "a", "ab"].iter().map(ZStr::new).collect();
         let order: Vec<_> = set.iter().map(ZStr::to_string_lossy).collect();
         assert_eq!(order, ["a", "ab", "b"]);

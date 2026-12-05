@@ -256,7 +256,7 @@ impl Compiler<'_> {
         Ok(match &e.kind {
             ExprKind::Int(i) => self.lit(Value::Int(*i)),
             ExprKind::Float(f) => self.lit(Value::Float(*f)),
-            ExprKind::String(s) => self.lit(Value::Str(ZStr::from(s.as_slice()))),
+            ExprKind::String(s) => self.lit_bytes(s.as_slice()),
             ExprKind::Interpolated(parts) => self.compile_rope(parts)?,
             ExprKind::ShellExec(parts) => {
                 let r = self.compile_rope(parts)?;
@@ -358,7 +358,7 @@ impl Compiler<'_> {
                         || n.kind != ast::NameKind::Unqualified
                     {
                         let r = self.resolve_class_name(n);
-                        return Ok(self.lit(Value::Str(ZStr::from(r))));
+                        return Ok(self.lit_bytes(r));
                     }
                     // `zend_try_compile_const_expr_resolve_class_name()`
                     // checks `X::class` even in constant expressions.
@@ -394,7 +394,7 @@ impl Compiler<'_> {
                     self.emit(Op::FetchThis { dst: t });
                     Operand::Tmp(t)
                 } else if is_superglobal(&id.name) {
-                    let n = self.lit(Value::Str(ZStr::from(id.name.as_ref())));
+                    let n = self.lit_bytes(id.name.as_ref());
                     self.fetch_place(
                         Place {
                             base: PlaceBase::Global(n),
@@ -846,7 +846,7 @@ impl Compiler<'_> {
         for (i, p) in parts.iter().enumerate() {
             match p {
                 InterpPart::Literal(s, _) => {
-                    ops.push(self.lit(Value::Str(ZStr::from(s.as_slice()))));
+                    ops.push(self.lit_bytes(s.as_slice()));
                 }
                 InterpPart::Expr { expr, .. } => {
                     let v = self.compile_expr(expr)?;
@@ -1047,7 +1047,7 @@ impl Compiler<'_> {
             }
             MagicConst::Property => self.hook_prop.clone().unwrap_or_default(),
         };
-        self.lit(Value::Str(ZStr::from(s)))
+        self.lit_bytes(s)
     }
 
     fn innermost_named_fn(&self) -> (Vec<u8>, bool) {
@@ -1067,7 +1067,7 @@ impl Compiler<'_> {
         Ok(match n {
             MemberName::Ident(id) => {
                 self.f().line = id.span.line;
-                self.lit(Value::Str(ZStr::from(id.name.as_ref())))
+                self.lit_bytes(id.name.as_ref())
             }
             MemberName::Expr(e) => self.compile_expr(e)?,
         })
@@ -1186,7 +1186,7 @@ impl Compiler<'_> {
                         segs: Vec::new(),
                     }
                 } else if is_superglobal(&id.name) {
-                    let n = self.lit(Value::Str(ZStr::from(id.name.as_ref())));
+                    let n = self.lit_bytes(id.name.as_ref());
                     Place {
                         base: PlaceBase::Global(n),
                         segs: Vec::new(),
@@ -1313,7 +1313,7 @@ impl Compiler<'_> {
                             "Array to string conversion".to_string(),
                             e.span.line,
                         ));
-                        self.lit(Value::Str(ZStr::from("Array")))
+                        self.lit_bytes("Array")
                     }
                     _ => self.member_name(name)?,
                 };
@@ -1328,7 +1328,7 @@ impl Compiler<'_> {
             ExprKind::StaticProp { class, name, .. } => {
                 let spec = self.chain_class_spec(class)?;
                 let n = match name {
-                    VarName::Name(id) => self.lit(Value::Str(ZStr::from(id.name.as_ref()))),
+                    VarName::Name(id) => self.lit_bytes(id.name.as_ref()),
                     VarName::Expr(ex) => self.compile_expr(ex)?,
                 };
                 Place {
@@ -1355,7 +1355,14 @@ impl Compiler<'_> {
     fn take_place_lines(&mut self, p: &Place) -> Vec<u32> {
         match self.f().place_lines.take() {
             Some((q, lines)) if q == *p && lines.len() == p.segs.len() => lines,
-            _ => vec![0; p.segs.len()],
+            _ => {
+                // Room for the segment the caller adds next (a push into
+                // `vec![0; 0]` took `grow_one`'s out-of-line path, ~110
+                // instructions, for each place compiled).
+                let mut v = Vec::with_capacity(p.segs.len() + 2);
+                v.resize(p.segs.len(), 0);
+                v
+            }
         }
     }
 
@@ -3073,7 +3080,7 @@ impl Compiler<'_> {
             key: Some(Operand::Tmp(key)),
             val: Operand::Tmp(ret),
         });
-        self.emit(Op::Jmp(fetch_at));
+        self.emit_back_jump(Op::Jmp(fetch_at));
         self.patch_here(reset);
         self.patch_here(fetch);
         self.emit(Op::FeFree { iter });
@@ -3404,7 +3411,7 @@ impl Compiler<'_> {
                         );
                     }
                     let msg = php_parser::export::assert_message(&args.args[0]);
-                    let l = self.lit(Value::Str(ZStr::from(msg)));
+                    let l = self.lit_bytes(msg);
                     if matches!(args.args[0].kind, ArgKind::Named { .. }) {
                         let name = self.lit_str(b"description");
                         self.emit(Op::SendNamed {
@@ -3847,7 +3854,7 @@ impl Compiler<'_> {
         for (n, (pos, kind)) in directives.into_iter().enumerate() {
             let end = pos + usize::from(kind == b'%');
             if end != offset {
-                parts.push(self.lit(Value::Str(ZStr::from(&format[offset..end]))));
+                parts.push(self.lit_bytes(&format[offset..end]));
             }
             offset = pos + 2;
             if kind == b'%' {
@@ -3891,7 +3898,7 @@ impl Compiler<'_> {
             parts.push(Operand::Tmp(dst));
         }
         if offset != format.len() {
-            parts.push(self.lit(Value::Str(ZStr::from(&format[offset..]))));
+            parts.push(self.lit_bytes(&format[offset..]));
         }
         let result = match parts.len() {
             0 => self.lit(Value::Str(ZStr::empty())),
@@ -3995,15 +4002,26 @@ impl Compiler<'_> {
     /// Constant folding of simple expressions, after
     /// `zend_eval_const_expr()`'s `zend_check_stack_limit()`: past the
     /// limit nothing folds and the compiler reports the overflow.
+    ///
+    /// Inline: every expression compiled passes here, and most kinds
+    /// (variables, calls, member fetches) never fold, so only the others
+    /// call the folder. The stack check runs for every kind, as before:
+    /// it is the compiler's stack limit.
+    #[inline]
     pub(crate) fn try_fold(&self, e: &Expr) -> Option<Value> {
         if !self.stack.enter(stack::FOLD_FRAME_BYTES) {
             return None;
         }
-        let r = self.try_fold_inner(e);
+        let r = if may_fold(&e.kind) {
+            self.try_fold_inner(e)
+        } else {
+            None
+        };
         self.stack.leave(stack::FOLD_FRAME_BYTES);
         r
     }
 
+    #[inline(never)]
     fn try_fold_inner(&self, e: &Expr) -> Option<Value> {
         match &e.kind {
             ExprKind::Int(i) => Some(Value::Int(*i)),
@@ -4083,7 +4101,19 @@ impl Compiler<'_> {
                                 t.insert(i, v);
                             }
                             Value::Str(s) => {
-                                t.insert(php_runtime::ArrayKey::from_zstr(&s), v);
+                                // Interned at once, as `intern_array_strings`
+                                // would make it later (php-src's keys come
+                                // from the AST's interned strings): the
+                                // literal's own block becomes the interned
+                                // one, not a copy made and freed afterwards.
+                                let key = match php_runtime::ArrayKey::from_zstr(&s) {
+                                    php_runtime::ArrayKey::Str(k) => {
+                                        drop(k);
+                                        php_runtime::ArrayKey::Str(s.into_interned())
+                                    }
+                                    int @ php_runtime::ArrayKey::Int(_) => int,
+                                };
+                                t.insert(key, v);
                             }
                             _ => return None,
                         },
@@ -4610,7 +4640,7 @@ mod special_call_tests {
             ..CompileOptions::default()
         };
         let unit = compile(&program, Rc::from(src.as_bytes()), opts).expect("compile");
-        let found = unit.decls.functions.borrow()[0].code.ops.clone();
+        let found = unit.decls.functions.borrow()[0].code.ops.to_vec();
         found
     }
 
@@ -4660,7 +4690,7 @@ mod special_call_tests {
             ..CompileOptions::default()
         };
         let unit = compile(&program, Rc::from(src.as_bytes()), opts).expect("compile");
-        let ops = unit.decls.functions.borrow()[0].code.ops.clone();
+        let ops = unit.decls.functions.borrow()[0].code.ops.to_vec();
         ops.iter()
             .filter_map(|op| match op {
                 Op::InitFCall { .. } => Some("InitFCall"),
@@ -4763,7 +4793,7 @@ mod pipe_tests {
             ..CompileOptions::default()
         };
         let unit = compile(&program, Rc::from(src.as_bytes()), opts).expect("compile");
-        let ops = unit.decls.functions.borrow()[0].code.ops.clone();
+        let ops = unit.decls.functions.borrow()[0].code.ops.to_vec();
         ops.iter()
             .filter_map(|op| match op {
                 Op::Move {
@@ -4943,4 +4973,22 @@ mod pipe_tests {
             assert_eq!(pipe_ops(src), *expected, "{src}");
         }
     }
+}
+
+/// The expression kinds [`Compiler::try_fold`]'s folder has an arm for;
+/// any other folds to nothing.
+fn may_fold(k: &ExprKind) -> bool {
+    matches!(
+        k,
+        ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::String(_)
+            | ExprKind::Const(_)
+            | ExprKind::Unary { .. }
+            | ExprKind::Binary { .. }
+            | ExprKind::Array { .. }
+            | ExprKind::Interpolated(_)
+            | ExprKind::ClassName(_)
+            | ExprKind::MagicConst(_)
+    )
 }

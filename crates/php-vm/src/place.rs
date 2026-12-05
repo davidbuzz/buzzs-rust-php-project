@@ -46,7 +46,7 @@ pub(crate) enum RBase {
 }
 
 /// Entries of [`Vm::global_slot_cache`] (a power of two).
-pub(crate) const GLOBAL_SLOT_CACHE: usize = 64;
+pub(crate) const GLOBAL_SLOT_CACHE: usize = 512;
 
 /// The key [`Vm::global_slot_cache`] remembers a `global $name`
 /// statement's slot by: the address of the name's literal in its op array.
@@ -1399,13 +1399,13 @@ thread_local! {
     /// and the increment still happens; `Vm::place_incdec` throws it after
     /// writing the result (see `Vm::rw_dynamic_threw`).
     static RW_THROW: std::cell::Cell<Option<Throw>> = const { std::cell::Cell::new(None) };
-    /// The frame depth of the silent write-back walk of `++`/`--` (after
+    /// The frame ([`Vm::frame_key`]) of the silent write-back walk of `++`/`--` (after
     /// `FETCH_DIM_RW` has reported the offsets): the container walks it
     /// reaches through objects drop their diagnostics too.
     static QUIET_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-/// Whether the property reference assignment at frame depth `depth` is the
+/// Whether the property reference assignment in frame `depth` ([`Vm::frame_key`]) is the
 /// `ZEND_RETURNS_FUNCTION` case of [`Vm::place_assign_ref`] (a call result
 /// that is not a reference); clears the mark.
 pub(crate) fn take_nonvar_ref(depth: usize) -> bool {
@@ -1870,7 +1870,7 @@ impl Vm {
     fn store_in_globals(&self, store: &Rc<RefCell<VarStore>>) -> bool {
         Rc::ptr_eq(store, &self.globals)
             || self
-                .frames
+                .root_frames()
                 .first()
                 .is_some_and(|f| Rc::ptr_eq(f.vars_store(), store))
     }
@@ -1892,17 +1892,26 @@ impl Vm {
     pub(crate) fn clear_cvs_for_slot(&mut self, store: &Rc<RefCell<VarStore>>, idx: usize) {
         self.frame_mut().clear_cv_for_symtab_slot(store, idx);
         if !Rc::ptr_eq(store, &self.globals) {
-            if let Some(main) = self.frames.get_mut(0) {
+            if let Some(main) = self.root_frames_mut().get_mut(0) {
                 if main.symtab_attached() {
                     main.clear_cv_for_symtab_slot(store, idx);
                 }
             }
             return;
         }
-        let running = self.frames.len().saturating_sub(1);
-        for f in self.frames.iter_mut().take(running).take_while(|f| {
-            f.kind() == crate::vm::FrameKind::Main || Rc::ptr_eq(f.vars_store(), store)
-        }) {
+        let running = if self.root_is_current() {
+            self.root_frames().len().saturating_sub(1)
+        } else {
+            self.root_frames().len()
+        };
+        for f in self
+            .root_frames_mut()
+            .iter_mut()
+            .take(running)
+            .take_while(|f| {
+                f.kind() == crate::vm::FrameKind::Main || Rc::ptr_eq(f.vars_store(), store)
+            })
+        {
             if f.symtab_attached() {
                 f.clear_cv_for_symtab_slot(store, idx);
             }
@@ -3213,7 +3222,7 @@ impl Vm {
     ) -> VmResult<Value> {
         let mut w = wop;
         // The write-back walk of `++`/`--` (see `QUIET_AT`).
-        let quiet = QUIET_AT.with(std::cell::Cell::get) == Some(self.frames.len());
+        let quiet = QUIET_AT.with(std::cell::Cell::get) == Some(self.frame_key());
         let (s, diags) = if !quiet && self.live_walk(segs, &w) {
             match self.run_live(segs, &mut w, &mut walk) {
                 Live::Walked(s, d) => (s, d),
@@ -3337,8 +3346,7 @@ impl Vm {
         // empty, the copy of a few thousand globals rehashed a dozen times
         // (`array_key_exists($name, $GLOBALS)` of MediaWiki's config).
         let mut t = php_runtime::HashTable::with_capacity_mixed(st.names.len());
-        for (n, v) in st.names.iter().zip(&st.slots) {
-            let Some(v) = v else { continue };
+        for (n, v) in st.defined() {
             let v = match v {
                 Value::Reference(r)
                     if r.refcount() == 1
@@ -3366,8 +3374,7 @@ impl Vm {
     /// [`Frame::attach_symbol_table`](crate::vm::Frame::attach_symbol_table)).
     #[cold]
     fn global_ref_mirrors(&self, name: &ZStr, r: &PhpRef) -> usize {
-        self.frames
-            .iter()
+        self.walk_frames()
             .filter(|f| Rc::ptr_eq(f.vars_store(), &self.globals))
             .filter(|f| {
                 f.code()
@@ -3390,7 +3397,7 @@ impl Vm {
         let holds =
             |v: Option<&Value>| matches!(v, Some(Value::Array(a)) if ZArray::ptr_eq(a, arr));
         let mut n = 0;
-        for f in self.frames.iter().filter(|f| f.symtab_attached()) {
+        for f in self.walk_frames().filter(|f| f.symtab_attached()) {
             let Ok(mut st) = f.vars().try_borrow_mut() else {
                 continue;
             };
@@ -5127,8 +5134,7 @@ impl Vm {
             // offsets (and reported them) once already, also those of the
             // containers reached through properties (`QUIET_AT`).
             let through_props = segs.iter().any(|s| matches!(s, RSeg::Prop(_)));
-            let quiet =
-                through_props.then(|| QUIET_AT.with(|q| q.replace(Some(self.frames.len()))));
+            let quiet = through_props.then(|| QUIET_AT.with(|q| q.replace(Some(self.frame_key()))));
             let r = if let Some((obj, idx)) = self.cached_container_of(pid, &segs) {
                 drop(base2);
                 self.write_cached_container(&obj, idx, &segs, WOp::Assign(nv))
@@ -5227,7 +5233,7 @@ impl Vm {
     #[inline(never)]
     fn place_assign_ref_nonvar_prop(&mut self, pid: PlaceId, v: Value) -> VmResult<Value> {
         let (base, segs) = self.resolve_place(pid, true)?;
-        let depth = self.frames.len();
+        let depth = self.frame_key();
         let saved = PENDING_NONVAR_REF.with(|c| c.replace(Some(depth)));
         let r = self.write_place(
             base,
@@ -6100,11 +6106,13 @@ impl Vm {
         // so the table is not brought up to date for one read (attaching
         // and syncing copied each of that frame's variables into it).
         let main_top = self
-            .frames
+            .root_frames()
             .first()
             .is_some_and(|f| f.kind() == crate::vm::FrameKind::Main)
             && self.main_is_global_top();
-        let top = self.global_scope_top().and_then(|t| self.frames.pooled(t));
+        let top = self
+            .global_scope_top()
+            .and_then(|t| self.root_frames().pooled(t));
         if let Some(f) = top {
             if let Some(cv) = f
                 .code()
