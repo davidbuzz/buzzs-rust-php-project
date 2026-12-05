@@ -1958,3 +1958,30 @@ over dozens of shapes (nested `isset` ~5k, `Send` of a dimension ~4k,
 removed. Small fixes are exhausted there too; what remains of DBAL's gap
 is the call path itself (see "The interpreted call is the target"), plus
 autoloading and compiling.
+
+#### Light frames for static and instance methods; the non-leaf call (6 Dec 2026)
+
+d6286858 and 429313aa run leaf static methods (`C::name()`) and leaf
+methods of a variable's object or `$this` on light frames, as leaf
+functions were (`light_call` repeats `call_planned`'s receiver/scope
+tests; `light_materialize` gives a real frame `$this`, scope and called
+class). JIT off, per call: fcall 519 -> 500, scall 673 -> 460, mcall
+765 -> 535. Applications barely move (WordPress -1.4M): their callees
+are rarely leaves.
+
+The non-leaf call is the next target. `target/perfwork/interp/mcallp.php`
+(`$r = $d->mp($y, $x)`, `mp` returning `$this->p + $a`): ours 933 per
+call, C 262. Split: `call_plain` (with `call_planned` inlined) 336,
+`run_tape` 285 (dispatch of the loop and the callee's three ops),
+`return_plain` 231, `fetch_prop` 93. Line by line nothing costs more
+than ~10; the field resets of `release_plain` are one instruction each
+(packing them into one word saves ~5 a return, not worth it alone).
+
+Why a light frame cannot take `mp`: the property read (`fetch_prop` and
+the other frame-taking rows) reads `$this`, the op array's places and the
+property cache through the `Frame`, and a light run's `St::f` is the
+caller's. Letting such rows run light means giving them `$this` and the
+code through `St` instead of the frame: the frame-layout part of the
+redesign. In WordPress the call path is large (`return_plain` inclusive
+~660 per return over 355k returns, `run_call` 281M), so that is where a
+real gain is.
