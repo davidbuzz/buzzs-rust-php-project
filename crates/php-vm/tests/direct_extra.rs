@@ -138,3 +138,21 @@ fn assign_key_values_match_php() {
         include_str!("assign_key_values.out")
     );
 }
+
+/// `$this->str[$i]` reads of a string property (the tape's property
+/// element read takes an int offset inside the string, from the end when
+/// negative; the rest warns on the general path). Expected output from
+/// `/usr/bin/php8.5`.
+#[test]
+fn prop_str_offsets_match_php() {
+    let sink = Sink::default();
+    php_vm::set_loops_at_once(true);
+    let mut vm = common::vm_with_stdlib(&VmOptions::default(), Box::new(sink.clone()));
+    vm.run_script(include_bytes!("prop_str_offsets.php"), "t.php");
+    drop(vm);
+    let out = sink.0.borrow().clone();
+    assert_eq!(
+        String::from_utf8_lossy(&out),
+        include_str!("prop_str_offsets.out")
+    );
+}

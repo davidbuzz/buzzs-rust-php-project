@@ -388,10 +388,29 @@ fn read_dim_hit(f: &Frame, pid: PlaceId, dim: Operand) -> Option<Value> {
     let v = match slots.get(slot)? {
         Some(Value::Array(a)) => elem_copy(a, key),
         Some(Value::Reference(r)) => elem_copy_ref(r, key),
+        // `$this->str[$i]` (`zend_fetch_dimension_str`): an int offset
+        // inside the string, counted from its end when negative, is the
+        // one-byte string there. A string offset and one out of range
+        // (which warn) are the general path's.
+        Some(Value::Str(st)) => match key {
+            super::DimRef::Int(i) => str_offset(st, i),
+            super::DimRef::Str(_) => None,
+        },
         _ => None,
     };
     drop(slots);
     v
+}
+
+/// The byte of `s` at offset `i` as a one-byte string, `i < 0` counted
+/// from the end; `None` outside the string.
+#[inline]
+fn str_offset(s: &ZStr, i: i64) -> Option<Value> {
+    let b = s.as_bytes();
+    let len = i64::try_from(b.len()).ok()?;
+    let at = if i < 0 { i + len } else { i };
+    let at = usize::try_from(at).ok()?;
+    b.get(at).map(|&c| Value::Str(ZStr::from_byte(c)))
 }
 
 /// Writes a copy of `v` (not a reference) over `dest`, variant by variant:
