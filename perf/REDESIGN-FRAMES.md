@@ -2631,3 +2631,18 @@ Next in the same vein, measured but not done: a property write re-reads
 its operands from the op array (`assign_prop`, ~9 a write); callback
 misses build a `PendingCall` and copy it into a prepared call (~3M);
 `global` binds (85M against C's ~7M) need the table model.
+
+### Property writes: two tries that did not pay (6 Dec 2026)
+
+MediaWiki against C (same three pages, opcache, C's JIT off): ours
+1,614.5M, C 481.9M (`/tmp/mwc.cg`), the same 3.35x as WordPress. Its
+property writes: 137k a round, `assign_prop` ~185 of its own code each
+(34.2M; C's `ZEND_ASSIGN_OBJ_SPEC_UNUSED_CONST_OP_DATA_CV` 4.5M).
+- The operands in the tape row instead of re-reading the `Op` from the
+  op array (~9 instructions a write in the line profile): `prop_write`
+  micro 211 -> 215. The row decode costs what the op read did.
+- `assign_prop` inlined into the family handler `prop_in` (one call
+  level, its prologue and epilogue, less): 211 -> 211.
+Neither kept. Per line, the write is the cache key and scope test, the
+value's type acceptance, the object slots' borrow flag, the copy and the
+old value's release, none above ~10.
