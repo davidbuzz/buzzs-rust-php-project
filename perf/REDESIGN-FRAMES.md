@@ -3135,3 +3135,9 @@ has other symbol hashes than the profiled one built without it, so no
 function found its counts. Combining the two needs the training build
 made the same way (`pgo-build.sh` taught to build non-PIE with `--target`
 in both of its builds); not measured yet.
+
+PGO and non-PIE combined (`PGO_NOPIE=1 scripts/pgo-build.sh`, both
+stages built with `--target` and the static model; same training):
+Zend/bench.php 7,399M (-13.5% against 8,558M plain), WordPress 2,033.5M
+(-7.6%), MediaWiki 1,506.5M (-6.3%). The gains add up: PGO alone
+-9.2% / -5.1%, non-PIE alone -5.0% / -3.1% / -2.7%.

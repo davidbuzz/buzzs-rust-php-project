@@ -24,6 +24,10 @@
 #                             app-tests/apps/doctrine-dbal has been fetched)
 #        PGO_JOBS=<n>         PHPT workers during training (default 3)
 #        PGO_KEEP=1           keep target/pgo (the instrumented build and the raw profiles)
+#        PGO_NOPIE=1          both builds non-PIE, as scripts/nopie-build.sh makes them
+#                             (`--target <host>`, `-C relocation-model=static`; both builds
+#                             alike, or the profile matches no function); the result is in
+#                             target/nopie/<host>/release instead of target/release
 # Needs: the compiler's llvm-profdata (`rustup component add llvm-tools`) and the php-src
 #        tests (scripts/fetch-phpt-tests.sh).
 # Note:  a later plain `cargo build --release` builds without the profile again: the profile
@@ -41,15 +45,21 @@ raw=$work/raw
 rm -rf "$raw" "$work/php.profdata"
 mkdir -p "$raw" || exit 2
 jobs=${PGO_JOBS:-3}
+# PGO_NOPIE: the same target triple and code model in both builds (the symbol names, by
+# which the profile is matched, differ between a build with `--target` and one without).
+extra="" tgt=() gen=$work/gen/release out_dir=${CARGO_TARGET_DIR:-$root/target} out=$out_dir/release
+if [ -n "${PGO_NOPIE:-}" ]; then
+    extra=' -C relocation-model=static' tgt=(--target "$host")
+    gen=$work/gen/$host/release out_dir=$root/target/nopie out=target/nopie/$host/release
+fi
 
 echo "pgo-build: 1/3 instrumented build ($(rustc --version))"
 # -vp-counters-per-site: room for the value profile (the targets of indirect calls) of a
 # program this size; with the default the runtime runs out and says so on every exit.
-RUSTFLAGS="-Cprofile-generate=$raw -Cllvm-args=-vp-counters-per-site=8" \
-    cargo build --release -p php-cli --target-dir "$work/gen" || exit 2
+RUSTFLAGS="-Cprofile-generate=$raw -Cllvm-args=-vp-counters-per-site=8$extra" \
+    cargo build --release -p php-cli --target-dir "$work/gen" "${tgt[@]}" || exit 2
 # The runner is built plainly: it only starts the tests.
 cargo build --release -p phpt-runner || exit 2
-gen=$work/gen/release
 
 echo "pgo-build: 2/3 training"
 # %8m: every process merges its counts into one of a pool of eight files of its binary.
@@ -92,6 +102,7 @@ unset LLVM_PROFILE_FILE
 "$profdata" merge --failure-mode=all -o "$work/php.profdata" "$raw" || exit 2
 
 echo "pgo-build: 3/3 optimised build"
-RUSTFLAGS="-Cprofile-use=$work/php.profdata" cargo build --release -p php-cli || exit 2
+RUSTFLAGS="-Cprofile-use=$work/php.profdata$extra" \
+    cargo build --release -p php-cli --target-dir "$out_dir" "${tgt[@]}" || exit 2
 [ -n "${PGO_KEEP:-}" ] || rm -rf "$work/gen" "$raw"
-echo "pgo-build: done: target/release/php, php-cgi and php-fpm are profile-guided builds (profile: $work/php.profdata)"
+echo "pgo-build: done: $out/php, php-cgi and php-fpm are profile-guided builds (profile: $work/php.profdata)"
