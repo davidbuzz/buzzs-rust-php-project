@@ -705,6 +705,7 @@ mod php_vm_tests {
     mod special_constants;
     mod special_func_lines;
     mod special_ops;
+    mod stack_limit_trace;
     mod static_visibility;
     mod string_concat_paths;
     mod string_offset_writes;
