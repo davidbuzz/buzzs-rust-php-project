@@ -2707,3 +2707,16 @@ tape-build time could prove are gone? Measured on `$r = $obj->p`
   representation with a uniform refcount bit, handlers that tail-call
   the next instead of returning to a loop), which is the redesign, not
   a series of trims.
+
+### Uniform value copies (6 Dec 2026, 2b083c83)
+
+`Value::clone` has been php-src's `ZVAL_COPY` for a while (16 bytes, one
+tag-range test, one bit test, one increment: `addref_raw`), but a dozen
+copy helpers in the VM (`write_copy`, `clone_value`, `cv_value`,
+`push_copy`, `copy_of`, `cached_copy`, ...) still matched each scalar
+tag by hand, from when the clone was an out-of-line call. The match
+compiles to a jump table in front of the same copy. Replaced by the
+clone: `fcall`/`mcall` micros -28, `scall` -16, `prop_write` -9,
+`prop_read`/`dim_read` -5/-6. WordPress 2,208.9M -> 2,200.6M (-0.38%),
+MediaWiki 1,614.5M -> 1,608.1M (-0.40%), DBAL 7,154.8M -> 7,141.3M
+(-0.19%); acceptance passes, gate unchanged.
