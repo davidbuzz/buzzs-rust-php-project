@@ -2804,3 +2804,19 @@ save dispatch, bounded by the tail-call measurement above (~2.7%). The
 specialised form could beat C's interpreter (the property read without
 cache-entry loads was 69 even unspecialised), but it is weeks of work
 on a 17k-line JIT.
+
+### The optimizer's share (6 Dec 2026, on 6819a45e)
+
+WordPress with `-d opcache.optimization_level=0` against the default:
+C 792.4M -> 731.9M (its optimizer saves 7.6%), ours 2,247.0M ->
+2,200.4M (2.1%). Our port's output was compared with C's
+(`opt_debug_level=0x20000`) over 20 WordPress files: 73,446 ops against
+72,521 (+1.3%). The one systematic difference: php-src's compiler
+(`zend_compile_binary_op`) emits `TYPE_CHECK` for `===`/`!==` against
+`null`/`false`/`true`; ours does so for `=== null` only (our 8-bit type
+mask cannot say `false` alone). Not a speed lever: the tape's literal
+comparison row costs what the fused type check does (`if ($x !==
+false)` 49 instructions an iteration, `if (!is_bool($x))` 48). It only
+makes our opcache dumps differ from C's (no php-src test covers it). So
+the optimizer is not where the gap is either: C's handlers do the same
+ops at a third of our cost.
