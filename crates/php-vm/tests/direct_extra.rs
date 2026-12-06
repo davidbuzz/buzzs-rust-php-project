@@ -324,3 +324,20 @@ fn return_ref_cv_matches_php() {
         include_str!("return_ref_cv.out")
     );
 }
+
+/// Calls among the arguments of an internal function, computed before its
+/// `InitFCall` (`Compiler::early_call_args`): the arguments still run in
+/// order, a variable is sent as it was before a later argument changed it,
+/// undefined-variable warnings and by-reference notices keep their place.
+#[test]
+fn early_call_args_match_php() {
+    let sink = Sink::default();
+    let mut vm = common::vm_with_stdlib(&VmOptions::default(), Box::new(sink.clone()));
+    vm.run_script(include_bytes!("early_call_args.php"), "t.php");
+    drop(vm);
+    let out = sink.0.borrow().clone();
+    assert_eq!(
+        String::from_utf8_lossy(&out),
+        include_str!("early_call_args.out")
+    );
+}

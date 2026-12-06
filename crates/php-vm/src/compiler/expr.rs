@@ -2403,7 +2403,16 @@ impl Compiler<'_> {
                         fbc = self.known_fbc(n);
                         frameless = fbc.is_none() && self.frameless_ns_call(n, args);
                     }
+                    let early = match fbc.as_ref() {
+                        Some(f) if pipe.is_none() && !partial => self.early_call_args(args, f)?,
+                        _ => Vec::new(),
+                    };
+                    self.f().line = line;
                     self.emit_init_fcall(n);
+                    if !early.is_empty() {
+                        self.compile_args_with(args, fbc.as_ref(), None, &early)?;
+                        return Ok(self.emit_do_call(line, need));
+                    }
                 } else if let Callee::Expr(ex) = &**callee {
                     let c = self.compile_chain(ex)?;
                     self.f().line = line;
@@ -2757,6 +2766,80 @@ impl Compiler<'_> {
         self.functions?.find(&lc)
     }
 
+    /// The leading arguments of a call to the internal function `fbc`
+    /// computed before its `InitFCall`, when one of them is itself a call
+    /// (`array_merge(f($x), $y)`): the outer call then starts with its
+    /// arguments at hand, so the tape makes it as a prepared call rather
+    /// than the generic way (one prepared call at a time). Nothing a
+    /// program can see changes: an internal function is never undefined,
+    /// so its `InitFCall` cannot throw, and the arguments still run in
+    /// their order, each read for a by-value parameter into a temporary
+    /// when it would have been sent (a variable is copied, as the call
+    /// before the send could change it). Empty (compile the call as
+    /// written) when no argument is a call, or one up to the last call is
+    /// named, unpacked, by reference or of another shape.
+    fn early_call_args(
+        &mut self,
+        args: &ArgList,
+        fbc: &super::FunctionInfo,
+    ) -> CResult<Vec<Operand>> {
+        fn is_call(e: &Expr) -> bool {
+            matches!(
+                e.kind,
+                ExprKind::Call { .. }
+                    | ExprKind::MethodCall { .. }
+                    | ExprKind::StaticCall { .. }
+                    | ExprKind::New { .. }
+            )
+        }
+        if !fbc.internal {
+            return Ok(Vec::new());
+        }
+        fn positional(a: &ast::Arg) -> Option<&Expr> {
+            match &a.kind {
+                ArgKind::Positional(e) => Some(e),
+                _ => None,
+            }
+        }
+        let Some(k) = args
+            .args
+            .iter()
+            .rposition(|a| positional(a).is_some_and(is_call))
+        else {
+            return Ok(Vec::new());
+        };
+        let fits = args.args[..=k].iter().enumerate().all(|(i, a)| {
+            !fbc.sends_by_ref(i)
+                && positional(a).is_some_and(|e| {
+                    is_call(e)
+                        || read_arg(e)
+                        || matches!(
+                            &e.kind,
+                            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::String(_)
+                        )
+                        || matches!(&e.kind, ExprKind::Var(VarName::Name(n)) if &*n.name != b"this")
+                })
+        });
+        if !fits {
+            return Ok(Vec::new());
+        }
+        let mut early = Vec::with_capacity(k + 1);
+        for a in &args.args[..=k] {
+            let Some(e) = positional(a) else {
+                return Ok(Vec::new());
+            };
+            self.f().line = a.span.line;
+            let mut v = self.compile_expr(e)?;
+            if matches!(v, Operand::Cv(_)) {
+                let t = self.tmp();
+                self.emit(Op::Move { src: v, dst: t });
+                v = Operand::Tmp(t);
+            }
+            early.push(v);
+        }
+        Ok(early)
+    }
+
     /// php-src master's frameless branch of a namespaced call
     /// (`zend_compile_ns_call`): the global function the name falls back to
     /// is an internal function with a frameless handler for this many
@@ -2827,12 +2910,30 @@ impl Compiler<'_> {
         &mut self,
         args: &ArgList,
         fbc: Option<&super::FunctionInfo>,
+        pipe: Option<Operand>,
+    ) -> CResult<()> {
+        self.compile_args_with(args, fbc, pipe, &[])
+    }
+
+    /// [`Self::compile_args_piped`], the first `early.len()` arguments
+    /// already computed ([`Self::early_call_args`]): sent as those values.
+    fn compile_args_with(
+        &mut self,
+        args: &ArgList,
+        fbc: Option<&super::FunctionInfo>,
         mut pipe: Option<Operand>,
+        early: &[Operand],
     ) -> CResult<()> {
         let mut seen_named = false;
         let mut seen_unpack = false;
         for (i, a) in args.args.iter().enumerate() {
             self.f().line = a.span.line;
+            if let Some(&v) = early.get(i) {
+                self.emit(Op::Send {
+                    src: ArgSrc::Val(v),
+                });
+                continue;
+            }
             match &a.kind {
                 ArgKind::Positional(ex) => {
                     if seen_named {

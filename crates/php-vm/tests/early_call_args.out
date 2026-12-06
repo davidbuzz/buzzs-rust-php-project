@@ -1,0 +1,95 @@
+array(2) {
+  [0]=>
+  string(4) "orig"
+  [1]=>
+  string(1) "b"
+}
+g(orig)
+array(3) {
+  [0]=>
+  string(4) "orig"
+  [1]=>
+  string(1) "b"
+  [2]=>
+  string(7) "changed"
+}
+string(6) "orig,b"
+g(1)
+g(2)
+g(3)
+array(3) {
+  [0]=>
+  int(1)
+  [1]=>
+  int(2)
+  [2]=>
+  int(3)
+}
+m
+s
+array(4) {
+  [0]=>
+  string(1) "p"
+  [1]=>
+  string(1) "m"
+  [2]=>
+  string(1) "s"
+  [3]=>
+  int(1)
+}
+g(4)
+string(4) "abab"
+g(5)
+int(5)
+array(2) {
+  [0]=>
+  string(1) "r"
+  [1]=>
+  string(1) "r"
+}
+
+Warning: Undefined variable $undef1 in t.php on line 23
+g(after)
+array(1) {
+  [0]=>
+  string(5) "after"
+}
+g(after2)
+array(1) {
+  [0]=>
+  string(6) "after2"
+}
+
+Warning: Undefined variable $undef3 in t.php on line 25
+g(after3)
+int(1)
+g(9)
+int(2)
+int(4)
+g(7)
+int(7)
+g(8)
+array(1) {
+  [0]=>
+  int(8)
+}
+g(x)
+string(5) "----x"
+g(t1)
+boom
+array(1) {
+  [0]=>
+  string(1) "v"
+}
+g(z)
+strlen(): Argument #1 ($string) must be of type string, array given
+array(3) {
+  [0]=>
+  string(1) "L"
+  [1]=>
+  string(1) "c"
+  [2]=>
+  string(1) "M"
+}
+string(3) "M-c"
+string(5) "M-c-M"
