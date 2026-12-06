@@ -2463,3 +2463,33 @@ What is left above `emalloc`/`efree`: the attached-thread test and TLS
 heap load (~6), the layout's size/align arithmetic (~8, C gets a size
 only), the limit and peak tests (~8), the statistics counters (~2). At
 most ~10-15M on WordPress; not started.
+
+## The yardstick for the frame layout: a non-leaf call (6 Dec 2026)
+
+The benchmark, run with `BUZZS_JIT=0` under callgrind, minus the same
+loop with an empty body:
+
+```php
+<?php
+function g($a) { return $a; }
+function f($a, $b) { $c = g($a); return $c; }
+function bench() {
+  $x = 'xyz'; $y = 5;
+  for ($i = 0; $i < 200000; $i++) { $r = f($x, $y); }
+}
+bench();
+```
+ Ours 1,115 instructions an iteration, C 330
+(`fcall.php`, the leaf call alone: ours 500, C 169). So the outer,
+non-leaf call costs ours ~615 against C's ~160.
+
+By function, per iteration (profiling build): `run_tape` 379 (both
+frames' instructions and the switches between them, the loop's ~90
+included), `call_plain` 293 (the outer ~245, the inner ~50 before its
+light frame), `light_run` 253 (the inner leaf), `return_plain` 206 (the
+outer). Line by line no step is above ~15; ~43 of `call_plain`'s are
+inlined code without line information. This is the same picture as the
+WordPress census above: the cost is the number of steps, not one of
+them. The layout change (a frame as a header plus its slots in one
+contiguous stack, readied by a bump and a few header stores, released by
+one loop over its slots) is measured against this file first.
