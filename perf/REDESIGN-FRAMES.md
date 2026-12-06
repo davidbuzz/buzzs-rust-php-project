@@ -2191,3 +2191,16 @@ the arguments from where the plan reads them, which is what the steps
 would have done, in the same order. Expected: the outer call costs a
 planned call (~500 with its arguments) instead of ~1,100; WordPress has
 ~63k such calls a request round (~35M, 1.5%).
+
+Tried on the generic protocol itself (6 Dec 2026, not kept, nested
+micro 1,607 before):
+- `TOp::Ext` rows run in the core (`hot::step_ext` called there when no
+  prepared call is pending, instead of the way out to `run_tape` and
+  back): 1,591. The exits are cheap; the steps are not (~107 each:
+  `step_ext`'s dispatch, `init_fcall_in`/`send_in` on the
+  `PendingCall`).
+- `push_simple_ucall` setting the call state with one store
+  (`Frame::set_entered`) instead of six read-modify-writes: 1,603.
+Neither changes the picture: the outer call's ~1,100 is spread over the
+pending call's machinery. Only putting the outer call on the planned
+path (the deferral above) removes it.
