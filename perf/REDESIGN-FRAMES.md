@@ -2933,3 +2933,22 @@ First milestone, measurable alone: `C_UCALL` in loops (the trace
 planner refuses any non-inlinable call today: `CallInit` in 25 of the 26
 hot WordPress regions). Then the compile-whole entry (region = function
 body, entered from `call_plain`'s planned call after N calls) on top.
+
+Coverage curve from the same audit (WordPress, functions coverable whole
+by the loop planner's rows plus the kinds added, in order of how many
+functions contain them; hot = entered 1,000+ times, of 410):
+
+| added | coverable | hot |
+|---|---|---|
+| nothing (today) | 22 | 7 |
+| calls (`C_UCALL`) | 268 | 54 |
+| + `Ext` | 359 | 84 |
+| + 5 kinds (to `BindGlobalV`) | 496 | 123 |
+| + 13 kinds | 637 | 163 |
+| + 21 kinds | 791 | 228 |
+| + 29 kinds | 940 | 281 |
+| + 40 kinds | 1,113 | 347 |
+
+Calls alone multiply the coverable functions by 12; half the hot ones
+need about 25 further row kinds. (Counts are functions, not time: the
+next measurement would weigh each by its share of the profile.)
