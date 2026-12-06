@@ -1423,21 +1423,37 @@ pub mod type_mask {
     pub const SCALAR: u8 = BOOL | INT | FLOAT | STRING;
 
     /// Whether `v` (dereferenced) has one of the types in `mask`
-    /// (`ZEND_TYPE_CHECK`).
+    /// (`ZEND_TYPE_CHECK`): the value's type bit against the mask, as
+    /// C's `(1 << Z_TYPE_P(v)) & mask` (the tag mapped to its bit by one
+    /// table lookup); a resource or a reference out of line.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a lookup and a test, in every type check
     pub fn matches(mask: u8, v: &php_runtime::Value) -> bool {
         use php_runtime::Value;
+        let bit = match v {
+            Value::Null => NULL,
+            Value::Bool(_) => BOOL,
+            Value::Int(_) => INT,
+            Value::Float(_) => FLOAT,
+            Value::Str(_) => STRING,
+            Value::Array(_) => ARRAY,
+            Value::Object(_) => OBJECT,
+            Value::Resource(_) | Value::Reference(_) => return matches_slow(mask, v),
+        };
+        mask & bit != 0
+    }
+
+    /// [`matches`] of a resource or a reference.
+    #[cold]
+    #[inline(never)]
+    fn matches_slow(mask: u8, v: &php_runtime::Value) -> bool {
+        use php_runtime::Value;
         match v {
-            Value::Null => mask & NULL != 0,
-            Value::Bool(_) => mask & BOOL != 0,
-            Value::Int(_) => mask & INT != 0,
-            Value::Float(_) => mask & FLOAT != 0,
-            Value::Str(_) => mask & STRING != 0,
-            Value::Array(_) => mask & ARRAY != 0,
-            Value::Object(_) => mask & OBJECT != 0,
             // `opline->extended_value != MAY_BE_RESOURCE ||
             // zend_rsrc_list_get_rsrc_type(...)`.
             Value::Resource(r) => mask & RESOURCE != 0 && (mask != RESOURCE || !r.is_closed()),
             Value::Reference(r) => matches(mask, &r.get()),
+            _ => false,
         }
     }
 }
