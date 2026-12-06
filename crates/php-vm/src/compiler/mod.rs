@@ -357,6 +357,10 @@ pub struct CompileOptions {
     /// Zend opcodes with a `zend_set_user_opcode_handler()` hook: each is
     /// preceded by an `Op::UserOpcode`.
     pub user_opcodes: Vec<&'static str>,
+    /// Compile every call in php-src's opcode order, the arguments after
+    /// the `INIT_FCALL` (`opcache.opt_debug_level` dumps print it): no
+    /// [`Compiler::early_call_args`].
+    pub dumped: bool,
     /// `opcache.optimization_level` bits (`0` = disabled).
     pub optimization_level: u32,
 }

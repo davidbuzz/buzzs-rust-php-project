@@ -507,6 +507,7 @@ impl Vm {
             ct_constants: Some(self.ct_constants()),
             stack_limit: self.compile_stack_limit(),
             user_opcodes: self.user_opcodes(),
+            dumped: !is_eval && self.opcache_dumps(),
             // opcache optimizes the scripts it caches (`zend_optimize_script`
             // from `persistent_compile_file`); eval'd code goes through
             // `compile_string`, which opcache does not hook, so it is never

@@ -93,3 +93,73 @@ array(3) {
 }
 string(3) "M-c"
 string(5) "M-c-M"
+u2
+array(2) {
+  [0]=>
+  string(4) "orig"
+  [1]=>
+  array(1) {
+    [0]=>
+    string(1) "b"
+  }
+}
+g(orig)
+u2
+array(2) {
+  [0]=>
+  array(1) {
+    [0]=>
+    string(4) "orig"
+  }
+  [1]=>
+  string(4) "orig"
+}
+g(r)
+array(1) {
+  [0]=>
+  string(1) "r"
+}
+string(3) "set"
+g(d)
+
+Deprecated: Function udep() is deprecated, old in t.php on line 70
+array(1) {
+  [0]=>
+  string(1) "d"
+}
+g(a1)
+g(a2)
+ArgumentCountError: thrown
+Call to undefined function undefined_function()
+g(l1)
+
+Warning: Array to string conversion in t.php on line 82
+string(7) "Arrayl2"
+dtor 1
+caught
+dtor 2
+dtor 3
+caught
+g(n1)
+g(n2)
+
+Warning: Array to string conversion in t.php on line 82
+
+Warning: Array to string conversion in t.php on line 82
+g(n3)
+u2
+u2
+array(2) {
+  [0]=>
+  string(10) "ArrayArray"
+  [1]=>
+  array(2) {
+    [0]=>
+    array(1) {
+      [0]=>
+      string(2) "n3"
+    }
+    [1]=>
+    string(2) "n4"
+  }
+}

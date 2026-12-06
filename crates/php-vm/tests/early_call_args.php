@@ -55,3 +55,43 @@ function inner() {
     var_dump(sprintf('%s-%s-%s', $loc, implode('', $f()), $loc));
 }
 inner();
+// User functions as the outer call.
+function u2($a, $b) { echo "u2\n"; return [$a, $b]; }
+function ur(&$a, $b) { $a = 'set'; return $b; }
+function uneeds3($a, $b, $c) { return $a; }
+#[\Deprecated("old")]
+function udep($a) { return $a; }
+$x = 'orig';
+var_dump(u2($x, bump()));
+$x = 'orig';
+var_dump(u2(g($x), $x));
+$v = 'v';
+var_dump(ur($v, g('r')), $v);
+var_dump(udep(g('d')));
+try {
+    var_dump(uneeds3(g('a1'), g('a2')));
+} catch (ArgumentCountError $e) {
+    echo get_class($e), ': ', $e->getMessage() === '' ? '' : 'thrown', "\n";
+}
+try {
+    var_dump(undefined_function(g('never')));
+} catch (Error $e) {
+    echo $e->getMessage(), "\n";
+}
+if (true) {
+    function later($a, $b) { return $a . $b; }
+}
+var_dump(later(g('l1'), 'l2'));
+class Dt { function __construct(public $n) {} function __destruct() { echo "dtor {$this->n}\n"; } }
+function mkd($n) { return new Dt($n); }
+try {
+    var_dump(u2(mkd(1), thrower()));
+} catch (Exception $e) {
+    echo "caught\n";
+}
+try {
+    var_dump(max(mkd(2), mkd(3), thrower(), mkd(4)));
+} catch (Exception $e) {
+    echo "caught\n";
+}
+var_dump(u2(later(g('n1'), g('n2')), u2(g('n3'), 'n4')));

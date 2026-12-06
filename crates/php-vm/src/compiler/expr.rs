@@ -2766,18 +2766,22 @@ impl Compiler<'_> {
         self.functions?.find(&lc)
     }
 
-    /// The leading arguments of a call to the internal function `fbc`
-    /// computed before its `InitFCall`, when one of them is itself a call
-    /// (`array_merge(f($x), $y)`): the outer call then starts with its
-    /// arguments at hand, so the tape makes it as a prepared call rather
-    /// than the generic way (one prepared call at a time). Nothing a
-    /// program can see changes: an internal function is never undefined,
-    /// so its `InitFCall` cannot throw, and the arguments still run in
-    /// their order, each read for a by-value parameter into a temporary
-    /// when it would have been sent (a variable is copied, as the call
-    /// before the send could change it). Empty (compile the call as
-    /// written) when no argument is a call, or one up to the last call is
-    /// named, unpacked, by reference or of another shape.
+    /// The leading arguments of a call to the known function `fbc` computed
+    /// before its `InitFCall`, when one of them is itself a call
+    /// (`array_merge(f($x), $y)`, `f2(f1($x), $y)`): the outer call then
+    /// starts with its arguments at hand, so the tape makes it as a
+    /// prepared call rather than the generic way (one prepared call at a
+    /// time). Nothing a program can see changes: a function known at
+    /// compile time is defined when the call runs (internal, declared
+    /// before the compilation, or bound with this file; a reused file
+    /// checks its recorded lookups), so its `InitFCall` cannot throw; a
+    /// pending call shows in no backtrace, and deprecations and argument
+    /// count errors come when it is made. The arguments still run in their
+    /// order, each read for a by-value parameter into a temporary when it
+    /// would have been sent (a variable is copied, as the call before the
+    /// send could change it). Empty (compile the call as written) when no
+    /// argument is a call, one up to the last call is named, unpacked, by
+    /// reference or of another shape, or opcache dumps the opcodes.
     fn early_call_args(
         &mut self,
         args: &ArgList,
@@ -2792,7 +2796,7 @@ impl Compiler<'_> {
                     | ExprKind::New { .. }
             )
         }
-        if !fbc.internal {
+        if self.opts.dumped {
             return Ok(Vec::new());
         }
         fn positional(a: &ast::Arg) -> Option<&Expr> {
