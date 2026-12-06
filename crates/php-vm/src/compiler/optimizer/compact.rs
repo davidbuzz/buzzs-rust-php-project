@@ -157,6 +157,215 @@ pub(crate) fn compact_tmps(op_array: &mut OpArray) -> bool {
         return false;
     }
 
+    apply_tmp_map(op_array, &remap);
+    op_array.num_tmps = next_id;
+    true
+}
+
+/// The second half of `zend_optimize_temporary_variables`: temporaries
+/// whose lifetimes do not overlap share a slot, so a frame has as many as
+/// are live at once (php-src's two a function in WordPress against the
+/// fourteen numbered by the compiler), and a return releases that many.
+///
+/// A temporary's lifetime is the span from its first to its last
+/// occurrence in op order, extended to the end of every loop it is live
+/// into (a back edge from after its last use to before it). Two share a
+/// slot only when their spans are disjoint, an op's operands never with
+/// its result. Temporaries a place names, read before they are first
+/// written (carried around a loop) keep slots of their own; a function
+/// with a `try` keeps all of them (see below).
+pub(crate) fn share_tmps(op_array: &mut OpArray) -> bool {
+    const NONE: usize = usize::MAX;
+    let n = op_array.num_tmps as usize;
+    // A function that catches: an exception leaves a value in the
+    // temporary that was to consume it (php-src frees it while unwinding,
+    // `cleanup_live_vars`; ours keeps it until the frame is released), and
+    // a later temporary sharing the slot would free it at another point
+    // (a destructor, the order of freed object handles). Without a `try`,
+    // an exception leaves the function, releasing every temporary as now.
+    if n < 2 || !op_array.try_table.is_empty() {
+        return false;
+    }
+    let mut first = vec![NONE; n];
+    let mut last = vec![0usize; n];
+    let mut first_def = vec![NONE; n];
+    let mut own = vec![false; n];
+    let mut back_edges: Vec<(usize, usize)> = Vec::new();
+    let mut sends: Vec<(usize, Vec<u32>)> = Vec::new();
+    for (i, op) in op_array.ops.iter_mut().enumerate() {
+        let mut reads: Vec<u32> = Vec::new();
+        for_each_operand(op, |operand| {
+            if let Operand::Tmp(t) | Operand::TmpKeep(t) = operand {
+                reads.push(*t);
+            }
+        });
+        let mut defs: Vec<u32> = Vec::new();
+        if let Some(t) = def_tmp(op) {
+            defs.push(t);
+        }
+        if let Some(t) = super::array_build_tmp(op) {
+            // Read and written: the array being built.
+            reads.push(t);
+            defs.push(t);
+        }
+        if let Op::FeFetch { val, key, .. } = op {
+            defs.push(*val);
+            if let Some(k) = key {
+                defs.push(*k);
+            }
+        }
+        for &t in reads.iter().chain(&defs) {
+            let t = t as usize;
+            if t >= n {
+                return false;
+            }
+            if first[t] == NONE {
+                first[t] = i;
+            }
+            last[t] = i;
+        }
+        for &t in &reads {
+            if first_def[t as usize] == NONE {
+                // Read before any write in op order: carried around a
+                // loop (an `ArrayAdd`'s array was written by its
+                // `InitArray` first).
+                own[t as usize] = true;
+            }
+        }
+        for &t in &defs {
+            if first_def[t as usize] == NONE {
+                first_def[t as usize] = i;
+            }
+        }
+        if matches!(
+            op,
+            Op::Send { .. }
+                | Op::SendArray { .. }
+                | Op::SendNamed { .. }
+                | Op::SendPlaceholder { .. }
+                | Op::SendUnpack { .. }
+                | Op::SendUser { .. }
+        ) && !reads.is_empty()
+        {
+            sends.push((i, reads));
+        }
+        for_each_label_mut(op, |lbl| {
+            let to = *lbl as usize;
+            if to <= i {
+                back_edges.push((i, to));
+            }
+        });
+    }
+    // A sent temporary is read when its call is made, not at the send (a
+    // prepared or direct call takes its arguments from their slots at the
+    // `DoCall`): it lives to the op that ends its call, found as
+    // `calls::call_start_at` pairs them.
+    for (i, reads) in sends {
+        let mut depth = 0usize;
+        let mut end = None;
+        for (k, op) in op_array.ops.iter().enumerate().skip(i + 1) {
+            match op {
+                Op::DoCall { .. } | Op::CallableConvert { .. } | Op::CallablePartial { .. } => {
+                    if depth == 0 {
+                        end = Some(k);
+                        break;
+                    }
+                    depth -= 1;
+                }
+                Op::InitFCall { .. }
+                | Op::InitDynCall { .. }
+                | Op::InitUserCall { .. }
+                | Op::InitMethodCall { .. }
+                | Op::InitStaticCall { .. }
+                | Op::InitParentHook { .. }
+                | Op::New { .. } => depth += 1,
+                _ => {}
+            }
+        }
+        for t in reads {
+            let t = t as usize;
+            match end {
+                Some(k) => last[t] = last[t].max(k),
+                None => own[t] = true,
+            }
+        }
+    }
+    for place in &op_array.places {
+        for_each_place_operand(place, |operand| {
+            if let Operand::Tmp(t) | Operand::TmpKeep(t) = operand {
+                if let Some(o) = own.get_mut(*t as usize) {
+                    *o = true;
+                }
+            }
+        });
+    }
+    for live in &op_array.live_tmps {
+        let t = live.tmp as usize;
+        if t >= n {
+            return false;
+        }
+        for at in [live.start as usize, live.end as usize] {
+            if first[t] == NONE || at < first[t] {
+                first[t] = at;
+            }
+            last[t] = last[t].max(at);
+        }
+    }
+    // A value live into a loop (written before its start, read inside)
+    // lives to the loop's back edge.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &(from, to) in &back_edges {
+            for t in 0..n {
+                if first[t] != NONE && first[t] < to && last[t] >= to && last[t] < from {
+                    last[t] = from;
+                    changed = true;
+                }
+            }
+        }
+    }
+    // Greedy by start: each temporary takes the lowest slot whose last
+    // span ended before it starts.
+    let mut order: Vec<usize> = (0..n).filter(|&t| first[t] != NONE).collect();
+    order.sort_by_key(|&t| first[t]);
+    let mut slot_end: Vec<usize> = Vec::new();
+    let mut remap: HashMap<u32, u32> = HashMap::with_capacity(n);
+    for t in order {
+        let slot = if own[t] {
+            None
+        } else {
+            slot_end.iter().position(|&e| e < first[t])
+        };
+        let end = if own[t] { NONE } else { last[t] };
+        let slot = match slot {
+            Some(s) => {
+                slot_end[s] = end;
+                s
+            }
+            None => {
+                slot_end.push(end);
+                slot_end.len() - 1
+            }
+        };
+        remap.insert(
+            u32::try_from(t).unwrap_or(u32::MAX),
+            u32::try_from(slot).unwrap_or(u32::MAX),
+        );
+    }
+    let slots = u32::try_from(slot_end.len()).unwrap_or(u32::MAX);
+    if slots >= op_array.num_tmps || remap.len() != n {
+        return false;
+    }
+    apply_tmp_map(op_array, &remap);
+    op_array.num_tmps = slots;
+    true
+}
+
+/// Renames temporary `t` to `remap[t]` everywhere `op_array` names it:
+/// operands, results, array builds, `FE_FETCH`'s raw fields, places and
+/// live ranges ([`compact_tmps`], [`share_tmps`]).
+fn apply_tmp_map(op_array: &mut OpArray, remap: &HashMap<u32, u32>) {
     let remap_tmp = |t: &mut u32| {
         if let Some(&new_t) = remap.get(t) {
             *t = new_t;
@@ -277,9 +486,6 @@ pub(crate) fn compact_tmps(op_array: &mut OpArray) -> bool {
     for live in &mut op_array.live_tmps {
         remap_tmp(&mut live.tmp);
     }
-
-    op_array.num_tmps = next_id;
-    true
 }
 
 /// Pass 11: Deduplicates identical literals in `op_array.literals`.
@@ -1756,4 +1962,123 @@ pub(crate) fn compact_cvs(op_array: &mut OpArray, ctx: &OptContext<'_>) -> bool 
 
     op_array.cv_names = new_cv_names;
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::share_tmps;
+    use crate::opcode::{ArgSrc, Op, OpArray, Operand, TryEntry};
+
+    fn code(ops: Vec<Op>, num_tmps: u32) -> OpArray {
+        OpArray {
+            ops,
+            num_tmps,
+            ..OpArray::default()
+        }
+    }
+
+    fn mv(dst: u32) -> Op {
+        Op::Move {
+            src: Operand::Lit(0),
+            dst,
+        }
+    }
+
+    #[test]
+    fn disjoint_temporaries_share_a_slot() {
+        let mut oa = code(
+            vec![
+                mv(0),
+                Op::Echo(Operand::Tmp(0)),
+                mv(1),
+                Op::Echo(Operand::Tmp(1)),
+            ],
+            2,
+        );
+        assert!(share_tmps(&mut oa));
+        assert_eq!(oa.num_tmps, 1);
+        assert!(matches!(oa.ops[3], Op::Echo(Operand::Tmp(0))));
+        assert!(matches!(oa.ops[2], Op::Move { dst: 0, .. }));
+    }
+
+    #[test]
+    fn overlapping_temporaries_keep_their_slots() {
+        let mut oa = code(
+            vec![
+                mv(0),
+                mv(1),
+                Op::Echo(Operand::Tmp(0)),
+                Op::Echo(Operand::Tmp(1)),
+            ],
+            2,
+        );
+        assert!(!share_tmps(&mut oa));
+        assert_eq!(oa.num_tmps, 2);
+    }
+
+    /// A sent temporary is read at the `DoCall`: the next argument's
+    /// temporary must not take its slot.
+    #[test]
+    fn a_sent_temporary_lives_to_its_call() {
+        let mut oa = code(
+            vec![
+                Op::InitFCall {
+                    name: 0,
+                    fallback: None,
+                    display: 0,
+                },
+                mv(0),
+                Op::Send {
+                    src: ArgSrc::Val(Operand::Tmp(0)),
+                },
+                mv(1),
+                Op::Send {
+                    src: ArgSrc::Val(Operand::Tmp(1)),
+                },
+                Op::DoCall { dst: Some(2) },
+                Op::Echo(Operand::Tmp(2)),
+            ],
+            3,
+        );
+        share_tmps(&mut oa);
+        let (Op::Move { dst: a, .. }, Op::Move { dst: b, .. }) = (&oa.ops[1], &oa.ops[3]) else {
+            panic!("moves");
+        };
+        assert_ne!(a, b);
+    }
+
+    /// A value written before a loop and read inside it lives to the back
+    /// edge: a temporary of the loop body must not take its slot.
+    #[test]
+    fn a_value_live_into_a_loop_lives_to_its_back_edge() {
+        let mut oa = code(
+            vec![
+                mv(0),
+                Op::Echo(Operand::TmpKeep(0)),
+                mv(1),
+                Op::Echo(Operand::Tmp(1)),
+                Op::Jmp(1),
+            ],
+            2,
+        );
+        assert!(!share_tmps(&mut oa));
+        assert_eq!(oa.num_tmps, 2);
+    }
+
+    /// A function that catches keeps every temporary in its own slot.
+    #[test]
+    fn a_function_with_a_try_is_left_alone() {
+        let mut oa = code(
+            vec![
+                mv(0),
+                Op::Echo(Operand::Tmp(0)),
+                mv(1),
+                Op::Echo(Operand::Tmp(1)),
+            ],
+            2,
+        );
+        oa.try_table.push(TryEntry::default());
+        assert!(!share_tmps(&mut oa));
+        assert_eq!(oa.num_tmps, 2);
+    }
 }

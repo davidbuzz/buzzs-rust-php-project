@@ -1419,6 +1419,7 @@ impl Compiler<'_> {
                 known: Some(&known),
                 inline: Some(optimizer::Inliner(&inline)),
                 plain_class: Some(optimizer::ClassCheck(&plain_class)),
+                share_tmps: !self.opts.dumped,
             };
             optimizer::optimize_op_array_with(&mut op_array, level, &ctx);
             refresh_static_inits(&mut op_array);
