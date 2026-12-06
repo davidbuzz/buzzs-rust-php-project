@@ -2130,8 +2130,8 @@ What each costs instead:
 | item | calls | ours | C | per call, ours / C |
 |---|---|---|---|---|
 | array duplication | 138k | 48.2M | 30.4M | 348 / 224 |
-| alloc + free (counting allocator over its heap) | 872k pairs | 85.5M | (emalloc) | ~98 / ~40 |
-| `global $x` bind (`bind_global_row`) | 173k | ~48M | ~7M | 280 / ~38 |
+| alloc + free (counting allocator over its heap) | 872k pairs | 85.5M | (not separated in C's profile) | ~98 / ~40 (estimate) |
+| `global $x` bind (`bind_global_row`) | 173k | ~48M | ~7M (micro) | 280 / ~38 |
 | planned call + return (own code) | 285k / 358k | ~175M | | ~520 / ~150 a pair |
 
 Each of these was already tuned at the instruction level (the comments
