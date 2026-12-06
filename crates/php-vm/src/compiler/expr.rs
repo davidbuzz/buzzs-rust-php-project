@@ -2767,7 +2767,8 @@ impl Compiler<'_> {
     }
 
     /// The leading arguments of a call to the known function `fbc` computed
-    /// before its `InitFCall`, when one of them is itself a call
+    /// before its `InitFCall`, when one of them is itself a call, a closure
+    /// or an array literal
     /// (`array_merge(f($x), $y)`, `f2(f1($x), $y)`): the outer call then
     /// starts with its arguments at hand, so the tape makes it as a
     /// prepared call rather than the generic way (one prepared call at a
@@ -2787,14 +2788,20 @@ impl Compiler<'_> {
         args: &ArgList,
         fbc: &super::FunctionInfo,
     ) -> CResult<Vec<Operand>> {
+        // What keeps the outer call from staying prepared when compiled
+        // between its start and its `DoCall`: a call, and ops the tape
+        // runs with the VM (`InitArray`, `MakeClosure`).
         fn is_call(e: &Expr) -> bool {
-            matches!(
-                e.kind,
+            match &e.kind {
                 ExprKind::Call { .. }
-                    | ExprKind::MethodCall { .. }
-                    | ExprKind::StaticCall { .. }
-                    | ExprKind::New { .. }
-            )
+                | ExprKind::MethodCall { .. }
+                | ExprKind::StaticCall { .. }
+                | ExprKind::New { .. }
+                | ExprKind::Closure(_)
+                | ExprKind::ArrowFn(_) => true,
+                ExprKind::Array { syntax, .. } => *syntax != ast::ArraySyntax::List,
+                _ => false,
+            }
         }
         if self.opts.dumped {
             return Ok(Vec::new());

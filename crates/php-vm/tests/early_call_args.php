@@ -95,3 +95,15 @@ try {
     echo "caught\n";
 }
 var_dump(u2(later(g('n1'), g('n2')), u2(g('n3'), 'n4')));
+// Closures and array literals among the arguments.
+$x = 'orig';
+var_dump(u2(bump(), (fn() => $x)()));
+$x = 'orig';
+$c = u2($x, fn() => $x);
+$x = 'later';
+var_dump($c[1]());
+var_dump(array_all(g([1, 2]), function ($v) use ($undef4) { return $v > 0; }));
+var_dump(implode(',', [g('i1')[0], 'i2']), in_array('b', ['a', 'b']));
+$x = 'orig';
+var_dump(array_merge([$x], [bump(), $x]));
+var_dump(u2(['k' => g('arr')], static fn($a) => $a));
