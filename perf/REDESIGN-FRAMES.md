@@ -2550,3 +2550,66 @@ today) avoid it, or a block whose temporaries live at a fixed offset
 (for example, after the largest variable count the frame has held) with
 no boundary to move. S2 (one base register in `St`) cannot be measured
 without S1 in some form, so it waits for such a layout.
+
+## A fresh look: where the 3x on WordPress comes from (6 Dec 2026)
+
+WordPress (four pages, warm, profiling build of b96a8e04): ours
+2,228.4M, C 731.9M (opcache, JIT off). Neither compiles in these
+requests. Tape building and cache clearing are ~1.5%; 90% of ours is
+inside `run_tape`.
+
+The per-op micros against C (`cmp.sh`, JIT off, empty loop subtracted,
+no opcache on either side) split the ops into three groups:
+
+| group | examples (ours / C, instructions) | ratio |
+|---|---|---|
+| scalar ops | `$a = $b` 22 / 28, `$a = $b + $c` 32 / 38, `concat` 478 / 543, `strtolower`, `substr` | 0.8-1.0 |
+| rich ops: objects, array elements, type tests | `prop_read` 128 / 49, `prop_write` 211 / 62, `is_array` 81 / 37, `instanceof` 114 / 55, `identical` 103 / 57, `dim_write` 176 / 95, `array_key_exists` 208 / 92 | 1.8-3.4 |
+| calls and returns | `fcall` 500 / 169, `ret_null` 621 / 171, `mcall` 535 / 221, `closure` 1,025 / 253, `func_get_args` 3,156 / 508, `global` 1,126 / 251 | 2.4-6 |
+
+So the core loop and dispatch are not the problem: the simplest ops beat
+C. WordPress is made of the other two groups. Their cost is not one
+expensive step but a fixed run-time tax of checks C settles at compile
+time or never needs. `fetch_prop_to` (a property read with a cache hit,
+~105 instructions against C's ~25), line by line:
+- is a symbol table attached to the frame (`symtab_attached`, tested in
+  136 places: our variables and the symbol table are separate copies to
+  keep in sync, where php-src's table entries point at the variable
+  slots);
+- is it a builtin frame, and what is the calling scope (recomputed from
+  the frame on every access, where C compares one class pointer cached
+  in the op's run-time cache slot);
+- the object's borrow flag and lazy flag (`RefCell`-style aliasing
+  checks C does not have);
+- bounds checks on the slot slices, and `Option` wrapping of each
+  variable.
+
+Each costs 1-6 instructions, and together they double the op. The same
+shape shows in WordPress's array writes: `assign_dims` (~1,200 an
+execution, 92k executions) tries a plain path that refuses any array
+value (WordPress writes arrays: `$wp_filter[$hook][$prio][$id] = [...]`),
+then a wide path that computes the keys again (`write_keys_in` twice,
+12.3M). `unset_dims` looks every key up twice (`contains_key`, then
+`get_mut`/`remove`), ~425 of its own an execution.
+
+Where WordPress's time goes, by group (inclusive, overlapping):
+array-element ops ~420M, calls and returns ~600M (with the builtins they
+run), freeing ~150M (C ~70M), properties ~100M, `global` binds ~85M
+(C ~7M).
+
+What would close it, in order of size:
+1. Calls and returns (3-4x): the frame work per call. Options 1 and 2
+   (above) did not pay as small steps.
+2. The rich ops' check tax: decide at tape-build or frame-entry time
+   what each op now tests at run time. A frame with a symbol table runs
+   another tape (no per-op `symtab_attached`); the scope is a constant
+   of the op array; the property and element fast paths take any value
+   and compute their keys once. Each op is a small change and measurable
+   alone; together they cover the 2x on ~600M.
+3. Freeing and allocation (~2x of ~200M).
+
+First item of 2, as a demonstration (branch `perf/type-check`):
+`type_mask::matches` mapped the tag to its bit through a nine-arm match
+in an out-of-line recursive function; inlined as a table lookup with the
+reference and resource cases out of line, `is_array` goes 81 -> 75 and
+four type checks per iteration -22 (C: `(1 << Z_TYPE_P(v)) & mask`).
