@@ -3141,3 +3141,8 @@ stages built with `--target` and the static model; same training):
 Zend/bench.php 7,399M (-13.5% against 8,558M plain), WordPress 2,033.5M
 (-7.6%), MediaWiki 1,506.5M (-6.3%). The gains add up: PGO alone
 -9.2% / -5.1%, non-PIE alone -5.0% / -3.1% / -2.7%.
+Verified on the combined build: acceptance PASS (all workloads), DBAL
+tests/Platforms 7,137.3M -> 6,426.8M (-10.0%; DBAL's suite is part of
+the PGO training, so this figure is flattered), PHPT gate 12,630 tests
+with no new failure (the only change: `zend_mm_chunk_alloc_mmap_failure.phpt`
+SKIP -> PASS, as it runs on non-PIE builds only).
