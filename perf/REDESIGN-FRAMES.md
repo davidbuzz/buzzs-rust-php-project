@@ -2493,3 +2493,26 @@ WordPress census above: the cost is the number of steps, not one of
 them. The layout change (a frame as a header plus its slots in one
 contiguous stack, readied by a bump and a few header stores, released by
 one loop over its slots) is measured against this file first.
+
+## Option 1 tried: the plain return inside the core (6 Dec 2026)
+
+Branch `perf/call-in-loop` (579e3152, not for merging). `run_core`'s `Exit`
+arm makes a plain frame's return itself through an `#[inline(never)]`
+helper (`core_return`: `return_plain`, then `take_up`, then the caller's
+bases put into the core's state), so the core no longer leaves and comes
+back in for each return. Nonleaf micro, profiling build, JIT off:
+
+| | nonleaf | fcall | mcall |
+|---|---|---|---|
+| before (2f02a071) | 1,115 | 500 | 535 |
+| `&mut st` into the helper | 1,231 | 542 | 577 |
+| `st` by value, state handed back | 1,257 | 540 | 575 |
+
+`core_return` costs ~89 instructions a return: it repeats the checks and
+the `take_up` that `run_tape`'s arm does. And `run_tape` itself grew by
+~30 an iteration, because the core's state is now a loop-carried value
+rather than constants. Leaving the core and re-entering it was cheap all
+along: the cost is inside `call_plain` and `return_plain` (the steps the
+layout change targets), not in the switch around them. Moving the call
+into the core (the other half of option 1) would carry the same
+loop-carried-state cost plus `call_plain`'s, so it was not pursued.
