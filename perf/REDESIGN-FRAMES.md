@@ -2290,3 +2290,25 @@ Candidates, in order:
 2. The generic call's per-call cost (`step_ext` ~145 a step,
    `push_simple_ucall` ~410, `return_simple` ~518, against C's whole
    function run of ~3.8k with seven calls in it): the frame layout.
+
+Where the generic protocol's cost is, and two tries (6 Dec 2026, on
+1843861b, profiling builds):
+- On WordPress, the cache-miss path is small: every call-starting op
+  together (`op_init_fcall`, `op_init_method_call_op`,
+  `op_init_static_call`, `op_new`) is ~15M inclusive; one run-time cache
+  per op array would gain under 0.5% there. The generic protocol is the
+  larger item: `step_ext` 53.4M, `return_simple` 22.0M,
+  `push_simple_ucall` 14.7M (~4% of the request), mostly in code run
+  before its tape is ready.
+- `step_ext`'s own entry, dispatch and exit cost ~25 instructions a
+  step (a large function); its sends are cheap. `return_simple`'s own
+  code is ~270 a return; the rest is freeing the frame's objects, which
+  C pays as well.
+- `TAPE_AFTER` (loop-free op arrays taped after this many times their
+  op count in hot ops), against 3 (WordPress 2,251.1M, MediaWiki
+  1,633.4M, cold.php 366.1M):
+  - 2: WordPress 2,257.3M (+6.2M), MediaWiki 1,628.8M (-4.6M), cold.php
+    398.7M (+32.6M). Not kept.
+  - 4: WordPress 2,249.6M (-1.5M), MediaWiki 1,630.5M (-2.9M), cold.php
+    366.1M (unchanged: its functions run twice). At the noise level, and
+    Laravel, which the threshold was tuned for, not measured. Not kept.
