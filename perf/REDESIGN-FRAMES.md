@@ -3123,3 +3123,15 @@ stable Rust therefore cannot change the dispatch shape. What it can change
 is what each handler does, which this document has worked through op by
 op. The remaining structural levers are the non-PIE build (opt-in) and
 generated machine code (the JIT, bounded above).
+
+### Fresh PGO profile, and PGO with non-PIE (6 Dec 2026)
+
+`PGO_KEEP=1 scripts/pgo-build.sh` at 836182f8: Zend/bench.php 8,558M ->
+7,774M (-9.2%), WordPress 2,200.4M -> 2,088.1M (-5.1%). The same profile
+applied to the non-PIE build (`--target x86_64-unknown-linux-gnu`,
+`-C relocation-model=static`) gave 8,171M / 2,131.2M, the non-PIE figure
+without any PGO gain. The profile did not match. A build with `--target`
+has other symbol hashes than the profiled one built without it, so no
+function found its counts. Combining the two needs the training build
+made the same way (`pgo-build.sh` taught to build non-PIE with `--target`
+in both of its builds); not measured yet.
