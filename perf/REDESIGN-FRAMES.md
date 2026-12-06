@@ -2117,3 +2117,38 @@ are non-leaf calls; their price is the generic frame (`call_plain`
 ~230 and `return_plain` ~290 own instructions a call in WordPress,
 against C's ~150 for the pair), which only a different frame layout
 changes.
+
+## WordPress against C, item by item (6 Dec 2026, after 603654ad)
+
+Profiling build, one measured round of `/`, `/?p=1`, `/?s=hello`,
+`/?feed=rss2` (wpprof.sh): ours 2,274.5M (/tmp/wp189.cg), C 731.9M
+(/tmp/wpc.cg, php8.5 with opcache). Same work where it can be counted:
+array duplications 138.4k (`ZArray::separate`) against C's 135.6k
+`zend_array_dup`, so copy-on-write is not separating more than C.
+What each costs instead:
+
+| item | calls | ours | C | per call, ours / C |
+|---|---|---|---|---|
+| array duplication | 138k | 48.2M | 30.4M | 348 / 224 |
+| alloc + free (counting allocator over its heap) | 872k pairs | 85.5M | (emalloc) | ~98 / ~40 |
+| `global $x` bind (`bind_global_row`) | 173k | ~48M | ~7M | 280 / ~38 |
+| planned call + return (own code) | 285k / 358k | ~175M | | ~520 / ~150 a pair |
+
+Each of these was already tuned at the instruction level (the comments
+in `HashTable::clone`, `ThreadAlloc`, `bind_global_cached`, the
+`fe_fetch_*` steps record the rounds); what is left in each is
+structural:
+
+- the allocator: a thread-local lookup (`ATTACHED`) and the owner and
+  layout tests on every allocation and free, where `emalloc` reads one
+  global heap pointer and a size-class bin;
+- `global`: the bind proves on every call that the main script's own
+  variable of the name has not diverged from the global table's slot
+  (php-src has no such copy: its main frame's variables *are* the
+  table's slots, `zend_attach_symbol_table`);
+- calls: the pooled frame's per-call readying and per-return release
+  (see the phase notes above).
+
+No single remaining function is above ~2% of the request outside these;
+small fixes now gain well under 0.1% each (the last ones: include_path
+scan, -8.5M on MediaWiki; return of a reference CV, -1.1M on WordPress).
