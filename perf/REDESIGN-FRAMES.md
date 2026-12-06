@@ -2747,3 +2747,41 @@ Measured on WordPress (wp208) against C (wpc), per operation:
 
 No single operation holds more than ~1% of WordPress any more; the gap
 is the sum of per-op overheads of 1.5-3x across the VM's handlers.
+
+### Tail-call dispatch, measured (6 Dec 2026, branch `exp/tailcall`)
+
+Nightly rustc 1.102 (`#![feature(explicit_tail_calls)]`), built with
+`cargo +nightly` into `target/nightly`. The prototype generates, from
+`tape_ops!`'s own arm bodies, one function per tape instruction that
+ends in `become TC[next.op](st, ctx, ip)` (a table of function
+pointers); the rows it does not cover (calls, echo, VM rows) fall back
+to the loop core. `BUZZS_TC=1` switches it on, so one binary measures
+both. Micros, JIT off, loop mode -> tail-call mode:
+
+| micro | loop | tail calls | + prop fast path in its function |
+|---|---|---|---|
+| prop_read | 121 | 136 | 113 |
+| prop_write | 201 | 216 | |
+| dim_read | 119 | 134 | |
+| isset_dim | 147 | 175 | |
+| coalesce | 225 | 281 | |
+| foreach_kv | 825 | 935 | |
+| nested | 925 | 1,032 | |
+
+- As-is, every row is slower: each instruction's function still calls
+  the out-of-line handler (its prologue and epilogue), and adds its own
+  (callee-saved registers, because the slow path calls out) plus the
+  table jump: a layer added, not removed.
+- With the fast path inside the instruction's function (the sound
+  `fetch_prop_to_quick`), `prop_read` 121 -> 113; inlined into the
+  loop instead it was 109 (at the cost of +4 on calls). The tail-call
+  dispatch costs about what the loop's does: the saving is the
+  register-pressure side effect only, ~8-12 instructions an
+  instruction where a fast path exists.
+- Ceiling for WordPress: ~6M handler calls x ~10 = ~60M (~2.7%), after
+  converting every frequent handler to an inline fast path, on a
+  nightly toolchain. C's 49 for the same read stays out of reach: what
+  remains is the work of the read itself (cache key, class, slot, copy)
+  in our data layout.
+
+Not pursued: nightly-only, a rewrite of every handler, for under 3%.
