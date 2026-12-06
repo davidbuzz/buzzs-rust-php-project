@@ -1237,14 +1237,21 @@ impl FrameStack {
         self.vec.clear();
     }
 
-    #[inline]
+    /// The newest live frame: one index, no slice made (whose length test
+    /// against the buffer's kept an out-of-line call with a panic path).
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // an accessor of nearly every op
     pub fn last(&self) -> Option<&Frame> {
-        self.as_slice().last().map(|f| &**f)
+        self.vec.get(self.live.checked_sub(1)?).map(|f| &**f)
     }
 
-    #[inline]
+    /// As [`last`](Self::last), mutably.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // an accessor of nearly every op
     pub fn last_mut(&mut self) -> Option<&mut Frame> {
-        self.as_mut_slice().last_mut().map(|f| &mut **f)
+        self.vec
+            .get_mut(self.live.checked_sub(1)?)
+            .map(|f| &mut **f)
     }
 
     #[inline]
