@@ -7829,7 +7829,12 @@ pub(super) fn user_call_quick(vm: &mut Vm, callee: Operand, at: usize) -> Option
         (cb.clone(), call)
     };
     vm.frame_mut().set_ip(at + 1);
-    vm.remember_user_call(&cb, &call);
+    // A site that already remembers a function (a hook list's, which sees
+    // another callback on nearly every call) keeps it: rewriting the entry
+    // on every miss costs more than the hits it would win.
+    if !(matches!(cb, Value::Str(_)) && user_call_site_filled(vm, at)) {
+        vm.remember_user_call(&cb, &call);
+    }
     // `FREE_OP2` of a temporary callback (the call holds what it needs:
     // the function, or the method and its object).
     if let Operand::Tmp(t) = callee {
@@ -7850,6 +7855,19 @@ fn lower_into<'b>(buf: &'b mut [u8; 64], name: &[u8]) -> Option<&'b [u8]> {
         *d = s.to_ascii_lowercase();
     }
     Some(lc)
+}
+
+/// Whether the `ZEND_INIT_USER_CALL` at `at` of the current frame already
+/// remembers a function in its cache slot (`Vm::remember_user_call`).
+fn user_call_site_filled(vm: &Vm, at: usize) -> bool {
+    let Some(f) = vm.frames.last() else {
+        return false;
+    };
+    let code = f.code();
+    let slot = code.literals.len() + at;
+    code.fcall_cache
+        .try_borrow()
+        .is_ok_and(|c| c.get(slot).is_some_and(Option::is_some))
 }
 
 /// [`user_call_quick`] of a function named by a string: the function the
