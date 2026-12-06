@@ -195,9 +195,9 @@ it off).
 python3 perf/bench/timing.py     # builds the release php if needed, then compares it with /usr/bin/php8.5
 ```
 
-`perf/bench/timing.py` builds the release `php` of the checkout (`cargo build --release -p php-cli`;
-`--pgo` for the profile-guided build, see below), so `target/release/php`,
-the binary `scripts/acceptance.sh` measures too; give a binary as the
+`perf/bench/timing.py` builds the release `php` of the checkout (the profile-guided non-PIE
+build by default, see below, so `target/nopie/<host>/release/php`; `--plain-build` for
+`cargo build --release -p php-cli`), the binary `scripts/acceptance.sh` measures too; give a binary as the
 argument to measure that one instead), then runs Zend/bench.php, Zend/micro_bench.php, `perf/bench/suite/*.php`
 and the `perf/bench/<op>.php` loops under both binaries, alternately on the same cores, takes
 the fastest of 5 rounds per input and compares the totals. **Met** (release build of
@@ -206,7 +206,7 @@ the fastest of 5 rounds per input and compares the totals. **Met** (release buil
 is faster, from 0.33x (`suite/calls.php`) to 0.95x (`suite/builtins.php`).
 
 `scripts/acceptance.sh` is the per-workload guide: it builds the release binary
-(`ACCEPTANCE_BUILD=pgo` for the profile-guided one) and counts the
+(profile-guided and non-PIE by default; `ACCEPTANCE_BUILD=plain` for a quick one) and counts the
 user-space instructions of 82 workloads against the counts recorded for C in
 `perf/bench/goal.tsv` (each may cost at most 1.10x), recorded from `/usr/bin/php8.5`
 (PHP 8.5.12) on 22 Nov 2026. 80 of the 82 are within it with the JIT on; `suite:builtins`
@@ -215,8 +215,13 @@ the earlier goal came from. `perf/README.md` explains the instruction-count meth
 
 ### Profile-guided build
 
-The profile-guided build is optional (`timing.py --pgo`, `ACCEPTANCE_BUILD=pgo`); the
-performance numbers are measured on plain release builds. `scripts/pgo-build.sh` builds the release binaries twice. The first build is instrumented and
+The standard release build is profile-guided and non-PIE (`PGO_NOPIE=1 scripts/pgo-build.sh`,
+what `timing.py` and `scripts/acceptance.sh` build by default; `--plain-build` /
+`ACCEPTANCE_BUILD=plain` for a plain one). Non-PIE (`-C relocation-model=static`) turns each
+`match` jump table into one indirect jump (the interpreter's dispatch and the value-tag
+matches are such tables) at the cost of ASLR for the executable's own image; shared libraries
+and the Apache module keep it. Together with the profile: Zend/bench.php -13.5%, WordPress
+-7.6%, MediaWiki -6.3% against the plain build (6 Dec 2026). `scripts/pgo-build.sh` builds the release binaries twice. The first build is instrumented and
 runs the benchmarks above and eight php-src test folders (Zend, tests, ext/standard, spl, pcre,
 json, date, mbstring), with the JIT on and off, plus Doctrine DBAL's test suite when
 `app-tests/run-all-app-tests.sh --fetch-only doctrine-dbal` has fetched it (about 1% more on
@@ -227,7 +232,8 @@ the same results on these binaries as on the plain build.
 
 ```sh
 rustup component add llvm-tools     # once: the compiler's llvm-profdata
-scripts/pgo-build.sh                # target/release/php, php-cgi and php-fpm, profile-guided
+PGO_NOPIE=1 scripts/pgo-build.sh    # target/nopie/<host>/release/php, php-cgi and php-fpm: the standard build
+scripts/pgo-build.sh                # target/release/php, php-cgi and php-fpm, profile-guided, PIE
 ```
 
 `PGO_TRAIN=<command>` adds a training step of your own, run with `PGO_PHP`, `PGO_PHP_CGI` and

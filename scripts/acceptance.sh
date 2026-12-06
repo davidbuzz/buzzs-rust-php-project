@@ -9,32 +9,51 @@
 #
 # Usage: scripts/acceptance.sh [acceptance.py options: --record | --filter RX]
 # Env:   PHP_BIN=<path>       skip the build and check this binary
-#        ACCEPTANCE_BUILD=pgo build the profile-guided release (scripts/pgo-build.sh,
-#                             about 35 minutes) instead of `cargo build --release -p php-cli`
-#        ACCEPTANCE_BUILD=nopie build a non-PIE release (scripts/nopie-build.sh)
-#        CARGO_TARGET_DIR     build directory (default: the workspace's target/, so the
-#                             binary is target/release/php, as `cargo build --release` makes it)
+#        ACCEPTANCE_BUILD     which release build (default pgo-nopie):
+#                             pgo-nopie  profile-guided and non-PIE (`PGO_NOPIE=1
+#                                        scripts/pgo-build.sh`, about 35 minutes;
+#                                        target/nopie/<host>/release/php)
+#                             pgo        profile-guided, PIE (target/release/php)
+#                             nopie      non-PIE without a profile (scripts/nopie-build.sh)
+#                             plain      `cargo build --release -p php-cli`, for quick loops
+#        CARGO_TARGET_DIR     build directory of the plain and pgo builds (default: the
+#                             workspace's target/, so the binary is target/release/php)
 #        ACCEPTANCE_SET       zend,micro,suite,ops (default: all)
 #        BACKEND=callgrind    use valgrind instead of `sudo -n perf stat`
 # Exit:  0 every workload within goal, 1 over goal / failing workload, 2 build or setup error.
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
 if [ -z "${PHP_BIN:-}" ]; then
-    if [ "${ACCEPTANCE_BUILD:-plain}" = pgo ]; then
+    host=$(rustc -vV | sed -n 's/^host: //p')
+    case "${ACCEPTANCE_BUILD:-pgo-nopie}" in
+    pgo-nopie)
+        PGO_NOPIE=1 "$root/scripts/pgo-build.sh" || {
+            echo "acceptance: the profile-guided non-PIE build failed" >&2
+            exit 2
+        }
+        PHP_BIN=$root/target/nopie/$host/release/php
+        ;;
+    pgo)
         "$root/scripts/pgo-build.sh" || {
             echo "acceptance: the profile-guided build failed" >&2
             exit 2
         }
-    elif [ "${ACCEPTANCE_BUILD:-plain}" = nopie ]; then
+        ;;
+    nopie)
         "$root/scripts/nopie-build.sh" || {
             echo "acceptance: the non-PIE build failed" >&2
             exit 2
         }
-        host=$(rustc -vV | sed -n 's/^host: //p')
         PHP_BIN=${CARGO_TARGET_DIR:-$root/target/nopie}/$host/release/php
-    else
+        ;;
+    plain)
         (cd "$root" && cargo build --release -p php-cli) || exit 2
-    fi
+        ;;
+    *)
+        echo "acceptance: ACCEPTANCE_BUILD is pgo-nopie, pgo, nopie or plain" >&2
+        exit 2
+        ;;
+    esac
     PHP_BIN=${PHP_BIN:-${CARGO_TARGET_DIR:-$root/target}/release/php}
 fi
 [ -x "$PHP_BIN" ] || { echo "acceptance: $PHP_BIN is not executable" >&2; exit 2; }

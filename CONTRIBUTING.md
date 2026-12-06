@@ -101,8 +101,9 @@ value, array and string code of `php-runtime`), run:
 scripts/acceptance.sh
 ```
 
-It builds the profile-guided release binary (`scripts/pgo-build.sh`, about
-35 minutes; `ACCEPTANCE_BUILD=plain` builds a plain one for quick loops), then
+It builds the profile-guided non-PIE release binary (`PGO_NOPIE=1
+scripts/pgo-build.sh`, about 35 minutes; `ACCEPTANCE_BUILD=plain` builds a plain
+one for quick loops), then
 counts the instructions each benchmark workload takes and compares them
 with the counts recorded for the C implementation in `perf/bench/goal.tsv`;
 every workload must stay within 1.10 times its goal. See `perf/README.md` for

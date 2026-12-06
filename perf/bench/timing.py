@@ -39,14 +39,16 @@ and Caddy. Its verdict: php-server's peak requests per second >= the best
 other server stack's / 1.10, and it copes with as many users.
 
 usage: python3 perf/bench/timing.py [<candidate-php>] [--ref PHP (default /usr/bin/php8.5)] [--filter RX] [--rounds N]
-                                    [--no-build | --pgo] [--apps | --apps-only | --no-apps] [--no-funcs | --funcs-only]
+                                    [--no-build | --pgo | --nopie | --plain-build] [--apps | --apps-only | --no-apps] [--no-funcs | --funcs-only]
                                     [--webservers | --webservers-only] [--func-threshold F (default 1.10)]
   Without <candidate-php>, it first builds the release `php` from this checkout
-  (`cargo build --release -p php-cli`, so target/release/php, or CARGO_TARGET_DIR
-  when set; a few seconds when nothing changed, up to ~15 minutes after source
-  changes) and measures that. --pgo builds the profile-guided release instead
-  (scripts/pgo-build.sh, about 35 minutes). --no-build measures the binary
-  already there.
+  and measures that: by default the profile-guided non-PIE build
+  (`PGO_NOPIE=1 scripts/pgo-build.sh`, about 35 minutes, so
+  target/nopie/<host>/release/php). --pgo builds the profile-guided PIE release
+  (target/release/php), --nopie the non-PIE one without a profile
+  (scripts/nopie-build.sh), --plain-build `cargo build --release -p php-cli`
+  (target/release/php, or CARGO_TARGET_DIR when set; for quick loops).
+  --no-build measures the binary the chosen build would make, already there.
   Apps (WordPress / MediaWiki) are disabled by default; pass --apps to include
   them, or --apps-only to time only them (--no-apps is accepted as a no-op).
   After the apps table, perf/bench/callstats.sh runs on the same pages (GET
@@ -114,24 +116,42 @@ def run_once(binary, script, cores):
     return wall, ru.ru_utime + ru.ru_stime, os.waitstatus_to_exitcode(status)
 
 
-def release_php():
-    """Where `cargo build --release -p php-cli` puts the `php` binary."""
+def host_triple():
+    """The compiler's host target (`rustc -vV`)."""
+    out = subprocess.run(['rustc', '-vV'], capture_output=True, text=True).stdout
+    return next((l.split(': ', 1)[1] for l in out.splitlines() if l.startswith('host: ')), '')
+
+
+def release_php(build='pgo-nopie'):
+    """Where the release build `build` puts the `php` binary: the non-PIE
+    builds under target/nopie/<host>, the others where `cargo build --release
+    -p php-cli` puts it."""
+    if build in ('pgo-nopie', 'nopie'):
+        return os.path.join(ROOT, 'target', 'nopie', host_triple(), 'release', 'php')
     target = os.environ.get('CARGO_TARGET_DIR') or os.path.join(ROOT, 'target')
     return os.path.join(os.path.abspath(target), 'release', 'php')
 
 
-def build_release(pgo=False):
-    """Builds the release `php` of this checkout (profile-guided with `pgo`); its path, or None."""
-    if pgo:
+def build_release(build='pgo-nopie'):
+    """Builds the release `php` of this checkout (`pgo-nopie`, `pgo`, `nopie`
+    or `plain`); its path, or None."""
+    env = dict(os.environ)
+    if build == 'pgo-nopie':
         cmd = [os.path.join(ROOT, 'scripts', 'pgo-build.sh')]
+        env['PGO_NOPIE'] = '1'
+    elif build == 'pgo':
+        cmd = [os.path.join(ROOT, 'scripts', 'pgo-build.sh')]
+    elif build == 'nopie':
+        cmd = [os.path.join(ROOT, 'scripts', 'nopie-build.sh')]
+        env.pop('CARGO_TARGET_DIR', None)
     else:
         cmd = ['cargo', 'build', '--release', '-p', 'php-cli']
-    print(f'# building {release_php()} ({" ".join(cmd)})', flush=True)
-    r = subprocess.run(cmd, cwd=ROOT)
+    print(f'# building {release_php(build)} ({" ".join(cmd)})', flush=True)
+    r = subprocess.run(cmd, cwd=ROOT, env=env)
     if r.returncode != 0:
         print('timing.py: the release build failed', file=sys.stderr)
         return None
-    return release_php()
+    return release_php(build)
 
 
 def main():
@@ -139,7 +159,8 @@ def main():
     cand = None
     ref = '/usr/bin/php8.5'
     filt = None
-    build = True
+    build = 'pgo-nopie'
+    no_build = False
     apps = 'no'
     funcs = 'yes'
     web = 'no'
@@ -157,9 +178,13 @@ def main():
         elif a == '--rounds':
             rounds = int(args.pop(0))
         elif a == '--no-build':
-            build = False
+            no_build = True
         elif a == '--pgo':
             build = 'pgo'
+        elif a == '--nopie':
+            build = 'nopie'
+        elif a == '--plain-build':
+            build = 'plain'
         elif a == '--apps':
             apps = 'yes'
         elif a == '--no-apps':
@@ -183,12 +208,12 @@ def main():
             print(f'timing.py: unknown argument {a}', file=sys.stderr)
             return 2
     if cand is None:
-        if build:
-            cand = build_release(pgo=build == 'pgo')
+        if no_build:
+            cand = release_php(build)
+        else:
+            cand = build_release(build)
             if cand is None:
                 return 2
-        else:
-            cand = release_php()
     # Both binaries on the same cores: the box's last three (the owner's
     # CPU limit), or none pinned on a small machine.
     ncpu = os.cpu_count() or 1
