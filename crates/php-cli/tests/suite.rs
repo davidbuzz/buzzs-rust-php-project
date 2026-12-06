@@ -40,6 +40,7 @@ mod php_cli_tests {
     mod include_replaced_file_wrapper;
     mod ini_options;
     mod isset_globals_free_shared;
+    mod jit_builtin_diagnostics;
     mod json_memory_limit;
     mod leaf_builtins;
     mod memory_size_classes;
