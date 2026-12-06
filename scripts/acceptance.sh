@@ -11,6 +11,7 @@
 # Env:   PHP_BIN=<path>       skip the build and check this binary
 #        ACCEPTANCE_BUILD=pgo build the profile-guided release (scripts/pgo-build.sh,
 #                             about 35 minutes) instead of `cargo build --release -p php-cli`
+#        ACCEPTANCE_BUILD=nopie build a non-PIE release (scripts/nopie-build.sh)
 #        CARGO_TARGET_DIR     build directory (default: the workspace's target/, so the
 #                             binary is target/release/php, as `cargo build --release` makes it)
 #        ACCEPTANCE_SET       zend,micro,suite,ops (default: all)
@@ -24,10 +25,17 @@ if [ -z "${PHP_BIN:-}" ]; then
             echo "acceptance: the profile-guided build failed" >&2
             exit 2
         }
+    elif [ "${ACCEPTANCE_BUILD:-plain}" = nopie ]; then
+        "$root/scripts/nopie-build.sh" || {
+            echo "acceptance: the non-PIE build failed" >&2
+            exit 2
+        }
+        host=$(rustc -vV | sed -n 's/^host: //p')
+        PHP_BIN=${CARGO_TARGET_DIR:-$root/target/nopie}/$host/release/php
     else
         (cd "$root" && cargo build --release -p php-cli) || exit 2
     fi
-    PHP_BIN=${CARGO_TARGET_DIR:-$root/target}/release/php
+    PHP_BIN=${PHP_BIN:-${CARGO_TARGET_DIR:-$root/target}/release/php}
 fi
 [ -x "$PHP_BIN" ] || { echo "acceptance: $PHP_BIN is not executable" >&2; exit 2; }
 python3 -I "$root/perf/bench/acceptance.py" "$PHP_BIN" "$@"

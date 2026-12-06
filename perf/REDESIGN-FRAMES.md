@@ -3095,3 +3095,15 @@ around it is threaded handlers (function pointers, ideally tail calls),
 measured earlier in this document as slower on stable and ~2.7% at best
 on nightly. Recovering this gain with PIE kept is therefore not cheap. The
 non-PIE build is the practical form of it.
+
+Opt-in since 6 Dec 2026: `scripts/nopie-build.sh` (output in
+`target/nopie/x86_64-unknown-linux-gnu/release/`) and
+`ACCEPTANCE_BUILD=nopie scripts/acceptance.sh`. Verified on that build:
+acceptance PASS (all workloads), DBAL 7,137.3M -> 6,927.1M (-2.9%), PHPT
+gate 12,630 tests with one change: `Zend/tests/zend_mm_chunk_alloc_mmap_failure.phpt`
+runs only on non-PIE builds and failed. Our address-space cap set the
+hard `RLIMIT_AS` too, so the test's `posix_setrlimit()` could not raise it.
+`memcap::limit_memory` now lowers the soft limit only and keeps the
+inherited hard limit, as C (which sets no cap) reports it. The test
+passes, and `posix_getrlimit()` shows the hard limit C shows on PIE builds
+too.
