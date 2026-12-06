@@ -2516,3 +2516,37 @@ along: the cost is inside `call_plain` and `return_plain` (the steps the
 layout change targets), not in the switch around them. Moving the call
 into the core (the other half of option 1) would carry the same
 loop-carried-state cost plus `call_plain`'s, so it was not pursued.
+
+## Option 2, S1 tried: one slot block per frame (6 Dec 2026)
+
+Branch `perf/slot-block` (3f52e03d, not for merging). `FrameSlots` holds
+one `Vec<RawSlot>` (a union of `Value` and `CvSlot`): slots `..hcv` are
+compiled variables, `hcv..` temporaries, the accessors unchanged. It is
+the first step toward the `[header | cvs | tmps]` block and one base
+register in `St` (S2). Fitting a released frame to another function now
+moves the boundary over the released slots between the two counts, each
+one rewritten as the other kind (`move_boundary`); before, it was two
+length stores.
+
+| | before (b96a8e04) | S1 |
+|---|---|---|
+| nonleaf / fcall / mcall | 1,115 / 500 / 535 | 1,115 / 500 / 535 |
+| WordPress | 2,228.4M | 2,246.6M (+0.8%) |
+| MediaWiki | 1,614.7M | 1,636.4M (+1.3%) |
+| DBAL | 7,154.8M | 7,250.0M (+1.3%) |
+
+On WordPress, `move_boundary` alone is +16.4M: 83% of planned calls
+change the callee, and nearly every change moves the boundary. The micro
+calls one function per site and never pays it. Acceptance passed; the
+php-vm tests showed only the 5 known failures; the gate was stopped once
+the apps had lost.
+
+This is the third measurement of the same fact (2b's slot stack:
+f 520 -> 574; 3.4a's flags word: no gain): with a pooled frame, any per-call
+work proportional to the slot count costs more than the pool's
+high-water length stores. A single-base block only pays if the calls
+that change their callee stop paying for the change: two vectors (as
+today) avoid it, or a block whose temporaries live at a fixed offset
+(for example, after the largest variable count the frame has held) with
+no boundary to move. S2 (one base register in `St`) cannot be measured
+without S1 in some form, so it waits for such a layout.
