@@ -2067,3 +2067,27 @@ became a read-modify-write of the word). With `set_entered`: WordPress
 7,234.8M -> 7,230.5M; micro benchmarks unchanged (fcall 500, mcall 535,
 getter 370). Small, as expected: it is the base for phase 3, whose
 return reads and clears the word in one go.
+
+#### Where a planned return goes in WordPress (6 Dec 2026, /tmp/wp186.cg)
+
+357,768 `return_plain` calls, 236.6M inclusive (~660 each), but most of
+that is the values the return releases: `release_rooted_cv` 516k calls
+(123M, of which `release_rooted_value` 97.7M freeing 74,782 arrays).
+`return_plain`'s own instructions, its inlined pieces summed across
+files, are ~104M, ~290 a return: the compiled-variable loop
+(`release_cv_in_place`'s tag dispatch, ~27 a return: application
+functions have many variables), the temporaries in fours (~6), the slot
+slices (~20M across call and return), the caller's result slot and the
+return-type test, `pop_cleared_top`. No piece is above ~30 a return; the
+loops over the slots are what C's `i_free_compiled_variables` does too
+(C frees temporaries at their last use instead, which needs the
+compiler's live ranges). So phase 3 as designed (skip re-deriving what
+the call knew) can save tens of instructions a return, not hundreds:
+~10M on WordPress at best. The larger part of the gap is the number of
+steps a call and a return take through generic code, i.e. a different
+frame layout (one contiguous VM stack, as C's), not this one tuned.
+
+Tried and not kept: `call_plain` and `light_materialize` leaving the
+clear of `released_direct` (a read-modify-write of the word) to
+`set_entered`'s store. mcallp 935 -> 924, WordPress -1.0M, but MediaWiki
++0.5M and DBAL +0.2M (code layout): not a gain the applications show.
