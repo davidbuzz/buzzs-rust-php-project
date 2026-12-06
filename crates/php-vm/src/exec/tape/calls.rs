@@ -5594,6 +5594,9 @@ fn accessor_call(
                 Some(acc) => accessor_other(caller, sends, &uf, acc, o, od, cls_addr, scope),
                 None => None,
             };
+            if value.is_some() {
+                accessor_counted(&uf);
+            }
             drop(uf);
             return match value {
                 Some(value) => accessor_done(vm, obj, dst, at + 2 + n, value),
@@ -5613,6 +5616,9 @@ fn accessor_call(
         };
         if !settled {
             crate::call::mark_method_site(caller.code(), at, accessor.is_some());
+        }
+        if let ((Func::User(uf), _, false), Some(_)) = (&entry, accessor) {
+            accessor_counted(uf);
         }
         let value = match &entry {
             (Func::User(uf), scope, false) => accessor.and_then(|acc| {
@@ -5634,6 +5640,22 @@ fn accessor_call(
     match found {
         Ok(value) => accessor_done(vm, obj, dst, at + 2 + n, value),
         Err(entry) => MethodNow::Resolved(entry),
+    }
+}
+
+/// A call [`accessor_call`] makes without a frame counts towards the JIT's
+/// decision on compiling the method whole, as a call of a non-int
+/// argument does ([`not_int_argument`]): such a call never reaches
+/// `jit::native_call`, which counts the others, and while the method is
+/// undecided its call sites get no plan (`plan_store`). Uncounted, a
+/// method called only this way stayed undecided for good, and each of
+/// its calls paid the plan's attempt and the accessor's scan (`mcall`
+/// micro with the JIT on: 1,287 instructions a call, 500 with it off).
+/// Whether a method runs as machine code is not observable.
+#[inline]
+fn accessor_counted(uf: &Rc<UserFunction>) {
+    if uf.call_shape.native.get() == 0 {
+        not_int_argument(uf);
     }
 }
 
