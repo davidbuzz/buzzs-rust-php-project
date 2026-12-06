@@ -402,17 +402,38 @@ fn call_with_consumed_args(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
 
 /// `zend_test_refcount(mixed $value)`: values are not reference counted
 /// the same way here; arrays and objects report their handle count. A
-/// string counts like `debug_zval_dump()` does, without this call's own
-/// copies (the frame's argument copy and `a.at(0)`'s clone).
-fn refcount(_vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
+/// counted string counts like `debug_zval_dump()` does, without this
+/// call's own copies (the frame's argument copy and `a.at(0)`'s clone).
+/// A short string kept in the value itself has no count: php-src's would
+/// be the number of places holding it plus the argument slot it was sent
+/// in ([`in_word_holders`]), as `debug_zval_dump()` reads it.
+fn refcount(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     Ok(match a.at(0) {
         Value::Array(arr) => Value::Int(i64::try_from(arr.refcount()).unwrap_or(1)),
         Value::Object(o) => Value::Int(i64::try_from(o.refcount()).unwrap_or(1)),
+        Value::Str(st) if !st.is_empty() && !st.is_interned() && !st.is_counted() => {
+            Value::Int(i64::try_from(in_word_holders(vm, &st) + 1).unwrap_or(1))
+        }
         Value::Str(st) if !st.is_empty() && !st.is_interned() => {
             Value::Int(i64::try_from(st.refcount().saturating_sub(2).max(1)).unwrap_or(1))
         }
         _ => Value::Int(-1),
     })
+}
+
+/// The compiled variables of the live PHP frames (not this builtin's own)
+/// holding the short string `s`: the handles php-src would count on the
+/// block such a string lives in (`debug_zval_dump()`'s `in_word_holders`).
+fn in_word_holders(vm: &Vm, s: &ZStr) -> usize {
+    let id = s.identity();
+    (0..vm.frames.len())
+        .filter_map(|i| vm.frames.get(i))
+        .filter(|f| f.kind() != FrameKind::Builtin)
+        .flat_map(|f| f.slots.cvs())
+        .filter(|slot| {
+            matches!(php_vm::vm::CvSlot::get(slot), Some(Value::Str(v)) if v.identity() == id)
+        })
+        .count()
 }
 
 fn ini_parse_quantity(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
