@@ -2152,3 +2152,42 @@ structural:
 No single remaining function is above ~2% of the request outside these;
 small fixes now gain well under 0.1% each (the last ones: include_path
 scan, -8.5M on MediaWiki; return of a reference CV, -1.1M on WordPress).
+
+## Nested calls go the generic way (6 Dec 2026)
+
+`BUZZS_CALL_STATS=1` on WordPress (one request round of the four
+pages): 178k `Send`s and 63k `InitFCall`s run as declined steps
+(`hot::step_ext`), the generic call protocol: a `PendingCall` pushed on
+the frame, each argument sent by its own step out of the core, then
+`push_simple_ucall`. The functions: `array_merge` 10.3k, `array_all`
+7.3k, `apply_filters` 4.0k, `__` 2.1k, `add_action`/`add_filter` 3.5k,
+`preg_replace` 1.6k, `implode`, `sprintf`, ... Their sites are not
+lowered as prepared calls because `stays_prepared` refuses a call with
+another call between its start and its `DoCall`: the tape has one
+prepared-call slot, so `f(g($x))`'s outer call cannot stay prepared
+while the inner one runs.
+
+Micro `target/perfwork/interp/nested.php` (`$r = f2(f1($x), $y)`, JIT
+off): ours 1,607 instructions an iteration against C's 291; the same
+loop with one call (`fcall`) is 500. Profile per iteration: `step_ext`
+322 (three steps: the init and two sends, ~107 each), `run_tape` 494
+(its exits and re-entries among them), `push_simple_ucall` 254,
+`PendingCall` push 39, `return_plain` 169, the inner call on a light
+frame ~570.
+
+Next step, designed but not started: defer the outer call of a nest.
+php-src's `INIT_FCALL` of a function already resolved has no effect a
+program can see before the arguments are evaluated, so the outer call
+can be made at its `DoCall` with the plan's machinery when:
+- a row at the outer `InitFCall` only checks that the name resolves (the
+  site's cache hit; a miss is the generic start, as now: an undefined
+  function must fail before the inner calls run);
+- every argument sent before the last inner `DoCall` is a literal or a
+  temporary (a compiled variable sent early must be read early: the
+  inner call may change it through a reference or `global`);
+- the plan's own conditions hold (no named or unpacked arguments, ...).
+A decline at the `DoCall` then starts the generic call there and sends
+the arguments from where the plan reads them, which is what the steps
+would have done, in the same order. Expected: the outer call costs a
+planned call (~500 with its arguments) instead of ~1,100; WordPress has
+~63k such calls a request round (~35M, 1.5%).
