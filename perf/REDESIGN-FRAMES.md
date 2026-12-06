@@ -3033,3 +3033,37 @@ The `global` micro (a call, `global $gv`, `$gv['x']`, return) is 1,110
 against C's 251: bind 235, return 182, call 151, the element read
 through the reference 175 (`fetch_dim_key_any`: the lean row takes no
 reference).
+
+### Statics through the GOT: a non-PIE build (6 Dec 2026)
+
+The release `php` (PIE, linked by rust-lld) holds 216,890 loads through
+the GOT in its 5.57M instructions. LLVM reaches every static defined in
+another crate through its GOT slot (`mov slot(%rip),%r; mov (%r),...`),
+and the linker does not fold the extra load. The allocator's free path
+alone has three of them (`THREADED`, `SIZE_INFO`, `CHUNK_MAP`). GCC
+building C PHP as a PIE assumes the executable's own globals are local
+and reaches them directly. The same code built with
+`RUSTFLAGS="-C relocation-model=static"` (`--target
+x86_64-unknown-linux-gnu`, `CARGO_TARGET_DIR=target/nopie`) leaves
+25,513 GOT loads:
+
+| | PIE | non-PIE | |
+|---|---|---|---|
+| Zend/bench.php (JIT off) | 8,558M | 8,128M | -5.0% |
+| WordPress (4 requests) | 2,200.4M | 2,132.1M | -3.1% |
+| MediaWiki (3 requests) | 1,607.6M | 1,564.8M | -2.7% |
+| micros fcall / global / prop_read / isset_dim / concat | 465 / 1,110 / 123 / 149 / 480 | 449 / 1,089 / 120 / 144 / 471 | -2..-3.5% |
+
+The costs:
+- Without PIE, the executable's image loses ASLR, a hardening Ubuntu
+  applies to its own `php`.
+- The flag must not reach `php-sapi-apache2` (a cdylib: mod_php needs
+  PIC) or proc-macros. A workspace `rustflags` setting does reach them,
+  so it needs either per-binary builds with `--target` (cargo applies
+  `RUSTFLAGS` only to target artefacts then) or a build script.
+- Nightly's `-Z direct-access-external-data=yes` would keep PIE and remove
+  the GOT loads; it is not available on the stable toolchain.
+
+Not landed: the build change and the hardening trade are the owner's
+call. DBAL, acceptance and the PHPT gate have not been run on the
+non-PIE build.
