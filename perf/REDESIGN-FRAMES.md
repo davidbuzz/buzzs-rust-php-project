@@ -2422,25 +2422,44 @@ tape's unchecked CV stores, and one ordinary case breaks the proof:
 holds the function's reference.
 
 What removes it is php-src's model (`zend_attach_symbol_table`,
-`IS_INDIRECT`): while a global-scope frame runs, its compiled variables
-*are* the global table's slots, so there is nothing to prove or to
-synchronise. In ours that means:
-1. a global-scope frame's `FrameSlots::cv_ptr` points at storage the
-   `VarStore` owns, not at the frame's buffer. The store's slots must not
-   move while it is attached: a separate stable block for the compiled
-   variables, and the run-time added names in the growable `Vec`;
-2. `sync_cvs_to_symtab`, `sync_from_symbol_table`, `detach_symbol_table`
-   and the attach copy become no-ops for that frame. Include/eval frames
-   attach their own variables in the same way, or keep today's path at
-   first;
-3. `bind_global_cached` reduces to cache, slot, make-reference, store.
-   The `global_main_cv` memory and `global_scope_top` go away from it;
-4. checks: everything that lists or deletes variables
+`IS_INDIRECT`). Note the direction: the *table's* entries point at the
+running frame's compiled variables, not the frame's slots into the
+table. The other direction (a global-scope frame's `FrameSlots::cv_ptr`
+into the store's slots) only works for a frame whose variables are in
+the table's order: the main script's. WordPress's global-scope code runs
+in `include` frames with their own variable order, and those frames are
+the ones that take the longest proof. Hence:
+1. a `VarStore` slot can be an indirection to a frame's `CvSlot`
+   (attach writes them, detach turns them back into values, in
+   `zend_detach_symbol_table`'s order). The frames' slot buffers do not
+   move while they run, so the pointers stay valid between attach and
+   detach;
+2. every read and write of a store slot follows the indirection: ~84
+   direct `.slots` accesses in php-vm (60 in place.rs) and
+   php-ext-stdarr's `symtab.rs` go through accessors first (a
+   mechanical step, measurable on its own: it must cost nothing);
+   `global_slot_addr`/`jit::C_GREAD` and the run-time caches of
+   global slots (`global_slot_cache`, `rtcache::GlobalSlot`) resolve it;
+3. `sync_cvs_to_symtab`, `sync_from_symbol_table` and the attach copy
+   become no-ops for attached frames;
+4. `bind_global_cached` reduces to cache, slot (following the
+   indirection), make-reference, store. `global_main_cv` and the
+   `global_scope_top` walk go away from it;
+5. checks: everything that lists or deletes variables
    (`VarStore::defined`, `delete_undefined`, the include/eval
-   detach/reattach order), `$GLOBALS` writes, `extract`, and the
-   `memory_get_usage` constraints (bug79881) that shaped `FrameCold`.
+   detach/reattach order), `$GLOBALS` writes, `extract`, the GC's
+   traversal of the store (an indirection is not a second root), and
+   the `memory_get_usage` constraints (bug79881) that shaped `FrameCold`.
 
 Expected: ~150 a bind on WordPress (~25M, ~1.1%), the same on MediaWiki
-in proportion to its binds, plus the generic syncs that remain. This is a
-multi-step change across vm.rs, place.rs and include.rs, so it goes on a
-branch of its own, measured at each step.
+in proportion to its binds, plus the generic syncs that remain. Step 2
+alone is a large mechanical change; the whole goes on a branch of its
+own, measured at each step.
+
+Allocator, looked at in the same round (/tmp/wp197.cg, server build): the
+fast paths are ~38 instructions a small allocation and ~40 a free
+(`objdump` of `__rust_alloc`/`__rust_dealloc`), 871k of each per round.
+What is left above `emalloc`/`efree`: the attached-thread test and TLS
+heap load (~6), the layout's size/align arithmetic (~8, C gets a size
+only), the limit and peak tests (~8), the statistics counters (~2). At
+most ~10-15M on WordPress; not started.
