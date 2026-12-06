@@ -2204,3 +2204,30 @@ micro 1,607 before):
 Neither changes the picture: the outer call's ~1,100 is spread over the
 pending call's machinery. Only putting the outer call on the planned
 path (the deferral above) removes it.
+
+### Landed instead: the arguments first, in the compiler (02d42425, 0405d179)
+
+Rather than deferring the outer call in the tape, the compiler computes a
+known function's arguments up to its last call argument before the outer
+`InitFCall` (`Compiler::early_call_args`): a variable among them is copied
+into a temporary, so a later argument's call cannot change what is sent.
+It applies only when every one of those arguments is positional, by value,
+and a literal, a variable, a dimension/property read or a call. A known
+function cannot be undefined when the call runs, so its `InitFCall` cannot
+throw. A pending call shows in no backtrace, and deprecations and
+argument-count errors come with the `DoCall`. Checked against 8.5: argument
+order, destructors when a later argument throws, warnings, by-reference
+notices (`crates/php-vm/tests/early_call_args.php`). Compilations that
+opcache dumps keep php-src's order (`CompileOptions::dumped`).
+
+| | before | after | C |
+|---|---|---|---|
+| `f2(f1($x), $y)` /iteration | 1,607 | 906 | 291 |
+| `strrev(f1($x))` | 2,044 | 958 | 384 |
+| `str_repeat($x, f1($y))` | 2,739 | 1,542 | 556 |
+| WordPress | 2,270.6M | 2,258.0M | 731.9M |
+| MediaWiki | 1,632.4M | 1,631.6M | |
+| DBAL Platforms | 7,230.7M | 7,212.5M | |
+
+Extending it to user functions (0405d179) left the applications unchanged:
+their nested calls are mostly builtins around a call.
