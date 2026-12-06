@@ -3146,3 +3146,41 @@ tests/Platforms 7,137.3M -> 6,426.8M (-10.0%; DBAL's suite is part of
 the PGO training, so this figure is flattered), PHPT gate 12,630 tests
 with no new failure (the only change: `zend_mm_chunk_alloc_mmap_failure.phpt`
 SKIP -> PASS, as it runs on non-PIE builds only).
+
+### Method JIT, step 1: the build plan (6 Dec 2026, branch `exp/method-jit`)
+
+Started on the user's go ("build method jit"). The pieces already in the
+tree, found while planning:
+
+- **Template row:** `jit_row_builtin` (`jit.rs`), planned by
+  `plan_builtin_row` as a `C_ROW` covering `CallInit`..`DoCall`, with a
+  leaked per-site record (`BuiltinSite`: sent operands, result slot,
+  resume `ip`) in `lit_b` and the helper's address in `lit_a`. A user
+  call gets the same shape: `plan_ucall_row` for a `CallInit` whose
+  `fcall_cache` cell holds a `Func::User` with a call plan (the sites
+  `plan_store` decided), value sends only, no observer
+  (`OBSERVER_ON`), not a generator.
+- **The call:** the helper runs what `run_call` + `call_plain` do for the
+  site's plan and then the callee as a nested execution on the tape
+  (`Vm::run_base_on_tape`, `return_plain::<true>`, `tape_base_value`),
+  storing the result as `BuiltinSite::finish` does.
+- **A throw must never re-run the call.** `jit_row_builtin` answers
+  `false` on `Err` (a side exit to the `CallInit`, which re-runs it):
+  acceptable only for its pure builtins. The user row instead uses the
+  path `run_call` already has: the throw goes into `Vm::tape_throw`, and
+  `run_tape` returns `(DoCall index, hot::THREW)` (`CALL_THREW`,
+  `tape.rs` ~2609). From a trace: the helper stores the throw and a
+  marker of the `DoCall` index, raises the safe point
+  (`interrupt::request_safe_point`-style), and answers done; the row's
+  poll (`inc: true`) leaves the trace through the existing
+  `Target::Poll` exit, and `run_tape`'s `WHY_POLL` arm (~2729) checks the
+  marker first and returns `hot::THREW` at the `DoCall`. No new exit
+  kind, no change to the emitter.
+- **Declines** (nothing done yet: by-ref sends, unplanned site, full
+  stack, `error_handlers`, pending memory limit): answer `false`, the
+  ordinary side exit to the `CallInit`.
+
+Measure first on `nonleaf` and the 26 hot WordPress loop regions
+(`BUZZS_JIT_DEBUG=1`); the step's own gain is small (~10 instructions a
+call, see "Step 1 measured"), its point is that compiled function bodies
+(step 2) can contain calls.
