@@ -2843,3 +2843,25 @@ which WordPress barely has. A method JIT (whole functions, compiled
 after N calls) reusing these row emitters, with native forms for the
 blockers listed above (`global`, calls, type checks, literal
 assignments, `isset`), is the path to parity or better.
+
+### Calls under the loop JIT, and an unplanned-site fix (6 Dec 2026, 18d97643)
+
+Calls with the JIT on (`BUZZS_JIT=1`, the default), instructions an
+iteration: `getter` 38 (inlined into the compiled loop; JIT off 365,
+C 182), `mcallp` 50 (917), `fcall` 476 (465: `f2($x, $y)` with a string
+is not inlined), `nested` 866 (855). Inlined into a trace, a method call
+beats C by ~5x: the method-JIT route keeps that for hot functions.
+
+`mcall` was 1,287 with the JIT on against 500 off: a method short
+enough for the frameless accessor path never reached `jit::native_call`,
+the only counter of the JIT's compile-whole decision, so it stayed
+undecided; `plan_store` leaves an undecided callee's sites unplanned, so
+every call paid the plan attempt and the accessor scan. 18d97643 counts
+the accessor's calls as non-int ones (`not_int_argument`): 1,287 -> 511.
+WordPress/MediaWiki/DBAL unchanged (-0.0..-0.02%; no such site on their
+paths).
+
+The JIT's net on the applications: WordPress 2,196.8M with it off
+against 2,200.4M on (+0.16%), MediaWiki 1,603.0M against 1,607.6M
+(+0.29%), nearly all `run_tape` (the instantiation with the back-edge
+hook). Not chased.
