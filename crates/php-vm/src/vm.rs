@@ -1963,6 +1963,22 @@ impl FrameSlots {
 /// variable of the name.
 pub(crate) const NO_MAIN_CV: u32 = u32::MAX;
 
+/// [`Vm::bind_global_cached`]'s miss of its memory of the main frame's
+/// variable (`Vm::global_main_cv`): the variable found by name in the main
+/// code and remembered under the literal's key, out of line.
+#[cold]
+#[inline(never)]
+fn main_cv_miss(
+    entry: &mut (usize, std::rc::Weak<Code>, u32),
+    addr: usize,
+    code: &Rc<Code>,
+    name: &[u8],
+) -> Option<u32> {
+    let found = code.cv_named(name);
+    *entry = (addr, Rc::downgrade(code), found.unwrap_or(NO_MAIN_CV));
+    found
+}
+
 /// [`Frame`]'s `call_state` bits.
 ///
 /// `CS_CTOR`: whether this is a constructor call (`new` result is the object).
@@ -5848,7 +5864,6 @@ impl Vm {
     /// it first. `false`, nothing changed, otherwise: the generic bind
     /// runs.
     pub(crate) fn bind_global_cached(&mut self, cv: u32, lit: u32) -> bool {
-        let mut remember = None;
         let r = {
             let Some(cur) = self.frames.last() else {
                 return false;
@@ -5932,33 +5947,23 @@ impl Vm {
                 // attach (`Frame::with_vars` pre-records it, the map is
                 // checked at the attach). Remembered per cache entry for
                 // this main code; its name is compared below.
-                let (mk, ma, mi) = &self.global_main_cv[e];
-                if *mk == addr && std::ptr::eq(ma.as_ptr(), Rc::as_ptr(&main.code)) {
-                    (*mi != NO_MAIN_CV).then_some(*mi as usize)
+                let entry = &mut self.global_main_cv[e];
+                if entry.0 == addr && std::ptr::eq(entry.1.as_ptr(), Rc::as_ptr(&main.code)) {
+                    (entry.2 != NO_MAIN_CV).then_some(entry.2 as usize)
                 } else {
-                    let found = main.code.cv_named(bytes);
-                    remember = Some((
-                        e,
-                        addr,
-                        Rc::downgrade(&main.code),
-                        found.unwrap_or(NO_MAIN_CV),
-                    ));
-                    found.map(|i| i as usize)
+                    main_cv_miss(entry, addr, &main.code, bytes).map(|i| i as usize)
                 }
             } else if main_slots.is_empty() {
                 (idx < names.len()).then_some(idx)
             } else {
                 // The name's variable in this code, as found last time
                 // (`global_main_cv`), else by name.
-                let entry = &self.global_main_cv[crate::place::global_slot_entry(addr)];
+                let entry = &mut self.global_main_cv[e];
                 let cached =
                     if entry.0 == addr && std::ptr::eq(entry.1.as_ptr(), Rc::as_ptr(&main.code)) {
-                        (entry.2 != u32::MAX).then_some(entry.2)
+                        (entry.2 != NO_MAIN_CV).then_some(entry.2)
                     } else {
-                        let found = main.code.cv_named(bytes);
-                        self.global_main_cv[crate::place::global_slot_entry(addr)] =
-                            (addr, Rc::downgrade(&main.code), found.unwrap_or(u32::MAX));
-                        found
+                        main_cv_miss(entry, addr, &main.code, bytes)
                     };
                 match cached {
                     Some(i)
@@ -5985,8 +5990,20 @@ impl Vm {
             }
             r.clone()
         };
-        if let Some((e, addr, code, i)) = remember {
-            self.global_main_cv[e] = (addr, code, i);
+        // The commonest bind: a `global` statement at the top of a
+        // function, into its undefined variable of a frame without a
+        // symbol table: stored as it is (nothing to release, nothing to
+        // mirror), without `cv_bind`'s generic store.
+        if let Some(f) = self.frames.last_mut() {
+            if !f.symtab_attached {
+                if let Some(slot) = f.slots.cvs_mut().get_mut(cv as usize) {
+                    if slot.get().is_none() {
+                        // (`None` was there: nothing is dropped.)
+                        std::mem::forget(slot.set(Some(Value::Reference(r))));
+                        return true;
+                    }
+                }
+            }
         }
         self.cv_bind(cv, Value::Reference(r));
         true
