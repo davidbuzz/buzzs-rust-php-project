@@ -2986,3 +2986,25 @@ compiled callers and callees that agree on where the arguments and the
 result are (the method JIT), or a callee frame laid out by the compiler
 so that entry and exit become a few stores. Both are the multi-week
 redesign described above.
+
+### What a JIT buys on WordPress: C's own, measured (6 Dec 2026)
+
+Same four warm requests, `wpprof.sh` under callgrind, C PHP 8.5:
+`opcache.jit=disable` 731.1M, `opcache.jit=tracing` (64M buffer) 605.2M.
+C's tracing JIT, years of work over an interpreter already 3x
+faster than ours, saves 17% on WordPress. Its machine code still calls
+the same runtime helpers for calls, arrays, strings and properties.
+Ours would too. A method JIT of ours could gain more than 17%, because
+its native rows skip our heavier handler entry (the loop JIT's
+prop_read 31 against the handler's 123). But WordPress at 2,200M is 3x
+C without its JIT. Even a 40% gain (beyond what C reaches) leaves 1,320M,
+1.8x C. The JIT cannot close the gap by itself. The per-op cost of the
+interpreter and the runtime helpers is the gap, and any JIT keeps
+calling those helpers.
+
+Calls measured the same way (`nonleaf`, real frame for `f`): entry
+(`call_plain`/`call_planned`) ~236 instructions, return (`return_plain`)
+~206, against C's 329 for the micro's two calls together. Both are already
+one specialised sequence each, with the cost flat across their lines
+(prologue and spills ~17 a call). No restructuring in Rust found more
+than ~1%.
