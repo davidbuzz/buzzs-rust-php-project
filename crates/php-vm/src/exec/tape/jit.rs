@@ -82,6 +82,18 @@ use std::sync::atomic::AtomicBool;
 mod a64;
 mod nx;
 
+/// Whether traces may contain user-function call rows
+/// ([`plan_ucall_row`]): only with `BUZZS_JIT_UCALL=1`. Off by default:
+/// the row's call goes through the general call path
+/// (`Vm::call_pending_ex`), which costs ~1,330 instructions a call more
+/// than the interpreter's planned call it replaces (`nonleaf` 244M ->
+/// 511M, 7 Dec 2026). It becomes the default once it enters the callee
+/// the way `calls::call_plain` does (perf/REDESIGN-FRAMES.md).
+fn ucall_rows_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BUZZS_JIT_UCALL").is_some_and(|v| v == "1"))
+}
+
 /// Whether a hook observer is installed (set once by `Vm::set_observer`).
 /// An observed call runs the function's `pass_two` observers on entry and
 /// exit, which an inlined call cannot, so plans with calls refuse one
@@ -2423,6 +2435,231 @@ fn plan_builtin_row(code: &crate::opcode::Code, i: usize) -> Option<(JitMeta, us
         slot: tmps[1],
         sw: tmps[2],
         lit_c: written,
+        inc: true,
+        lit_a: i64::try_from(handler as usize).ok()?,
+        lit_b: i64::try_from(std::ptr::from_ref(site) as usize).ok()?,
+        ..JitMeta::default()
+    };
+    Some((m, (ci + 1) - i))
+}
+
+/// A plain call of a user function from a trace ([`plan_ucall_row`]):
+/// everything about the site that does not change from one call to the
+/// next. Leaked with the trace, as [`BuiltinSite`] is.
+struct UserSite {
+    /// The callee (`Func::User`, from the site's `fcall_cache` cell: a
+    /// function name, once resolved, keeps its function).
+    func: crate::func::Func,
+    /// The caller's `strict_types` (the call's argument coercion).
+    strict: bool,
+    /// The `ip` after the call (the op past its `DoCall`).
+    ip: usize,
+    n: usize,
+    args: [SiteArg; MAX_CALL_ARGS],
+    consumed: [u32; MAX_CALL_ARGS],
+    n_consumed: usize,
+    /// The result temporary (`u32::MAX`: the result is dropped).
+    dst: u32,
+}
+
+/// A user-function call made from a trace (`C_ROW` covering the site's
+/// `CallInit`, `Send`s and `DoCall`): the call runs as a nested execution
+/// ([`crate::vm::Vm::call_pending_ex`] as from user code), on the
+/// interpreter's own frames, so backtraces, `func_get_args()` and
+/// destructor order are those of the interpreted call. `false`, nothing
+/// changed, when an argument is not one the row passes (an undefined
+/// variable or a reference: the interpreter's), or a `memory_limit`
+/// violation is pending: the trace side-exits to the `CallInit`.
+///
+/// A call that throws (or exits) is never made again: the throw goes to
+/// [`crate::vm::Vm::jit_threw`], the safe point is raised, and the row
+/// answers done; its poll leaves the trace and the safe point raises the
+/// throw with the frame's `ip` past the `DoCall`, where the interpreted
+/// call would have thrown it.
+///
+/// # Safety
+/// `frame` is the running frame and `site` the [`UserSite`]
+/// [`plan_ucall_row`] made for a `TOp::CallInit` row of its tape.
+unsafe extern "C" fn jit_row_ucall(
+    frame: *mut crate::vm::Frame,
+    _inst: *const Inst,
+    site: *const u8,
+) -> bool {
+    let vm_ptr = TRACE_VM.with(Cell::get);
+    if vm_ptr.is_null() || site.is_null() {
+        return false;
+    }
+    // SAFETY: `TRACE_VM` names the live VM running this trace; `frame` is
+    // its active frame, in a heap block that stays where it is while the
+    // callee's frames are pushed above it; `site` is leaked.
+    #[allow(clippy::cast_ptr_alignment)] // `site` is the leaked `UserSite`'s address
+    let (vm, f, s) = unsafe { (&mut *vm_ptr, &mut *frame, &*site.cast::<UserSite>()) };
+    if php_memlimit::is_pending() {
+        return false;
+    }
+    let null = &php_runtime::Value::Null;
+    let mut sent = [null; MAX_CALL_ARGS];
+    for (slot, &a) in sent.iter_mut().zip(&s.args[..s.n]) {
+        let Some(v) = BuiltinSite::sent(a, f) else {
+            return false;
+        };
+        *slot = v;
+    }
+    let mut call = crate::vm::PendingCall::new(s.func.clone());
+    for (k, v) in sent[..s.n].iter().enumerate() {
+        call.inline_args[k] = Some(crate::func::copy_arg(v));
+    }
+    #[allow(clippy::cast_possible_truncation)] // at most `MAX_CALL_ARGS`
+    {
+        call.inline_count = s.n as u8;
+    }
+    call.strict = s.strict;
+    // The consumed temporaries are the call's now, as when the
+    // interpreter sends them.
+    let tmps = f.slots.tmps_mut();
+    for &t in &s.consumed[..s.n_consumed] {
+        if let Some(slot) = tmps.get_mut(t as usize) {
+            put_tmp(slot, php_runtime::Value::Null);
+        }
+    }
+    f.set_ip(s.ip);
+    match vm.call_pending_ex(call, false) {
+        Ok(v) => {
+            let v = match v {
+                php_runtime::Value::Reference(r) => r.get(),
+                v => v,
+            };
+            let tmps = f.slots.tmps_mut();
+            match tmps.get_mut(s.dst as usize) {
+                Some(slot) if s.dst != u32::MAX => put_tmp(slot, v),
+                _ => drop(v),
+            }
+            true
+        }
+        Err(t) => {
+            vm.jit_threw = Some(t);
+            crate::interrupt::raise_safe_point();
+            true
+        }
+    }
+}
+
+/// Plans a `TOp::CallInit` of a plain user-function call (`f(...)` whose
+/// site cache holds a `Func::User`) as a `C_ROW` calling
+/// [`jit_row_ucall`]. Value arguments only (a variable, a temporary or a
+/// literal; a by-reference parameter is refused), at most
+/// [`MAX_CALL_ARGS`], no generator, nothing a call adds to the interpreted
+/// one (`#[\Deprecated]`, `#[\NoDiscard]`), no observer. Only in a function
+/// body (`st`'s frame runs a user function and has no symbol table): the
+/// trace checks its variables once at its entry, and a callee can reach
+/// the variables of the global scope (`global`, `$GLOBALS`) but not a
+/// function's (a variable another frame can reach is a reference, which
+/// the trace's guards refuse). [`plan_scan`] refuses the rows a callee
+/// could invalidate besides (pinned global slots and static properties,
+/// property rows, inlined calls) in a trace with such a row.
+fn plan_ucall_row(st: &St, code: &crate::opcode::Code, i: usize) -> Option<(JitMeta, usize)> {
+    if OBSERVER_ON.load(Ordering::Relaxed) {
+        return None;
+    }
+    // SAFETY: the frame outlives the plan (the trace runs in it).
+    let frame = unsafe { &*st.f };
+    if frame.ufunc().is_none() || frame.symtab_attached() {
+        return None;
+    }
+    let Some(Op::InitFCall { name, .. }) = code.ops.get(i) else {
+        if debug_on() {
+            eprintln!("jit:   ucall reject at {i}: {:?}", code.ops.get(i));
+        }
+        return None;
+    };
+    let uf = {
+        let cache = code.fcall_cache.try_borrow().ok()?;
+        let cell = cache.get(*name as usize)?.as_ref()?;
+        match cell.get() {
+            Some(Func::User(uf)) => uf,
+            _ => return None,
+        }
+    };
+    use crate::func::flags;
+    if uf.is_generator()
+        || uf.flags & (flags::DEPRECATED | flags::NODISCARD | flags::RETURN_REF) != 0
+    {
+        return None;
+    }
+    let func = Func::User(uf);
+    let params = func.params();
+    let by_value = |k: usize| {
+        params
+            .get(k)
+            .or_else(|| params.last().filter(|p| p.variadic))
+            .is_none_or(|p| !p.by_ref)
+    };
+    let mut ci = i + 1;
+    let mut n_args = 0usize;
+    let mut tmps = [NO_DST; 3];
+    let mut n_tmps = 0usize;
+    let mut args = [SiteArg::Cv(0); MAX_CALL_ARGS];
+    let mut consumed = [u32::MAX; MAX_CALL_ARGS];
+    let mut n_consumed = 0usize;
+    let dst = loop {
+        match code.ops.get(ci) {
+            Some(Op::Send { src }) => {
+                if n_args >= MAX_CALL_ARGS || !by_value(n_args) {
+                    return None;
+                }
+                args[n_args] = match src {
+                    ArgSrc::Val(Operand::Lit(l)) => {
+                        SiteArg::Lit(std::ptr::from_ref(code.literals.get(*l as usize)?))
+                    }
+                    ArgSrc::Val(Operand::Cv(cv)) => SiteArg::Cv(*cv),
+                    ArgSrc::Val(Operand::Tmp(t)) | ArgSrc::CallResult(Operand::Tmp(t)) => {
+                        if n_tmps >= tmps.len() {
+                            return None;
+                        }
+                        tmps[n_tmps] = t.checked_shl(SLOT_SHIFT)?;
+                        n_tmps += 1;
+                        consumed[n_consumed] = *t;
+                        n_consumed += 1;
+                        SiteArg::Tmp(*t)
+                    }
+                    ArgSrc::Place(pid) => SiteArg::Cv(super::calls::place_cv(code, *pid)?),
+                    _ => return None,
+                };
+                n_args += 1;
+                ci += 1;
+            }
+            Some(Op::DoCall { dst }) => break *dst,
+            _ => return None,
+        }
+    };
+    let db = match dst {
+        Some(t) if t < code.num_tmps => t.checked_shl(SLOT_SHIFT)?,
+        Some(_) => return None,
+        None => NO_DST,
+    };
+    let site = UserSite {
+        func,
+        strict: code.strict_types,
+        ip: ci + 1,
+        n: n_args,
+        args,
+        consumed,
+        n_consumed,
+        dst: dst.unwrap_or(u32::MAX),
+    };
+    // Leaked: the trace's code holds the address and is never freed.
+    let site: &'static UserSite = php_memlimit::persistent(|| Box::leak(Box::new(site)));
+    let handler = jit_row_ucall as *const ();
+    let m = JitMeta {
+        class: C_ROW,
+        ka: KI,
+        kb: KI,
+        db,
+        arith: ROW_VAL,
+        sb: tmps[0],
+        slot: tmps[1],
+        sw: tmps[2],
+        lit_c: -1,
         inc: true,
         lit_a: i64::try_from(handler as usize).ok()?,
         lit_b: i64::try_from(std::ptr::from_ref(site) as usize).ok()?,
@@ -4838,6 +5075,7 @@ fn plan_scan(
     // global slots is its rank among them.
     let mut greads = 0u32;
     let mut has_builtin_row = false;
+    let mut has_ucall_row = false;
 
     // Class every instruction; a fused instruction's coverage marks
     // the ops it consumes, exactly as `run_core` skips them.
@@ -4869,12 +5107,17 @@ fn plan_scan(
             } else if let Some((m, step)) = plan_builtin_row(code, i) {
                 has_builtin_row = true;
                 (C_ROW, m, step, None)
-            } else {
-                let Some(cp) = plan_call(st, code, i) else {
-                    rej!(format!("[{i}] call not inlinable"));
-                };
+            } else if let Some(cp) = plan_call(st, code, i) {
                 let span = cp.span;
                 (C_CALL, JitMeta::default(), span, Some(cp))
+            } else if let Some((m, step)) = ucall_rows_on()
+                .then(|| plan_ucall_row(st, code, i))
+                .flatten()
+            {
+                has_ucall_row = true;
+                (C_ROW, m, step, None)
+            } else {
+                rej!(format!("[{i}] call not inlinable"));
             }
         } else if matches!(tape[i].op, TOp::FetchObjProp | TOp::FetchObjPropTo) {
             // A property read never spans: the folded `AssignCv` of a
@@ -5753,6 +5996,31 @@ fn plan_scan(
         }
     }
 
+    // A user call runs PHP code between two rows, where nothing the trace
+    // checked at its entry may change: no row may rest on what a callee
+    // can reach (a global slot or static property pinned at the entry,
+    // an object's property, an inlined call's `$this`).
+    if has_ucall_row
+        && class.iter().any(|&c| {
+            matches!(
+                c,
+                C_GREAD
+                    | C_SPROP
+                    | C_SPROPW
+                    | C_SPROPISSET
+                    | C_SPROPINC
+                    | C_PROP
+                    | C_PROPW
+                    | C_PROPINC
+                    | C_PROPISSET
+                    | C_PROPOPA
+                    | C_CALL
+            )
+        })
+    {
+        rej!("a user call with rows a callee could invalidate");
+    }
+
     guards.sort_by_key(|g| (g.base, g.off));
     // A pinned cell or constant fold is only as fresh as the runtime
     // caches that produced it; the prologue's version guard covers the
@@ -5761,6 +6029,7 @@ fn plan_scan(
     // site's cache test, `strs::frameless_quick_known`).
     let known = super::strs::frameless_quick_known as *const () as usize;
     let version_guard = has_builtin_row
+        || has_ucall_row
         || class
             .iter()
             .any(|&c| matches!(c, C_SPROP | C_SPROPW | C_SPROPISSET | C_SPROPINC | C_CONSTI))
