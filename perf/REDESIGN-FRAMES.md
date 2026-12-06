@@ -2231,3 +2231,15 @@ opcache dumps keep php-src's order (`CompileOptions::dumped`).
 
 Extending it to user functions (0405d179) left the applications unchanged:
 their nested calls are mostly builtins around a call.
+
+Then closures and array literals (ca68e2c9): `InitArray` and `MakeClosure`
+run with the VM, so `array_all($a, function () {...})` and
+`implode(',', [...])` were refused the same way. WordPress 2,258.0M ->
+2,251.1M, DBAL Platforms 7,212.5M -> 7,154.7M, MediaWiki 1,631.6M ->
+1,633.4M (spread over many functions, none above 0.2M: noise). Generic
+`InitFCall`s in a WordPress round: 62.0k -> 42.7k. Of the rest, ~32.7k
+reach their `DoCall` with nothing in between: cold code, run before its
+tape is ready, which always takes the generic protocol. The others call
+user functions of other files, which the compiler does not know under
+opcache (`ZEND_COMPILE_IGNORE_OTHER_FILES`, as php-src): only the
+deferral at run time described above would cover those.

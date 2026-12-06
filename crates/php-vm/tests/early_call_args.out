@@ -197,27 +197,4 @@ array(3) {
 }
 g(arr)
 u2
-array(2) {
-  [0]=>
-  array(1) {
-    ["k"]=>
-    array(1) {
-      [0]=>
-      string(3) "arr"
-    }
-  }
-  [1]=>
-  object(Closure)#2 (4) {
-    ["name"]=>
-    string(24) "{closure:t.php:109}"
-    ["file"]=>
-    string(10) "t.php"
-    ["line"]=>
-    int(109)
-    ["parameter"]=>
-    array(1) {
-      ["$a"]=>
-      string(10) "<required>"
-    }
-  }
-}
+string(2) "ok"

@@ -106,4 +106,4 @@ var_dump(array_all(g([1, 2]), function ($v) use ($undef4) { return $v > 0; }));
 var_dump(implode(',', [g('i1')[0], 'i2']), in_array('b', ['a', 'b']));
 $x = 'orig';
 var_dump(array_merge([$x], [bump(), $x]));
-var_dump(u2(['k' => g('arr')], static fn($a) => $a));
+var_dump(u2(['k' => g('arr')], static fn($a) => $a)[1]('ok'));
