@@ -2395,3 +2395,52 @@ pass costs ~17M (allocation included) for those 1,672 functions. That is
 still more than the ~11M it saves, so the plain-compile variant stays
 dropped. Under opcache a function is compiled once and runs on every
 request, and the cheaper pass makes that compile cheaper too.
+
+## `global $x` on WordPress: what the warm bind pays, and why only the table model removes it (6 Dec 2026, c451a40b)
+
+Profiling build, /tmp/wp197.cg: 172.6k binds, nearly all on the warm path
+(`bind_global_row` -> `Vm::bind_global_cached`; the generic
+`attach_globals_symbol_table` runs 6.5k times, 1.3M). The warm bind's own
+code, its inlined pieces summed across files, is 40.6M: ~235 instructions
+a bind (the glob.php micro: ~107, its main frame is not attached). C: ~38.
+
+Where the 235 go: no line above ~4 a bind. About a third is the
+cache and the table slot (literal, `global_slot_cache`, the borrow, the
+name compare, the reference). The rest proves that the main frame's copy
+has not diverged: `global_scope_top` (the hint, the root stack),
+`vars_store`/`symtab_slots_of` identity, the main frame's variable of the
+name (`global_main_cv`, then its name compare, then its value against
+the reference), and finally the store into the function's variable. In
+WordPress the global scope's newest frame is an attached `include` frame
+with recorded slots, which is the longest of these paths.
+
+A cheaper proof does not exist in the current model. A "nothing changed
+since the last proof" generation counter would need every write to a
+main-frame compiled variable to bump it. Those writes go through the
+tape's unchecked CV stores, and one ordinary case breaks the proof:
+`$x = 5` in the main script while its `$x` is undefined and the table
+holds the function's reference.
+
+What removes it is php-src's model (`zend_attach_symbol_table`,
+`IS_INDIRECT`): while a global-scope frame runs, its compiled variables
+*are* the global table's slots, so there is nothing to prove or to
+synchronise. In ours that means:
+1. a global-scope frame's `FrameSlots::cv_ptr` points at storage the
+   `VarStore` owns, not at the frame's buffer. The store's slots must not
+   move while it is attached: a separate stable block for the compiled
+   variables, and the run-time added names in the growable `Vec`;
+2. `sync_cvs_to_symtab`, `sync_from_symbol_table`, `detach_symbol_table`
+   and the attach copy become no-ops for that frame. Include/eval frames
+   attach their own variables in the same way, or keep today's path at
+   first;
+3. `bind_global_cached` reduces to cache, slot, make-reference, store.
+   The `global_main_cv` memory and `global_scope_top` go away from it;
+4. checks: everything that lists or deletes variables
+   (`VarStore::defined`, `delete_undefined`, the include/eval
+   detach/reattach order), `$GLOBALS` writes, `extract`, and the
+   `memory_get_usage` constraints (bug79881) that shaped `FrameCold`.
+
+Expected: ~150 a bind on WordPress (~25M, ~1.1%), the same on MediaWiki
+in proportion to its binds, plus the generic syncs that remain. This is a
+multi-step change across vm.rs, place.rs and include.rs, so it goes on a
+branch of its own, measured at each step.
