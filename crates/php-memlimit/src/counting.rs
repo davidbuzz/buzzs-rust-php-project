@@ -1349,8 +1349,24 @@ impl<A> CountingAlloc<A> {
         if !self.is_owner() {
             return false;
         }
+        // SAFETY: the contract, and the calling thread owns the heap
+        // (tested above).
+        unsafe { self.free_small_attached(ptr, info) };
+        true
+    }
+
+    /// [`free_small_owned`](Self::free_small_owned) by the thread this
+    /// allocator is attached to (`threads::attach_thread`), which owns it:
+    /// without the owner test.
+    ///
+    /// # Safety
+    ///
+    /// As `free_small_owned`, and the calling thread owns the allocator.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // the hot half of every small free
+    pub(crate) unsafe fn free_small_attached(&self, ptr: *mut u8, info: u32) {
         // SAFETY: a block of this heap's bin for its layout (contract);
-        // the calling thread owns the heap (tested above).
+        // the calling thread owns the heap (contract).
         unsafe { self.heap.push(ptr, heap::size_info_bin(info)) };
         self.owned.store(
             self.owned
@@ -1359,7 +1375,6 @@ impl<A> CountingAlloc<A> {
             Relaxed,
         );
         bump(&self.frees);
-        true
     }
 
     #[inline]

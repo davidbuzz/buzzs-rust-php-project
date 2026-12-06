@@ -364,7 +364,8 @@ unsafe impl GlobalAlloc for ThreadAlloc {
             return unsafe { GLOBAL.dealloc(ptr, layout) };
         }
         // `current`, without testing `THREADED` again.
-        let cur = attached().unwrap_or(&GLOBAL);
+        let own = attached();
+        let cur = own.unwrap_or(&GLOBAL);
         // The commonest free of a PHP thread: a small block of its own
         // heap. The chunk's header names the heap, so one layout lookup,
         // one chunk test and one owner test decide it (`owns` and then
@@ -373,11 +374,21 @@ unsafe impl GlobalAlloc for ThreadAlloc {
             if heap::is_heap_block(ptr)
                 // SAFETY: a block of a live heap chunk, held by the caller.
                 && ptr::eq(unsafe { heap::chunk_heap(ptr) }, cur.heap_addr())
+            {
+                // An attached thread's own allocator needs no owner test
+                // (`attach_thread` bound it to this thread, as `alloc`
+                // relies on).
+                if own.is_some() {
+                    // SAFETY: a live block of `cur`'s heap of that layout,
+                    // given up by the caller; this thread owns `cur`.
+                    unsafe { cur.free_small_attached(ptr, info) };
+                    return;
+                }
                 // SAFETY: a live block of `cur`'s heap of that layout,
                 // given up by the caller.
-                && unsafe { cur.free_small_owned(ptr, info) }
-            {
-                return;
+                if unsafe { cur.free_small_owned(ptr, info) } {
+                    return;
+                }
             }
         }
         // SAFETY: forwarded contract.
