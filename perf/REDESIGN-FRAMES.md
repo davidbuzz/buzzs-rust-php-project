@@ -2613,3 +2613,21 @@ First item of 2, as a demonstration (branch `perf/type-check`):
 in an out-of-line recursive function; inlined as a table lookup with the
 reference and resource cases out of line, `is_array` goes 81 -> 75 and
 four type checks per iteration -22 (C: `(1 << Z_TYPE_P(v)) & mask`).
+
+### First batch of the rich-op work (6 Dec 2026)
+
+| change | WordPress |
+|---|---|
+| type checks: the tag's bit by a table lookup, inline (`is_array` micro 81 -> 75) | -6.1M (`type_mask::matches`) |
+| nested array writes (`$a[k1][k2] = [...]`) compute their keys once: the plain path refused array values after computing them, the wide path computed them again | ~-20M net |
+| `unset($a[k1][k2])` on an unshared array: one lookup per key, not `contains_key` then `get_mut` | -1.9M |
+| `call_user_func` of a function name: a site that already remembers a function keeps it (no cache rewrite per miss) | small |
+| a tape row for `isset()`/`empty()` of a temporary's elements (was the generic step) | -3.6M |
+
+WordPress 2,228.4M -> 2,208.9M (-0.9%), MediaWiki 1,614.7M ->
+1,614.5M, DBAL 7,154.8M -> 7,154.2M. Gate 0 of 12,630 changed,
+acceptance passes, php-vm tests only the 5 known failures, clippy clean.
+Next in the same vein, measured but not done: a property write re-reads
+its operands from the op array (`assign_prop`, ~9 a write); callback
+misses build a `PendingCall` and copy it into a prepared call (~3M);
+`global` binds (85M against C's ~7M) need the table model.
