@@ -2047,3 +2047,23 @@ applications do not get slower:
 
 Dead ends so far: the frame-leaf nested core (above), packing alone
 without 3, a hand-inlined method-table probe (~1.5M on Laravel).
+
+#### Phase 1 landed: the call state word (6 Dec 2026)
+
+`Frame::call_state: u64` holds `is_ctor`, `caller_strict`,
+`called_from_internal`, `direct`, `plain` and `released_direct` as the
+`CS_*` bits and `direct_argc` in the high 32 bits (`scopes_borrowed`
+stays apart: its release has its own logic). Every release group is one
+store (`= 0`, `= CS_RELEASED`, or `&= CS_PLAIN` where `plain` was kept),
+and the entries that matter (`call_plain`, `light_materialize`, the
+prepared call `enter`, the native call of a plain declaration) set the
+whole word once through `Frame::set_entered`.
+
+Measured on the profiling build against 7848e4ca (/tmp/{wp,mw,dbal}186.cg):
+the packing with the old per-flag setters made the applications
+*slower* (WordPress +0.7M, MediaWiki +0.7M, DBAL +3.8M: each setter
+became a read-modify-write of the word). With `set_entered`: WordPress
+2,276.5M -> 2,276.4M, MediaWiki 1,646.3M -> 1,644.8M, DBAL Platforms
+7,234.8M -> 7,230.5M; micro benchmarks unchanged (fcall 500, mcall 535,
+getter 370). Small, as expected: it is the base for phase 3, whose
+return reads and clears the word in one go.

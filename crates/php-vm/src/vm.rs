@@ -1963,6 +1963,41 @@ impl FrameSlots {
 /// variable of the name.
 pub(crate) const NO_MAIN_CV: u32 = u32::MAX;
 
+/// [`Frame`]'s `call_state` bits.
+///
+/// `CS_CTOR`: whether this is a constructor call (`new` result is the object).
+const CS_CTOR: u64 = 1;
+/// Whether arguments were passed from strict-types code.
+const CS_CALLER_STRICT: u64 = 1 << 1;
+/// Whether the call came from internal code (no "called in" suffix).
+const CS_FROM_INTERNAL: u64 = 1 << 2;
+/// Made current by the tape's call protocol (`exec::tape::calls`), which
+/// leaves every field but the slots, the passed arguments and the resume
+/// state as [`Frame::clear_for_reuse`] leaves them: released by
+/// [`Frame::release_returning`].
+const CS_DIRECT: u64 = 1 << 3;
+/// A plain call's frame: entered through a call plan
+/// (`exec::tape::calls::call_plain`) or by the prepared call of a plain
+/// declaration (`calls::enter`), with nothing but its slots, a method's
+/// `$this` and scopes to release. Its return is `Vm::return_plain`, which
+/// releases it through [`Frame::release_plain`]. Cleared by every release.
+const CS_PLAIN: u64 = 1 << 4;
+/// Released by [`Frame::release_returning`] and untouched since: every
+/// field is in its released state, the slot vectors are sized for the code
+/// of `ufunc`, which the frame still holds (`keeps_function`), and the
+/// variable store is empty ([`Frame::is_released_for`]). A call of that
+/// same function readies it with nothing left to do
+/// (`exec::tape::calls::ready_frame`). Cleared by every other release and
+/// by every readying.
+const CS_RELEASED: u64 = 1 << 5;
+/// The passed-argument count of a frame the tape's call protocol made
+/// current (`ZEND_CALL_NUM_ARGS`), in the high half: its arguments are all
+/// in their compiled variables, so `args` stays empty instead of holding a
+/// `None` per argument. See [`Frame::num_args`].
+const CS_ARGC_SHIFT: u32 = 32;
+/// Every bit below the argument count.
+const CS_FLAGS: u64 = (1 << CS_ARGC_SHIFT) - 1;
+
 #[derive(Debug)]
 pub struct Frame {
     /// The compiled variables and temporaries ([`FrameSlots`]).
@@ -2029,8 +2064,6 @@ pub struct Frame {
     ret: RetTarget,
     /// Frame kind.
     kind: FrameKind,
-    /// Whether this is a constructor call (`new` result is the object).
-    is_ctor: bool,
     /// The state only rare frames have ([`FrameCold`]): `None` in a plain
     /// call's frame, so readying, testing and releasing one touch a single
     /// word for all of it (php-src keeps the like in `call_info` flags and
@@ -2050,39 +2083,15 @@ pub struct Frame {
     builtin_name: Option<ZStr>,
     /// Original method name for `__call` frames.
     magic_name: Option<ZStr>,
-    /// Whether arguments were passed from strict-types code.
-    caller_strict: bool,
-    /// Whether the call came from internal code (no "called in" suffix).
-    called_from_internal: bool,
     /// Whether this invocation has an active begin/end observation.
     observed: bool,
     /// VM implementation frames must not be exposed as PHP calls.
     observer_hidden: bool,
-    /// Made current by the tape's call protocol (`exec::tape::calls`),
-    /// which leaves every field but the slots, the passed arguments and the
-    /// resume state as [`Frame::clear_for_reuse`] leaves them: released by
-    /// [`Frame::release_returning`].
-    direct: bool,
-    /// The passed-argument count of a frame the tape's call protocol made
-    /// current (`ZEND_CALL_NUM_ARGS`): its arguments are all in their
-    /// compiled variables, so `args` stays empty instead of holding a
-    /// `None` per argument. See [`Frame::num_args`].
-    direct_argc: u32,
-    /// Released by [`Frame::release_returning`] and untouched since: every
-    /// field is in its released state, the slot vectors are sized for the
-    /// code of `ufunc`, which the frame still holds (`keeps_function`),
-    /// and the variable store is empty ([`Frame::is_released_for`]). A
-    /// call of that same function readies it with nothing left to do
-    /// (`exec::tape::calls::ready_frame`). Cleared by every other release
-    /// and by every readying.
-    released_direct: bool,
-    /// A plain call's frame: entered through a call plan
-    /// (`exec::tape::calls::call_plain`) or by the prepared call of a
-    /// plain declaration (`calls::enter`), with nothing but its slots, a
-    /// method's `$this` and scopes to release. Its return is
-    /// `Vm::return_plain`, which releases it through
-    /// [`Frame::release_plain`]. Cleared by every release.
-    plain: bool,
+    /// The call state, one word that a planned call sets and a release
+    /// clears with one store each: the flags `CS_*` (each one documented
+    /// at its constant) in the low bits, the passed-argument count of a
+    /// directly entered frame (`direct_argc`) in the high 32.
+    call_state: u64,
 }
 
 /// The user function a frame's `func` holds ([`Frame::ufunc`]), from the
@@ -2628,14 +2637,14 @@ impl Frame {
     #[inline(always)]
     #[allow(clippy::inline_always)] // a field access
     pub(crate) fn released_direct(&self) -> bool {
-        self.released_direct
+        self.call_state & CS_RELEASED != 0
     }
 
     /// Sets `released_direct`.
     #[inline(always)]
     #[allow(clippy::inline_always)] // a field access
     pub(crate) fn set_released_direct(&mut self, v: bool) {
-        self.released_direct = v;
+        self.call_state = (self.call_state & !CS_RELEASED) | if v { CS_RELEASED } else { 0 };
     }
 
     /// The slots and the argument buffer at once (arguments are moved
@@ -2741,14 +2750,14 @@ impl Frame {
     #[allow(clippy::inline_always)] // a field read
     #[must_use]
     pub fn is_ctor(&self) -> bool {
-        self.is_ctor
+        self.call_state & CS_CTOR != 0
     }
 
     /// Sets `is_ctor`.
     #[inline(always)]
     #[allow(clippy::inline_always)] // a field write
     pub fn set_is_ctor(&mut self, v: bool) {
-        self.is_ctor = v;
+        self.call_state = (self.call_state & !CS_CTOR) | if v { CS_CTOR } else { 0 };
     }
 
     /// `caller_strict` (a frame flag; see `perf/REDESIGN-FRAMES.md`, header view).
@@ -2756,14 +2765,15 @@ impl Frame {
     #[allow(clippy::inline_always)] // a field read
     #[must_use]
     pub fn caller_strict(&self) -> bool {
-        self.caller_strict
+        self.call_state & CS_CALLER_STRICT != 0
     }
 
     /// Sets `caller_strict`.
     #[inline(always)]
     #[allow(clippy::inline_always)] // a field write
     pub fn set_caller_strict(&mut self, v: bool) {
-        self.caller_strict = v;
+        self.call_state =
+            (self.call_state & !CS_CALLER_STRICT) | if v { CS_CALLER_STRICT } else { 0 };
     }
 
     /// `called_from_internal` (a frame flag; see `perf/REDESIGN-FRAMES.md`, header view).
@@ -2771,14 +2781,15 @@ impl Frame {
     #[allow(clippy::inline_always)] // a field read
     #[must_use]
     pub fn called_from_internal(&self) -> bool {
-        self.called_from_internal
+        self.call_state & CS_FROM_INTERNAL != 0
     }
 
     /// Sets `called_from_internal`.
     #[inline(always)]
     #[allow(clippy::inline_always)] // a field write
     pub fn set_called_from_internal(&mut self, v: bool) {
-        self.called_from_internal = v;
+        self.call_state =
+            (self.call_state & !CS_FROM_INTERNAL) | if v { CS_FROM_INTERNAL } else { 0 };
     }
 
     /// `observed` (a frame flag; see `perf/REDESIGN-FRAMES.md`, header view).
@@ -2817,14 +2828,14 @@ impl Frame {
     #[must_use]
     #[allow(dead_code)] // the header view's read of the flag, for stage 3.4's block header
     pub(crate) fn direct(&self) -> bool {
-        self.direct
+        self.call_state & CS_DIRECT != 0
     }
 
     /// Sets `direct`.
     #[inline(always)]
     #[allow(clippy::inline_always)] // a field write
     pub(crate) fn set_direct(&mut self, v: bool) {
-        self.direct = v;
+        self.call_state = (self.call_state & !CS_DIRECT) | if v { CS_DIRECT } else { 0 };
     }
 
     /// `plain` (a frame flag; see `perf/REDESIGN-FRAMES.md`, header view).
@@ -2832,14 +2843,14 @@ impl Frame {
     #[allow(clippy::inline_always)] // a field read
     #[must_use]
     pub(crate) fn plain(&self) -> bool {
-        self.plain
+        self.call_state & CS_PLAIN != 0
     }
 
     /// Sets `plain`.
     #[inline(always)]
     #[allow(clippy::inline_always)] // a field write
     pub(crate) fn set_plain(&mut self, v: bool) {
-        self.plain = v;
+        self.call_state = (self.call_state & !CS_PLAIN) | if v { CS_PLAIN } else { 0 };
     }
 
     /// The foreach iterators.
@@ -2985,11 +2996,36 @@ impl Frame {
         &mut self.magic_name
     }
 
+    /// The call state of a frame a call enters, in one store: made
+    /// current by the tape's call protocol (`direct`), with the caller's
+    /// strictness, whether native code called, whether it constructs,
+    /// whether its return is the plain one, and the passed-argument count.
+    /// Clears `released_direct`: the frame is in use.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // one store on every call
+    #[allow(clippy::fn_params_excessive_bools)] // the flags it packs
+    pub(crate) fn set_entered(
+        &mut self,
+        ctor: bool,
+        strict: bool,
+        from_internal: bool,
+        plain: bool,
+        argc: u32,
+    ) {
+        let bit = |b: bool, c: u64| if b { c } else { 0 };
+        self.call_state = CS_DIRECT
+            | bit(ctor, CS_CTOR)
+            | bit(strict, CS_CALLER_STRICT)
+            | bit(from_internal, CS_FROM_INTERNAL)
+            | bit(plain, CS_PLAIN)
+            | (u64::from(argc) << CS_ARGC_SHIFT);
+    }
+
     /// Sets the `direct_argc` field.
     #[inline(always)]
     #[allow(clippy::inline_always)] // a field write
     pub(crate) fn set_direct_argc(&mut self, v: u32) {
-        self.direct_argc = v;
+        self.call_state = (self.call_state & CS_FLAGS) | (u64::from(v) << CS_ARGC_SHIFT);
     }
 
     /// The `this` field.
@@ -3353,7 +3389,7 @@ impl Frame {
             called: None,
             ret: RetTarget::Discard,
             kind: FrameKind::Function,
-            is_ctor: false,
+            call_state: 0,
             // Allocated with the frame, as its buffers were: the first
             // `@` or named argument in the slot allocates nothing.
             cold: Some(Box::new(FrameCold {
@@ -3364,14 +3400,8 @@ impl Frame {
             cold_used: false,
             builtin_name: None,
             magic_name: None,
-            caller_strict: false,
-            called_from_internal: false,
             observed: false,
             observer_hidden: false,
-            direct: false,
-            direct_argc: 0,
-            released_direct: false,
-            plain: false,
         }
     }
 
@@ -3410,18 +3440,13 @@ impl Frame {
         self.ip = 0;
         self.clear_scopes();
         self.ret = RetTarget::Discard;
-        self.is_ctor = false;
         self.cold = None;
         self.cold_used = false;
         self.builtin_name = None;
         self.magic_name = None;
-        self.caller_strict = false;
-        self.called_from_internal = false;
         self.observed = false;
         self.observer_hidden = false;
-        self.direct = false;
-        self.direct_argc = 0;
-        self.released_direct = false;
+        self.call_state &= CS_PLAIN;
     }
 
     /// Clears a frame for pool reuse while retaining its compiled code and buffer sizes.
@@ -3481,7 +3506,7 @@ impl Frame {
     #[inline]
     pub(crate) fn release_unentered(&mut self, empty_code: &Rc<Code>) {
         if self.kind == FrameKind::Function
-            && !self.direct
+            && self.call_state & CS_DIRECT == 0
             && self.ip == 0
             && !self.symtab_attached
             && self.this.is_none()
@@ -3493,12 +3518,12 @@ impl Frame {
             && self.calls.is_empty()
             && self.silence_saved().is_empty()
             && matches!(self.ret, RetTarget::Discard)
-            && !self.is_ctor
+            && self.call_state & CS_CTOR == 0
             && self.keeps_function()
         {
             debug_assert!(self.slots_released());
             debug_assert!(self.ufunc().is_some_and(|uf| self.is_released_for(uf)));
-            self.released_direct = true;
+            self.call_state |= CS_RELEASED;
             return;
         }
         self.clear_for_reuse(empty_code);
@@ -3543,7 +3568,7 @@ impl Frame {
     #[allow(clippy::inline_always)]
     pub(crate) fn reinit_for_builtin(&mut self, empty_code: &Rc<Code>) {
         debug_assert!(self.slots_released());
-        self.released_direct = false;
+        self.call_state &= !CS_RELEASED;
         self.kind = FrameKind::Builtin;
         debug_assert!(self.slots_released());
         // The slots of the user function called in this frame before are
@@ -3651,15 +3676,9 @@ impl Frame {
         self.kind = kind;
         self.ip = 0;
         self.ret = RetTarget::Discard;
-        self.is_ctor = false;
-        self.caller_strict = false;
-        self.called_from_internal = false;
         self.observed = false;
         self.observer_hidden = false;
-        self.direct = false;
-        self.plain = false;
-        self.direct_argc = 0;
-        self.released_direct = false;
+        self.call_state = 0;
         true
     }
 
@@ -3689,19 +3708,13 @@ impl Frame {
             called: None,
             ret: RetTarget::Discard,
             kind: FrameKind::Builtin,
-            is_ctor: false,
+            call_state: 0,
             cold: None,
             cold_used: false,
             builtin_name: None,
             magic_name: None,
-            caller_strict: false,
-            called_from_internal: false,
             observed: false,
             observer_hidden: false,
-            direct: false,
-            direct_argc: 0,
-            released_direct: false,
-            plain: false,
         }
     }
 
@@ -3813,19 +3826,13 @@ impl Frame {
         self.ip = 0;
         self.clear_scopes();
         self.ret = RetTarget::Discard;
-        self.is_ctor = false;
         // `@` masks, builtin and `__call` names: one test for the three.
         if self.cold_used || self.builtin_name.is_some() || self.magic_name.is_some() {
             self.clear_rare_names();
         }
-        self.caller_strict = false;
-        self.called_from_internal = false;
         self.observed = false;
         self.observer_hidden = false;
-        self.direct = false;
-        self.plain = false;
-        self.direct_argc = 0;
-        self.released_direct = false;
+        self.call_state = 0;
     }
 
     /// Whether a [`Frame::plain`] frame still is as its call left it but
@@ -3836,7 +3843,7 @@ impl Frame {
     #[inline(always)]
     #[allow(clippy::inline_always)] // part of every planned return
     pub(crate) fn plain_releasable(&self) -> bool {
-        self.plain
+        (self.call_state & CS_PLAIN != 0)
             && !self.symtab_attached
             && !self.cold_used
             && self.calls.is_empty()
@@ -3875,14 +3882,7 @@ impl Frame {
         self.clear_scopes();
         self.ip = 0;
         self.ret = RetTarget::Discard;
-        self.is_ctor = false;
-        self.caller_strict = false;
-        // (Set by a call from native code, `calls::push_method_from_native`.)
-        self.called_from_internal = false;
-        self.direct = false;
-        self.plain = false;
-        self.direct_argc = 0;
-        self.released_direct = true;
+        self.call_state = CS_RELEASED;
     }
 
     /// The extra arguments of a variadic call ([`Frame::release_plain`]),
@@ -3933,7 +3933,7 @@ impl Frame {
     #[inline(always)]
     #[allow(clippy::inline_always)] // part of every direct return
     fn direct_releasable(&mut self) -> bool {
-        if !self.direct
+        if self.call_state & CS_DIRECT == 0
             || self.symtab_attached
             || (self.cold_used && !self.drop_empty_cold())
             || !self.calls.is_empty()
@@ -4046,16 +4046,10 @@ impl Frame {
         self.ip = 0;
         self.clear_scopes();
         self.ret = RetTarget::Discard;
-        self.is_ctor = false;
-        self.caller_strict = false;
-        self.direct = false;
-        self.plain = false;
-        self.direct_argc = 0;
-        self.called_from_internal = false;
         // Every field is in its released state now, and the function's
         // handles and slot sizes are kept: the next call of the same
         // function in this slot readies nothing (`calls::ready_frame`).
-        self.released_direct = true;
+        self.call_state = CS_RELEASED;
     }
 
     /// `zend_leave_helper` of a returning user frame in one step: what
@@ -4183,14 +4177,9 @@ impl Frame {
         release_name_field(&mut self.builtin_name);
         self.ip = 0;
         self.ret = RetTarget::Discard;
-        self.is_ctor = false;
-        self.caller_strict = false;
-        self.called_from_internal = false;
         self.observed = false;
         self.observer_hidden = false;
-        self.direct = false;
-        self.direct_argc = 0;
-        self.released_direct = false;
+        self.call_state &= CS_PLAIN;
         true
     }
 
@@ -4231,15 +4220,9 @@ impl Frame {
         self.ip = 0;
         self.clear_scopes();
         self.ret = RetTarget::Discard;
-        self.is_ctor = false;
-        self.caller_strict = false;
-        self.called_from_internal = false;
         self.observed = false;
         self.observer_hidden = false;
-        self.direct = false;
-        self.plain = false;
-        self.direct_argc = 0;
-        self.released_direct = false;
+        self.call_state = 0;
         true
     }
 
@@ -4360,10 +4343,12 @@ impl Frame {
 
     /// The number of arguments passed to the call (`ZEND_CALL_NUM_ARGS`):
     /// the argument buffer's length, or the count a directly entered frame
-    /// keeps instead ([`Frame::direct_argc`]).
+    /// keeps instead (`direct_argc` in the call state).
     #[inline]
     pub(crate) fn num_args(&self) -> usize {
-        self.args.len().max(self.direct_argc as usize)
+        self.args
+            .len()
+            .max((self.call_state >> CS_ARGC_SHIFT) as usize)
     }
 
     /// Whether the frame is in the state [`Frame::release_returning`] leaves
@@ -4378,8 +4363,8 @@ impl Frame {
         });
         self.kind == FrameKind::Function
             && self.ip == 0
-            && !self.direct
-            && self.direct_argc == 0
+            && self.call_state & CS_DIRECT == 0
+            && self.call_state >> CS_ARGC_SHIFT == 0
             && !self.symtab_attached
             && self.calls.is_empty()
             && !self.cold_used
@@ -4389,7 +4374,7 @@ impl Frame {
             && self.scope.is_none()
             && self.called.is_none()
             && self.statics.is_none()
-            && !self.is_ctor
+            && self.call_state & CS_CTOR == 0
             && matches!(self.ret, RetTarget::Discard)
             && Rc::ptr_eq(&self.code, code)
             && self.ufunc().is_some_and(|f| Rc::ptr_eq(f, uf))
@@ -4443,7 +4428,7 @@ impl Frame {
     #[inline(always)]
     #[allow(clippy::inline_always)] // once per call of a changed callee
     pub(crate) fn ready_released_for(&mut self, uf: &Rc<UserFunction>) -> bool {
-        debug_assert!(self.released_direct);
+        debug_assert!(self.call_state & CS_RELEASED != 0);
         // The variable store: untouched since the release that left it
         // without slots and shared names (`direct_releasable`), it is
         // ready as it is; else it is emptied the same way here.
@@ -4470,7 +4455,7 @@ impl Frame {
         // (`keeps_function`): replaced, the code borrowed from the new one.
         let _ = code;
         self.borrow_user_code(uf);
-        self.released_direct = false;
+        self.call_state &= !CS_RELEASED;
         debug_assert!(self.is_released_for(uf));
         true
     }
@@ -4478,7 +4463,7 @@ impl Frame {
     /// Re-initializes an existing frame when `cvs` and `tmps` already have the right lengths.
     #[inline(always)]
     pub(crate) fn reinit_same_call(&mut self, code: &Rc<Code>, kind: FrameKind) {
-        self.released_direct = false;
+        self.call_state &= !CS_RELEASED;
         self.kind = kind;
         self.ip = 0;
         // Empty after a return: `clear` would still call the out-of-line
@@ -4672,7 +4657,7 @@ impl Frame {
             called: None,
             ret: RetTarget::Discard,
             kind,
-            is_ctor: false,
+            call_state: 0,
             // A script's frame has the rare state from the start, like its
             // symbol-table entries above: the first generic access of a
             // variable must not allocate (bug79881, `memory_get_usage()`).
@@ -4688,14 +4673,8 @@ impl Frame {
             },
             builtin_name: None,
             magic_name: None,
-            caller_strict: false,
-            called_from_internal: false,
             observed: false,
             observer_hidden: false,
-            direct: false,
-            direct_argc: 0,
-            released_direct: false,
-            plain: false,
         }
     }
 
@@ -6254,35 +6233,35 @@ mod tests {
         let mut f = Frame::new_pooled(empty.clone());
         f.reinit_for_call(&code, FrameKind::Function);
         drop(f.set_func(Some(crate::func::Func::User(uf.clone()))));
-        assert!(!f.released_direct);
+        assert!(!f.released_direct());
         // Only a frame the tape's protocol entered is released directly.
         assert!(!f.release_direct());
-        assert!(!f.released_direct);
-        f.direct = true;
-        f.direct_argc = 1;
+        assert!(!f.released_direct());
+        f.set_direct(true);
+        f.set_direct_argc(1);
         f.ret = super::RetTarget::Tmp(0);
         f.ip = 3;
         assert!(f.release_direct());
-        assert!(f.released_direct);
+        assert!(f.released_direct());
         assert!(f.is_released_for(&uf));
         assert!(!f.is_released_for(&other));
         f.reinit_same_call(&code, FrameKind::Function);
-        assert!(!f.released_direct);
-        f.direct = true;
+        assert!(!f.released_direct());
+        f.set_direct(true);
         assert!(f.release_direct());
-        assert!(f.released_direct);
+        assert!(f.released_direct());
         f.reinit_for_call(&code, FrameKind::Function);
-        assert!(!f.released_direct);
-        f.direct = true;
+        assert!(!f.released_direct());
+        f.set_direct(true);
         assert!(f.release_direct());
         f.clear_for_reuse(&empty);
-        assert!(!f.released_direct);
+        assert!(!f.released_direct());
         f.reinit_for_call(&code, FrameKind::Function);
         drop(f.set_func(Some(crate::func::Func::User(uf.clone()))));
-        f.direct = true;
+        f.set_direct(true);
         assert!(f.release_direct());
         f.reinit_for_builtin(&empty);
-        assert!(!f.released_direct);
+        assert!(!f.released_direct());
     }
 
     /// `release_returning` of a directly entered frame releases every
@@ -6305,8 +6284,8 @@ mod tests {
         let mut f = Frame::new_pooled(empty.clone());
         f.reinit_for_call(&code, FrameKind::Function);
         drop(f.set_func(Some(crate::func::Func::User(uf.clone()))));
-        f.direct = true;
-        f.direct_argc = 3;
+        f.set_direct(true);
+        f.set_direct_argc(3);
         f.ret = super::RetTarget::Tmp(0);
         f.ip = 4;
         let s = ZStr::from("a string held by the frame");
@@ -6329,7 +6308,7 @@ mod tests {
         assert!(f.slots.cvs().iter().all(super::CvSlot::is_none));
         assert!(f.slots.tmps().iter().all(Value::is_null));
         assert!(f.args.is_empty());
-        assert!(f.released_direct);
+        assert!(f.released_direct());
         assert!(f.is_released_for(&uf));
         drop(held);
         assert_eq!(s.refcount(), 1);
@@ -6355,7 +6334,7 @@ mod tests {
         f.slots.cvs[0].set(Some(Value::Int(1)));
         drop(f.slots.cvs[0].as_mut().take());
         f.release_unentered(&empty);
-        assert!(f.released_direct);
+        assert!(f.released_direct());
         assert!(f.is_released_for(&uf));
         // A frame that went further than readying (a result target set):
         // the full release.
@@ -6364,14 +6343,14 @@ mod tests {
         let s = ZStr::from("held");
         f.slots.tmps[1] = Value::Str(s.clone());
         f.release_unentered(&empty);
-        assert!(!f.released_direct);
+        assert!(!f.released_direct());
         assert_eq!(f.ret, super::RetTarget::Discard);
         assert_eq!(s.refcount(), 1);
         // A function only the frame holds is let go.
         f.reinit_same_call(&code, FrameKind::Function);
         drop(uf);
         f.release_unentered(&empty);
-        assert!(!f.released_direct);
+        assert!(!f.released_direct());
         assert!(f.ufunc().is_none() && f.func.is_none());
         assert!(Rc::ptr_eq(&f.code, &empty));
     }
@@ -6793,7 +6772,7 @@ mod tests {
         let mut f = Frame::new_pooled(empty.clone());
         f.reinit_for_call(&code_a, FrameKind::Function);
         drop(f.set_func(Some(crate::func::Func::User(ua.clone()))));
-        f.direct = true;
+        f.set_direct(true);
         assert!(f.release_direct());
         let (a0, b0) = (Rc::strong_count(&code_a), Rc::strong_count(&code_b));
         assert!(f.ready_released_for(&ub));
@@ -6808,8 +6787,8 @@ mod tests {
         assert!(Rc::ptr_eq(&f.code, &code_b));
         // Borrowed again from a function that is dropped with the frame.
         let uc = user_function(code_b.clone());
-        f.direct = false;
-        f.released_direct = true;
+        f.set_direct(false);
+        f.set_released_direct(true);
         let before = Rc::strong_count(&code_b);
         assert!(f.ready_released_for(&uc));
         assert_eq!(Rc::strong_count(&code_b), before - 1);
@@ -6846,13 +6825,13 @@ mod tests {
         f.clear_for_reuse(&empty);
         f.reinit_for_call(&big, FrameKind::Function);
         drop(f.set_func(Some(crate::func::Func::User(ubig.clone()))));
-        f.direct = true;
+        f.set_direct(true);
         assert!(f.release_direct());
-        assert!(f.released_direct && f.is_released_for(&ubig));
+        assert!(f.released_direct() && f.is_released_for(&ubig));
         let big_count = Rc::strong_count(&ubig);
         for _ in 0..2 {
             assert!(f.ready_released_for(&usmall));
-            assert!(!f.released_direct);
+            assert!(!f.released_direct());
             assert!(f.is_released_for(&usmall));
             assert_eq!(
                 (
@@ -6869,7 +6848,7 @@ mod tests {
                 assert!(vars.slots.is_empty() && vars.names.is_empty());
             }
             f.slots.cvs[0].set(Some(Value::Int(2)));
-            f.direct = true;
+            f.set_direct(true);
             assert!(f.release_direct());
             assert!(f.ready_released_for(&ubig));
             assert!(f.is_released_for(&ubig));
@@ -6882,14 +6861,14 @@ mod tests {
                 ),
                 (3, 5, 1, 1)
             );
-            f.direct = true;
+            f.set_direct(true);
             assert!(f.release_direct());
         }
         // A shared store is left to the general readying. (Shared as the
         // VM shares one: through `vars()`, which marks it used.)
         let shared = f.vars().clone();
         assert!(!f.ready_released_for(&usmall));
-        assert!(f.released_direct && f.is_released_for(&ubig));
+        assert!(f.released_direct() && f.is_released_for(&ubig));
         drop(shared);
     }
 
@@ -6947,7 +6926,7 @@ mod tests {
             .push((ZStr::from("n"), Value::Str(s.clone())));
         f.ip = 5;
         f.ret = super::RetTarget::Tmp(2);
-        f.caller_strict = true;
+        f.set_caller_strict(true);
         assert_eq!(s.refcount(), 5);
         f.clear_for_pool(&empty);
         assert_eq!(s.refcount(), 1);
@@ -6955,7 +6934,7 @@ mod tests {
         assert!(Rc::ptr_eq(&f.code, &empty));
         assert_eq!(f.ip, 0);
         assert_eq!(f.ret, super::RetTarget::Discard);
-        assert!(!f.caller_strict);
+        assert!(!f.caller_strict());
         assert!(f.slots.tmps().is_empty() && f.args.is_empty() && f.named().is_empty());
         assert!(f.vars().borrow().slots.is_empty());
     }

@@ -1520,14 +1520,11 @@ fn call_planned(
         fill(frame.called_mut(), called);
     }
     frame.set_ret(plan.dst.map_or(RetTarget::Discard, RetTarget::Tmp));
-    frame.set_caller_strict(code.strict_types);
-    frame.set_direct_argc(u32::from(plan.n));
     frame.set_ip(plan.first_op);
     if plan.defaults {
         bind_planned_defaults(frame, plan, n);
     }
-    frame.set_direct(true);
-    frame.set_plain(true);
+    frame.set_entered(false, code.strict_types, false, true, u32::from(plan.n));
     // A variadic call's extras, put into the compiled variables after the
     // bound ones by the loop above, go to the argument buffer.
     if plan.bound < plan.n {
@@ -3520,21 +3517,20 @@ pub(crate) fn push_method_from_native(
         }
     }
     frame.set_ret(RetTarget::Discard);
-    frame.set_caller_strict(false);
-    frame.set_called_from_internal(true);
-    frame.set_is_ctor(false);
-    #[allow(clippy::cast_possible_truncation)] // at most the parameter count
-    {
-        frame.set_direct_argc(n as u32);
-    }
     frame.set_ip(uf.plain_first_op(n));
     if n < uf.params.len() {
         bind_literal_defaults(frame, uf, n);
     }
-    frame.set_direct(true);
     // A plain declaration (the caller's test): its return, the nested
     // execution's end, is the short one (`Vm::return_plain` at the base).
-    frame.set_plain(uf.flags & flags::RETURN_REF == 0);
+    #[allow(clippy::cast_possible_truncation)] // at most the parameter count
+    frame.set_entered(
+        false,
+        false,
+        true,
+        uf.flags & flags::RETURN_REF == 0,
+        n as u32,
+    );
     vm.frames.enter_pooled(live);
     Some(live)
 }
@@ -6664,9 +6660,7 @@ pub(super) fn enter(
         }
     }
     frame.set_ret(dst.map_or(RetTarget::Discard, RetTarget::Tmp));
-    frame.set_caller_strict(caller.code().strict_types);
-    frame.set_called_from_internal(false);
-    frame.set_is_ctor(prep.ctor);
+    let strict = caller.code().strict_types;
     // The passed-argument count (`ZEND_CALL_NUM_ARGS`): each argument is
     // already in its compiled variable, so the buffer stays empty and the
     // count is kept instead (`Frame::num_args`).
@@ -6688,10 +6682,6 @@ pub(super) fn enter(
     } else if !frame.args().is_empty() {
         frame.args_mut().clear();
     }
-    #[allow(clippy::cast_possible_truncation)] // at most `MAX_ARGS`
-    {
-        frame.set_direct_argc(n as u32);
-    }
     // The `RECV`s of the passed arguments have nothing left to do.
     frame.set_ip(uf.plain_first_op(n));
     if n < uf.params.len() {
@@ -6702,21 +6692,22 @@ pub(super) fn enter(
     if prep.binds {
         bind_closure_vars(frame);
     }
-    // Released by `Frame::release_direct` at its return.
-    frame.set_direct(true);
     // A plain declaration, a closure's too (its object and bound
     // variables are released by `Frame::release_plain`): its return is
     // the short one (`Vm::return_plain`), whatever started the call.
     // A variadic one too (near-plain, as its preparation required): its
     // extra arguments are released after the compiled variables.
-    frame.set_plain(
-        (matches!(shape, CallShape::UNTYPED | CallShape::TYPED) || uf.flags & flags::VARIADIC != 0)
-            && !statics_bar_plain(uf)
-            // (A fake closure of a function with static variables has a
-            // store in the frame too: `bind_closure_vars`.)
-            && (uf.code.num_statics == 0 || frame.statics().is_none())
-            && uf.flags & (flags::RETURN_REF | flags::GENERATOR) == 0,
-    );
+    let plain = (matches!(shape, CallShape::UNTYPED | CallShape::TYPED)
+        || uf.flags & flags::VARIADIC != 0)
+        && !statics_bar_plain(uf)
+        // (A fake closure of a function with static variables has a
+        // store in the frame too: `bind_closure_vars`.)
+        && (uf.code.num_statics == 0 || frame.statics().is_none())
+        && uf.flags & (flags::RETURN_REF | flags::GENERATOR) == 0;
+    // Released by `Frame::release_direct` at its return; the passed
+    // argument count kept as `direct_argc`.
+    #[allow(clippy::cast_possible_truncation)] // at most `MAX_ARGS`
+    frame.set_entered(prep.ctor, strict, false, plain, n as u32);
     caller.set_ip(caller_ip);
     vm.frames.enter_pooled(live);
     Ok(())
@@ -9010,10 +9001,7 @@ pub(super) unsafe fn light_materialize(vm: &mut Vm, plan: &Plan, slots: *mut Val
         }
     }
     frame.set_ret(plan.dst.map_or(RetTarget::Discard, RetTarget::Tmp));
-    frame.set_caller_strict(strict);
-    frame.set_direct_argc(u32::from(plan.n));
     frame.set_ip(ip);
-    frame.set_direct(true);
-    frame.set_plain(true);
+    frame.set_entered(false, strict, false, true, u32::from(plan.n));
     vm.frames.enter_pooled(live);
 }
