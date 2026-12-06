@@ -2091,3 +2091,29 @@ Tried and not kept: `call_plain` and `light_materialize` leaving the
 clear of `released_direct` (a read-modify-write of the word) to
 `set_entered`'s store. mcallp 935 -> 924, WordPress -1.0M, but MediaWiki
 +0.5M and DBAL +0.2M (code layout): not a gain the applications show.
+
+#### Census: what phase 2 would reach (6 Dec 2026, WordPress, probe build)
+
+Every planned call that is not run on a light frame, classified by
+why (a probe in `light_settle`/`leaf_of`, one measured request round
+of the four pages, 265k planned calls):
+
+- 133k are refused before the body is looked at (`defaults` 34.6k,
+  `Relative` 29.5k, argument not bound 18.1k, `fetches` 17.8k, a method
+  of a non-variable object 14.6k, ...), and every one of those bodies
+  makes a call or runs a row that needs the VM: none would be a leaf
+  if the refusal were lifted. The getters among them (2.2k) have their
+  own path.
+- Of the bodies `leaf_of` looks at, those that fail only on property
+  rows of `$this` or a variable (the rows phase 2 would admit) take
+  3.9k calls, 1.5% (MediaWiki: ~2.8%). Everything else calls something
+  (`CallInit`/`CallSend`/`DoCall`), binds globals or statics, or runs a
+  VM step.
+
+So phase 2 would save ~300 instructions on ~4k calls, ~1M on WordPress
+and ~2M on MediaWiki: not worth the rows' second frame view and the
+risk the frame-leaf attempt showed. Not pursued. The calls that cost
+are non-leaf calls; their price is the generic frame (`call_plain`
+~230 and `return_plain` ~290 own instructions a call in WordPress,
+against C's ~150 for the pair), which only a different frame layout
+changes.
