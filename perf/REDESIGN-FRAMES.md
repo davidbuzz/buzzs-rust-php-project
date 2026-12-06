@@ -2379,10 +2379,19 @@ a builtin a JIT trace called had no frame, so its warnings lost their
 Tried and dropped: the same sharing in a compile without the optimizer
 (after jump threading, before specialisation). Correct (gate 0 changed,
 JIT at 2 back edges clean) but slower: DBAL Platforms 7,154.6M ->
-7,180.1M (+0.36%), MediaWiki 1,617.1M -> 1,624.1M. Likely cause, not
-measured apart: the tape's fast stores into a temporary require it to
-hold a scalar (`store_into_tmp`, `is_scalar(dst)` tests), and a shared
-slot more often holds a counted value an earlier temporary left (a
-non-consuming read), so they decline to the slow path; unoptimized code
-has more such reads. If so, consuming those reads (or a release-and-store
-fast path) would also add to the opcache case.
+7,180.1M (+0.36%), MediaWiki 1,617.1M -> 1,624.1M.
+
+Measured apart afterwards, the guess at the time (the tape's fast stores
+into a temporary, which require it to hold a scalar, declining more
+often into a shared slot) was wrong: counting the declines and the stale
+values `put_tmp`/`set_tmp` overwrite gave the same numbers with sharing
+on and off. The cost is the pass itself. DBAL's suite compiles every
+file on each run, without the optimizer. The first version's `HashMap`
+remaps (SipHash), per-op `Vec`s and a forward search per send cost
+~30M, against the runtime it saves: `return_plain` -10.3M and small
+gains elsewhere. Rewritten with vectors indexed by temporary, closures
+instead of per-op buffers, and the calls paired in the same scan, the
+pass costs ~17M (allocation included) for those 1,672 functions. That is
+still more than the ~11M it saves, so the plain-compile variant stays
+dropped. Under opcache a function is compiled once and runs on every
+request, and the cheaper pass makes that compile cheaper too.
