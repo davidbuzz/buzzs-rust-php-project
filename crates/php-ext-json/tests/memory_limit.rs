@@ -45,8 +45,40 @@ fn run(code: &str) -> String {
 /// binary the counting allocator is not installed, so only such single
 /// reservations can exceed the limit; crates/php-cli/tests/json_memory_limit.rs
 /// covers usage that adds up.) Figures from `php8.5 -n -d memory_limit=16M`.
+/// Runs the calling test again in a child process, alone, and asserts that
+/// it passed there; `true` in that child (go on with the test). The memory
+/// limit is process-wide: another test's request resets it.
+fn in_own_process(name: &str) -> bool {
+    const CHILD: &str = "PHP_MEMLIMIT_TEST_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        return true;
+    }
+    let prefix = module_path!().split_once("::").map_or("", |(_, rest)| rest);
+    let full = if prefix.is_empty() {
+        name.to_string()
+    } else {
+        format!("{prefix}::{name}")
+    };
+    let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([full.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+        .env(CHILD, "1")
+        .output()
+        .expect("spawn child");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("1 passed"), "{text}");
+    false
+}
+
 #[test]
 fn reservations_beyond_memory_limit_are_fatal() {
+    if !in_own_process("reservations_beyond_memory_limit_are_fatal") {
+        return;
+    }
     // The encoder's pre-allocation of the string plus its quotes
     // (`smart_str_falloc(buf, len + 2, 0, true)`), page-rounded.
     // (8M here: this binary counts no usage, so the reservation alone has
