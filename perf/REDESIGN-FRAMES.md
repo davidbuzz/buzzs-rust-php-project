@@ -2243,3 +2243,50 @@ tape is ready, which always takes the generic protocol. The others call
 user functions of other files, which the compiler does not know under
 opcache (`ZEND_COMPILE_IGNORE_OTHER_FILES`, as php-src): only the
 deferral at run time described above would cover those.
+
+## Cold code: execution against C's `execute_ex` (6 Dec 2026, on 800bec8a)
+
+`target/perfwork/interp/cold.php`: 1,500 classes and functions, each
+function run twice (3,000 runs; 18,000 user calls, 3,000 `new`, each
+call site met once or twice). Profiling build, callgrind:
+
+| | ours | C |
+|---|---|---|
+| whole run | 366.1M | |
+| inside compiling (`--toggle-collect=*compile_source_default*`) | 266.2M | |
+| executing (`Vm::execute` / `--toggle-collect=execute_ex`) | 62.7M | 11.3M |
+| per function run | ~20.9k | ~3.8k |
+
+The 5.5x is execution, not declarations or startup. Ours, inclusive,
+per event:
+
+| item | count | ours | per event |
+|---|---|---|---|
+| `step_ext` (generic steps: init, sends) | 72,000 | 10.5M | ~145 |
+| `return_simple` | 18,000 | 9.3M | ~518 |
+| `push_simple_ucall` | 18,000 | 7.4M | ~410 |
+| `assign_obj_prop_dim_fast` (`$this->items[$k] = $v`) | | 5.3M | |
+| `op_init_static_call` (`C0::make`, half misses) | 3,000 | 4.4M | ~1,470 |
+| `op_init_method_call_op` (first calls of `$o->add`/`get`) | 3,000 | 4.4M | ~1,460 |
+| `op_new` | 3,000 | 3.6M | ~1,200 |
+| `Vm::run`'s own dispatch | | 11.8M | |
+
+C's `ZEND_INIT_STATIC_METHOD_CALL` costs 517k for the same 3,000 calls
+(misses included: ~250 a miss). Ours a miss: `static_call_fill` ~850
+(`put_member` ~620: a member slot vector allocated per site),
+`resolve_class_spec` ~690 (~290 of it growing the class cache),
+`cache_static_site` ~476 (growing `fcall_cache` to literals + ops,
+`Option<CachedFunc>` filled one by one), `static_method_call_ex` ~330.
+php-src allocates a function's whole run-time cache once
+(`init_func_run_time_cache`, sized at compile time) and a miss only
+fills a slot. Our caches are separate vectors (`fcall_cache`,
+`method_cache`, the class cache, member slots), each grown and filled
+element by element at its first miss in every function.
+
+Candidates, in order:
+1. One run-time cache per op array, sized by the compiler (slot counts
+   per kind known at compile time), allocated once at the first call:
+   the per-site misses then cost a lookup and a store, as in C.
+2. The generic call's per-call cost (`step_ext` ~145 a step,
+   `push_simple_ucall` ~410, `return_simple` ~518, against C's whole
+   function run of ~3.8k with seven calls in it): the frame layout.
