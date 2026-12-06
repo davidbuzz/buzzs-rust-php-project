@@ -2646,3 +2646,23 @@ property writes: 137k a round, `assign_prop` ~185 of its own code each
 Neither kept. Per line, the write is the cache key and scope test, the
 value's type acceptance, the object slots' borrow flag, the copy and the
 old value's release, none above ~10.
+
+### `global`, measured to its ceiling, and warm-up (6 Dec 2026, on 6a0ccd27)
+
+- `global $x` on WordPress is `bind_global_row` 43.8M inclusive (the
+  ~85M quoted before counted `bind_global_cached` twice), against C's
+  ~7M. Its main-frame proof, removed altogether in a throwaway build
+  (incorrect, a ceiling only): WordPress 2,208.9M -> 2,190.0M (-0.86%);
+  `global.php` micro 1,126 -> 999 (C 251). A correct memo of the proof
+  would win part of that, with a silent wrong value for any missed
+  invalidation: not pursued. The rest of the bind is the reference
+  itself, which php-src makes too.
+- An element read through a `global`'s reference (`$gv['x']`): 184
+  instructions (`fetch_dim_key` refuses the reference, then
+  `fetch_dim_key_any`), C ~25, mostly the lookup, copy and store
+  themselves; restructuring would save ~20-30 of them.
+- Warm-up: tapes are built after an op array has run 2-3x its op count,
+  counted across requests. WordPress after 8 warm-up rounds instead of
+  2: 2,199.2M against 2,208.9M (-0.4%). The measurement is close to
+  steady state; warm-up is not the gap. (`target/perfwork/wpprofn.sh`,
+  `ROUNDS=n`.)
