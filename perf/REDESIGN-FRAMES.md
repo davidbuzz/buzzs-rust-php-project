@@ -3067,3 +3067,20 @@ The costs:
 Not landed: the build change and the hardening trade are the owner's
 call. DBAL, acceptance and the PHPT gate have not been run on the
 non-PIE build.
+
+Where the non-PIE gain comes from (measured after): not the GOT. The
+GOT slots are almost all function addresses (`call *slot(%rip)`, the
+same instruction count as a direct call). Data loads through the GOT are
+~5.8k sites. Nightly's `-Z direct-access-external-data=yes` (PIE kept)
+leaves 191,538 GOT references and bench.php at 8,551M (8,558M before):
+no gain. The gain is in `match` jump tables. In a PIE each takes `lea
+table(%rip)`, `movslq (table,idx,4)`, `add`, `jmp *%r` (6,085 such
+indirect jumps in the release binary). Without PIE 5,373 of them are one
+`jmp *table(,idx,8)`. Our dispatch and value-tag `match`es are such
+tables throughout. C's VM dispatches through the handler address each
+opline holds and takes the table cost far less often. Keeping PIE and
+getting most of the gain would mean the hottest `match`es (the tape
+dispatch first) jumping through stored addresses instead of a table. No
+compiler option makes PIC jump tables absolute. Fat LTO (which would make
+statics internal) needs more than 8 GB for the link here and was not
+measured.
