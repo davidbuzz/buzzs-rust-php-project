@@ -2785,3 +2785,22 @@ both. Micros, JIT off, loop mode -> tail-call mode:
   in our data layout.
 
 Not pursued: nightly-only, a rewrite of every handler, for under 3%.
+
+### The JIT on WordPress (6 Dec 2026, on 1758fb7e)
+
+`BUZZS_JIT_DEBUG=1` on the WordPress paths (3 rounds, profiling build):
+the trace JIT compiles nothing that matters there. Loops: 26 regions
+counted hot, 25 rejected by the planner (rows not whitelisted:
+`AssignObjProp`, `FetchObjProp`, `EqLitJmpC/T`, `ConcatCv/T`, calls,
+`FramelessQ`, `ClassConst`, `KeyExistsC`, ...). Whole functions: 1,299
+attempts refused at the first row that is not an int row, by
+`BindGlobalV` 162, `CallInit` 122, `TypeCheckJmpC` 116, `AssignLitC` 94,
+`FetchObjProp` 69, `IssetJmpC` 62, `VmOp` 42, `IssetDimL` 42,
+`FramelessQ` 40, `StaticProp` 30. Making the JIT count on applications
+means machine code for these ~30 row kinds, each with inline guards on
+what the run-time caches hold (class address, slot, function) rather
+than a call to the interpreter's handler: a call-out per row would only
+save dispatch, bounded by the tail-call measurement above (~2.7%). The
+specialised form could beat C's interpreter (the property read without
+cache-entry loads was 69 even unspecialised), but it is weeks of work
+on a 17k-line JIT.
