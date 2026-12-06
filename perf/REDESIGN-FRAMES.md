@@ -2820,3 +2820,26 @@ false)` 49 instructions an iteration, `if (!is_bool($x))` 48). It only
 makes our opcache dumps differ from C's (no php-src test covers it). So
 the optimizer is not where the gap is either: C's handlers do the same
 ops at a third of our cost.
+
+### What the loop JIT's rows are worth (6 Dec 2026, on a35af4ae)
+
+The same micros with the trace JIT on (`BUZZS_JIT=1`; the loop is hot,
+so the whole loop is machine code), instructions an iteration above the
+empty loop:
+
+| micro | interpreter | loop JIT | C |
+|---|---|---|---|
+| prop_read | 123 | 31 | 49 |
+| prop_write | 203 | 24 | 62 |
+| dim_read | 121 | 85 | — |
+| isset_dim | 149 | 141 | 127 |
+
+The JIT's property rows (inline class/slot guards, no handler call)
+beat C's interpreter by 1.6-2.6x; rows it runs by calling the
+interpreter's handler (`isset`, most dims) gain only the dispatch. So
+native rows with inline cache guards are the lever, as estimated; what
+keeps them off WordPress is that they exist only inside hot loops,
+which WordPress barely has. A method JIT (whole functions, compiled
+after N calls) reusing these row emitters, with native forms for the
+blockers listed above (`global`, calls, type checks, literal
+assignments, `isset`), is the path to parity or better.
