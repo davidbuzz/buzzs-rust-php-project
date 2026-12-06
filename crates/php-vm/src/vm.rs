@@ -5331,6 +5331,11 @@ pub struct Vm {
     pub(crate) ini_stage: crate::ext::IniStage,
     /// Method name of the native `__call`/`__callStatic` being run.
     pub(crate) magic_call_name: Option<ZStr>,
+    /// The builtin a JIT trace is calling without a frame of its own
+    /// (`jit_site_call`): the function `php_error_docref()` names while it
+    /// runs ([`Vm::docref_function_name`]). Null otherwise. It points into
+    /// a call site the JIT leaked, so it is valid for the whole process.
+    pub(crate) frameless_builtin: *const crate::func::Builtin,
     /// The `Closure` class, found once (the class table never replaces it).
     pub(crate) closure_cls: Option<Rc<Class>>,
     /// INI warnings raised while building the registry at startup (the

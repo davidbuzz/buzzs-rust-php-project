@@ -121,6 +121,12 @@ impl Vm {
     /// The function `php_error_docref()` names (`get_active_function_name()`):
     /// the innermost builtin frame, as `Class::method` for methods.
     pub(crate) fn docref_function_name(&self) -> Option<String> {
+        if !self.frameless_builtin.is_null() {
+            // SAFETY: set only around a JIT trace's call of a builtin, to
+            // the builtin of a call site the JIT leaked (`jit_site_call`).
+            let b = unsafe { &*self.frameless_builtin };
+            return Some(b.name.to_string_lossy());
+        }
         self.walk_frames()
             .find(|f| f.kind() == FrameKind::Builtin)
             .and_then(|f| {

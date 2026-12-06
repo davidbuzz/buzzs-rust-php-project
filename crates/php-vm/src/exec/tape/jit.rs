@@ -1778,7 +1778,11 @@ fn jit_site_call(vm: &mut crate::vm::Vm, f: &mut crate::vm::Frame, s: &BuiltinSi
     }
     f.set_ip(s.ip);
     args.func = Some(Rc::clone(&s.b));
+    // Without a builtin frame, its diagnostics still name it (`strtok():
+    // ...`), not an outer builtin's frame or none.
+    vm.frameless_builtin = Rc::as_ptr(&s.b);
     let r = (s.handler)(vm, &mut args);
+    vm.frameless_builtin = std::ptr::null();
     args.release_in_place();
     vm.call_bufs.put_args(args);
     match r {
