@@ -3184,3 +3184,35 @@ Measure first on `nonleaf` and the 26 hot WordPress loop regions
 (`BUZZS_JIT_DEBUG=1`); the step's own gain is small (~10 instructions a
 call, see "Step 1 measured"), its point is that compiled function bodies
 (step 2) can contain calls.
+
+### Method JIT, step 1 built and measured (7 Dec 2026, branch `exp/method-jit`)
+
+`plan_ucall_row` + `jit_row_ucall` (`jit.rs`): a `C_ROW` for a plain
+user-function call whose site cache holds a `Func::User` (value
+arguments, no generator, `#[\Deprecated]`, `#[\NoDiscard]` or by-reference
+return, no observer), only in a function body without a symbol table,
+and never in a trace that also has rows resting on what a callee can
+reach (`C_GREAD`, static and instance property rows, inlined calls). A
+throw goes to `Vm::jit_threw`; the row answers done, its poll leaves the
+trace and `safe_point_checks` raises the throw with the frame's `ip` past
+the `DoCall`. The call is never run twice.
+
+Correct: with `BUZZS_JIT_UCALL=1 BUZZS_JIT_HOT=1`, Zend/tests +
+tests/lang 5,978 pass, 0 fail; the scripts of `/tmp/uc` (throws caught
+inside the loop, uncaught, `finally`, `exit()`, destructors, backtraces,
+`strict_types`, undefined arguments) print the same with the row on and
+off. `nonleaf`'s loop, refused before, compiles.
+
+Slow: `nonleaf` 244.0M (row off) -> 511.0M (row on), ~1,330 instructions
+a call more. The helper calls through `Vm::call_pending_ex`, the general
+path for calls from Rust (interrupt check, argument normalisation, a
+nested `Vm::execute` with its own entry and exit), where the interpreter's
+planned call is `call_plain` + `light_run` on the same tape loop. So the
+row is off by default (`BUZZS_JIT_UCALL=1` turns it on).
+
+Next, before anything else: enter the callee as `run_call` does for the
+site's call plan (`calls::call_plain` readying the pooled frame from the
+sent slots) and run it with `run_base_on_tape` directly, skipping
+`call_pending_ex`'s generic preparation. Target: the row at or below the
+interpreted call's cost (~1,085 an iteration of `nonleaf`). Only then
+does step 2 (compiled function bodies) have a call to build on.
