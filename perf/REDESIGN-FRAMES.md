@@ -3008,3 +3008,28 @@ Calls measured the same way (`nonleaf`, real frame for `f`): entry
 one specialised sequence each, with the cost flat across their lines
 (prologue and spills ~17 a call). No restructuring in Rust found more
 than ~1%.
+
+### Top WordPress functions against C's (6 Dec 2026, chain 210 vs C JIT off)
+
+| ours | M | per call | C counterpart | M |
+|---|---|---|---|---|
+| `isset_dim_lean` | 45.2 | 113 (400k) | ISSET_ISEMPTY_DIM handlers (+ part of `zend_hash_find`) | ~23 |
+| `bind_global_cached` | 38.8 | 224 (173k) | BIND_GLOBAL, inside `execute_ex` | small |
+| alloc + dealloc | 82.0 | | `_emalloc`/`_efree`/`_emalloc_56` | 32.3 |
+| `HashTable::clone` | 25.2 | | `zend_array_dup` | 16.9 |
+| `in_array_identical` | 15.6 | | `_php_search_array` + `zend_is_identical` | 45.5 (ours better) |
+
+`isset_dim_lean` is C's algorithm already (one lookup with the stored
+hash, a type test): the extra ~50 a call is spread across its lines (CV
+tag match 9, prologue 7, ...). `bind_global_cached` is 224 a call
+because our main-script variables are not views into the global table,
+as C's are (IS_INDIRECT): each bind proves that the main frame's
+variable of that name is undefined or shares the reference. That takes
+the global-scope frame from a hint, compares the stores and the code,
+looks up the cached CV index and compares names. A design where the
+main frame's CVs live in the global table (C's layout) removes the proof
+along with `sync_cvs_to_symtab`, but touches every main-frame CV access.
+The `global` micro (a call, `global $gv`, `$gv['x']`, return) is 1,110
+against C's 251: bind 235, return 182, call 151, the element read
+through the reference 175 (`fetch_dim_key_any`: the lean row takes no
+reference).
