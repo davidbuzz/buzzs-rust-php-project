@@ -2892,3 +2892,44 @@ and back (frame push, argument stores, resumption after a callee that
 throws or is itself interpreted). With that, 30-40 row kinds bring the
 hot functions in. Estimate: the call protocol 1-2 weeks, the rows
 several more. Not started.
+
+### Method JIT, step 1 designed: calls out of machine code (6 Dec 2026)
+
+What exists to build on: the trace's memory model (every slot written
+through, so any row boundary is a valid interpreter state), helper rows
+with the VM at hand (`TRACE_VM`, `jit_row_vm_read`), and nested
+executions that run a user function's body on the tape and return its
+value (`Vm::run_base_on_tape`, `return_plain::<true>`,
+`tape_base_value`: the path native code already uses for callbacks).
+
+The protocol, as a new row class `C_UCALL` covering a call site's
+`CallInit`, `CallSend`s and `DoCall`:
+
+1. Machine code stores nothing extra: the arguments are slots already.
+   It calls one helper `jit_row_ucall(frame, row)`.
+2. The helper does what `run_call` + `call_plain` do for the site's call
+   plan (prepare, arguments into the pooled frame, push), then runs the
+   callee as a nested execution with `tape_base` set (so the callee's
+   own hot calls stay on the tape, and a JIT-compiled callee runs its
+   own machine code), and stores the result into the site's temporary.
+3. Answers: 0 done (continue at the next row); 1 declined before
+   anything happened (side exit to the `CallInit`, the interpreter makes
+   the call: unplanned site, by-reference arguments, generators,
+   observers, a full stack); 2 threw after the call began (a new exit
+   kind, `Target::Throw(at)`: the trace returns with the exception left
+   pending in the VM and the frame's `ip` at the `DoCall`, and
+   `back_edge`/`run_tape` hand it to the usual unwinding, which finds the
+   same frames and the same live temporaries as an interpreted call).
+4. Safe point after the call, as `run_tape` polls after a call.
+
+Costs and limits: one native stack frame per nested call level (C's
+internal callbacks have the same; the existing stack limit check
+applies); a callee that `exit()`s or yields leaves through answer 2's
+path. Nothing observable changes: the frames pushed are the
+interpreter's own, so backtraces, `debug_backtrace()`, `func_get_args()`
+and destructor order are the same.
+
+First milestone, measurable alone: `C_UCALL` in loops (the trace
+planner refuses any non-inlinable call today: `CallInit` in 25 of the 26
+hot WordPress regions). Then the compile-whole entry (region = function
+body, entered from `call_plain`'s planned call after N calls) on top.
