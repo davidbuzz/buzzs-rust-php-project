@@ -26,7 +26,7 @@ use crate::exec::spec::{
     assign_dim_cv_in, assign_dims_cv_in, assign_op_dim_cv_in, assign_op_dims_cv_in, cast_string_in,
     concat_cv_in, concat_in, fe_fetch_array_in, fetch_dim_cv_in, fetch_dim_is_miss_in,
     fetch_dims_cv_in, fetch_dims_is_miss_in, in_array_in, incdec_dim_cv_in, isset_cv_dims_in,
-    isset_dim_cv_in, key_exists_in, put_tmp, rope_in,
+    isset_dim_cv_in, isset_tmp_dims_in, key_exists_in, put_tmp, rope_in,
 };
 use crate::opcode::{
     BinKind, CastKind, FetchMode, IncDecKind, Op, OpArray, Operand, PlaceBase, Seg,
@@ -401,6 +401,19 @@ pub(super) fn lower(code: &OpArray, i: usize) -> Option<Inst> {
         // `a`, the result's slot in `c`.
         Op::Isset { place, dst } | Op::Empty { place, dst } => {
             let p = code.places.get(place as usize)?;
+            // `isset(self::MAP[$k])`, `empty(f()['k'])`: the elements of a
+            // temporary (`spec::isset_tmp_dims_in`), the place in `b`.
+            if matches!(p.base, PlaceBase::Value(_)) {
+                if p.segs.is_empty() || !p.segs.iter().all(|s| matches!(s, Seg::Dim(_))) {
+                    return None;
+                }
+                return Some(Inst {
+                    b: place_idx(code, place)?,
+                    c: dst_off(code, dst)?,
+                    e: u8::from(matches!(code.ops[i], Op::Empty { .. })),
+                    ..plain(TOp::IssetTmpDims)
+                });
+            }
             let PlaceBase::Cv(cv) = p.base else {
                 return None;
             };
@@ -1766,6 +1779,28 @@ pub(super) unsafe fn isset_dims(frame: *mut Frame, inst: &Inst) -> bool {
     // SAFETY: as in `fetch_dim`.
     let f = unsafe { &mut *frame };
     let Some(r) = isset_cv_dims_in(f, inst.a, inst.b, inst.e != 0) else {
+        return false;
+    };
+    let Some(slot) = f.slots.tmps_mut().get_mut((inst.c >> SLOT_SHIFT) as usize) else {
+        return false;
+    };
+    put_tmp(slot, Value::Bool(r));
+    true
+}
+
+/// `TOp::IssetTmpDims`: `isset($tmp[d1]...[dn])` / `empty(...)` of the
+/// place in `b` (`spec::isset_tmp_dims_in`: the base and the consumed
+/// offsets released), the result into the slot in `c`. Before, the op had
+/// no row and left the tape for `hot::step_ext`, which runs the same
+/// function. Declines, nothing changed, what that declines.
+///
+/// # Safety
+/// As [`fetch_dim`].
+#[inline(never)]
+pub(super) unsafe fn isset_tmp_dims(frame: *mut Frame, inst: &Inst) -> bool {
+    // SAFETY: as in `fetch_dim`.
+    let f = unsafe { &mut *frame };
+    let Some(r) = isset_tmp_dims_in(f, inst.b, inst.e != 0) else {
         return false;
     };
     let Some(slot) = f.slots.tmps_mut().get_mut((inst.c >> SLOT_SHIFT) as usize) else {
