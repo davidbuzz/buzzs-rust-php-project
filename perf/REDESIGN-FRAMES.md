@@ -2312,3 +2312,39 @@ Where the generic protocol's cost is, and two tries (6 Dec 2026, on
   - 4: WordPress 2,249.6M (-1.5M), MediaWiki 1,630.5M (-2.9M), cold.php
     366.1M (unchanged: its functions run twice). At the noise level, and
     Laravel, which the threshold was tuned for, not measured. Not kept.
+
+## Temporaries: 14 per function where php-src has 2 (6 Dec 2026)
+
+The planned call and return are now WordPress's largest call items
+(profile wp194: `return_plain` ~82M of its own code, ~230 a return;
+`call_plain` 36.9M). A return sweeps every temporary of the frame
+(`Frame::release_direct_tmps`, four at a time): `is_counted` 6.1M, the
+loop over the slice ~7.4M, `release_tmp_in_place` 3.0M, ~16M a request
+round (~0.7%).
+
+php-src keeps few temporaries: opcache's `zend_optimize_temporary_variables`
+gives each one a slot for the interval from its first definition to its
+last use (a backward scan), so slots are shared. Ours only drops unused
+ones (`optimizer::compact::compact_tmps`, pass 9) and runs only with
+opcache; the compiler numbers every temporary afresh (`Compiler::tmp`).
+Measured on 520 functions of seven WordPress files (formatting, plugin,
+class-wp-hook, l10n, post, general-template, option), through the dump
+path's own port of the php-src pass (`dump::passes::compact_tmps`):
+ours 14.0 temporaries a function on average (max 262), php-src's 2.0.
+
+Plan: interval-based slot reuse in pass 9 (and in plain compiles, where
+no optimizer runs), as php-src does. Expected: the return's sweep from
+~4 chunks to ~1 (~10-12M on WordPress, ~0.5%), smaller frames to ready,
+less memory. What it needs first, and why it was not done in passing:
+- one exact definition/use enumeration for every op (today pass 9 marks
+  uses through `for_each_operand`/`def_tmp`/`array_build_tmp`/`FeFetch`/
+  places/live ranges but remaps definitions through a hand-written list
+  of op kinds; gh24577 was a miss there). Reuse makes any miss a wrong
+  value instead of a wasted slot;
+- multi-slot temporaries (ropes: `rope_slots`), `TmpKeep` operands, the
+  finally/`FAST_CALL` rule php-src has, live ranges remapped;
+- handlers that store into a temporary assuming it is empty (a forgotten
+  old value would leak once slots are shared); a debug assertion on every
+  temporary store would find them;
+- the whole gate, opcache's dump tests (which already print php-src's
+  numbering), and the apps.
