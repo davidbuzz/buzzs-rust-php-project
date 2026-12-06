@@ -2348,3 +2348,41 @@ less memory. What it needs first, and why it was not done in passing:
   temporary store would find them;
 - the whole gate, opcache's dump tests (which already print php-src's
   numbering), and the apps.
+
+### Landed: shared temporary slots (fd0e2079)
+
+`optimizer::compact::share_tmps`, php-src's `zend_optimize_temporary_variables`:
+each temporary gets a slot for the span from its first to its last
+occurrence, and spans that do not overlap share one. It runs after every
+optimizer pass (they read a temporary as written once) and before
+specialisation (whose ops the remapping does not know), so only where
+the optimizer runs (opcache). Not where opcache dumps the ops (they
+renumber the compiler's temporaries themselves). Three rules
+came from failures:
+- a sent temporary is read when the call is made (prepared and direct
+  calls take their arguments from the slots at the `DoCall`), so it
+  lives to the op that ends its call (two stream-wrapper tests);
+- a value live into a loop lives to the loop's back edge;
+- a function with a `try` keeps its slots: after a caught exception a
+  temporary the throwing op was to consume still holds its value (php-src
+  frees it while unwinding, `cleanup_live_vars`; ours keeps it until the
+  frame is released), and a later temporary in the slot would free it at
+  another point (the order of freed object handles changed in
+  zend_object_init_with_constructor_classes_without_constructor).
+
+WordPress (opcache on) 2,251.1M -> 2,228.3M (-1.0%), MediaWiki
+1,633.4M -> 1,617.1M (-1.0%). Found on the way, fixed apart (ac47323b):
+a builtin a JIT trace called had no frame, so its warnings lost their
+`name(): ` origin. The gate never compiles a trace (1,000 back edges);
+`--env BUZZS_JIT_HOT=2` does.
+
+Tried and dropped: the same sharing in a compile without the optimizer
+(after jump threading, before specialisation). Correct (gate 0 changed,
+JIT at 2 back edges clean) but slower: DBAL Platforms 7,154.6M ->
+7,180.1M (+0.36%), MediaWiki 1,617.1M -> 1,624.1M. Likely cause, not
+measured apart: the tape's fast stores into a temporary require it to
+hold a scalar (`store_into_tmp`, `is_scalar(dst)` tests), and a shared
+slot more often holds a counted value an earlier temporary left (a
+non-consuming read), so they decline to the slow path; unoptimized code
+has more such reads. If so, consuming those reads (or a release-and-store
+fast path) would also add to the opcache case.
