@@ -3107,3 +3107,19 @@ hard `RLIMIT_AS` too, so the test's `posix_setrlimit()` could not raise it.
 inherited hard limit, as C (which sets no cap) reports it. The test
 passes, and `posix_getrlimit()` shows the hard limit C shows on PIE builds
 too.
+
+### The dispatch in machine code (6 Dec 2026, release PIE)
+
+`run_tape` (62 KB) has one central dispatch: `movzwl (%rcx),%eax; lea
+table(%rip),%rdx; movslq (%rdx,%rax,4),%rcx; add %rdx,%rcx; jmp *%rcx`,
+and every handler arm jumps back to it. Per op that is 5 instructions plus
+the jump back, against C's `jmp *opline->handler` (one load and one jump,
+replicated in each handler). Without PIE the table costs two (`movzwl;
+jmp *table(,%rax,8)`). Stable Rust has no way to reach C's form: no
+computed goto, no way to put a label's address into the tape, no
+guaranteed tail calls (`become` is nightly; measured in this document at
+~2.7% WordPress for a full rewrite). An interpreter-core redesign on
+stable Rust therefore cannot change the dispatch shape. What it can change
+is what each handler does, which this document has worked through op by
+op. The remaining structural levers are the non-PIE build (opt-in) and
+generated machine code (the JIT, bounded above).
