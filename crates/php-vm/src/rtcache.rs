@@ -316,18 +316,12 @@ fn class_const_value(cls: &Class, e: &MemberSlot) -> Option<Value> {
     }
 }
 
-/// A copy of a cached value: a scalar inline, anything else through
-/// `Value::clone` (out of line).
+/// A copy of a cached value (`Value::clone`: the 16 bytes and one test for
+/// a count to raise, inline).
 #[inline(always)]
 #[allow(clippy::inline_always)] // the value copy of every cache hit
 fn cached_copy(v: &Value) -> Value {
-    match v {
-        Value::Int(i) => Value::Int(*i),
-        Value::Float(x) => Value::Float(*x),
-        Value::Bool(b) => Value::Bool(*b),
-        Value::Null => Value::Null,
-        other => other.clone(),
-    }
+    v.clone()
 }
 
 /// Whether a member entry's access check holds for the calling scope

@@ -1345,14 +1345,10 @@ pub(super) fn int_elem(arr: &ZArray, i: i64) -> Option<&Value> {
 #[inline(always)]
 #[allow(clippy::inline_always)] // part of the second step's body
 fn elem_copy(v: &Value) -> Option<Value> {
-    Some(match v {
-        Value::Int(x) => Value::Int(*x),
-        Value::Float(x) => Value::Float(*x),
-        Value::Bool(b) => Value::Bool(*b),
-        Value::Null => Value::Null,
-        Value::Reference(_) => return None,
-        v => v.clone(),
-    })
+    if matches!(v, Value::Reference(_)) {
+        return None;
+    }
+    Some(v.clone())
 }
 
 /// [`elem_copy`] after `ZVAL_DEREF` (`ZEND_FETCH_DIM_R`'s
@@ -1526,14 +1522,14 @@ fn int_dim(f: &Frame, inst: &Inst) -> Option<i64> {
 #[inline(always)]
 #[allow(clippy::inline_always)] // part of the fast paths' heads
 fn plain_copy(v: &Value) -> Option<Value> {
-    Some(match v {
-        Value::Int(x) => Value::Int(*x),
-        Value::Float(x) => Value::Float(*x),
-        Value::Bool(b) => Value::Bool(*b),
-        Value::Null => Value::Null,
-        Value::Str(s) => Value::Str(s.clone()),
-        _ => return None,
-    })
+    if matches!(
+        v,
+        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Str(_)
+    ) {
+        Some(v.clone())
+    } else {
+        None
+    }
 }
 
 /// The commonest `$cv[$i] = $v` and `$cv[] = $v` ([`TOp::AssignDimIC`]), as
@@ -3076,21 +3072,12 @@ fn literal_first(f: &mut Frame, arr: u32) -> Option<bool> {
     }
 }
 
-/// A copy of `v` without a call into `Value::clone` for the commonest
-/// elements: a scalar's bits, a string's or an array's handle (one count
-/// up); objects, resources and references take the general clone.
+/// A copy of `v` (`Value::clone`: the 16 bytes and one test for a count
+/// to raise).
 #[inline(always)]
 #[allow(clippy::inline_always)] // a tag test in each element's handler
 fn copied(v: &Value) -> Value {
-    match v {
-        Value::Null => Value::Null,
-        Value::Bool(b) => Value::Bool(*b),
-        Value::Int(i) => Value::Int(*i),
-        Value::Float(x) => Value::Float(*x),
-        Value::Str(s) => Value::Str(s.clone()),
-        Value::Array(a) => Value::Array(a.clone()),
-        _ => v.clone(),
-    }
+    v.clone()
 }
 
 /// The element's value (operand kind in `k`, index in `p`): a variable's
@@ -3676,10 +3663,6 @@ fn fe_fetch_into(f: &mut Frame, inst: &Inst, with_key: bool) -> Br {
 #[allow(clippy::inline_always)] // part of `fe_fetch_into`
 fn copy_deref(v: &Value) -> Value {
     match v {
-        Value::Int(x) => Value::Int(*x),
-        Value::Float(x) => Value::Float(*x),
-        Value::Bool(b) => Value::Bool(*b),
-        Value::Null => Value::Null,
         Value::Reference(r) => r.get(),
         v => v.clone(),
     }

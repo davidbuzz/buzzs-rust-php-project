@@ -7268,18 +7268,12 @@ pub(crate) fn same_callable(a: &Value, b: &Value) -> bool {
     }
 }
 
-/// `v.clone()` with the scalar cases inline: the derived `Clone` of
-/// [`Value`] is an out-of-line call even for an integer.
+/// `v.clone()` (`ZVAL_COPY`, inline: the 16 bytes and one test for a
+/// count to raise).
 #[inline(always)]
 #[allow(clippy::inline_always)] // an argument or result per call
 pub(crate) fn clone_value(v: &Value) -> Value {
-    match v {
-        Value::Null => Value::Null,
-        Value::Bool(b) => Value::Bool(*b),
-        Value::Int(i) => Value::Int(*i),
-        Value::Float(f) => Value::Float(*f),
-        _ => v.clone(),
-    }
+    v.clone()
 }
 
 /// The arguments of a returning native call, about to be dropped

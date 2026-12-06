@@ -1517,18 +1517,11 @@ fn sync_cv_cold(f: &Frame, cv: u32) {
     }
 }
 
-/// A copy of `v`: a scalar inline, anything else through `Value::clone`
-/// (out of line).
+/// A copy of `v` (`Value::clone`, inline).
 #[inline(always)]
 #[allow(clippy::inline_always)]
 fn scalar_copy(v: &Value) -> Value {
-    match v {
-        Value::Int(i) => Value::Int(*i),
-        Value::Float(x) => Value::Float(*x),
-        Value::Bool(b) => Value::Bool(*b),
-        Value::Null => Value::Null,
-        other => other.clone(),
-    }
+    v.clone()
 }
 
 /// Stores `v` into temporary `t` of `f` ([`put_tmp`]); an out-of-range

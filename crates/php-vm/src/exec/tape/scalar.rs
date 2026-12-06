@@ -880,18 +880,12 @@ pub(super) const MOVE_LIT: u8 = 3;
 /// No operand: null.
 pub(super) const MOVE_NULL: u8 = 4;
 
-/// A copy of `v` (`ZVAL_COPY`): a scalar's bits, any other value's
-/// reference count raised (out of line).
+/// A copy of `v` (`ZVAL_COPY`): its 16 bytes, a counted value's count
+/// raised.
 #[inline(always)]
 #[allow(clippy::inline_always)]
 fn copy_of(v: &Value) -> Value {
-    match v {
-        Value::Null => Value::Null,
-        Value::Bool(b) => Value::Bool(*b),
-        Value::Int(i) => Value::Int(*i),
-        Value::Float(x) => Value::Float(*x),
-        other => other.clone(),
-    }
+    v.clone()
 }
 
 /// `Op::Move` (`ZEND_QM_ASSIGN`), as `hot::move_in` runs it: a copy of a

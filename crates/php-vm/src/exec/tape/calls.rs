@@ -2598,10 +2598,6 @@ fn cv_arg(f: &crate::vm::Frame, cv: u32) -> Option<Value> {
             .get(cv as usize)
             .and_then(crate::vm::CvSlot::get)?
         {
-            Value::Null => Value::Null,
-            Value::Bool(b) => Value::Bool(*b),
-            Value::Int(i) => Value::Int(*i),
-            Value::Float(x) => Value::Float(*x),
             Value::Reference(r) => r.get(),
             v => v.clone(),
         },
@@ -6314,15 +6310,8 @@ fn push_some(args: &mut Vec<Option<Value>>, v: Option<Value>) -> bool {
 #[allow(clippy::inline_always)] // once per argument
 fn push_copy(args: &mut Vec<Option<Value>>, v: &Value) {
     match v {
-        Value::Null => args.push(Some(Value::Null)),
-        Value::Bool(b) => args.push(Some(Value::Bool(*b))),
-        Value::Int(i) => args.push(Some(Value::Int(*i))),
-        Value::Float(f) => args.push(Some(Value::Float(*f))),
-        Value::Str(s) => args.push(Some(Value::Str(s.clone()))),
-        Value::Array(a) => args.push(Some(Value::Array(a.clone()))),
-        Value::Object(o) => args.push(Some(Value::Object(o.clone()))),
         Value::Reference(r) => args.push(Some(r.get())),
-        v => args.push(Some(clone_value(v))),
+        v => args.push(Some(v.clone())),
     }
 }
 
@@ -6573,11 +6562,9 @@ fn send_prefer_ref_value(vm: &mut Vm, prep: &mut Prepared, src: &ArgSrc) -> bool
 /// dereferenced; `None` when it is undefined (`ZEND_SEND_VAR`'s
 /// `ZVAL_COPY_DEREF`).
 ///
-/// A scalar is copied inline; anything that owns a count (a string, an
-/// array, an object) or sits behind a reference is copied by
-/// [`cv_value_counted`]. Out of line as a whole, an int argument cost ~33
-/// instructions here: the call, the tag dispatch of the copy and the
-/// value returned through memory.
+/// Inline: out of line, an int argument cost ~33 instructions here (the
+/// call, the tag dispatch of the copy and the value returned through
+/// memory).
 #[inline(always)]
 #[allow(clippy::inline_always)] // twice in `send`, once per argument
 fn cv_value(frame: &crate::vm::Frame, cv: u32) -> Option<Value> {
@@ -6587,27 +6574,9 @@ fn cv_value(frame: &crate::vm::Frame, cv: u32) -> Option<Value> {
         .get(cv as usize)
         .and_then(crate::vm::CvSlot::get)?;
     Some(match v {
-        Value::Null => Value::Null,
-        Value::Bool(b) => Value::Bool(*b),
-        Value::Int(i) => Value::Int(*i),
-        Value::Float(f) => Value::Float(*f),
-        _ => cv_value_counted(v),
-    })
-}
-
-/// [`cv_value`] of a value that is not a scalar, out of line: a string's,
-/// an array's or an object's handle counted in line (`Z_TRY_ADDREF`),
-/// where `Value::clone` was a further out-of-line call dispatching on the
-/// tag again (~36 instructions an argument).
-#[inline(never)]
-fn cv_value_counted(v: &Value) -> Value {
-    match v {
         Value::Reference(r) => r.get(),
-        Value::Str(s) => Value::Str(s.clone()),
-        Value::Array(a) => Value::Array(a.clone()),
-        Value::Object(o) => Value::Object(o.clone()),
-        v => clone_value(v),
-    }
+        v => v.clone(),
+    })
 }
 
 /// `ZEND_DO_UCALL` of the prepared call (result to `dst`; the caller
