@@ -2666,3 +2666,44 @@ old value's release, none above ~10.
   2: 2,199.2M against 2,208.9M (-0.4%). The measurement is close to
   steady state; warm-up is not the gap. (`target/perfwork/wpprofn.sh`,
   `ROUNDS=n`.)
+
+### Check-free handlers, a ceiling on property reads (6 Dec 2026, on a9af9e53)
+
+The question: how close to C does a handler get once the checks
+tape-build time could prove are gone? Measured on `$r = $obj->p`
+(`prop_read` micro, JIT off; ours 128, C 49), branch `exp/prop-proto`
+(f36c6dbb keeps the sound version).
+
+| step | prop_read |
+|---|---|
+| head | 128 |
+| avoidable checks removed (builtin frame, cache borrow/bounds, alternates, scope, slots borrow/bounds, symbol table; unsound, ceiling only) | 100 |
+| that path inlined into `run_tape`, type-ID test skipped | 69 |
+| sound version: every check kept, inlined into `run_tape` | 109 |
+| C | 49 |
+
+- The handler call protocol (prologue/epilogue, `Br` result and its
+  branch back in `run_tape`) is worth about as much as all the checks:
+  ~25 instructions an out-of-line handler.
+- The checks a correct handler keeps are ~10 of 2-6 instructions each;
+  none dominates.
+- What separates even the 69 from C's 49: the `Obj` type-ID downcast
+  (6), `Option<Value>` slots and the tag-dispatched copy (jump table,
+  ~8; C copies 16 bytes and tests one refcounted bit), the CV/slot
+  tag tests.
+- Scaled to WordPress: `$cv = $obj->p` runs only 9k times a profile.
+  `fetch_prop`, `isset_dim_lean` and `fe_fetch_v` (the frequent ones,
+  ~0.9M calls) inlined the same way (`target/perfwork/inline3.patch`):
+  `isset_dim` 149 -> 138, `prop_read` 128 -> 105, but `fcall`/`mcall`
+  +4 (register pressure in `run_tape`); estimated net on WordPress
+  ~+0.2%. Not kept.
+- WordPress by layer (exclusive, wp206 vs C): hash tables 170M vs 142M,
+  allocator 96M vs 49M, strings/mem 49M vs 26M, pcre level; the VM's own
+  code 1,705M vs C's 387M (`execute_ex` + `zend_*`). `run_tape` alone is
+  275M exclusive; it makes 6.0M out-of-line handler calls a profile.
+  The gap is the VM's per-op code, spread over many handlers; removing
+  checks or the call protocol one handler at a time gains <0.5% each.
+  Closing it needs every frequent handler cheaper at once (a value
+  representation with a uniform refcount bit, handlers that tail-call
+  the next instead of returning to a loop), which is the redesign, not
+  a series of trims.
