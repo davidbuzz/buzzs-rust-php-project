@@ -3084,3 +3084,14 @@ dispatch first) jumping through stored addresses instead of a table. No
 compiler option makes PIC jump tables absolute. Fat LTO (which would make
 statics internal) needs more than 8 GB for the link here and was not
 measured.
+
+Per function, PIE minus non-PIE on WordPress (68.2M in all): `run_tape`
+26.3M (the `match inst.op` dispatch), `drop_glue::<Value>` 7.5M (the
+tag `match`), `__rust_dealloc`/`__rust_alloc` 6.1M, `free_array_with`
+4.0M, then ~1M each in `return_plain`, `step_ext`, `run_call`, `Vm::run`,
+`type_check_jmp_cv`. Stable Rust cannot jump to a stored address inside
+a function, so with PIE kept every `match` pays the table form. The way
+around it is threaded handlers (function pointers, ideally tail calls),
+measured earlier in this document as slower on stable and ~2.7% at best
+on nightly. Recovering this gain with PIE kept is therefore not cheap. The
+non-PIE build is the practical form of it.
