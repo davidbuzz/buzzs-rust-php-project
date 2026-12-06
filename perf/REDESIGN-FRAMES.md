@@ -2720,3 +2720,30 @@ clone: `fcall`/`mcall` micros -28, `scall` -16, `prop_write` -9,
 `prop_read`/`dim_read` -5/-6. WordPress 2,208.9M -> 2,200.6M (-0.38%),
 MediaWiki 1,614.5M -> 1,608.1M (-0.40%), DBAL 7,154.8M -> 7,141.3M
 (-0.19%); acceptance passes, gate unchanged.
+
+### Survey of what is left (6 Dec 2026, on c7086da1)
+
+Measured on WordPress (wp208) against C (wpc), per operation:
+
+- Allocator: about as many allocations as C (871k vs ~770k), 96M vs 49M.
+  The hot paths are already zend_mm's shape: `__rust_alloc` ~33
+  instructions on an attached thread (C `_emalloc_56` ~26), free ~45
+  (C ~17, which knows the size class from the call site; ours tests the
+  chunk map and the owner). Room ~0.4%, not taken.
+- Array frees: about as many as C (280k vs 249k); the per-element
+  release loop is already tag-tested in place. Scalar/string arms in
+  `gc::release_element` made it slower (+11 a micro iteration).
+- Returns: `return_plain` 246 instructions of its own a return (87.6M),
+  spread over the CV release loop (~12M), the result move and tests, the
+  frame's fields; plus 122M in `release_rooted_cv`, nearly all freeing
+  the locals' arrays, which C does too.
+- `isset($a[k])`: 113 of its own a call on WordPress (micro 149 vs C
+  127): the lookup, ~16 of call protocol, the key test. Spread.
+- Calls (`fcall` micro 472 vs C 169): `light_run` 279 a call for a leaf
+  `return $a;` (entry tests ~35, argument copies ~25 each, setup ~35,
+  return ~60), `run_tape` 157, `call_plain` 49. `FrameStack::last_mut`
+  was an out-of-line call (540k a profile): inlined as one index
+  (calls -7, `nested` -14; WordPress/MediaWiki/DBAL -0.01..-0.04%).
+
+No single operation holds more than ~1% of WordPress any more; the gap
+is the sum of per-op overheads of 1.5-3x across the VM's handlers.
