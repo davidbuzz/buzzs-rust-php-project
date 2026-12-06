@@ -5290,7 +5290,7 @@ fn plan(
     let mut unfused: Vec<usize> = Vec::new();
     loop {
         let before = unfused.len();
-        match plan_scan(st, code, tape, head, close, &mut unfused) {
+        match plan_scan(st, code, tape, head, close, &mut unfused, None) {
             Some(p) => return Some(p),
             None if unfused.len() > before => {}
             None => return None,
@@ -5305,6 +5305,7 @@ fn plan_scan(
     head: usize,
     close: usize,
     unfused: &mut Vec<usize>,
+    mut audit: Option<&mut Vec<String>>,
 ) -> Option<Plan> {
     macro_rules! rej {
         ($why:expr) => {{
@@ -5316,7 +5317,7 @@ fn plan_scan(
     }
     // `head == close` is a loop of one instruction: the fused
     // step-compare-jump of an empty `for` loop, jumping onto itself.
-    if head > close || close - head + 1 > MAX_REGION {
+    if head > close || (audit.is_none() && close - head + 1 > MAX_REGION) {
         rej!("not a loop or too big");
     }
     let len = close - head + 1;
@@ -5334,6 +5335,18 @@ fn plan_scan(
     // Class every instruction; a fused instruction's coverage marks
     // the ops it consumes, exactly as `run_core` skips them.
     let mut i = head;
+    // Audit mode (`exp/jit-cover`): an unsupported row is recorded and
+    // the scan goes on with the next row.
+    macro_rules! skip {
+        ($why:expr) => {{
+            if let Some(a) = audit.as_deref_mut() {
+                a.push(format!("{:?}|{}", tape[i].op, $why));
+                i += 1;
+                continue;
+            }
+            rej!($why)
+        }};
+    }
     let mut last = usize::MAX;
     while i <= close {
         let (c, m, step, call) = if unfused.contains(&i) {
@@ -5349,13 +5362,13 @@ fn plan_scan(
             };
             match classify(st, &row) {
                 Some((c, m)) => (c, m, 1, None),
-                None => rej!(format!("[{i}] step of a split row not whitelisted")),
+                None => skip!(format!("[{i}] step of a split row not whitelisted")),
             }
         } else if tape[i].op == TOp::CallInit {
             if tape[i].k == super::calls::CALL_NEW {
                 // The tape's own `new` instruction, through its handler.
                 let Some((m, step)) = plan_new(code, tape, i) else {
-                    rej!(format!("[{i}] new not a handler row"));
+                    skip!(format!("[{i}] new not a handler row"));
                 };
                 (C_ROW, m, step, None)
             } else if let Some((m, step)) = plan_builtin_row(code, i) {
@@ -5371,7 +5384,7 @@ fn plan_scan(
                 has_ucall_row = true;
                 (C_ROW, m, step, None)
             } else {
-                rej!(format!("[{i}] call not inlinable"));
+                skip!(format!("[{i}] call not inlinable"));
             }
         } else if matches!(tape[i].op, TOp::FetchObjProp | TOp::FetchObjPropTo) {
             // A property read never spans: the folded `AssignCv` of a
@@ -5380,32 +5393,32 @@ fn plan_scan(
             // it, mirroring the interpreted fall-through).
             match plan_prop_row(scope, code, &tape[i], C_PROP, plan_prop) {
                 Some((c, m)) => (c, m, 1, None),
-                None => rej!(format!("[{i}] property read not inlinable")),
+                None => skip!(format!("[{i}] property read not inlinable")),
             }
         } else if tape[i].op == TOp::AssignObjProp {
             match plan_prop_row(scope, code, &tape[i], C_PROPW, plan_prop_write) {
                 Some((c, m)) => (c, m, 1, None),
-                None => rej!(format!("[{i}] property write not inlinable")),
+                None => skip!(format!("[{i}] property write not inlinable")),
             }
         } else if tape[i].op == TOp::IncDecObjProp {
             match plan_prop_row(scope, code, &tape[i], C_PROPINC, plan_prop_incdec) {
                 Some((c, m)) => (c, m, 1, None),
-                None => rej!(format!("[{i}] property inc/dec not inlinable")),
+                None => skip!(format!("[{i}] property inc/dec not inlinable")),
             }
         } else if tape[i].op == TOp::IssetObjProp {
             match plan_prop_row(scope, code, &tape[i], C_PROPISSET, plan_prop_isset) {
                 Some((c, m)) => (c, m, 1, None),
-                None => rej!(format!("[{i}] property isset/empty not inlinable")),
+                None => skip!(format!("[{i}] property isset/empty not inlinable")),
             }
         } else if tape[i].op == TOp::AssignOpObjProp {
             match plan_prop_row(scope, code, &tape[i], C_PROPOPA, plan_prop_opa) {
                 Some((c, m)) => (c, m, 1, None),
-                None => rej!(format!("[{i}] property op= not inlinable")),
+                None => skip!(format!("[{i}] property op= not inlinable")),
             }
         } else if tape[i].op == TOp::IncDecStatic {
             match plan_sprop_incdec(st, code, i) {
                 Some(m) => (C_SPROPINC, m, 1, None),
-                None => rej!(format!("[{i}] static property ++/-- not inlinable")),
+                None => skip!(format!("[{i}] static property ++/-- not inlinable")),
             }
         } else if matches!(tape[i].op, TOp::ThisConst | TOp::ThisConstTo) {
             // The row covers the `FetchThis` and the constant read; the
@@ -5413,13 +5426,13 @@ fn plan_scan(
             // a property read.
             match plan_this_const(st, code, i) {
                 Some(m) => (C_CONSTI, m, 2, None),
-                None => rej!(format!("[{i}] $this::NAME not foldable")),
+                None => skip!(format!("[{i}] $this::NAME not foldable")),
             }
         } else if tape[i].op == TOp::VmOp {
             // A read through the global scope; any other `VmOp` (a
             // frameless call with its handler) stays the interpreter's.
             let Some((mut m, step)) = plan_vm_read(code, i) else {
-                rej!(format!("[{i}] op with the VM not compiled"));
+                skip!(format!("[{i}] op with the VM not compiled"));
             };
             // The slot holds a scalar or an array right now: the trace
             // reads it itself. Else the tape's read, through its helper.
@@ -5434,10 +5447,10 @@ fn plan_scan(
         } else if tape[i].op == TOp::FetchDimsC {
             // Through the tape's handler; the result temporary is `p`.
             let Ok(t) = u32::try_from(tape[i].p) else {
-                rej!(format!("[{i}] element read's temporary out of range"));
+                skip!(format!("[{i}] element read's temporary out of range"));
             };
             if t >= code.num_tmps {
-                rej!(format!("[{i}] element read's temporary out of range"));
+                skip!(format!("[{i}] element read's temporary out of range"));
             }
             let m = JitMeta {
                 class: C_DIMSR,
@@ -5451,7 +5464,7 @@ fn plan_scan(
         } else if is_dim_row(tape[i].op) {
             match plan_dim(st, code, &tape[i]) {
                 Some((c, m, step)) => (c, m, step, None),
-                None => rej!(format!("[{i}] array row not inlinable")),
+                None => skip!(format!("[{i}] array row not inlinable")),
             }
         } else if matches!(
             tape[i].op,
@@ -5472,7 +5485,7 @@ fn plan_scan(
             // else stays the interpreted row).
             match plan_ext(st, code, i) {
                 Some((c, m)) => (c, m, 1, None),
-                None => rej!(format!("[{i}] spec row not inlinable")),
+                None => skip!(format!("[{i}] spec row not inlinable")),
             }
         } else {
             // No code of the trace's own: the tape's handler, if the row
@@ -5518,7 +5531,7 @@ fn plan_scan(
             } else if let Some((c, m, step)) = plan_extra_row(code, &tape[i]) {
                 (c, m, step, None)
             } else {
-                rej!(format!("{:?} not whitelisted", tape[i].op))
+                skip!(format!("{:?} not whitelisted", tape[i].op))
             }
         };
         class[i - head] = c;
@@ -5535,6 +5548,9 @@ fn plan_scan(
         }
         last = i;
         i += step;
+    }
+    if audit.is_some() {
+        return None;
     }
     // The scan must land *on* the close (a fused instruction's coverage
     // may run past it: those slots are outside the loop).
@@ -13781,5 +13797,47 @@ mod layout_tests {
         );
         assert_eq!(em.code[17..20], [0x4C, 0x21, 0xC8]); // and rax, r9
         assert_eq!(em.code.len(), 17 + 3 + 7 + 7);
+    }
+}
+
+/// `exp/jit-cover`: with `BUZZS_JIT_COVER=1`, each function's tape is
+/// scanned once, on its 50th entry, as one region from its first row to
+/// its last, and the rows the trace planner has no code for are printed
+/// (`cover|<name>|<rows>|<op>|<reason>`, or `cover-ok|<name>|<rows>`);
+/// `cover-hot|<name>|<n>` at 1,000 and 10,000 entries.
+pub(crate) fn cover_audit(st: &St, code: &crate::opcode::Code, tape: &[Inst], name: &str) {
+    thread_local! {
+        static SEEN: std::cell::RefCell<HashMap<usize, u32>> = std::cell::RefCell::new(HashMap::new());
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("BUZZS_JIT_COVER").is_some_and(|v| v == "1")) {
+        return;
+    }
+    let key = std::ptr::from_ref(code) as usize;
+    let n = SEEN.with(|s| {
+        let mut s = s.borrow_mut();
+        let e = s.entry(key).or_insert(0);
+        *e += 1;
+        *e
+    });
+    if n == 1000 || n == 10000 {
+        eprintln!("cover-hot|{name}|{n}");
+    }
+    if n != 50 || tape.len() < 2 {
+        return;
+    }
+    let close = tape.len() - 2;
+    let mut out = Vec::new();
+    let _ = plan_scan(st, code, tape, 0, close, &mut Vec::new(), Some(&mut out));
+    // Parameter receipt and the return leave the region by design.
+    let bad: Vec<&String> = out
+        .iter()
+        .filter(|r| !(r.starts_with("Exit|") || r.starts_with("Step|") && r.contains("Recv")))
+        .collect();
+    if bad.is_empty() {
+        eprintln!("cover-ok|{name}|{}", tape.len());
+    }
+    for r in bad {
+        eprintln!("cover|{name}|{}|{r}", tape.len());
     }
 }
