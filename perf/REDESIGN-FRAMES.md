@@ -2865,3 +2865,30 @@ The JIT's net on the applications: WordPress 2,196.8M with it off
 against 2,200.4M on (+0.16%), MediaWiki 1,603.0M against 1,607.6M
 (+0.29%), nearly all `run_tape` (the instantiation with the back-edge
 hook). Not chased.
+
+### Method JIT: what the trace planner's rows cover (6 Dec 2026, branch `exp/jit-cover`)
+
+`BUZZS_JIT_COVER=1` (experimental branch) scans each function's tape
+once, on its 50th entry (run-time caches warm), as one region from its
+first row to its last, with the loop planner's own row planners, and
+prints every row they have no code for. WordPress, 6 rounds of the four
+paths:
+
+- 1,260 functions audited; **22 coverable whole** (1.7%). Of the 410
+  entered 1,000+ times, 7.
+- Missing row kinds per function: 1 kind in 73 functions, 2 in 279,
+  3 in 199, 4 in 144, 5 in 123, 6+ in 423.
+- By functions containing the kind: calls (`CallInit` 1,098, `CallSend`
+  1,040: the planner only inlines leaf callees), `Ext` 561, `VmOp` 378,
+  `EqLitJmpC/T` 232/169, `FetchObjProp` 217 (refused where its cache or
+  shape does not fit), `BindGlobalV` 204, `AssignObjProp` 133,
+  `AssignDimC/IC` 127/112, `UnaryT` 126, `TypeCheckX` 100, then a long
+  tail (`FramelessQ`, dims, constants, `RopeT`, `FeFree*`, ...).
+
+So the gate to a method JIT is not more row kinds first: it is real
+(non-inlined) calls from compiled code, in 87% of functions, which
+needs a call protocol from machine code into the interpreter's frames
+and back (frame push, argument stores, resumption after a callee that
+throws or is itself interpreted). With that, 30-40 row kinds bring the
+hot functions in. Estimate: the call protocol 1-2 weeks, the rows
+several more. Not started.
