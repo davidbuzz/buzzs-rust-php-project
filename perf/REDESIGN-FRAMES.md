@@ -2952,3 +2952,37 @@ functions contain them; hot = entered 1,000+ times, of 410):
 Calls alone multiply the coverable functions by 12; half the hot ones
 need about 25 further row kinds. (Counts are functions, not time: the
 next measurement would weigh each by its share of the profile.)
+
+### Step 1 measured before building it (6 Dec 2026)
+
+The first milestone was to be measurable alone, so its best case was
+measured first. `nonleaf` (a loop calling `f($x, $y)`, which calls
+`g($a)`: the planner refuses `f`) costs 1,085 instructions an iteration
+with the JIT off, 1,096 with it on, and 329 under C. Nearly all of it
+is the two calls themselves: `call_plain` and `light_run` for the calls,
+and `return_plain` for the returns. A `C_UCALL` row runs those same
+paths through its helper (`call_pending_ex`), so it saves only the
+loop's own dispatch, about 10 instructions of the 1,085. On WordPress
+it saves less: the 25 refused regions also hold `BindGlobalV`,
+`TypeCheckJmpC`, `AssignLitC` and `FetchObjProp` rows. Step 1 is
+groundwork for the compiled function bodies of the whole method JIT, not
+a speed step of its own, and it was not built.
+
+Where the calls' time goes on WordPress (chain 210 profile, 2,200.4M):
+
+| function | self | calls | per call |
+|---|---|---|---|
+| `Vm::return_plain` | 87.6M | 358k | 245 (plus 122.6M under `release_rooted_cv`, 97M of it array and object frees) |
+| `calls::call_plain` | 70.3M | | |
+| `tape::run_call` (builtin call sites) | 34.2M | 365k | 94, of which ~15 prologue |
+| `calls::ready_frame_slow` | 16.1M | 254k | 63 (frame of another function: two thirds of calls) |
+
+Together with the smaller helpers, call and return code is ~12% of
+WordPress. A plain call with the JIT off costs 465 instructions (`fcall`;
+C 169). The cost is spread across these functions' many lines: per-CV
+release tests, cache tests, prologues. No one line is worth a change of
+its own. Halving it means not running these generic paths per call:
+compiled callers and callees that agree on where the arguments and the
+result are (the method JIT), or a callee frame laid out by the compiler
+so that entry and exit become a few stores. Both are the multi-week
+redesign described above.
