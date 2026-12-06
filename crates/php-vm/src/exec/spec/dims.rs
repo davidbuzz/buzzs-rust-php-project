@@ -38,7 +38,7 @@ use super::{
     assign_dims, assign_op_dims, copy_value, cv_dim_hit_in, dim_int_in, dim_key_in, dim_ref_in,
     dim_value_in, dims_value_in, dims_value_of, discard_plain, isset_dim_in, plain_value_in,
     put_tmp, release_place_str_tmps, release_str_tmp_in, store_fetched_in, string_offset_char,
-    table_dim, table_dim_mut, write_keys_in, DimRef, NO_KEYS,
+    table_dim, table_dim_mut, write_keys_in, DimRef, MAX_WRITE_DIMS, NO_KEYS,
 };
 use crate::opcode::{BinKind, IncDecKind, Op, Operand, PlaceBase, PlaceId, Seg};
 use crate::vm::{CvSlot, ForeachIter, Frame, FrameKind, Vm};
@@ -655,20 +655,34 @@ pub(in crate::exec) fn assign_dims_cv_in(
     place: PlaceId,
     val: Operand,
 ) -> bool {
-    assign_dims_plain_in(f, cv, place, val) || assign_dims_wide_in(f, cv, place, val)
+    // The keys once for both paths: the plain path refuses an array or an
+    // object value (most of an application's nested writes) before it
+    // uses them.
+    let mut keys = NO_KEYS;
+    let Some(n) = write_keys_in(f, place, &mut keys) else {
+        return false;
+    };
+    match plain_value_in(f, val) {
+        Some(v) => {
+            assign_dims_plain_in(f, cv, place, val, keys, n, v)
+                || assign_dims_wide_in(f, cv, place, val)
+        }
+        None => assign_dims_wide_keys(f, cv, place, val, keys, n),
+    }
 }
 
 /// The plain path of [`assign_dims_cv_in`].
 #[inline(always)]
 #[allow(clippy::inline_always)] // the body of `assign_dims_cv_in`
-fn assign_dims_plain_in(f: &mut Frame, cv: u32, place: PlaceId, val: Operand) -> bool {
-    let mut keys = NO_KEYS;
-    let Some(n) = write_keys_in(f, place, &mut keys) else {
-        return false;
-    };
-    let Some(v) = plain_value_in(f, val) else {
-        return false;
-    };
+fn assign_dims_plain_in(
+    f: &mut Frame,
+    cv: u32,
+    place: PlaceId,
+    val: Operand,
+    mut keys: [Option<ArrayKey>; MAX_WRITE_DIMS],
+    n: usize,
+    v: Value,
+) -> bool {
     let Some(slot) = f.slots.cvs().get(cv as usize) else {
         return false;
     };
@@ -712,13 +726,27 @@ fn assign_dims_plain_in(f: &mut Frame, cv: u32, place: PlaceId, val: Operand) ->
 /// arrays the generic write repeats as no-ops (it would create them too).
 #[inline(never)]
 fn assign_dims_wide_in(f: &mut Frame, cv: u32, place: PlaceId, val: Operand) -> bool {
-    if f.symtab_attached() {
-        return false;
-    }
     let mut keys = NO_KEYS;
     let Some(n) = write_keys_in(f, place, &mut keys) else {
         return false;
     };
+    assign_dims_wide_keys(f, cv, place, val, keys, n)
+}
+
+/// [`assign_dims_wide_in`] with the chain's keys computed
+/// ([`write_keys_in`]: `n` of them).
+#[inline(never)]
+fn assign_dims_wide_keys(
+    f: &mut Frame,
+    cv: u32,
+    place: PlaceId,
+    val: Operand,
+    mut keys: [Option<ArrayKey>; MAX_WRITE_DIMS],
+    n: usize,
+) -> bool {
+    if f.symtab_attached() {
+        return false;
+    }
     let Some(v) = dim_value_in(f, val) else {
         return false;
     };
@@ -1019,17 +1047,19 @@ pub(in crate::exec) fn fe_assign_in(f: &mut Frame, ops: &[Op], ip: usize, t: u32
 pub(super) fn unset_dims(arr: &mut ZArray, keys: &[Option<ArrayKey>]) -> Option<Option<Value>> {
     let (first, rest) = keys.split_first()?;
     let key = first.as_ref()?;
-    if !arr.contains_key(key) {
+    // A shared array is separated only when it has the key; an array of
+    // this handle alone is looked up once (a missing key removes nothing).
+    if arr.get_mut_unshared().is_none() && !arr.contains_key(key) {
         return Some(None);
     }
     let tbl = arr.make_mut();
     if rest.is_empty() {
         return Some(tbl.remove(key));
     }
-    match tbl.get_mut(key)? {
-        Value::Array(inner) => unset_dims(inner, rest),
-        Value::Null => Some(None),
-        _ => None,
+    match tbl.get_mut(key) {
+        None | Some(Value::Null) => Some(None),
+        Some(Value::Array(inner)) => unset_dims(inner, rest),
+        Some(_) => None,
     }
 }
 
