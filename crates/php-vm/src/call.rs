@@ -2935,6 +2935,23 @@ impl Vm {
                     // Unused: the value stays in its variable, released
                     // with the frame's.
                     (Some(v), None) if !matches!(v, Value::Reference(_)) && takes(v) => {}
+                    // A variable bound by reference (`global $x; return
+                    // $x;`, a `static`, a `&` parameter): its value copied
+                    // out of the reference (`ZVAL_COPY_DEREF`), which
+                    // stays in the variable, released with the frame's.
+                    (Some(Value::Reference(r)), d) => {
+                        let Some(inner) = r.try_borrow() else {
+                            return false;
+                        };
+                        if matches!(&*inner, Value::Reference(_)) || !takes(&inner) {
+                            return false;
+                        }
+                        if let Some(d) = d {
+                            let copy = clone_value(&inner);
+                            drop(inner);
+                            std::mem::forget(std::mem::replace(d, copy));
+                        }
+                    }
                     _ => return false,
                 }
             }
