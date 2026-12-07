@@ -3520,3 +3520,33 @@ property (`f($a['k'])`, `Send` of a `Place` with segments) and the rest
 of the calls (91 + 68 hot functions), `VmOp` rest (`Unset`, `Assign`,
 `Fetch`), `AssignDimC` 63, `BindGlobalV` 59 (the sole blocker of 18),
 `FetchObjProp` 54, `TypeCheckX` 44.
+
+### Body traces, first cut (7 Dec 2026, opt-in `BUZZS_JIT_BODY=1`)
+
+`plan_body` plans a function body from its first op after the
+parameters to its last op: no back edge, `return` rows are `C_EXIT`
+(a stub exit at the op; the interpreter makes the return), the loop-only
+close checks skipped. `compile_region` is `attempt`'s compile without
+the loop context. `body_enter` (inline switch test, out-of-line body)
+is called at the top of `run_tape`'s loop: when the frame starts at the
+body's head (frames a call plan enters start there; frames entered the
+generic way run their `Recv*` first and are not entered), it counts
+entries in the tape's `body_runs`, compiles at 1,000
+(`BUZZS_JIT_HOT`), runs the trace and maps its exits as the back edge
+does (disarm: off for good; replan: counted again; a poll exit returns
+for the safe point; 32 side exits in a row switch the body off).
+
+Locals are undefined at a body's entry, so the loop rule "every slot read
+as an int has an exact guard" fails them. First rule: a slot whose
+first guarded access in the body's straight start (before its first
+label or branch) is a write takes the weak guard (scalar or nothing),
+and an arithmetic row there storing into a variable not looked at
+before stores the int's tag as well (`Plan::tag_stores`; such rows store
+only the payload of an exact-guarded slot). Locals first assigned after
+a branch still get the exact guard and fail at the entry: the next step
+is a dominance rule (the first write dominates every access, from a
+per-row record of the slots each row touches).
+
+Checked: all of Zend/tests with `BUZZS_JIT_BODY=1 BUZZS_JIT_HOT=1
+BUZZS_JIT_UCALL=1`: 0 new failures; a test script of int work, a
+local changing type and a function with no return matches PHP 8.5.

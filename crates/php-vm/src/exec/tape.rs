@@ -199,6 +199,14 @@ pub(crate) struct Tape {
     untaped_runs: std::cell::Cell<u32>,
     /// Whether the op array was looked at for a loop.
     loop_checked: std::cell::Cell<bool>,
+    /// The body trace's entry address (`jit::body_enter`): 0 not yet
+    /// compiled, `jit::BODY_REFUSED`, else the code.
+    body_fn: std::cell::Cell<usize>,
+    /// Entries counted toward compiling the body, then side exits in a row.
+    body_runs: std::cell::Cell<u32>,
+    /// The body's head (the op after its parameters) plus one, 0 not yet
+    /// worked out; set by `jit::body_enter`.
+    body_head: std::cell::Cell<u32>,
 }
 
 /// How many times its op count in hot ops an op array without a loop runs
@@ -2563,6 +2571,22 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                 if let Some(uf) = f.ufunc() {
                     let name = format!("{}@{}", uf.name.to_string_lossy(), c.ops.len());
                     jit::cover_audit(&st, c, tape, &name);
+                }
+                // A compiled function body, entered at its head.
+                if let Some((np, prow)) = jit::body_enter(&st, c, tbase, p) {
+                    p = np;
+                    if !prow.is_null() && unsafe { crate::interrupt::safe_point_due_at(poll) } {
+                        flush(vm, &mut prep);
+                        // SAFETY: both point into the tape.
+                        #[allow(clippy::cast_sign_loss)]
+                        let (at, last) = unsafe {
+                            (
+                                p.offset_from(tbase) as usize,
+                                prow.offset_from(tbase) as usize,
+                            )
+                        };
+                        return (at | switched, last);
+                    }
                 }
                 let out = match &jctx {
                     Some(j) => {

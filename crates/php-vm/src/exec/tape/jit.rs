@@ -854,6 +854,9 @@ const J_ARITHF_C: u16 = 53;
 /// `$cv = <float literal>`: the double's bits (`lit_b`) and the `Float`
 /// tag stored into a variable guarded weakly.
 const C_ASSIGN_F: u16 = 54;
+/// A body trace's `return` ([`plan_body`]): the trace leaves for the
+/// interpreter, which makes the return.
+const C_EXIT: u16 = 55;
 
 /// Whether rows of class `c` may jump (their target is the row's `c`
 /// field, as for every tape instruction that jumps).
@@ -1320,6 +1323,10 @@ struct Plan {
     /// a call the row left to it. Their instruction indexes are the entry
     /// arguments of [`LoopFn`].
     resume: Vec<usize>,
+    /// A body's first writes of a local by a row that stores only an
+    /// int's payload (`keep_int`): the row index, slot kind and offset of
+    /// each, whose tag the emitter stores after the row ([`plan_body`]).
+    tag_stores: Vec<(usize, u8, u32)>,
     /// Per region instruction: the region instructions its class covers
     /// (1, 2 or 3 for the fused rows; the call's full span for `C_CALL`).
     span: Vec<u32>,
@@ -5782,17 +5789,25 @@ fn jump_target(tape: &[Inst], i: usize) -> usize {
 /// which a `for` loop's entry jump lands on. Such a landing inside the
 /// region cannot be a label of the fused row, so the scan is run again
 /// with that row split into its step and the compare row.
-fn plan(
+///
+/// The plan of a region from `head` to `close`: a loop (its close jumps
+/// back to its head), or with `body` a function body from its first op
+/// after the parameters to its last op, with no back edge to its head,
+/// whose `return`s leave for the interpreter (`C_EXIT`), and whose
+/// variables first written in its straight start (the function's locals)
+/// take the weak guard.
+fn plan_any(
     st: &St,
     code: &crate::opcode::Code,
     tape: &[Inst],
     head: usize,
     close: usize,
+    body: bool,
 ) -> Option<Plan> {
     let mut unfused: Vec<usize> = Vec::new();
     loop {
         let before = unfused.len();
-        match plan_scan(st, code, tape, head, close, &mut unfused, None) {
+        match plan_scan(st, code, tape, head, close, &mut unfused, body, None) {
             Some(p) => return Some(p),
             None if unfused.len() > before => {}
             None => return None,
@@ -5800,6 +5815,7 @@ fn plan(
     }
 }
 
+#[allow(clippy::too_many_arguments)] // the region, its planning mode and the audit
 fn plan_scan(
     st: &St,
     code: &crate::opcode::Code,
@@ -5807,6 +5823,7 @@ fn plan_scan(
     head: usize,
     close: usize,
     unfused: &mut Vec<usize>,
+    body: bool,
     mut audit: Option<&mut Vec<String>>,
 ) -> Option<Plan> {
     macro_rules! rej {
@@ -5851,7 +5868,12 @@ fn plan_scan(
     }
     let mut last = usize::MAX;
     while i <= close {
-        let (c, m, step, call) = if unfused.contains(&i) {
+        let (c, m, step, call) = if body
+            && tape[i].op == TOp::Exit
+            && matches!(code.ops.get(i), Some(Op::Return { .. }))
+        {
+            (C_EXIT, JitMeta::default(), 1, None)
+        } else if unfused.contains(&i) {
             // The step of a split `IncLt*` row, as the plain `++`/`--`.
             let step_op = if tape[i].op.jit_meta().is_some_and(|m| m.inc) {
                 TOp::IncC
@@ -6134,10 +6156,13 @@ fn plan_scan(
     // The close must be a jump instruction the scan landed on exactly,
     // and it must jump to the head (that is what a back edge is).
     let cc = class[close - head];
-    if cc != C_JMP && cc != J_CMP && cc != J_INCCMP {
+    if !body && cc != C_JMP && cc != J_CMP && cc != J_INCCMP {
         rej!("close is not a jump class");
     }
-    if jump_target(tape, close) != head {
+    if body && cc != C_EXIT {
+        rej!("a body that does not end in its return");
+    }
+    if !body && jump_target(tape, close) != head {
         rej!(format!(
             "close jumps to {}, not the head",
             jump_target(tape, close)
@@ -6152,7 +6177,7 @@ fn plan_scan(
     // bench's hash2 (`foreach ($h1 as $k => $v) $h2[$k] += $v;`) ran 91.5M
     // instructions compiled against 88.6M on the tape.
     let helper_only = (0..len).all(|j| match class[j] {
-        0 | C_JMP | C_ROW | C_ROWBR => true,
+        0 | C_JMP | C_ROW | C_ROWBR | C_EXIT => true,
         C_DIMOP => {
             meta[j].kb == KC && matches!(cv_now(st, meta[j].slot), Some(php_runtime::Value::Str(_)))
         }
@@ -6261,7 +6286,39 @@ fn plan_scan(
     // The compiled variables a row moves a value that may be an array
     // into (they get no guard: the row looks at what they hold).
     let mut counted: Vec<u32> = Vec::new();
+    // A body's straight start: the rows before its first label or branch.
+    // A slot whose guard a row there made for a write (no read before it)
+    // is written before anything reads it whatever the entry holds (a
+    // local): it takes the weak guard ([`plan_body`]).
+    let prefix_end = if body {
+        (0..len)
+            .find(|&j| {
+                class[j] != 0
+                    && (entries.contains(&(head + j))
+                        || is_jump_class(class[j])
+                        || matches!(class[j], C_ROWBR | C_EXIT))
+            })
+            .unwrap_or(len)
+    } else {
+        0
+    };
+    let mut written_first: Vec<(u8, u32)> = Vec::new();
+    let mut tag_stores: Vec<(usize, u8, u32)> = Vec::new();
+    let mut gseen = 0usize;
+    let mut j_prev = 0usize;
     for j in 0..len {
+        if body {
+            if j_prev < prefix_end {
+                written_first.extend(
+                    guards[gseen..]
+                        .iter()
+                        .filter(|g| !g.exact)
+                        .map(|g| (g.base, g.off)),
+                );
+            }
+            gseen = guards.len();
+            j_prev = j;
+        }
         if class[j] == 0 {
             continue;
         }
@@ -6437,6 +6494,27 @@ fn plan_scan(
             } else if class[j] != C_DIMR && !m.arr && non_int(m.sc, m.sw) {
                 rej!(format!("array row at {} has a non-int operand", head + j));
             }
+        }
+        // `$local = a op b` in a body's straight start, the variable not
+        // looked at before: the row stores the int's tag too, so the
+        // variable needs no guard at the entry (it may be undefined).
+        if body && j < prefix_end && class[j] == J_ARITH_CV {
+            let inst = &tape[head + j];
+            let d = inst.c;
+            let reads_d = (meta[j].ka == KC && inst.a == d) || (meta[j].kb == KC && inst.b == d);
+            if !reads_d
+                && !cvbools.contains(&d)
+                && !guards.iter().any(|g| g.base == KC && g.off == d)
+            {
+                tag_stores.push((j, KC, d));
+            }
+        }
+        // A body's return: the interpreter reads its operand; nothing
+        // after it on this path.
+        if class[j] == C_EXIT {
+            reachable = false;
+            ts.clear();
+            continue;
         }
         if !add_class_guards(
             tape,
@@ -6913,6 +6991,23 @@ fn plan_scan(
             ));
         }
     }
+    if body {
+        if j_prev < prefix_end {
+            written_first.extend(
+                guards[gseen..]
+                    .iter()
+                    .filter(|g| !g.exact)
+                    .map(|g| (g.base, g.off)),
+            );
+        }
+        written_first.extend(tag_stores.iter().map(|&(_, b, o)| (b, o)));
+        for g in &mut guards {
+            if written_first.contains(&(g.base, g.off)) {
+                g.exact = false;
+                g.defined = false;
+            }
+        }
+    }
     guards.sort_by_key(|g| (g.base, g.off));
     // A pinned cell or constant fold is only as fresh as the runtime
     // caches that produced it; the prologue's version guard covers the
@@ -6936,6 +7031,7 @@ fn plan_scan(
         guards,
         entries,
         resume,
+        tag_stores,
         span,
         calls,
         has_calls,
@@ -8368,6 +8464,7 @@ impl Emitter {
         let m = self.plan.meta[j];
         match self.plan.class[j] {
             C_JMP => self.jmp(self.jump_tgt(j)),
+            C_EXIT => self.jmp(Target::Stub(i)),
             C_PROP => self.emit_prop(m, Target::Side(i)),
             C_PROPW => self.emit_propw(m, Target::Side(i)),
             C_PROPINC => self.emit_propinc(m, Target::Side(i)),
@@ -10718,6 +10815,15 @@ impl Emitter {
                 } else {
                     self.emit_instr(j);
                 }
+                for k in 0..self.plan.tag_stores.len() {
+                    let (r, b, o) = self.plan.tag_stores[k];
+                    if r == j {
+                        // mov byte [rdi/rsi + off], TAG_INT
+                        self.put(&[0xC6, if b == 1 { 0x86 } else { 0x87 }]);
+                        self.put(&o.to_le_bytes());
+                        self.put(&[TAG_INT]);
+                    }
+                }
                 j += self.plan.span[j] as usize;
             } else {
                 j += 1;
@@ -11403,6 +11509,7 @@ fn emit_native(plan: &NPlan) -> (Vec<u8>, usize) {
         guards: Vec::new(),
         entries: Vec::new(),
         resume: Vec::new(),
+        tag_stores: Vec::new(),
         span: Vec::new(),
         calls: Vec::new(),
         has_calls: false,
@@ -11846,6 +11953,21 @@ fn debug_on() -> bool {
 /// entry address as a `usize`, or `usize::MAX` (refused: the region,
 /// this version, stays interpreted).
 fn attempt(st: &St, ctx: &JitCtx, head: usize, close: usize) -> usize {
+    compile_region(st, ctx.tbase, ctx.tlen, head, close, false)
+}
+
+/// Plans and compiles the region `head..=close` of the tape at `tbase`
+/// (`tlen` rows): a loop, or with `body` a function body ([`plan_body`]).
+/// The entry address, `usize::MAX` when refused for good, or
+/// `REFUSED_FOR_NOW`.
+fn compile_region(
+    st: &St,
+    tbase: *const Inst,
+    tlen: usize,
+    head: usize,
+    close: usize,
+    body: bool,
+) -> usize {
     // The cap is on traces compiled (each owns pages for good): a refused
     // region costs nothing lasting, so it does not count toward it.
     if TRACES.load(Ordering::Relaxed) >= MAX_TRACES {
@@ -11856,16 +11978,16 @@ fn attempt(st: &St, ctx: &JitCtx, head: usize, close: usize) -> usize {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     // SAFETY: `tbase`/`tlen` are the tape being run, alive until it is
     // dropped (later than every compiled region through the cell).
-    let tape = unsafe { std::slice::from_raw_parts(ctx.tbase, ctx.tlen) };
+    let tape = unsafe { std::slice::from_raw_parts(tbase, tlen) };
     // The op array (for the inlined calls' raw shapes and callee codes).
     // SAFETY: `st.f` is the running frame, alive through the compile.
     let code = unsafe { &*std::rc::Rc::as_ptr((*st.f).code()) };
     if debug_on() {
-        eprintln!("jit: region {head}..={close} of tape len {}", ctx.tlen);
+        eprintln!("jit: region {head}..={close} of tape len {}", tlen);
         // Small tapes dump whole (the region alone hides where a
         // region's temp is produced); big tapes dump just the region.
-        let (d0, d1) = if ctx.tlen <= 64 {
-            (0, ctx.tlen)
+        let (d0, d1) = if tlen <= 64 {
+            (0, tlen)
         } else {
             (head, close + 1)
         };
@@ -11916,7 +12038,7 @@ fn attempt(st: &St, ctx: &JitCtx, head: usize, close: usize) -> usize {
         }
     }
     PLAN_SOFT.with(|s| s.set(false));
-    let mut p = match plan(st, code, tape, head, close) {
+    let mut p = match plan_any(st, code, tape, head, close, body) {
         Some(p) => p,
         None => {
             let again = PLAN_SOFT.with(Cell::get);
@@ -12018,7 +12140,7 @@ fn attempt(st: &St, ctx: &JitCtx, head: usize, close: usize) -> usize {
     let (code, pins) = if cfg!(target_arch = "aarch64") {
         let mut em = a64::A64::new(p, tape.to_vec(), scratch);
         em.gtable = gtable;
-        em.tbase = ctx.tbase as usize;
+        em.tbase = tbase as usize;
         em.emit();
         if !em.resolve() {
             return usize::MAX;
@@ -12027,7 +12149,7 @@ fn attempt(st: &St, ctx: &JitCtx, head: usize, close: usize) -> usize {
     } else {
         let mut em = Emitter::new(p, tape.to_vec(), scratch);
         em.gtable = gtable;
-        em.tbase = ctx.tbase as usize;
+        em.tbase = tbase as usize;
         em.emit();
         em.resolve();
         let pins = std::mem::take(&mut em.pins);
@@ -12752,6 +12874,7 @@ mod layout_tests {
             guards: Vec::new(),
             entries: Vec::new(),
             resume: Vec::new(),
+            tag_stores: Vec::new(),
             span: vec![1],
             calls: Vec::new(),
             has_calls: false,
@@ -13282,6 +13405,7 @@ mod layout_tests {
                 guards: Vec::new(),
                 entries: Vec::new(),
                 resume: Vec::new(),
+                tag_stores: Vec::new(),
                 span: Vec::new(),
                 calls: Vec::new(),
                 has_calls: false,
@@ -14411,7 +14535,16 @@ pub(super) fn cover_audit(st: &St, code: &crate::opcode::Code, tape: &[Inst], na
     }
     let close = tape.len() - 2;
     let mut out = Vec::new();
-    let _ = plan_scan(st, code, tape, 0, close, &mut Vec::new(), Some(&mut out));
+    let _ = plan_scan(
+        st,
+        code,
+        tape,
+        0,
+        close,
+        &mut Vec::new(),
+        false,
+        Some(&mut out),
+    );
     // Parameter receipt and the return leave the region by design.
     let bad: Vec<&String> = out
         .iter()
@@ -14462,4 +14595,158 @@ fn call_refusal(code: &crate::opcode::Code, i: usize) -> String {
         ci += 1;
     };
     format!("{init}/{callee}/{shape}")
+}
+
+/// Whether function bodies are compiled and entered (`BUZZS_JIT_BODY=1`,
+/// an experiment).
+#[inline]
+fn body_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BUZZS_JIT_BODY").is_some_and(|v| v == "1"))
+}
+
+/// How many times a body is entered before it is compiled
+/// (`BUZZS_JIT_HOT` overrides it, as for loops).
+fn body_hot() -> u32 {
+    static HOT: OnceLock<u32> = OnceLock::new();
+    *HOT.get_or_init(|| {
+        std::env::var("BUZZS_JIT_HOT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1000)
+    })
+}
+
+/// [`super::Tape::body_fn`]: refused (planned and refused, or switched
+/// off).
+const BODY_REFUSED: usize = 1;
+
+/// A body trace entered at `p`, the first row the interpreter is about to
+/// run in the frame `st` names (`code`'s tape at `tbase`): when `p` is the
+/// body's head (the op after its parameters) and the body is compiled
+/// (else it is counted, and compiled once hot), the trace runs and
+/// `Some((resume, poll))` says where the interpreter goes on and, when a
+/// poll exit left it, the row of the due safe point (else null).
+#[inline]
+pub(super) fn body_enter(
+    st: &St,
+    code: &crate::opcode::Code,
+    tbase: *const Inst,
+    p: *const Inst,
+) -> Option<(*const Inst, *const Inst)> {
+    if !cfg!(target_arch = "x86_64") || !body_on() {
+        return None;
+    }
+    body_enter_on(st, code, tbase, p)
+}
+
+/// [`body_enter`] with body traces switched on.
+#[inline(never)]
+fn body_enter_on(
+    st: &St,
+    code: &crate::opcode::Code,
+    tbase: *const Inst,
+    p: *const Inst,
+) -> Option<(*const Inst, *const Inst)> {
+    let t = &code.tape;
+    let tlen = code.ops.len() + 1;
+    // (Stored plus one: 0 is "not worked out yet".)
+    let mut head = t.body_head.get();
+    if head == 0 {
+        let h = code
+            .ops
+            .iter()
+            .position(|op| {
+                !matches!(
+                    op,
+                    Op::Recv { .. } | Op::RecvInit { .. } | Op::RecvDefault { .. }
+                )
+            })
+            .unwrap_or(0);
+        head = u32::try_from(h + 1).unwrap_or(u32::MAX);
+        t.body_head.set(head);
+    }
+    let head = head as usize - 1;
+    // SAFETY: `head` is an op index of this tape, below `tlen`.
+    if head + 2 > tlen || p != unsafe { tbase.add(head) } {
+        return None;
+    }
+    let mut fp = t.body_fn.get();
+    if fp == BODY_REFUSED {
+        return None;
+    }
+    // SAFETY: `st.vm` is the live VM running the frame.
+    TRACE_VM.with(|vm| vm.set(st.vm));
+    if fp == 0 {
+        let n = t.body_runs.get() + 1;
+        t.body_runs.set(n);
+        if n < body_hot() {
+            return None;
+        }
+        t.body_runs.set(0);
+        if TRACES.load(Ordering::Relaxed) >= MAX_TRACES {
+            t.body_fn.set(BODY_REFUSED);
+            return None;
+        }
+        if debug_on() {
+            eprintln!("jit: body {head}..={} of tape len {tlen}", tlen - 2);
+        }
+        // (`compile_region` takes the compile lock.)
+        let addr = compile_region(st, tbase, tlen, head, tlen - 2, true);
+        if addr == usize::MAX || addr == REFUSED_FOR_NOW || addr < 16 {
+            t.body_fn.set(BODY_REFUSED);
+            return None;
+        }
+        t.body_fn.set(addr);
+        fp = addr;
+    }
+    // SAFETY: a `body_fn` above `BODY_REFUSED` is an entry address
+    // `compile_region` placed in executable pages, compiled for the
+    // `LoopFn` ABI.
+    let f: LoopFn = unsafe { std::mem::transmute(fp) };
+    CUR_TRACE.with(|c| c.set((0, 0, 0)));
+    // SAFETY: the trace of this tape's body, called with the slot bases
+    // of the running frame, at the body's head.
+    let ret = unsafe { f(st.cvs, st.tmps, st.f.cast::<u8>(), 0) };
+    let r = ret.r;
+    let clamp = |x: i64| usize::try_from(x).unwrap_or(0).min(tlen - 1);
+    let (resume, poll) = if r < -REPLAN {
+        t.body_fn.set(0);
+        (clamp(-(r + REPLAN) - 1), 0)
+    } else if r < 0 {
+        if debug_on() {
+            eprintln!("jit: body trace at {head}: entry guard failed, off");
+        }
+        t.body_fn.set(BODY_REFUSED);
+        (clamp(-(r + 1)), 0)
+    } else {
+        #[allow(clippy::cast_sign_loss)]
+        let poll = (r >> 32) as usize;
+        (clamp(r & 0xFFFF_FFFF), poll)
+    };
+    // A body that keeps leaving through a row (a side exit) gains nothing:
+    // switched off after `UNPRODUCTIVE_LIMIT` such entries in a row.
+    if ret.iters != 0 {
+        let n = t.body_runs.get() + 1;
+        t.body_runs.set(n);
+        if n >= UNPRODUCTIVE_LIMIT.unsigned_abs() {
+            if debug_on() {
+                eprintln!("jit: body trace at {head} switched off: it keeps leaving early");
+            }
+            t.body_fn.set(BODY_REFUSED);
+        }
+    } else {
+        t.body_runs.set(0);
+    }
+    // SAFETY: rows of this tape (clamped to it).
+    unsafe {
+        Some((
+            tbase.add(resume),
+            if poll == 0 {
+                std::ptr::null()
+            } else {
+                tbase.add((poll - 1).min(tlen - 1))
+            },
+        ))
+    }
 }
