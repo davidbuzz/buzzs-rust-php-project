@@ -3296,7 +3296,7 @@ with the scopes borrowed, as the general path does.
 |---|---|---|
 | `$o->m($x, $y)` / `$this->m($x, $y)` | 807 / 791 | 724 / 708 |
 | Laravel route:list / PHPUnit | 706.64M / 1,247.15M | 706.42M / 1,246.86M (−0.03% / −0.023%) |
-| WordPress, 4 warm requests | (void: the server measured was built after `calls.rs` had been reverted by mistake, so it compared two builds of the same source; see below) | |
+| WordPress, 4 warm requests | 2,186.26M | 2,184.90M (−0.06%; valid, see the second correction below) |
 
 Test: `crates/php-vm/tests/simple_calls.rs` (copy-on-write arguments,
 reference and undefined arguments, recursion, four classes at one site,
@@ -3317,10 +3317,7 @@ Commit a3654fc8 announced `call_simple_method` but held only its test:
 a clean-up after `cargo fmt` reverted `calls.rs` before it was staged.
 Its micro, Laravel and PHPT figures were taken from the build before the
 revert and stand; its WordPress figure compared two builds of the same
-source and is void. It did show something useful: **two builds of the
-same source differ by 1.1–1.6M on WordPress** (layout), while runs of
-one binary vary by at most 0.5M. A WordPress step under ~2M is not
-evidence on its own.
+source and is void. (Second correction below: it was not.)
 
 The code landed again together with a thin `call_plain`: with the
 general path inlined into it, its prologue and epilogue cost every
@@ -3342,3 +3339,21 @@ guards ~14, ~11 per argument checked, ~16 per argument copied, header
 `run_tape` (~140 with `take_up`). A return-side shape bit was costed and
 dropped: the return-type lookup it would skip is ~8 instructions against
 a ~3-instruction bit test.
+
+### Second correction: `php-server` is a `php-cli` binary (7 Dec 2026)
+
+`cargo build --release -p php-cli-server` does not relink
+`target/release/php-server`: that executable belongs to the `php-cli`
+crate (`crates/php-cli/Cargo.toml`). Every WordPress server above was
+copied after a build of `-p php-cli-server`, so each one was whatever
+the last `-p php-cli` release build had linked:
+
+* "Protocol cuts, first round": `srv-base` and `srv-new` are the same
+  file (`cmp`). Its WordPress line (+0.006%) is void.
+* `call_simple` (−0.087%) and `call_simple_method` (−0.06%): each server
+  came from the `php-cli` build of the code measured, so both stand; the
+  "same source differs by 1.1–1.6M" claim above is withdrawn.
+* The three-round comparison (2,188.56M -> 2,184.70M, −0.18%) stands:
+  `srv-fin` was built with `-p php-cli`.
+
+Build servers with `cargo build --release -p php-cli`.
