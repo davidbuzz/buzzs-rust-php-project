@@ -4205,3 +4205,53 @@ Laravel +0.02%. Suite 2,543 passed; PHPT gate clean with the JIT
 default, `BUZZS_JIT_HOT=1`, and `BUZZS_JIT_HOT=1 BUZZS_JIT_BODY=1`.
 This is the base for the next method-JIT step: calls made from machine
 code into machine code (the verdict above).
+
+### Calls into machine code: the first piece (7 Dec 2026, perf/vm-stack-mjit)
+
+Measured first (micro `/tmp/vs/jc.php`: `$s += g($i)` with `g($a) {
+return $a + 1; }`, and `h()` doing a little work and calling `g`;
+instructions a call, empty loop subtracted):
+
+| | g | h |
+|---|---|---|
+| ours, JIT off (planned call) | 343 | 1,014 |
+| ours, JIT on, before | 799 | 1,511 |
+| ours, JIT on, after | 312 | 1,006 |
+| C, JIT off | 109 | 432 |
+| C, tracing JIT | 33 | 124 |
+
+With the JIT on, calls got *slower*: a function compiled whole
+(`jit::native_call`, here `g`) had its call sites left unplanned on
+purpose, so every call took the prepared path (`prepare`, `run_call`,
+`compiled`), ~750 instructions around a native body of a few dozen.
+Now such a site gets a plan with leaf state `LEAF_NATIVE`, which takes
+`call_plain`'s existing leaf branch (no test added to other calls), and
+`call_native_whole` passes the int/float arguments from the caller's
+variables, literals and temporaries straight to the machine code, with
+no frame readied; anything else (a string, a reference, the code
+declining on overflow) makes the call the usual way. Neutral on
+WordPress (+0.01%, noise), Laravel (-0.004%) and the zend/suite
+acceptance sets (their hot calls of such functions are inside compiled
+loops already); the gain is for interpreted callers. Test
+`crates/php-vm/tests/native_whole_calls.rs`.
+
+What the rest of the work needs (design, not started), against C's
+tracing JIT at 33 a call:
+1. A JIT-to-JIT calling convention for functions compiled whole beyond
+   pure int/float ones: arguments in registers or the callee's slot
+   block, the callee's compiled variables in a VM-stack block the
+   caller reserves (stage 3.5's block, which the interpreter path could
+   not pay for, pays when no interpreter frame is made), the return
+   value in a register pair (tag, payload).
+2. Deoptimisation: a callee that leaves machine code mid-body must
+   materialise a real `Frame` from its block (the pattern
+   `light_materialize` already follows for light frames), and the
+   caller's trace must resume at its `DoCall` (`REENTER` exists for
+   trace call rows).
+3. Exceptions and destructors: a throw inside native code unwinds by
+   materialising frames up to the handler (php-src's JIT does the same
+   through `zend_jit_exception_in_interrupt_handler`).
+4. Coverage: the ~30 row kinds WordPress bodies need (`BindGlobalV`,
+   `CallInit`, `TypeCheckJmpC`, `FetchObjProp`, ...), each with a
+   native fast path and a call-out fallback, after 1-3, since body
+   traces entered from the interpreter cannot pay (see above).

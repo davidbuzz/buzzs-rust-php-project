@@ -641,6 +641,7 @@ mod php_vm_tests {
     mod generator_frames;
     mod generator_release;
     mod global_binds;
+    mod native_whole_calls;
     mod include_detach;
     mod include_globals;
     mod include_paths;

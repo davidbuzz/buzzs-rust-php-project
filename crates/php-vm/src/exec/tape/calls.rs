@@ -889,11 +889,19 @@ fn plan_store(code: &crate::opcode::Code, at: usize, site: usize, callee: Option
         {
             return;
         }
-        if native > super::jit::NATIVE_REFUSED {
-            set_plan(slot, None);
-            return;
-        }
     }
+    // A function that runs as machine code (`jit::native_call`) is called
+    // there from the plan ([`call_native_whole`]): leaf state
+    // [`LEAF_NATIVE`], which takes `call_plain`'s leaf branch, so the
+    // other calls pay no test for it. (It had no plan: its calls took the
+    // prepared path, `compiled`, ~750 instructions a call around a body
+    // of a few dozen.)
+    let native_whole = callee.as_ref().is_some_and(|c| {
+        c.uf.call_shape.native.get() > super::jit::NATIVE_REFUSED
+            && n == c.uf.params.len()
+            && n <= super::jit::NATIVE_MAX_ARGS
+            && c.uf.flags & flags::VARIADIC == 0
+    });
     let Some(c) = callee.filter(|c| plan_takes(&c.uf, n)) else {
         set_plan(slot, None);
         return;
@@ -968,6 +976,9 @@ fn plan_store(code: &crate::opcode::Code, at: usize, site: usize, callee: Option
     plan.method_scope = c.method_scope;
     plan.called = c.called;
     plan.shape = simple_shape(&plan);
+    if native_whole {
+        plan.leaf.set(LEAF_NATIVE);
+    }
     // (Kept out of `memory_get_usage()`, like the other run-time caches.)
     set_plan(slot, Some(php_memlimit::persistent(|| Box::new(plan))));
 }
@@ -1249,11 +1260,86 @@ pub(super) fn call_plain(vm: &mut Vm, code: &crate::opcode::Code, at: usize, pla
 /// when it is one, else as any other call.
 #[inline(never)]
 fn call_leaf(vm: &mut Vm, code: &OpArray, at: usize, plan: &Plan) -> bool {
+    if plan.leaf.get() == LEAF_NATIVE {
+        return call_native_whole(vm, code, plan) || call_nonleaf(vm, code, at, plan);
+    }
     // SAFETY: no light frame runs (a leaf makes no call).
     if unsafe { super::light_run(vm, code, plan) } != super::LIGHT_NONE {
         return true;
     }
     call_nonleaf(vm, code, at, plan)
+}
+
+/// [`Plan::leaf`] of a call whose callee runs as machine code
+/// ([`call_native_whole`]).
+const LEAF_NATIVE: u8 = 3;
+
+/// The planned call `plan` of a function compiled whole
+/// (`jit::native_call`), made from the caller's operands: each argument a
+/// variable, literal or temporary holding an int or a float, the result
+/// stored in the `DoCall`'s temporary and the caller resumed after it; no
+/// frame is readied. What [`compiled`] does for the prepared call, without
+/// the preparation. `false`, nothing changed, for anything else (another
+/// argument, an observer, the native code declining): the call is then
+/// made the usual way, on the interpreted body.
+#[inline(never)]
+fn call_native_whole(vm: &mut Vm, code: &OpArray, plan: &Plan) -> bool {
+    if vm.observer.enabled {
+        return false;
+    }
+    let Some(uf) = plan.uf.upgrade() else {
+        return false;
+    };
+    let n = plan.n as usize;
+    if n > super::jit::NATIVE_MAX_ARGS {
+        return false;
+    }
+    let mut args = [0i64; super::jit::NATIVE_MAX_ARGS];
+    let mut sig = 0u8;
+    {
+        let Some(caller) = vm.frames.last() else {
+            return false;
+        };
+        for k in 0..n {
+            let i = plan.idx[k] as usize;
+            let v = match plan.kinds[k] {
+                PLAN_CV => caller.slots.cvs().get(i).and_then(crate::vm::CvSlot::get),
+                PLAN_LIT => code.literals.get(i),
+                PLAN_TMP => caller.slots.tmps().get(i),
+                _ => None,
+            };
+            match v {
+                Some(Value::Int(x)) => args[k] = *x,
+                Some(Value::Float(f)) => {
+                    args[k] = i64::from_ne_bytes(f.to_bits().to_ne_bytes());
+                    sig |= 1 << k;
+                }
+                _ => return false,
+            }
+        }
+    }
+    let Some(r) = super::jit::native_call(&uf, &args[..n], sig) else {
+        return false;
+    };
+    let Some(caller) = vm.frames.last_mut() else {
+        return false;
+    };
+    // The sent temporaries are consumed (numbers: nothing to release).
+    for k in 0..n {
+        if plan.kinds[k] == PLAN_TMP {
+            if let Some(t) = caller.slots.tmps_mut().get_mut(plan.idx[k] as usize) {
+                *t = Value::Null;
+            }
+        }
+    }
+    caller.set_ip(plan.done);
+    if let Some(slot) = plan
+        .dst
+        .and_then(|d| caller.slots.tmps_mut().get_mut(d as usize))
+    {
+        crate::exec::spec::put_tmp(slot, r);
+    }
+    true
 }
 
 /// [`call_plain`] of a plan made on a real frame: the simple shapes, else
@@ -9094,7 +9180,7 @@ fn leaf_of(plan: &Plan) -> bool {
 fn light_settle(plan: &Plan) -> bool {
     match plan.leaf.get() {
         1 => return true,
-        2 => return false,
+        2 | LEAF_NATIVE => return false,
         _ => {}
     }
     if !matches!(
