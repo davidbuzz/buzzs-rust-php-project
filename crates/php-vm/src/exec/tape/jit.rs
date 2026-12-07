@@ -174,11 +174,11 @@ pub(super) unsafe fn reenter(f: *mut crate::vm::Frame, ctx: &JitCtx, rec: Reente
     if debug_on() {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let k = N.fetch_add(1, Ordering::Relaxed);
-        if k < 5 || k % 100_000 == 0 {
+        if k < 5 || k.is_multiple_of(100_000) {
             eprintln!("jit: reentry #{k} at={} r={r}", rec.ip);
         }
     }
-    let last = (ctx.tlen - 1) as i64;
+    let last = i64::try_from(ctx.tlen - 1).unwrap_or(i64::MAX);
     #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
     let to = |i: i64| -> *const Inst { unsafe { ctx.tbase.add(i.clamp(0, last) as usize) } };
     if r < -REPLAN {
@@ -189,7 +189,8 @@ pub(super) unsafe fn reenter(f: *mut crate::vm::Frame, ctx: &JitCtx, rec: Reente
         cell.store(usize::MAX, Ordering::Release);
         return to(-(r + 1));
     }
-    let poll_row = (r >> 32) as usize;
+    // (Not negative here: a negative `r` returned above.)
+    let poll_row = usize::try_from(r >> 32).unwrap_or(0);
     if poll_row != 0 {
         ctx.poll_row
             .set(unsafe { ctx.tbase.add((poll_row - 1).min(ctx.tlen - 1)) });
@@ -6010,6 +6011,7 @@ fn plan_scan(
             // else stays the interpreted row).
             match plan_ext(st, code, i) {
                 Some((c, m)) => (c, m, 1, None),
+                #[allow(clippy::single_match_else)] // the arm's own fallback chain
                 None => match ucall_rows_on()
                     .then(|| plan_split_row(st, code, i))
                     .flatten()
@@ -6866,7 +6868,8 @@ fn plan_scan(
                 let r = j + span[j] as usize;
                 if r < len && class[r] != 0 {
                     resume.push(head + r);
-                    #[allow(clippy::cast_sign_loss)] // the leaked site's address
+                    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+                    // the leaked site's address
                     // SAFETY: `lit_b` of a user-call row is its leaked
                     // `UserSite` (`plan_ucall_row`).
                     unsafe { &*(meta[j].lit_b as usize as *const UserSite) }
@@ -10581,6 +10584,7 @@ impl Emitter {
     }
 
     /// Emit the whole region (branches still need `resolve`).
+    #[allow(clippy::too_many_lines)] // the prologue, then the rows' loop
     fn emit(&mut self) {
         // The trampoline every entry goes through: it saves the
         // callee-saved registers the trace mirrors its bases in (`rbx`
@@ -12677,6 +12681,113 @@ fn plan_prop_row(
     plan_extra_row(code, inst).map(|(c, m, _)| (c, m))
 }
 
+/// Whether the coverage audit runs (`BUZZS_JIT_COVER=1`): read once per
+/// frame switch, before anything is formatted for it.
+#[allow(dead_code)] // the audit's hook in `run_tape` is not wired in here
+#[inline]
+pub(super) fn cover_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BUZZS_JIT_COVER").is_some_and(|v| v == "1"))
+}
+
+/// [`cover_audit`] of the running frame's function, named
+/// `<name>@<ops>` (kept out of `run_tape`'s code).
+#[allow(dead_code)] // the audit's hook in `run_tape` is not wired in here
+#[cold]
+#[inline(never)]
+pub(super) fn cover_frame(st: &St, code: &crate::opcode::Code, tape: &[Inst]) {
+    // SAFETY: `st.f` is the running frame.
+    if let Some(uf) = unsafe { &*st.f }.ufunc() {
+        let name = format!("{}@{}", uf.name.to_string_lossy(), code.ops.len());
+        cover_audit(st, code, tape, &name);
+    }
+}
+
+/// `exp/jit-cover`: with `BUZZS_JIT_COVER=1`, each function's tape is
+/// scanned once, on its 50th entry, as one region from its first row to
+/// its last, and the rows the trace planner has no code for are printed
+/// (`cover|<name>|<rows>|<op>|<reason>`, or `cover-ok|<name>|<rows>`);
+/// `cover-hot|<name>|<n>` at 1,000 and 10,000 entries.
+pub(super) fn cover_audit(st: &St, code: &crate::opcode::Code, tape: &[Inst], name: &str) {
+    thread_local! {
+        static SEEN: std::cell::RefCell<HashMap<usize, u32>> = std::cell::RefCell::new(HashMap::new());
+    }
+    if !cover_on() {
+        return;
+    }
+    // The tape of this op array (one row per op and the sentinel): the
+    // hook's `tape` is not refreshed on every frame switch.
+    if tape.len() != code.ops.len() + 1 {
+        return;
+    }
+    let key = std::ptr::from_ref(code) as usize;
+    let n = SEEN.with(|s| {
+        let mut s = s.borrow_mut();
+        let e = s.entry(key).or_insert(0);
+        *e += 1;
+        *e
+    });
+    if n == 1000 || n == 10000 {
+        eprintln!("cover-hot|{name}|{n}");
+    }
+    if n != 50 || tape.len() < 2 {
+        return;
+    }
+    let close = tape.len() - 2;
+    let mut out = Vec::new();
+    let _ = plan_scan(st, code, tape, 0, close, &mut Vec::new(), Some(&mut out));
+    // Parameter receipt and the return leave the region by design.
+    let bad: Vec<&String> = out
+        .iter()
+        .filter(|r| !(r.starts_with("Exit|") || r.contains("Recv")))
+        .collect();
+    if bad.is_empty() {
+        eprintln!("cover-ok|{name}|{}", tape.len());
+    }
+    for r in bad {
+        eprintln!("cover|{name}|{}|{r}", tape.len());
+    }
+}
+
+/// Why a call at op `i` got no row, for the coverage audit: the init op,
+/// the callee kind its cache holds, and the first op between it and its
+/// `DoCall` that is no plain value send.
+fn call_refusal(code: &crate::opcode::Code, i: usize) -> String {
+    let name = |o: Option<&Op>| {
+        o.map(|o| {
+            format!("{o:?}")
+                .split([' ', '(', '{'])
+                .next()
+                .unwrap_or("")
+                .to_owned()
+        })
+        .unwrap_or_default()
+    };
+    let init = name(code.ops.get(i));
+    let callee = match code.ops.get(i) {
+        Some(Op::InitFCall { .. }) => match super::calls::fcall_callee(code, i) {
+            Some(Func::User(_)) => "user",
+            Some(Func::Builtin(_)) => "builtin",
+            _ => "uncached",
+        },
+        _ => "-",
+    };
+    let mut ci = i + 1;
+    let mut n = 0;
+    let shape = loop {
+        match code.ops.get(ci) {
+            Some(Op::Send {
+                src: ArgSrc::Val(_) | ArgSrc::Place(_),
+            }) => n += 1,
+            Some(Op::Send { .. }) => break "send-other".to_owned(),
+            Some(Op::DoCall { .. }) => break format!("args{}", n.min(4)),
+            o => break format!("split:{}", name(o)),
+        }
+        ci += 1;
+    };
+    format!("{init}/{callee}/{shape}")
+}
+
 #[cfg(test)]
 mod layout_tests {
     use super::*;
@@ -14404,111 +14515,4 @@ mod layout_tests {
         assert_eq!(em.code[17..20], [0x4C, 0x21, 0xC8]); // and rax, r9
         assert_eq!(em.code.len(), 17 + 3 + 7 + 7);
     }
-}
-
-/// Whether the coverage audit runs (`BUZZS_JIT_COVER=1`): read once per
-/// frame switch, before anything is formatted for it.
-#[allow(dead_code)] // the audit's hook in `run_tape` is not wired in here
-#[inline]
-pub(super) fn cover_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("BUZZS_JIT_COVER").is_some_and(|v| v == "1"))
-}
-
-/// [`cover_audit`] of the running frame's function, named
-/// `<name>@<ops>` (kept out of `run_tape`'s code).
-#[allow(dead_code)] // the audit's hook in `run_tape` is not wired in here
-#[cold]
-#[inline(never)]
-pub(super) fn cover_frame(st: &St, code: &crate::opcode::Code, tape: &[Inst]) {
-    // SAFETY: `st.f` is the running frame.
-    if let Some(uf) = unsafe { &*st.f }.ufunc() {
-        let name = format!("{}@{}", uf.name.to_string_lossy(), code.ops.len());
-        cover_audit(st, code, tape, &name);
-    }
-}
-
-/// `exp/jit-cover`: with `BUZZS_JIT_COVER=1`, each function's tape is
-/// scanned once, on its 50th entry, as one region from its first row to
-/// its last, and the rows the trace planner has no code for are printed
-/// (`cover|<name>|<rows>|<op>|<reason>`, or `cover-ok|<name>|<rows>`);
-/// `cover-hot|<name>|<n>` at 1,000 and 10,000 entries.
-pub(super) fn cover_audit(st: &St, code: &crate::opcode::Code, tape: &[Inst], name: &str) {
-    thread_local! {
-        static SEEN: std::cell::RefCell<HashMap<usize, u32>> = std::cell::RefCell::new(HashMap::new());
-    }
-    if !cover_on() {
-        return;
-    }
-    // The tape of this op array (one row per op and the sentinel): the
-    // hook's `tape` is not refreshed on every frame switch.
-    if tape.len() != code.ops.len() + 1 {
-        return;
-    }
-    let key = std::ptr::from_ref(code) as usize;
-    let n = SEEN.with(|s| {
-        let mut s = s.borrow_mut();
-        let e = s.entry(key).or_insert(0);
-        *e += 1;
-        *e
-    });
-    if n == 1000 || n == 10000 {
-        eprintln!("cover-hot|{name}|{n}");
-    }
-    if n != 50 || tape.len() < 2 {
-        return;
-    }
-    let close = tape.len() - 2;
-    let mut out = Vec::new();
-    let _ = plan_scan(st, code, tape, 0, close, &mut Vec::new(), Some(&mut out));
-    // Parameter receipt and the return leave the region by design.
-    let bad: Vec<&String> = out
-        .iter()
-        .filter(|r| !(r.starts_with("Exit|") || r.contains("Recv")))
-        .collect();
-    if bad.is_empty() {
-        eprintln!("cover-ok|{name}|{}", tape.len());
-    }
-    for r in bad {
-        eprintln!("cover|{name}|{}|{r}", tape.len());
-    }
-}
-
-/// Why a call at op `i` got no row, for the coverage audit: the init op,
-/// the callee kind its cache holds, and the first op between it and its
-/// `DoCall` that is no plain value send.
-fn call_refusal(code: &crate::opcode::Code, i: usize) -> String {
-    let name = |o: Option<&Op>| {
-        o.map(|o| {
-            format!("{o:?}")
-                .split([' ', '(', '{'])
-                .next()
-                .unwrap_or("")
-                .to_owned()
-        })
-        .unwrap_or_default()
-    };
-    let init = name(code.ops.get(i));
-    let callee = match code.ops.get(i) {
-        Some(Op::InitFCall { .. }) => match super::calls::fcall_callee(code, i) {
-            Some(Func::User(_)) => "user",
-            Some(Func::Builtin(_)) => "builtin",
-            _ => "uncached",
-        },
-        _ => "-",
-    };
-    let mut ci = i + 1;
-    let mut n = 0;
-    let shape = loop {
-        match code.ops.get(ci) {
-            Some(Op::Send {
-                src: ArgSrc::Val(_) | ArgSrc::Place(_),
-            }) => n += 1,
-            Some(Op::Send { .. }) => break "send-other".to_owned(),
-            Some(Op::DoCall { .. }) => break format!("args{}", n.min(4)),
-            o => break format!("split:{}", name(o)),
-        }
-        ci += 1;
-    };
-    format!("{init}/{callee}/{shape}")
 }
