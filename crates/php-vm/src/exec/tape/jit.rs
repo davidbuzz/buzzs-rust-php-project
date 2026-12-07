@@ -82,14 +82,10 @@ use std::sync::atomic::AtomicBool;
 mod a64;
 mod nx;
 
-/// Whether traces may contain user-function call rows
-/// ([`plan_ucall_row`]): only with `BUZZS_JIT_UCALL=1`. Off by default:
-/// the call runs as a nested execution (a second `run_tape`, the base
-/// return), which costs ~256 instructions a call more than the
-/// interpreter's call inside its own loop (`nonleaf` 244M -> 295M, 7 Dec
-/// 2026, through the planned entry `ucall_planned`). A trace call only
-/// pays once the callee is compiled code called directly (method JIT
-/// step 2, perf/REDESIGN-FRAMES.md).
+/// Whether a user-call row leaves its call to the interpreter and the
+/// trace is entered again after it ([`reenter`]) rather than making the
+/// call as a nested execution: only with `BUZZS_JIT_REENTER=1` (the nested
+/// call is cheaper so far, 7 Dec 2026).
 fn reenter_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("BUZZS_JIT_REENTER").is_some_and(|v| v == "1"))
@@ -201,10 +197,30 @@ pub(super) unsafe fn reenter(f: *mut crate::vm::Frame, ctx: &JitCtx, rec: Reente
     to(r & 0xFFFF_FFFF)
 }
 
+/// Whether traces may contain user-function call rows at all.
 fn ucall_rows_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("BUZZS_JIT_UCALL").is_some_and(|v| v == "1"))
+    ucall_mode() != 0
 }
+
+/// How traces may contain user-function call rows ([`plan_ucall_row`]):
+/// `BUZZS_JIT_UCALL=0` never, `=1` always, unset (the default) only in a
+/// region with at least [`UCALL_MIN_NATIVE`] rows of machine code of its
+/// own per call row. A call row costs ~256 instructions a call more than
+/// the interpreter's call (the nested execution) and each native row
+/// saves ~40 (7 Dec 2026: a loop of the call alone 244M -> 296M, the call
+/// and ten int statements 341M -> 308M).
+fn ucall_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var_os("BUZZS_JIT_UCALL") {
+        Some(v) if v == "0" => 0,
+        Some(v) if v == "1" => 2,
+        _ => 1,
+    })
+}
+
+/// The native rows a region needs per user-call row when the rows are
+/// planned by default ([`ucall_mode`] 1).
+const UCALL_MIN_NATIVE: usize = 8;
 
 /// Whether a hook observer is installed (set once by `Vm::set_observer`).
 /// An observed call runs the function's `pass_two` observers on entry and
@@ -6273,6 +6289,26 @@ fn plan_scan(
 
     if debug_on() && has_ucall_row {
         eprintln!("jit:   ucall rows, resume at {resume:?}");
+    }
+    // Calls the interpreter makes cheaper than a trace does: worth it only
+    // with enough of the region running as machine code of its own (not a
+    // handler call: `C_ROW`, `C_ROWBR`) per call row.
+    if has_ucall_row && ucall_mode() == 1 {
+        let ucall = jit_row_ucall as *const () as usize;
+        let calls = (0..len)
+            .filter(|&j| {
+                class[j] == C_ROW && usize::try_from(meta[j].lit_a).is_ok_and(|a| a == ucall)
+            })
+            .count();
+        let native = class
+            .iter()
+            .filter(|&&c| c != 0 && c != C_ROW && c != C_ROWBR && c != C_NOP)
+            .count();
+        if native < UCALL_MIN_NATIVE * calls {
+            rej!(format!(
+                "{calls} user call(s) with only {native} native rows"
+            ));
+        }
     }
     guards.sort_by_key(|g| (g.base, g.off));
     // A pinned cell or constant fold is only as fresh as the runtime
