@@ -9,7 +9,11 @@
 //! the general planned call), `$this` as receiver, a private method, a
 //! receiver that becomes `null`, destructor order of an argument;
 //! literal arguments, calls without arguments, defaults filled in, and
-//! too few arguments. Expected output: PHP 8.5.
+//! too few arguments; static calls (`calls::call_simple_static`):
+//! `Name::`, `self::`, `parent::` and `static::` with late static binding
+//! forwarded, `parent::` and `self::` instance calls passing `$this`, one
+//! site reached from several classes, static variables, and an instance
+//! method called statically. Expected output: PHP 8.5.
 
 use php_vm::{Vm, VmOptions};
 use std::cell::RefCell;
@@ -396,6 +400,86 @@ zero t | 3 dy 1 | zero t 3 dy 2 lit 5 3 3 2 4
 U zero | 3 dy 1 | U zero 3 dy 2 lit 5 3 3 2 4
 zero t | 3 dy 5 | zero t 3 dy 6 lit 5 7 3 2 8
 ArgumentCountError
+"##
+    );
+}
+
+#[test]
+fn simple_planned_static_calls() {
+    let out = run(r##"<?php
+class A { public $v = 'a';
+  static function who($x = 'd') { return static::class . "/$x"; }
+  static function viaSelf($x) { return self::who($x) . ' ' . static::who() . ' ' . A::who($x, 1); }
+  function inst($x) { return get_class($this) . ":{$this->v}:$x"; }
+  function callInst($x) { return self::inst($x) . ' ' . static::inst('s'); }
+  static function cnt() { static $n = 0; return ++$n; } }
+class B extends A { public $v = 'b';
+  static function who($x = 'bd') { return 'B!' . parent::who($x); }
+  function inst($x) { return 'B>' . parent::inst($x); }
+  static function viaParent($x) { return parent::viaSelf($x) . ' | ' . parent::who('lit'); } }
+class C extends B { public $v = 'c'; }
+function f($o, $round) { return $o->callInst($round); }
+for ($round = 0; $round < 4; $round++) {
+  echo "round $round\n";
+  $x = "x$round";
+  echo A::viaSelf($x), "\n", B::viaSelf($x), "\n", C::viaSelf($x), "\n";
+  echo B::viaParent($x), "\n", C::viaParent($x), "\n";
+  foreach ([new A, new B, new C] as $o) { echo f($o, $round), "\n"; }
+  echo A::cnt(), B::cnt(), C::cnt(), "\n";
+  $arr = [1]; echo A::who($arr === [1] ? 'arr' : 'no'), "\n";
+  try { A::inst('static'); } catch (Error $e) { echo get_class($e), "\n"; }
+}
+"##);
+    assert_eq!(
+        out,
+        r##"round 0
+A/x0 A/d A/x0
+B/x0 B!B/bd A/x0
+C/x0 B!C/bd A/x0
+B/x0 B!B/bd A/x0 | B/lit
+C/x0 B!C/bd A/x0 | C/lit
+A:a:0 A:a:s
+B:b:0 B>B:b:s
+C:c:0 B>C:c:s
+123
+A/arr
+Error
+round 1
+A/x1 A/d A/x1
+B/x1 B!B/bd A/x1
+C/x1 B!C/bd A/x1
+B/x1 B!B/bd A/x1 | B/lit
+C/x1 B!C/bd A/x1 | C/lit
+A:a:1 A:a:s
+B:b:1 B>B:b:s
+C:c:1 B>C:c:s
+456
+A/arr
+Error
+round 2
+A/x2 A/d A/x2
+B/x2 B!B/bd A/x2
+C/x2 B!C/bd A/x2
+B/x2 B!B/bd A/x2 | B/lit
+C/x2 B!C/bd A/x2 | C/lit
+A:a:2 A:a:s
+B:b:2 B>B:b:s
+C:c:2 B>C:c:s
+789
+A/arr
+Error
+round 3
+A/x3 A/d A/x3
+B/x3 B!B/bd A/x3
+C/x3 B!C/bd A/x3
+B/x3 B!B/bd A/x3 | B/lit
+C/x3 B!C/bd A/x3 | C/lit
+A:a:3 A:a:s
+B:b:3 B>B:b:s
+C:c:3 B>C:c:s
+101112
+A/arr
+Error
 "##
     );
 }

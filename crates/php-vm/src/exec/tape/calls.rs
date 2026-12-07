@@ -581,19 +581,54 @@ pub(super) struct Plan {
     getter: u32,
     /// The address of the getter's class scope (its frame's scope).
     getter_scope: usize,
-    /// A function's call whose arguments are all compiled variables or
-    /// literals (or none), with no declared parameter type, variadic,
-    /// fetched argument or getter: what [`call_planned`] tests for those
-    /// settled once, when the plan is made, and the call made by
-    /// [`call_simple`].
-    simple: bool,
-    /// The same for a method's call on a variable or `$this` whose
-    /// method has a scope, made by [`call_simple_method`].
-    simple_method: bool,
+    /// The simple shape the call has, if any ([`Shape`]): what
+    /// [`call_planned`] tests for it settled once, when the plan is made.
+    shape: Shape,
 }
 
 /// [`Plan::getter`] of a callee that is no getter.
 const NO_GETTER: u32 = u32::MAX;
+
+/// The shape of a planned call ([`Plan::shape`]): the simple ones have
+/// arguments that are all compiled variables or literals (or none), no
+/// declared parameter type, variadic, fetched argument or getter.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    /// Any other call: [`call_general`].
+    General,
+    /// A function's: [`call_simple`].
+    Function,
+    /// A method's on a variable or `$this`, the method with a scope:
+    /// [`call_simple_method`].
+    Method,
+    /// `Name::name()`, `self::`, `parent::`, `static::`:
+    /// [`call_simple_static`].
+    Static,
+}
+
+/// The [`Shape`] of `plan`, worked out when it is made.
+fn simple_shape(plan: &Plan) -> Shape {
+    let plain_args = !plan.typed
+        && !plan.fetches
+        && plan.bound == plan.n
+        && plan.getter == NO_GETTER
+        && plan.kinds[..plan.n as usize]
+            .iter()
+            .all(|&k| k == PLAN_CV || k == PLAN_LIT);
+    if !plain_args {
+        return Shape::General;
+    }
+    match plan.kind {
+        PlanKind::Function => Shape::Function,
+        PlanKind::Method(Operand::Cv(_) | Operand::Unused)
+            if !plan.is_static && plan.method_scope.is_some() =>
+        {
+            Shape::Method
+        }
+        PlanKind::Static | PlanKind::Relative(_) => Shape::Static,
+        PlanKind::Method(_) => Shape::General,
+    }
+}
 
 /// What [`plan_store`] is told about a site's callee.
 struct PlanCallee {
@@ -878,8 +913,7 @@ fn plan_store(code: &crate::opcode::Code, at: usize, site: usize, callee: Option
         called: None,
         getter: NO_GETTER,
         getter_scope: 0,
-        simple: false,
-        simple_method: false,
+        shape: Shape::General,
     };
     plan.uf = Rc::downgrade(&c.uf);
     plan.uf_addr = Rc::as_ptr(&c.uf) as usize;
@@ -918,22 +952,7 @@ fn plan_store(code: &crate::opcode::Code, at: usize, site: usize, callee: Option
     }
     plan.method_scope = c.method_scope;
     plan.called = c.called;
-    // (No argument at all counts: `all_cv` is false for none.)
-    let plain_args = !plan.typed
-        && !plan.fetches
-        && plan.bound == plan.n
-        && plan.getter == NO_GETTER
-        && plan.kinds[..plan.n as usize]
-            .iter()
-            .all(|&k| k == PLAN_CV || k == PLAN_LIT);
-    plan.simple_method = plain_args
-        && !plan.is_static
-        && plan.method_scope.is_some()
-        && matches!(
-            plan.kind,
-            PlanKind::Method(Operand::Cv(_) | Operand::Unused)
-        );
-    plan.simple = plain_args && matches!(plan.kind, PlanKind::Function);
+    plan.shape = simple_shape(&plan);
     // (Kept out of `memory_get_usage()`, like the other run-time caches.)
     set_plan(slot, Some(php_memlimit::persistent(|| Box::new(plan))));
 }
@@ -1222,13 +1241,12 @@ fn call_leaf(vm: &mut Vm, code: &OpArray, at: usize, plan: &Plan) -> bool {
 #[inline(always)]
 #[allow(clippy::inline_always)] // tests and tail calls, twice
 fn call_nonleaf(vm: &mut Vm, code: &OpArray, at: usize, plan: &Plan) -> bool {
-    if plan.simple {
-        return call_simple(vm, code, plan);
+    match plan.shape {
+        Shape::Function => call_simple(vm, code, plan),
+        Shape::Method => call_simple_method(vm, code, at, plan),
+        Shape::Static => call_simple_static(vm, code, plan),
+        Shape::General => call_general(vm, code, at, plan),
     }
-    if plan.simple_method {
-        return call_simple_method(vm, code, at, plan);
-    }
-    call_general(vm, code, at, plan)
 }
 
 /// [`call_plain`] of any other plan ([`call_planned`]).
@@ -1240,8 +1258,8 @@ fn call_general(vm: &mut Vm, code: &OpArray, at: usize, plan: &Plan) -> bool {
     call_planned(vm, code, at, plan, None)
 }
 
-/// Whether the arguments of a simple plan ([`Plan::simple`],
-/// [`Plan::simple_method`]) pass as they are: every variable defined and
+/// Whether the arguments of a simple plan ([`Plan::shape`] `Function`,
+/// [`Plan::shape`] `Method`) pass as they are: every variable defined and
 /// no reference (a literal always passes).
 #[inline(always)]
 #[allow(clippy::inline_always)] // a loop over a few arguments, twice
@@ -1309,7 +1327,56 @@ fn simple_args_copy(
     }
 }
 
-/// [`call_planned`] of a [`Plan::simple_method`] plan: the receiver (a
+/// [`call_planned`] of a [`Plan::shape`] `Static` plan: the handles of
+/// [`plan_static_handles`] (the class the spec resolves to and the calling
+/// scope must be the plan's), the arguments copied as for
+/// [`call_simple`]. `false`, nothing changed, when the call cannot be made
+/// this way.
+#[inline(never)]
+fn call_simple_static(vm: &mut Vm, code: &OpArray, plan: &Plan) -> bool {
+    let live = vm.frames.len();
+    if vm.observer.enabled || live == 0 || live > 50_000 {
+        return false;
+    }
+    vm.frames.ensure_pooled(&vm.empty_code, &vm.empty_vars);
+    let (callers, pool) = vm.frames.split_pooled_mut(live);
+    let (Some(caller), Some(frame)) = (
+        callers.last_mut().map(|f| &mut **f),
+        pool.first_mut().map(|f| &mut **f),
+    ) else {
+        return false;
+    };
+    let Some((this, scope, late_bound)) = plan_static_handles(plan, caller) else {
+        return false;
+    };
+    let src = caller.slots.cvs();
+    if !simple_args_pass(src, plan) {
+        return false;
+    }
+    if frame.released_direct() && frame.ufn_addr() == plan.uf_addr {
+        frame.set_released_direct(false);
+    } else {
+        let Some(uf) = plan.uf.upgrade() else {
+            return false;
+        };
+        ready_frame_slow(frame, &uf);
+    }
+    simple_args_copy(frame.slots.cvs_mut(), src, &code.literals, plan);
+    fill(frame.this_mut(), this);
+    fill(frame.scope_mut(), scope);
+    fill(frame.called_mut(), late_bound);
+    frame.set_ret(plan.dst.map_or(RetTarget::Discard, RetTarget::Tmp));
+    frame.set_ip(plan.first_op);
+    if plan.defaults {
+        bind_planned_defaults(frame, plan, plan.n as usize);
+    }
+    frame.set_entered(false, code.strict_types, false, true, u32::from(plan.n));
+    caller.set_ip(plan.done);
+    vm.frames.enter_pooled(live);
+    true
+}
+
+/// [`call_planned`] of a [`Plan::shape`] `Method` plan: the receiver (a
 /// variable or `$this`) of the plan's class, called from its scope, each
 /// argument a compiled variable copied into the callee's, `$this` set
 /// with the scopes borrowed. A receiver of another class goes to
@@ -1384,7 +1451,7 @@ fn call_simple_method(vm: &mut Vm, code: &OpArray, at: usize, plan: &Plan) -> bo
     true
 }
 
-/// [`call_planned`] of a [`Plan::simple`] plan: a function, each argument
+/// [`call_planned`] of a [`Plan::shape`] `Function` plan: a function, each argument
 /// a compiled variable of the caller copied into the callee's, nothing
 /// else to test or set. `false`, nothing changed, when an argument is
 /// undefined or a reference, or the frame cannot be readied.
