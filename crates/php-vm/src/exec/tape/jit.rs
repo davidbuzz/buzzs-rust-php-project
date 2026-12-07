@@ -3303,6 +3303,97 @@ fn plan_split_row(st: &St, code: &crate::opcode::Code, i: usize) -> Option<(JitM
     Some((m, calls))
 }
 
+/// A row the interpreter runs with the VM (`run_vm_op`, the tape's
+/// `VmOp` exit): a frameless builtin call, `isset`/`empty`, `defined()` or
+/// `instanceof`, each of which writes only its result temporary. `site`
+/// is the op's index plus one. A decline changes nothing and side-exits to
+/// the op; a throw goes to [`crate::vm::Vm::jit_threw`] as a call row's.
+///
+/// # Safety
+/// `frame` is the running frame; `site` an op index of its op array plus
+/// one ([`plan_vm_row`]).
+unsafe extern "C" fn jit_row_vmop(
+    frame: *mut crate::vm::Frame,
+    _inst: *const Inst,
+    site: *const u8,
+) -> bool {
+    let vm_ptr = TRACE_VM.with(Cell::get);
+    if vm_ptr.is_null() {
+        return false;
+    }
+    // SAFETY: `TRACE_VM` names the live VM running this trace, whose
+    // current frame is `frame`.
+    let (vm, f) = unsafe { (&mut *vm_ptr, &mut *frame) };
+    let at = (site as usize).wrapping_sub(1);
+    // SAFETY: the running frame's op array, held by it.
+    let code: &crate::opcode::Code = unsafe { &*Rc::as_ptr(f.code()) };
+    let next = super::run_vm_op(vm, &code.ops, at);
+    if next == crate::exec::hot::DECLINED {
+        return false;
+    }
+    if next & super::CALL_THREW != 0 {
+        if let Some(t) = vm.tape_throw.take() {
+            f.set_ip(at);
+            vm.jit_threw = Some(t);
+            crate::interrupt::raise_safe_point();
+        }
+    }
+    true
+}
+
+/// Plans the op at `i` as a [`jit_row_vmop`] row, with the ops it covers
+/// and whether it may run user code (an error handler, `__isset`,
+/// `offsetExists`: planned as a call row is).
+fn plan_vm_row(st: &St, code: &crate::opcode::Code, i: usize) -> Option<(JitMeta, usize, bool)> {
+    // SAFETY: the frame outlives the plan (the trace runs in it).
+    let frame = unsafe { &*st.f };
+    if frame.ufunc().is_none() || frame.symtab_attached() {
+        return None;
+    }
+    let mut m = JitMeta {
+        class: C_ROW,
+        ka: KI,
+        kb: KI,
+        db: NO_DST,
+        sb: NO_DST,
+        slot: NO_DST,
+        sw: NO_DST,
+        lit_c: -1,
+        inc: true,
+        arith: ROW_VAL,
+        ..JitMeta::default()
+    };
+    let tmp = |t: u32| {
+        (t < code.num_tmps)
+            .then(|| t.checked_shl(SLOT_SHIFT))
+            .flatten()
+    };
+    let (dst, step, calls) = match code.ops.get(i)? {
+        Op::FramelessICall(fc) => {
+            let mut used = [NO_DST; 3];
+            let mut n = 0;
+            for v in &fc.vals[..usize::from(fc.argc).min(3)] {
+                if let Operand::Tmp(t) = v {
+                    used[n] = tmp(*t)?;
+                    n += 1;
+                }
+            }
+            (m.sb, m.slot, m.sw) = (used[0], used[1], used[2]);
+            (fc.dst, 1 + fc.tail(), true)
+        }
+        Op::Isset { dst, .. } | Op::Empty { dst, .. } => (Some(*dst), 1, true),
+        Op::Defined { dst, .. } => (*dst, 1, false),
+        Op::InstanceOf { dst, .. } => (Some(*dst), 1, false),
+        _ => return None,
+    };
+    if let Some(d) = dst {
+        m.db = tmp(d)?;
+    }
+    m.lit_a = i64::try_from(jit_row_vmop as *const () as usize).ok()?;
+    m.lit_b = i64::try_from(i + 1).ok()?;
+    Some((m, step, calls))
+}
+
 /// The handler row of the instruction at op `i`, for the rows the trace has
 /// no code of its own for, with the ops it covers: the handler's entry
 /// point in `lit_a` (the tape's own handler, `extern "C"` for this: the
@@ -5824,6 +5915,13 @@ fn plan_scan(
                 Some(m) => (C_CONSTI, m, 2, None),
                 None => skip!(format!("[{i}] $this::NAME not foldable")),
             }
+        } else if let Some((m, step, c)) =
+            (tape[i].op == TOp::VmOp && ucall_rows_on() && plan_vm_read(code, i).is_none())
+                .then(|| plan_vm_row(st, code, i))
+                .flatten()
+        {
+            has_ucall_row |= c;
+            (C_ROW, m, step, None)
         } else if tape[i].op == TOp::VmOp {
             // A read through the global scope; any other `VmOp` (a
             // frameless call with its handler) stays the interpreter's.
@@ -5961,6 +6059,11 @@ fn plan_scan(
             {
                 has_ucall_row |= c;
                 (C_ROW, m, 1, None)
+            } else if let Some((m, step, c)) =
+                ucall_rows_on().then(|| plan_vm_row(st, code, i)).flatten()
+            {
+                has_ucall_row |= c;
+                (C_ROW, m, step, None)
             } else {
                 skip!(format!("{:?} not whitelisted", tape[i].op))
             }
@@ -14272,7 +14375,7 @@ pub(super) fn cover_audit(st: &St, code: &crate::opcode::Code, tape: &[Inst], na
     // Parameter receipt and the return leave the region by design.
     let bad: Vec<&String> = out
         .iter()
-        .filter(|r| !(r.starts_with("Exit|") || r.starts_with("Step|") && r.contains("Recv")))
+        .filter(|r| !(r.starts_with("Exit|") || r.contains("Recv")))
         .collect();
     if bad.is_empty() {
         eprintln!("cover-ok|{name}|{}", tape.len());
