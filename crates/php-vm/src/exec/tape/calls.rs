@@ -760,14 +760,15 @@ fn plan_slot(code: &crate::opcode::Code, site: usize) -> Option<&PlanSlot> {
     code.tape.plans.get()?.get(site)
 }
 
-/// Whether plan site `site` has a plan: tested in line where the core
-/// loop's call exit is handled, so that a site without one (an
-/// accessor's, a builtin's) pays three loads and not a call.
+/// Plan site `site`'s slot, when it has a plan: tested in line where the
+/// core loop's call exit is handled, so that a site without one (an
+/// accessor's, a builtin's) pays three loads and not a call, and handed
+/// to [`call_plain`], which then does not look it up again.
 #[inline(always)]
 #[allow(clippy::inline_always)] // one test per call exit
-pub(super) fn has_plan(code: &crate::opcode::Code, site: usize) -> bool {
+pub(super) fn planned_slot(code: &crate::opcode::Code, site: usize) -> Option<&PlanSlot> {
     plan_slot(code, site)
-        .is_some_and(|slot| slot.try_borrow().is_ok_and(|p| matches!(*p, Some(Some(_)))))
+        .filter(|slot| slot.try_borrow().is_ok_and(|p| matches!(*p, Some(Some(_)))))
 }
 
 /// Whether plan site `site` has not been looked at for a plan yet.
@@ -1158,10 +1159,12 @@ fn plan_static_handles(plan: &Plan, caller: &crate::vm::Frame) -> Option<PlanHan
 /// class is not the plan's, or an argument is not a defined value its
 /// parameter takes as it is: the call is then made the usual way.
 #[inline(never)]
-pub(super) fn call_plain(vm: &mut Vm, code: &crate::opcode::Code, at: usize, site: usize) -> bool {
-    let Some(slot) = plan_slot(code, site) else {
-        return false;
-    };
+pub(super) fn call_plain(
+    vm: &mut Vm,
+    code: &crate::opcode::Code,
+    at: usize,
+    slot: &PlanSlot,
+) -> bool {
     // Borrowed while the frame is set up only: no PHP code runs in between
     // (a nested call of the same site finds the slot borrowed and is made
     // the usual way).

@@ -2562,8 +2562,8 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                         let site = unsafe { (*out.ip).p };
                         let planned = unsafe { (*out.ip).k } == calls::CALL_PLAN
                             && prep.is_none()
-                            && calls::has_plan(c, site)
-                            && calls::call_plain(vm, c, at, site);
+                            && calls::planned_slot(c, site)
+                                .is_some_and(|slot| calls::call_plain(vm, c, at, slot));
                         // The callee's tape taken up right here, without a
                         // round through the frame loop (`ZEND_VM_ENTER`):
                         // only from a tape without the JIT's back-edge
