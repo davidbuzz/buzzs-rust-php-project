@@ -14408,6 +14408,7 @@ mod layout_tests {
 
 /// Whether the coverage audit runs (`BUZZS_JIT_COVER=1`): read once per
 /// frame switch, before anything is formatted for it.
+#[allow(dead_code)] // the audit's hook in `run_tape` is not wired in here
 #[inline]
 pub(super) fn cover_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -14416,6 +14417,7 @@ pub(super) fn cover_on() -> bool {
 
 /// [`cover_audit`] of the running frame's function, named
 /// `<name>@<ops>` (kept out of `run_tape`'s code).
+#[allow(dead_code)] // the audit's hook in `run_tape` is not wired in here
 #[cold]
 #[inline(never)]
 pub(super) fn cover_frame(st: &St, code: &crate::opcode::Code, tape: &[Inst]) {

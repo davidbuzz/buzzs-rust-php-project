@@ -2536,24 +2536,6 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                     }
                 }
             }
-            // The coverage audit (`BUZZS_JIT_COVER=1`), at a frame switch:
-            // one flag read (a run-long local for it, or a test per
-            // segment, costs WordPress 0.3-1% in `run_tape`).
-            if jit::cover_on() {
-                // SAFETY: `fp` is the current frame.
-                let f = unsafe { &mut *fp };
-                let st = St {
-                    cvs: f.slots.cvs_mut().as_mut_ptr().cast(),
-                    tmps: f.slots.tmps_mut().as_mut_ptr().cast(),
-                    lits: lits.as_ptr().cast(),
-                    f: std::ptr::from_mut(f),
-                    vm: std::ptr::from_mut(vm),
-                    poll,
-                    prep: std::ptr::from_mut(&mut prep),
-                    tbase,
-                };
-                jit::cover_frame(&st, c, tape);
-            }
             loop {
                 // SAFETY: `fp` is the current frame (`vm.frames`' last
                 // live one), derived after the last use of the VM.
