@@ -702,6 +702,7 @@ mod php_vm_tests {
     mod return_types;
     mod send_place_args;
     mod serialize_output;
+    mod simple_calls;
     mod special_constants;
     mod special_func_lines;
     mod special_ops;
