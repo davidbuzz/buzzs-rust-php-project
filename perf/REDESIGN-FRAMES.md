@@ -3655,3 +3655,34 @@ the table, name check, reference clone and store: the table model's
 part. Test `crates/php-vm/tests/global_binds.rs` (main script changes,
 unsets and rebinds the variable between binds, deep calls, `$GLOBALS`
 reference rebinding, a top-level `eval`, a fiber, `extract()`).
+
+### Deferring the outer call of a nest: what stands in the way (7 Dec 2026)
+
+The design above (make the outer call at its `DoCall`, arguments read
+from the temporaries their `Send`s name) meets two obstacles found
+while sizing it:
+- opcache's optimizer reuses temporaries by liveness
+  (`optimizer/compact.rs`, `compact_tmps`), and a temporary is dead
+  after its `Send`: `f(g($a), h($b))` may compute `h`'s result into the
+  temporary `g`'s result was sent from. The deferral needs
+  `compact_tmps` (and the `live_tmps` ranges) to keep a sent temporary
+  live until its call's `DoCall` when the tape may defer that call.
+- an exception from an inner call: php-src releases the outer call's
+  sent arguments in `cleanup_unfinished_calls` before the live
+  temporaries (`cleanup_live_vars`), so destructors of arguments and
+  of other live temporaries run in that order; the deferred arguments,
+  sitting in temporaries, must be released first, in send order.
+Both are design work (a compiler/optimizer contract and an unwinding
+rule), each needing tests against 8.5's destructor order; with the
+gain capped at ~0.75% of WordPress, not started.
+
+### Acceptance after the day's work (7 Dec 2026, 0599ec23, plain release)
+
+`BACKEND=callgrind acceptance.py ... --goal target/perfwork/goal-x86.tsv`:
+PASS, 83 of 83 within 1.10x C. Closest: `suite:page_render` 1.09,
+`ops:new_obj` 1.05, `suite:builtins` 1.02. Against the 2 Dec plain run
+(`target/perfwork/acc-plain.txt`), `zend:mandel2` is +11% and
+`suite:arrays` +7%, but the branch's base (0cd0a5bf) counts the same
+as HEAD for these and for `page_render` (within 0.01%): they moved
+between 2 and 6 Dec, not here. Worth a bisect before `page_render`
+crosses 1.10.
