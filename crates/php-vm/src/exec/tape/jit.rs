@@ -7929,6 +7929,28 @@ const REX: u8 = 0x40; // a REX prefix without W (the bits below need it)
 const REX_R: u8 = 0x04;
 const REX_B: u8 = 0x01;
 
+/// The entry trampoline ([`Emitter::emit`]): `push rbx; push rbp; push
+/// r12; push r13; sub rsp, 8; call <the trace, right after>; add rsp, 8;
+/// pop r13; pop r12; pop rbp; pop rbx; ret`.
+#[rustfmt::skip]
+const TRAMPOLINE: [u8; 26] = [
+    0x53, 0x55, 0x41, 0x54, 0x41, 0x55,
+    0x48, 0x83, 0xEC, 0x08,
+    0xE8, 11, 0, 0, 0,
+    0x48, 0x83, 0xC4, 0x08,
+    0x41, 0x5D, 0x41, 0x5C, 0x5D, 0x5B, 0xC3,
+];
+
+/// What a helper call ends with: `pop r8`, then the bases back from their
+/// callee-saved mirrors (`mov rdi, rbx; mov rsi, rbp; mov r10, r12; mov
+/// r11, r13`).
+#[rustfmt::skip]
+const HELPER_RESTORE: [u8; 14] = [
+    0x41, 0x58,
+    0x48, 0x89, 0xDF, 0x48, 0x89, 0xEE,
+    0x4D, 0x89, 0xE2, 0x4D, 0x89, 0xEB,
+];
+
 impl Emitter {
     fn put(&mut self, b: &[u8]) {
         self.code.extend_from_slice(b);
@@ -9920,8 +9942,9 @@ impl Emitter {
     /// [`Emitter::emit_helper`]'s call alone: what the helper returned is
     /// in `eax`.
     fn emit_helper_call(&mut self, helper: usize, args: [HArg; 3], word: u32) {
-        // push rdi; push rsi; push r8; push r10; push r11
-        self.put(&[0x57, 0x56, 0x41, 0x50, 0x41, 0x52, 0x41, 0x53]);
+        // push r8 (the count: the one base that changes; one push keeps
+        // the stack on the call boundary as the trampoline left it).
+        self.put(&[0x41, 0x50]);
         self.helper_arg(0, args[0]);
         self.helper_arg(1, args[1]);
         self.helper_arg(2, args[2]);
@@ -9930,8 +9953,7 @@ impl Emitter {
         self.mov_ecx(word); // the fourth argument
         self.movabs_rax(helper as i64);
         self.put(&[0xFF, 0xD0]); // call rax
-                                 // pop r11; pop r10; pop r8; pop rsi; pop rdi
-        self.put(&[0x41, 0x5B, 0x41, 0x5A, 0x41, 0x58, 0x5E, 0x5F]);
+        self.put(&HELPER_RESTORE);
         if self.plan.has_calls {
             self.movabs_rdx(self.scratch);
         }
@@ -10560,10 +10582,22 @@ impl Emitter {
 
     /// Emit the whole region (branches still need `resolve`).
     fn emit(&mut self) {
+        // The trampoline every entry goes through: it saves the
+        // callee-saved registers the trace mirrors its bases in (`rbx`
+        // the variables, `rbp` the temporaries, `r12` the frame, `r13` the
+        // poll address), keeps the stack 8 bytes off the call boundary as
+        // the trace expects it (four pushes and `sub rsp, 8`), calls the
+        // trace, and restores them around its return value (`rax:rdx`).
+        // A helper call then restores the bases from the mirrors instead
+        // of saving them around itself.
+        self.put(&TRAMPOLINE);
         // Prologue, run once per compiled call: the poll address, the
         // iteration counter, and the entry guards (all exit at the
         // head so the interpreted step decides what to do instead).
+        self.put(&[REX_W, 0x89, 0xFB]); // mov rbx, rdi
+        self.put(&[REX_W, 0x89, 0xF5]); // mov rbp, rsi
         self.movabs(false, crate::interrupt::jit_poll_addr() as i64);
+        self.put(&[REX_W | REX_R | REX_B, 0x89, 0xDD]); // mov r13, r11
         self.put(&[REX | REX_R | REX_B, 0x31, 0xC0]); // xor r8d, r8d
         for k in 0..self.plan.guards.len() {
             let g = self.plan.guards[k];
@@ -10603,6 +10637,7 @@ impl Emitter {
             // source `rdx`). `4C 89 D2` would be the `89` form,
             // which moves the *other* way (`mov rdx, r10`).
             self.put(&[REX_W | REX_R, 0x8B, 0xD2]);
+            self.put(&[REX_W | REX_R | REX_B, 0x89, 0xD4]); // mov r12, r10
         }
         // With inlined calls in the region: the scratch buffer base in
         // `rdx` (every `KR` offset is relative to it) and the function-
@@ -13854,7 +13889,7 @@ mod layout_tests {
         );
         #[rustfmt::skip]
         let want: Vec<u8> = vec![
-            0x57, 0x56, 0x41, 0x50, 0x41, 0x52, 0x41, 0x53, // push rdi, rsi, r8, r10, r11
+            0x41, 0x50,                                     // push r8
             0x48, 0x8D, 0x87, 0x10, 0, 0, 0,                // lea rax, [rdi + 0x10]
             0x31, 0xC9,                                     // xor ecx, ecx
             0x48, 0x8D, 0x96, 0x20, 0, 0, 0,                // lea rdx, [rsi + 0x20]
@@ -13863,7 +13898,9 @@ mod layout_tests {
             0xB9, 7, 0, 0, 0,                               // mov ecx, 7
             0x48, 0xB8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, // movabs rax
             0xFF, 0xD0,                                     // call rax
-            0x41, 0x5B, 0x41, 0x5A, 0x41, 0x58, 0x5E, 0x5F, // pop r11, r10, r8, rsi, rdi
+            0x41, 0x58,                                     // pop r8
+            0x48, 0x89, 0xDF, 0x48, 0x89, 0xEE,             // mov rdi, rbx; mov rsi, rbp
+            0x4D, 0x89, 0xE2, 0x4D, 0x89, 0xEB,             // mov r10, r12; mov r11, r13
             0x85, 0xC0,                                     // test eax, eax
             0x0F, 0x85, 0, 0, 0, 0,                         // jnz (patched by `resolve`)
         ];
@@ -14369,6 +14406,26 @@ mod layout_tests {
     }
 }
 
+/// Whether the coverage audit runs (`BUZZS_JIT_COVER=1`): read once per
+/// frame switch, before anything is formatted for it.
+#[inline]
+pub(super) fn cover_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BUZZS_JIT_COVER").is_some_and(|v| v == "1"))
+}
+
+/// [`cover_audit`] of the running frame's function, named
+/// `<name>@<ops>` (kept out of `run_tape`'s code).
+#[cold]
+#[inline(never)]
+pub(super) fn cover_frame(st: &St, code: &crate::opcode::Code, tape: &[Inst]) {
+    // SAFETY: `st.f` is the running frame.
+    if let Some(uf) = unsafe { &*st.f }.ufunc() {
+        let name = format!("{}@{}", uf.name.to_string_lossy(), code.ops.len());
+        cover_audit(st, code, tape, &name);
+    }
+}
+
 /// `exp/jit-cover`: with `BUZZS_JIT_COVER=1`, each function's tape is
 /// scanned once, on its 50th entry, as one region from its first row to
 /// its last, and the rows the trace planner has no code for are printed
@@ -14378,8 +14435,7 @@ pub(super) fn cover_audit(st: &St, code: &crate::opcode::Code, tape: &[Inst], na
     thread_local! {
         static SEEN: std::cell::RefCell<HashMap<usize, u32>> = std::cell::RefCell::new(HashMap::new());
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("BUZZS_JIT_COVER").is_some_and(|v| v == "1")) {
+    if !cover_on() {
         return;
     }
     // The tape of this op array (one row per op and the sentinel): the
