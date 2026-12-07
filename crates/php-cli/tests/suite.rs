@@ -640,6 +640,7 @@ mod php_vm_tests {
     mod gc_release_roots;
     mod generator_frames;
     mod generator_release;
+    mod global_binds;
     mod include_detach;
     mod include_globals;
     mod include_paths;

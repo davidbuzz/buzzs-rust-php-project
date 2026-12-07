@@ -3629,3 +3629,29 @@ so these sites need the deferral designed above (the outer call made at
 its `DoCall`, temporaries computed in between read from their slots);
 sized at ~27k calls a round x ~600 instructions, ~0.75% of WordPress at
 most, spread over many argument shapes.
+
+### `global` bind: the main-frame proof remembered (7 Dec 2026)
+
+`Vm::bind_global_cached` proved on every bind which frame is the
+global scope's newest, that its table attachment and recorded slots
+fit, and where its variable of the name is. Now that proof is kept per
+cache entry (`Vm::global_proof`: epoch, name, frame index, variable)
+and only the variable's value (undefined, or the bound reference) is
+compared again. It lapses through a thread-local epoch
+(`bump_global_scope_epoch`), bumped when:
+- the root stack pops below the watched frame's callees
+  (`FrameStack::lowered`, a compare on each frame release; the frame can
+  run again, include another file, ...);
+- a fiber switches stacks (the resumer's frames may run without a pop);
+- a table is attached or detached (`attach_symbol_table`,
+  `detach_symbol_table`, `set_symtab_attached`,
+  `attach_globals_symbol_table`), and at request reset.
+
+WordPress 2,149.8M -> 2,146.4M (-0.16%, 3 rounds; 17.7k bumps for
+173k binds, bind 225 -> 194 inclusive); Laravel +0.016% (the compare
+on each release). Micro `fglobal` 840 -> 798. What is left in the bind
+(~130 straight-line) is the literal, cache entry, `RefCell` borrow of
+the table, name check, reference clone and store: the table model's
+part. Test `crates/php-vm/tests/global_binds.rs` (main script changes,
+unsets and rebinds the variable between binds, deep calls, `$GLOBALS`
+reference rebinding, a top-level `eval`, a fiber, `extract()`).

@@ -297,7 +297,12 @@ impl Vm {
             std::mem::replace(&mut self.native_stack_base, fiber_base),
             std::mem::replace(&mut self.native_stack_size, fiber_stack),
         );
+        // Another stack runs (and, after the switch back, the resumer's
+        // frames may have run without returning to below the global
+        // scope's frame): the `global` bind's proofs lapse.
+        crate::vm::bump_global_scope_epoch();
         let finished = co.resume();
+        crate::vm::bump_global_scope_epoch();
         let updated_base = std::mem::replace(&mut self.native_stack_base, saved_stack.0);
         with(fiber, |d| d.native_stack_base = updated_base);
         self.native_stack_size = saved_stack.1;

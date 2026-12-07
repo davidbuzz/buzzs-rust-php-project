@@ -148,6 +148,30 @@ fn mapped_slot(
     }
 }
 
+thread_local! {
+    /// Bumped whenever global-scope code may run again or a frame's
+    /// symbol-table attachment changes ([`bump_global_scope_epoch`]): what
+    /// [`Vm::bind_global_cached`] proved about the global-scope frame
+    /// (`Vm::global_proof`) holds while it is unchanged.
+    static GLOBAL_SCOPE_EPOCH: std::cell::Cell<u32> = const { std::cell::Cell::new(1) };
+}
+
+/// The current [`GLOBAL_SCOPE_EPOCH`].
+#[inline(always)]
+#[allow(clippy::inline_always)] // one load on each warm `global` bind
+pub(crate) fn global_scope_epoch() -> u32 {
+    GLOBAL_SCOPE_EPOCH.get()
+}
+
+/// Forgets every proof [`Vm::bind_global_cached`] keeps
+/// (`Vm::global_proof`): the global-scope frame is about to run again,
+/// or a frame's symbol table was attached or detached.
+#[cold]
+#[inline(never)]
+pub(crate) fn bump_global_scope_epoch() {
+    GLOBAL_SCOPE_EPOCH.set(GLOBAL_SCOPE_EPOCH.get().wrapping_add(1).max(1));
+}
+
 /// The attached table's slot of each compiled variable
 /// ([`FrameCold::symtab_slots`]) of a frame with the rare state `cold`,
 /// and the table they are of (null: none). On the field, so that the
@@ -961,6 +985,11 @@ pub struct FrameStack {
     #[allow(clippy::vec_box)] // the boxes are the point: frames that never move
     vec: Vec<Box<Frame>>,
     live: usize,
+    /// One more than the index of the global-scope frame a proof of
+    /// [`Vm::bind_global_cached`] was made for, plus one (0: none): once
+    /// fewer frames than this are live, that frame is the newest again
+    /// and may run, so the proofs are forgotten ([`Self::lowered`]).
+    watch: usize,
 }
 
 impl FrameStack {
@@ -968,13 +997,31 @@ impl FrameStack {
         Self {
             vec: Vec::with_capacity(128),
             live: 0,
+            watch: 0,
         }
+    }
+
+    /// The live count went down: past the watched global-scope frame's
+    /// callees, it forgets the proofs made about that frame.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // one compare on each frame's release
+    fn lowered(&mut self) {
+        if self.live < self.watch {
+            self.watch = 0;
+            bump_global_scope_epoch();
+        }
+    }
+
+    /// Watches the global-scope frame at `top` ([`Self::lowered`]).
+    pub(crate) fn watch_scope_top(&mut self, top: usize) {
+        self.watch = self.watch.max(top + 2);
     }
 
     pub fn with_capacity(cap: usize) -> Self {
         Self {
             vec: Vec::with_capacity(cap),
             live: 0,
+            watch: 0,
         }
     }
 
@@ -1085,6 +1132,7 @@ impl FrameStack {
     pub(crate) fn enter_pooled(&mut self, live: usize) {
         debug_assert!(live < self.vec.len());
         self.live = live + 1;
+        self.lowered();
     }
 
     /// Takes the top frame, already released in place, off the live ones
@@ -1093,6 +1141,7 @@ impl FrameStack {
     #[allow(clippy::inline_always)] // a store
     pub(crate) fn leave_released(&mut self) {
         self.live -= 1;
+        self.lowered();
     }
 
     #[inline(always)]
@@ -1159,6 +1208,7 @@ impl FrameStack {
             return None;
         }
         self.live -= 1;
+        self.lowered();
         Some(*self.vec.remove(self.live))
     }
 
@@ -1196,6 +1246,7 @@ impl FrameStack {
     #[inline]
     pub(crate) fn pop_box(&mut self) -> Option<Box<Frame>> {
         self.live = self.live.checked_sub(1)?;
+        self.lowered();
         Some(self.vec.remove(self.live))
     }
 
@@ -1213,6 +1264,7 @@ impl FrameStack {
     ) -> Option<Box<Frame>> {
         let top = self.live.checked_sub(1)?;
         self.live = top;
+        self.lowered();
         Some(match spare {
             Some(b) => std::mem::replace(&mut self.vec[top], b),
             None if top + 1 == self.vec.len() => self.vec.pop()?,
@@ -1227,6 +1279,7 @@ impl FrameStack {
     pub fn truncate(&mut self, len: usize) {
         if len < self.live {
             self.live = len;
+            self.lowered();
             self.vec.truncate(len);
         }
     }
@@ -1234,6 +1287,7 @@ impl FrameStack {
     #[inline]
     pub fn clear(&mut self) {
         self.live = 0;
+        self.lowered();
         self.vec.clear();
     }
 
@@ -1382,6 +1436,7 @@ impl FrameStack {
     ) {
         if self.live > 0 {
             self.live -= 1;
+            self.lowered();
             self.vec[self.live].clear_builtin_for_reuse(empty_code, empty_vars);
         }
     }
@@ -1423,6 +1478,7 @@ impl FrameStack {
     pub(crate) fn pop_cleared_top(&mut self) {
         if self.live > 0 {
             self.live -= 1;
+            self.lowered();
             if self.vec.len() > self.live + 128 {
                 self.trim_pool();
             }
@@ -1438,6 +1494,7 @@ impl FrameStack {
     pub(crate) fn pop_cleared_at(&mut self, top: usize) {
         debug_assert_eq!(self.live, top + 1);
         self.live = top;
+        self.lowered();
         if self.vec.len() > top + 128 {
             self.trim_pool();
         }
@@ -1701,7 +1758,11 @@ impl std::ops::IndexMut<usize> for FrameStack {
 impl From<Vec<Box<Frame>>> for FrameStack {
     fn from(v: Vec<Box<Frame>>) -> Self {
         let live = v.len();
-        Self { vec: v, live }
+        Self {
+            vec: v,
+            live,
+            watch: 0,
+        }
     }
 }
 
@@ -2779,6 +2840,7 @@ impl Frame {
     #[inline(always)]
     #[allow(clippy::inline_always)] // a field write
     pub fn set_symtab_attached(&mut self, v: bool) {
+        bump_global_scope_epoch();
         self.symtab_attached = v;
     }
 
@@ -4718,6 +4780,7 @@ impl Frame {
     /// Attaches the symbol table to this frame on demand (`zend_attach_symbol_table`),
     /// populating it from the current CV slots.
     pub fn attach_symbol_table(&mut self) {
+        bump_global_scope_epoch();
         if self.symtab_attached {
             return;
         }
@@ -4763,6 +4826,7 @@ impl Frame {
     /// not compiled variables stay in it. The next attach copies the CVs
     /// back in.
     pub fn detach_symbol_table(&mut self) {
+        bump_global_scope_epoch();
         if !self.symtab_attached {
             return;
         }
@@ -5454,6 +5518,14 @@ pub struct Vm {
     /// op array can take its address while the entry names it.
     pub(crate) global_main_cv:
         Box<[(usize, std::rc::Weak<Code>, u32); crate::place::GLOBAL_SLOT_CACHE]>,
+    /// Beside each [`Vm::global_slot_cache`] entry: what
+    /// [`Vm::bind_global_cached`] last proved about the global-scope
+    /// frame for it: (the [`global_scope_epoch`] of the proof, the name
+    /// literal's address, the frame's index on the root stack, its
+    /// variable of the name or [`NO_MAIN_CV`]). While the epoch is
+    /// unchanged that frame has not run, nor had its table attached or
+    /// detached, so only its variable's value is compared again.
+    pub(crate) global_proof: Box<[(u32, usize, u32, u32); crate::place::GLOBAL_SLOT_CACHE]>,
     /// The index [`Vm::scope_top_in`] found last: tried first, as a
     /// guess its check settles (a WordPress page runs its functions above
     /// several top-level `include` frames, and walked them on each
@@ -5821,6 +5893,7 @@ impl Vm {
     /// function called from it then read through `$GLOBALS`.
     #[inline]
     pub(crate) fn attach_globals_symbol_table(&mut self) {
+        bump_global_scope_epoch();
         let Some(top) = self.global_scope_top() else {
             return;
         };
@@ -5890,7 +5963,7 @@ impl Vm {
     /// it first. `false`, nothing changed, otherwise: the generic bind
     /// runs.
     pub(crate) fn bind_global_cached(&mut self, cv: u32, lit: u32) -> bool {
-        let r = {
+        let (r, watch) = {
             let Some(cur) = self.frames.last() else {
                 return false;
             };
@@ -5927,95 +6000,131 @@ impl Vm {
             ) {
                 return true;
             }
-            // (A `global` statement runs in a function: the global scope's
-            // frame is below it, on the root stack.)
-            if self.resumers.is_empty() && self.frames.len() < 2 {
-                return false;
-            }
-            // The frame the generic bind would synchronise, on the root
-            // stack (by the fields: a borrow apart from `global_main_cv`).
+            // What the last full proof for this entry found, while no
+            // global-scope code ran since and no table was attached or
+            // detached (`global_scope_epoch`): the same frame, and its
+            // variable of the name still undefined or this reference.
+            let proof = self.global_proof[e];
             let root = self.resumers.first().unwrap_or(&self.frames);
-            let Some(top) =
-                Self::scope_top_in(root, Rc::as_ptr(&self.globals), &self.global_top_hint)
-            else {
-                return false;
-            };
-            let Some(main) = root.get(top) else {
-                return false;
-            };
-            // A `global` statement does not attach the main frame's
-            // symbol table any more: the cold bind (`Vm::global_slot_lazy_ref`)
-            // shares one reference between the global slot and main's
-            // compiled variable, and the checks below prove that state
-            // still holds. An attached frame (include/`eval`, or one
-            // attached by an older path) keeps its own check.
-            let attached = main.symtab_attached;
-            if !Rc::ptr_eq(&main.vars_store, &self.globals)
-                || (attached
-                    && !std::ptr::eq(symtab_map(&main.cold).1, Rc::as_ptr(&main.vars_store)))
+            if proof.0 == global_scope_epoch()
+                && proof.1 == addr
+                && root.get(proof.2 as usize).is_some_and(|main| {
+                    Rc::ptr_eq(&main.vars_store, &self.globals)
+                        && (proof.3 == NO_MAIN_CV
+                            || match main.slots.cvs().get(proof.3 as usize).and_then(CvSlot::get) {
+                                None => true,
+                                Some(Value::Reference(m)) => PhpRef::ptr_eq(m, r),
+                                Some(_) => false,
+                            })
+                })
             {
-                return false;
-            }
-            // The main frame's variable of this name, if it has one: the
-            // one whose recorded slot is `idx` (none recorded: each
-            // variable has the slot of its own number).
-            //
-            // A variable at another slot is found by its name: the slot
-            // the table has under that name is `idx`, so the variable
-            // recorded at `idx` is the one of that name, if any
-            // (`OpArray::cv_named`, not a scan of the recorded slots).
-            let names = &main.code.cv_names;
-            let main_slots = symtab_map(&main.cold).0;
-            let main_cv = if !attached {
-                // The unattached main frame's variable of this name, by
-                // its name: the table's slot under it is `idx`, and the
-                // frame's recorded slot list is not live until the
-                // attach (`Frame::with_vars` pre-records it, the map is
-                // checked at the attach). Remembered per cache entry for
-                // this main code; its name is compared below.
-                let entry = &mut self.global_main_cv[e];
-                if entry.0 == addr && std::ptr::eq(entry.1.as_ptr(), Rc::as_ptr(&main.code)) {
-                    (entry.2 != NO_MAIN_CV).then_some(entry.2 as usize)
-                } else {
-                    main_cv_miss(entry, addr, &main.code, bytes).map(|i| i as usize)
-                }
-            } else if main_slots.is_empty() {
-                (idx < names.len()).then_some(idx)
+                (r.clone(), None)
             } else {
-                // The name's variable in this code, as found last time
-                // (`global_main_cv`), else by name.
-                let entry = &mut self.global_main_cv[e];
-                let cached =
+                // (A `global` statement runs in a function: the global scope's
+                // frame is below it, on the root stack.)
+                if self.resumers.is_empty() && self.frames.len() < 2 {
+                    return false;
+                }
+                // The frame the generic bind would synchronise, on the root
+                // stack (by the fields: a borrow apart from `global_main_cv`).
+                let root = self.resumers.first().unwrap_or(&self.frames);
+                let Some(top) =
+                    Self::scope_top_in(root, Rc::as_ptr(&self.globals), &self.global_top_hint)
+                else {
+                    return false;
+                };
+                let Some(main) = root.get(top) else {
+                    return false;
+                };
+                // A `global` statement does not attach the main frame's
+                // symbol table any more: the cold bind (`Vm::global_slot_lazy_ref`)
+                // shares one reference between the global slot and main's
+                // compiled variable, and the checks below prove that state
+                // still holds. An attached frame (include/`eval`, or one
+                // attached by an older path) keeps its own check.
+                let attached = main.symtab_attached;
+                if !Rc::ptr_eq(&main.vars_store, &self.globals)
+                    || (attached
+                        && !std::ptr::eq(symtab_map(&main.cold).1, Rc::as_ptr(&main.vars_store)))
+                {
+                    return false;
+                }
+                // The main frame's variable of this name, if it has one: the
+                // one whose recorded slot is `idx` (none recorded: each
+                // variable has the slot of its own number).
+                //
+                // A variable at another slot is found by its name: the slot
+                // the table has under that name is `idx`, so the variable
+                // recorded at `idx` is the one of that name, if any
+                // (`OpArray::cv_named`, not a scan of the recorded slots).
+                let names = &main.code.cv_names;
+                let main_slots = symtab_map(&main.cold).0;
+                let main_cv = if !attached {
+                    // The unattached main frame's variable of this name, by
+                    // its name: the table's slot under it is `idx`, and the
+                    // frame's recorded slot list is not live until the
+                    // attach (`Frame::with_vars` pre-records it, the map is
+                    // checked at the attach). Remembered per cache entry for
+                    // this main code; its name is compared below.
+                    let entry = &mut self.global_main_cv[e];
                     if entry.0 == addr && std::ptr::eq(entry.1.as_ptr(), Rc::as_ptr(&main.code)) {
+                        (entry.2 != NO_MAIN_CV).then_some(entry.2 as usize)
+                    } else {
+                        main_cv_miss(entry, addr, &main.code, bytes).map(|i| i as usize)
+                    }
+                } else if main_slots.is_empty() {
+                    (idx < names.len()).then_some(idx)
+                } else {
+                    // The name's variable in this code, as found last time
+                    // (`global_main_cv`), else by name.
+                    let entry = &mut self.global_main_cv[e];
+                    let cached = if entry.0 == addr
+                        && std::ptr::eq(entry.1.as_ptr(), Rc::as_ptr(&main.code))
+                    {
                         (entry.2 != NO_MAIN_CV).then_some(entry.2)
                     } else {
                         main_cv_miss(entry, addr, &main.code, bytes)
                     };
-                match cached {
-                    Some(i)
-                        if main_slots
-                            .get(i as usize)
-                            .is_some_and(|&s| s as usize == idx) =>
-                    {
-                        Some(i as usize)
+                    match cached {
+                        Some(i)
+                            if main_slots
+                                .get(i as usize)
+                                .is_some_and(|&s| s as usize == idx) =>
+                        {
+                            Some(i as usize)
+                        }
+                        // Recorded elsewhere: the generic bind.
+                        Some(_) => return false,
+                        None => None,
                     }
-                    // Recorded elsewhere: the generic bind.
-                    Some(_) => return false,
-                    None => None,
+                };
+                if let Some(i) = main_cv {
+                    if names.get(i).is_none_or(|n| n != name) {
+                        return false;
+                    }
+                    match main.slots.cvs().get(i).and_then(CvSlot::get) {
+                        None => {}
+                        Some(Value::Reference(m)) if PhpRef::ptr_eq(m, r) => {}
+                        Some(_) => return false,
+                    }
                 }
-            };
-            if let Some(i) = main_cv {
-                if names.get(i).is_none_or(|n| n != name) {
+                let (Ok(t), Ok(v)) = (
+                    u32::try_from(top),
+                    u32::try_from(main_cv.unwrap_or(NO_MAIN_CV as usize)),
+                ) else {
                     return false;
-                }
-                match main.slots.cvs().get(i).and_then(CvSlot::get) {
-                    None => {}
-                    Some(Value::Reference(m)) if PhpRef::ptr_eq(m, r) => {}
-                    Some(_) => return false,
-                }
+                };
+                self.global_proof[e] = (global_scope_epoch(), addr, t, v);
+                (r.clone(), Some(top))
             }
-            r.clone()
         };
+        // Watched from now on: the proof lapses once that frame can run.
+        if let Some(top) = watch {
+            match self.resumers.first_mut() {
+                Some(root) => root.watch_scope_top(top),
+                None => self.frames.watch_scope_top(top),
+            }
+        }
         // The commonest bind: a `global` statement at the top of a
         // function, into its undefined variable of a frame without a
         // symbol table: stored as it is (nothing to release, nothing to

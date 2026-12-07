@@ -285,6 +285,8 @@ impl Vm {
         for m in self.global_main_cv.iter_mut() {
             *m = (0, std::rc::Weak::new(), 0);
         }
+        *self.global_proof = [(0, 0, 0, 0); crate::place::GLOBAL_SLOT_CACHE];
+        crate::vm::bump_global_scope_epoch();
 
         // 1. User functions: their static variables are cleared and they
         // leave the table, internal functions stay; one pass over the
