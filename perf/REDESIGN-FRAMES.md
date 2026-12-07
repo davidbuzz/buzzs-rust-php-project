@@ -3547,3 +3547,38 @@ of its own.
 So no single per-op function is a large lever either: the gap to C is
 spread over the interpreter's ops, the call/return protocol and the
 global-variable design, each needing a structural change.
+
+### Freeing, allocation and array literals against C (7 Dec 2026, srv-pop)
+
+Same four WordPress pages; ours 2,168.4M (`/tmp/vs/wpp.cg`), C 731.1M
+(`/tmp/vs/wpc.cg`, opcache, JIT off).
+
+- **Array frees: same count, ~2x the cost.** Ours 242k
+  (`free_array_with` 105k top + 95.5k nested, `free_array` 42k), C 249k
+  (`zend_array_destroy` 146k + 103k nested). Top-level inclusive ~134M
+  against C's ~45-80M. `free_array_with`'s element loop is ~10
+  instructions an element (C ~6), plus two deallocations a table
+  (box and data). No count to cut.
+- **Allocator.** `__rust_alloc` 845k calls at 45, `__rust_dealloc` 846k
+  at 51 (3.7% of the request, self). The threaded dealloc's 48
+  instructions line by line: `THREADED` load, TLS `ATTACHED`, layout
+  to size class (alignment test, rounding, table), chunk-map bit test,
+  chunk header heap compare, free-list push, `owned` charge, `frees`
+  bump. Only the bump and a test or two are optional (~5 a call,
+  ~0.2%); the chunk-map test is what makes reading the chunk header
+  sound for blocks from `inner`/mimalloc.
+- **Array literals** (`array_add*`, ~20M inclusive, 0.9%): a
+  string-keyed add costs 114 own + 51 `add_new_str` against C's
+  ~81 (`ADD_ARRAY_ELEMENT` handler + `zend_hash_update`), but only
+  ~90k adds a round: ~0.2% at best.
+- `HashTable::clone` 138k (C `zend_array_dup` 136k), 257 a copy:
+  parity per copy (see 4 Dec).
+
+Micro `/tmp/vs/afree.php` (build and drop a five-element literal with a
+nested two-element array, JIT off): ours 1,244 an iteration, C 591;
+the build side is ~2/3 of the difference.
+
+None of these is above ~0.5% of WordPress as a mechanical cut; the
+list of per-op levers is exhausted at this size. What is left is the
+structural work already listed: the `global` table model, the per-op
+check tax decided at tape-build time, and machine-code calls.
