@@ -3296,6 +3296,7 @@ with the scopes borrowed, as the general path does.
 |---|---|---|
 | `$o->m($x, $y)` / `$this->m($x, $y)` | 807 / 791 | 724 / 708 |
 | Laravel route:list / PHPUnit | 706.64M / 1,247.15M | 706.42M / 1,246.86M (−0.03% / −0.023%) |
+| WordPress, 4 warm requests | 2,186.26M | 2,184.90M (−0.06%) |
 
 Test: `crates/php-vm/tests/simple_calls.rs` (copy-on-write arguments,
 reference and undefined arguments, recursion, four classes at one site,
