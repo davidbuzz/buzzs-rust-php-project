@@ -3470,3 +3470,34 @@ by-value parameter and declines a by-reference one before changing
 anything). Left after it: `RecvInit` (the parameter prologue, before a
 body trace's start), frameless builtin calls, `unset`, `isset`, `defined`,
 literal compares, array/property rows, `global`.
+
+### Rows for ops the VM runs (7 Dec 2026)
+
+The audit now leaves the parameter prologue (`Recv*`) out, a body
+trace's start being after it: at d8793b2c (split calls with `Place`
+sends) **55 of 372** hot WordPress functions were plannable whole.
+
+`plan_vm_row` / `jit_row_vmop`: a frameless builtin call
+(`FramelessICall`, with the `Nop`s of its folded sends), `isset`/`empty`,
+`defined()` and `instanceof`, run with `run_vm_op` as the tape's `VmOp`
+exit runs them. Each writes only its result temporary (a frameless
+call's temporary arguments are counted consumed). A decline changes
+nothing and side-exits to the op; a throw (`CALL_THREW`, in
+`Vm::tape_throw`) goes to `jit_threw` with the frame's `ip` at the op.
+Frameless calls and `isset`/`empty` may run user code (an error handler,
+`__isset`, `offsetExists`) and count as call rows for the rule that
+keeps property and inlined-call rows out of such traces. `unset` and
+closures stay refused (they change a variable's type or make it a
+reference).
+
+WordPress audit: **60 of 370** hot functions plannable whole. Rows
+default vs `BUZZS_JIT_UCALL=0`: WordPress 4,465.56M vs 4,466.10M,
+MediaWiki 3,490.19M vs 3,491.70M. Forced on with `BUZZS_JIT_HOT=1`:
+Zend/tests and ext/standard strings + array PHPT 0 new failures;
+deprecations, a `TypeError` (lines) and `__isset` counts from compiled
+rows match PHP 8.5.
+
+Leading blockers now: `EqLitJmpC/T` (literal compares, ~100/77 hot
+functions), `VmOp` rest (`Unset`, `Assign`, `Fetch`, `MakeClosure`),
+`CallSend`/`CallInit` rest (by-reference sends, `New`), `AssignDimC`,
+`BindGlobalV`, `FetchObjProp`, `TypeCheckX`.
