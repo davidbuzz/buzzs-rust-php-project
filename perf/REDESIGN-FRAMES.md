@@ -4499,3 +4499,19 @@ is passed in place (`send_in_core`; quick and direct builtins keep
 their own sends, which make the call). WordPress 2,133.5M -> 2,128.5M
 (-0.23%, 3 alternating rounds). Test `crates/php-vm/tests/core_sends.rs`.
 Day total for the core exits: WordPress 2,142.2M -> 2,128.5M (-0.64%).
+
+### Request-end cache clearing (7 Dec 2026)
+
+`include::clear_function` is the one WordPress ledger item with no C
+counterpart: 27.2k calls, 9.6M a round (0.45%). The split:
+`Code::clear_caches` costs 8.1M. Of that, 4.7M is the drops of the cache
+entries of the ~8k op arrays that ran (`Option<CachedFunc>` 126k entries at
+12 each, `PropCacheEntry` 41k at 31, `RuntimeCache::clear` 8k at 117, plans
+8k). The rest is their per-element clear loops (~370 own instructions per
+op array that ran) and ~16 for each one that did not. `clear_function`'s own
+walk over params and attributes is 1.5M. The drops release the `Weak` pins of
+classes and functions, so they are needed while the caches hold `Weak`s.
+C resets its run-time cache with a memset because it pins nothing. A list of
+the codes that ran (filled at `mark_used`) would save only the walk, ~1.8M
+(0.08%), and it would need the function's statics and keep-marked semantics
+carried along. Not done: at most ~0.1-0.2% even with cheaper drops.
