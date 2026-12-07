@@ -3597,3 +3597,10 @@ writes, the call-row ratio rule, by-reference sends, array rows,
 `$x = '<literal>'` (`AssignL`), `global`, `isset($o->p[..])`,
 constants, `TypeCheck`, `count`. Zend/tests with bodies, call rows and
 `BUZZS_JIT_HOT=1`: 0 new failures.
+
+## Method JIT, body traces: where it stands (7 Dec 2026, `exp/method-jit` 9f93208b)
+
+- Default path back at base (f19e7ff9): WP +0.01%, MW ~+0.1% (MW varies ~3M run to run), DBAL tests/Platforms +0.07%. Two traps found on the way: the cover audit formatted a name per tape segment (WP 4.47G instead of 2.23G: every WP/MW figure on this branch between e57555db and 006ae6f9 is void), and any run-long local in `run_tape` (a hooks byte, even a `first` bool) cost WP +1.2% / DBAL +2% in register pressure. Hooks are now one flag word read per frame switch.
+- Bodies on (`BUZZS_JIT_BODY=1`): WP +0.37%, MW +0.68%, DBAL +0.49%. 150 bodies planned on WP, 24 compiled, 0 guard failures (property writes from variables go through the handler row), 3 switched off. The entry test (`body_enter_on`, 2.7M) and run_tape's switch path (3.8M) cost more than the 24 small bodies save.
+- New row coverage this round: `A::m()` through `op_init_static_call`; temporary receivers (`a()->m()`, the handle held until the call is made). Both removed their refusals (14 and ~8) without compiling one more body: each body has several blockers.
+- Cover audit (230 hot WP functions, 46 coverable whole): blockers by function count CallSend 67 (Place sends with segments), VmOp 46, Ext 39, FetchObjProp 38, AssignDimC 38, TypeCheckX 37, AssignObjProp 35, AssignObjPropDim 35, BindGlobalV 32, UnaryT 30, FetchObjPropDim 29; sole blocker in at most 7 functions (BindGlobalV). Bodies pay only once some 15-20 row kinds are covered *and* the rows are native rather than helper calls; one kind at a time shows no gain.
