@@ -3501,3 +3501,22 @@ Leading blockers now: `EqLitJmpC/T` (literal compares, ~100/77 hot
 functions), `VmOp` rest (`Unset`, `Assign`, `Fetch`, `MakeClosure`),
 `CallSend`/`CallInit` rest (by-reference sends, `New`), `AssignDimC`,
 `BindGlobalV`, `FetchObjProp`, `TypeCheckX`.
+
+### Literal compares (7 Dec 2026)
+
+`EqLitJmpC/T/K` (`$x == null`, `=== true`, `!= 'str'`, `== []`, as the
+tape fused them) are `C_ROWBR` rows over the tape's own handler
+(`scalar::eq_lit_jmp`, through `jit_row_eq_lit_jmp`): fall, jump or
+decline (an undefined variable, a numeric string, an object: the
+interpreted compare, nothing changed); the temporary form releases its
+operand, as the handler does. WordPress audit: **76 of 371** hot
+functions plannable whole (60 before). WordPress 4,466.26M (previous
+build 4,465.56M: planner work and build-to-build layout, no WordPress
+region compiles), MediaWiki 3,490.64M (3,490.19M). Zend/tests 0 new
+failures with the rows forced on.
+
+Leading blockers now: by-reference-capable sends of a dimension or
+property (`f($a['k'])`, `Send` of a `Place` with segments) and the rest
+of the calls (91 + 68 hot functions), `VmOp` rest (`Unset`, `Assign`,
+`Fetch`), `AssignDimC` 63, `BindGlobalV` 59 (the sole blocker of 18),
+`FetchObjProp` 54, `TypeCheckX` 44.

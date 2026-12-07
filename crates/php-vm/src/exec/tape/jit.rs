@@ -3394,6 +3394,20 @@ fn plan_vm_row(st: &St, code: &crate::opcode::Code, i: usize) -> Option<(JitMeta
     Some((m, step, calls))
 }
 
+/// The tape's `EqLitJmp*` handler (`scalar::eq_lit_jmp`) as a branching
+/// row's entry point.
+///
+/// # Safety
+/// `frame` is the running frame and `inst` an `EqLitJmp*` row of its tape
+/// of kind `K`.
+unsafe extern "C" fn jit_row_eq_lit_jmp<const K: u8>(
+    frame: *mut crate::vm::Frame,
+    inst: *const Inst,
+) -> super::Br {
+    // SAFETY: the caller's contract.
+    unsafe { super::scalar::eq_lit_jmp::<K>(frame, &*inst) }
+}
+
 /// The handler row of the instruction at op `i`, for the rows the trace has
 /// no code of its own for, with the ops it covers: the handler's entry
 /// point in `lit_a` (the tape's own handler, `extern "C"` for this: the
@@ -3454,6 +3468,22 @@ fn plan_row(code: &crate::opcode::Code, i: usize, inst: &Inst) -> Option<(u16, J
         TOp::IssetJmpC => {
             m.mask = ROW_BR_RET;
             (C_ROWBR, super::strs::isset_jmp_cv as *const (), 2)
+        }
+        // `$x == <literal>` and its kin, compared and branched on by the
+        // tape's handler (a null, a bool, a non-numeric string or `[]`);
+        // the temporary form releases its operand.
+        TOp::EqLitJmpC => {
+            m.mask = ROW_BR_RET;
+            (C_ROWBR, jit_row_eq_lit_jmp::<0> as *const (), 2)
+        }
+        TOp::EqLitJmpT => {
+            m.mask = ROW_BR_RET;
+            m.sb = inst.a;
+            (C_ROWBR, jit_row_eq_lit_jmp::<1> as *const (), 2)
+        }
+        TOp::EqLitJmpK => {
+            m.mask = ROW_BR_RET;
+            (C_ROWBR, jit_row_eq_lit_jmp::<2> as *const (), 2)
         }
         // The operators of two numbers the trace has no code for: the
         // comparisons (a bool), `<=>` (an int), `/` (an int or a float).
@@ -6065,7 +6095,17 @@ fn plan_scan(
                 has_ucall_row |= c;
                 (C_ROW, m, step, None)
             } else {
-                skip!(format!("{:?} not whitelisted", tape[i].op))
+                skip!(format!(
+                    "{:?} not whitelisted {}",
+                    tape[i].op,
+                    code.ops
+                        .get(i)
+                        .map(|o| {
+                            let d = format!("{o:?}");
+                            d.chars().take(40).collect::<String>()
+                        })
+                        .unwrap_or_default()
+                ))
             }
         };
         class[i - head] = c;
