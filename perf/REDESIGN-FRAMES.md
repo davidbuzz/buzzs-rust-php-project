@@ -3415,3 +3415,17 @@ Over the day (base 0cd0a5bf -> now): WordPress 2,188.0M -> 2,174.1M
 (−0.64%); g() 708 -> 605, m() 832 -> 712, `self::s()` 821 -> 725.
 Next by the census: temporary receivers (`a()->m()`, ~106k), then
 fetched arguments (~111k) and variadics (~109k).
+
+### Temporary receivers: measured, not landed (7 Dec 2026, `exp/tmp-receiver`)
+
+`a()->m()` / `(new D)->m()` with simple arguments through
+`call_simple_method::<true>` (`Shape::MethodTmp`: an instantiation of
+its own, the receiver's handle cloned into the frame and the temporary
+released after, which runs nothing). Correct (destructor at the return,
+before the result is used, as in C: test case on the branch), and the
+micro gains (temporary receiver 715 -> 656). But the apps do not:
+WordPress −0.88M / −0.63M / −0.06M (mean −0.5M, one binary's own spread),
+Laravel flat, and `$this->m()` 698 -> 705 (layout). The census's 106k
+calls are over 24 requests: ~18k in the four measured, at ~60 each
+~1M at best. Not landed. Next by the census: fetched arguments and
+variadics, larger groups whose per-call saving is larger too.
