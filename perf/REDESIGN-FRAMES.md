@@ -3237,3 +3237,38 @@ correctness scaffold (throws, `exit`, backtraces, the guard rule). Gains
 need step 2: a compiled callee entered from compiled code directly,
 with its frame set up by the caller's code and no `run_tape` in between.
 That is where the method JIT's weeks are.
+
+### Step 2 scoped against the code (7 Dec 2026)
+
+Reading the planner and emitter for "region = function body":
+
+- **Mechanically close.** Exits to any instruction exist
+  (`Target::Stub(idx)`), so `return` rows could be exits back to the
+  interpreter; a straight body runs the head once and leaves by a stub.
+  What would change: a body mode in `plan`/`plan_scan` (no backward close,
+  `Return*` rows as exits), JIT tables for tapes without loops (today
+  only `has_loop_close` tapes get them; counting every tape cost ~0.25% on
+  MediaWiki when tried), an entry hook where `run_tape` enters a fresh
+  frame (calling `back_edge` with the body's last row as `at`), and an
+  exemption from `UNPRODUCTIVE_LIMIT` (a body always runs one "iteration").
+- **It cannot pay while bodies make calls.** 87% of WordPress functions
+  call something; from a body trace each call is a step-1 row, +256
+  instructions over the interpreted call (the nested execution). And
+  without calls, 22 of 1,260 functions (7 of 410 hot) are coverable.
+- **The crux is re-entry.** For compiled code to call compiled code
+  directly (no `run_tape` in between), a callee that side-exits to the
+  interpreter must, when it returns, resume the *caller's trace* after
+  the call. Traces have one external entry, the head, where the slot
+  guards run (`entries` are internal jump labels only; the guard model is
+  "checked at the head, holds for the iteration"). Re-entry after a call
+  needs an external entry per call-return point with its own guard set,
+  or the caller finishing interpreted (then every callee side exit sends
+  the whole caller to the interpreter: a deoptimisation cascade).
+
+So step 2's order is: (1) per-call-return entries with their own guards
+in the emitter; (2) direct compiled-to-compiled calls (frame pushed by a
+helper, callee body called as a function, its exit handled by (1));
+(3) body mode and the entry hook; (4) the ~25 native row kinds. Nothing
+before (3) is measurable on applications; (1)-(3) are the weeks of the
+estimate. Step 1's row and its throw protocol (`jit_threw`) are what (2)
+falls back on.
