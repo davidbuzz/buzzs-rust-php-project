@@ -905,36 +905,41 @@ fn plan_store(code: &crate::opcode::Code, at: usize, site: usize, callee: Option
     set_plan(slot, Some(php_memlimit::persistent(|| Box::new(plan))));
 }
 
+/// The function the `InitFCall` at `at` calls, as its function cache holds
+/// it (`init_ns_fcall_in`'s lookup for a namespaced name with a global
+/// fallback); `None` before the site's first call resolved it.
+pub(super) fn fcall_callee(code: &crate::opcode::Code, at: usize) -> Option<Func> {
+    let Some(&Op::InitFCall { name, fallback, .. }) = code.ops.get(at) else {
+        return None;
+    };
+    let cache = code.fcall_cache.try_borrow().ok()?;
+    let by_name = || {
+        cache
+            .get(name as usize)
+            .and_then(Option::as_ref)
+            .and_then(crate::opcode::CachedFunc::get)
+    };
+    match fallback {
+        None => by_name(),
+        // As `init_ns_fcall_in` looks it up: the site's own slot (a
+        // resolved global fallback), else the namespaced name's.
+        Some(_) => match cache
+            .get(code.literals.len() + at + 1)
+            .and_then(Option::as_ref)
+        {
+            Some(entry) => entry.get(),
+            None => by_name(),
+        },
+    }
+}
+
 /// Works out the plan of the function call site at `at` once its
 /// function cache is filled (the site's first call fills it the usual
 /// way).
 #[cold]
 #[inline(never)]
 pub(super) fn plan_build_fcall(code: &crate::opcode::Code, at: usize, site: usize) {
-    let Some(&Op::InitFCall { name, fallback, .. }) = code.ops.get(at) else {
-        return;
-    };
-    let func = {
-        let cache = code.fcall_cache.borrow();
-        let by_name = || {
-            cache
-                .get(name as usize)
-                .and_then(Option::as_ref)
-                .and_then(crate::opcode::CachedFunc::get)
-        };
-        match fallback {
-            None => by_name(),
-            // As `init_ns_fcall_in` looks it up: the site's own slot (a
-            // resolved global fallback), else the namespaced name's.
-            Some(_) => match cache
-                .get(code.literals.len() + at + 1)
-                .and_then(Option::as_ref)
-            {
-                Some(entry) => entry.get(),
-                None => by_name(),
-            },
-        }
-    };
+    let func = fcall_callee(code, at);
     match func {
         Some(Func::User(uf)) => plan_store(
             code,
