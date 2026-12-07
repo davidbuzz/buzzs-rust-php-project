@@ -3318,3 +3318,61 @@ tests/Platforms 7,134.27M vs 7,134.26M. Acceptance PASS. So: safe on, a
 gain only for loops doing real int work around a call. Application gains
 still need native rows for what WordPress loops do (object properties,
 strings, arrays, `global`) and piece 2.
+
+### WordPress loops under the trace JIT, with call rows (7 Dec 2026)
+
+24 warm WordPress requests, `BUZZS_JIT_DEBUG=1`, release: about 30 loop
+regions are attempted and none compiles. WordPress loops are mostly
+`foreach`, and a tape whose loops all hold a `foreach` step gets no
+tables (`iterates`, 85417c24, written when `FeFetchV/KV` had no planner
+row; they are handler rows now, only `FeFetchA` has none).
+
+`BUZZS_JIT_FOREACH=1` (experiment) gives by-value `foreach` loops their
+tables again: 21 regions compile; refusals are then led by calls the
+call row does not take (64: method calls, dynamic calls), `EqLitJmpC`
+17, spec rows 16, VM ops 14, `KeyExistsC` 10, `IssetObjPropDim` 8. But
+WordPress gets slower, 2,191.7M -> 2,204.6M (+0.59%): the frames of the
+tapes that now have tables run the hooked `run_core::<true>` (`run_tape`
++7.9M) and count back edges (`back_edge*` +3.3M), and the 21 traces,
+mostly handler rows, save less than that. Off by default.
+
+So the loop JIT is not WordPress's route even with calls allowed: its
+loops are short and their rows are handler calls. What WordPress runs is
+function bodies (calls ~12% of its time, the rest spread per op): the
+method JIT's pieces 2-3 (direct compiled calls, body traces) and native
+rows for property, array and string operations are the route, as above.
+
+### Body traces: what blocks WordPress function bodies (7 Dec 2026)
+
+Before writing the body-mode planner (piece 3), the `BUZZS_JIT_COVER=1`
+audit (cherry-picked onto `exp/method-jit`, now with user-call rows and
+the op kind in the reason) scanned every WordPress function on its 50th
+entry with the planner's rows, `Recv*` and the return excepted. 24
+requests, release: 1,534 functions, 158 coverable whole; of the 627 that
+run 1,000 times or more, **25** are coverable (22 of 1,260 before call
+rows). 37 hot functions have one blocking op kind, 97 have ten or more.
+
+Hot functions containing each blocker (a function counts once per kind):
+`CallInit` 505 (plain `f()` the call rows refuse: builtins with nested or
+many-temporary arguments, non-user callees; then method and static
+calls), `CallSend` 482 and `Ext Send` (the sends of a call whose
+arguments are computed between them, which the tape leaves as separate
+rows), `Ext` 304 (`Send`, `InitFCall`, `RecvInit`, `FetchClassConst`),
+`VmOp` 229 (`FramelessICall`, `Unset`, `Defined`), `EqLitJmpC/T`
+154/128, `FetchObjProp` 116, `BindGlobalV` 96, `AssignDimC` 91,
+`TypeCheckX` 78, `AssignObjProp` 73, `AssignObjPropDim` 68, `FetchDimC`
+64, then a tail of ~30 kinds at 15-60 functions each.
+
+So a body planner would plan almost nothing today: a body trace needs a
+row for every op it holds, and calls alone (fused or split into
+`CallInit`/`CallSend`/`DoCall` rows) are in 80% of the hot functions.
+The order of work this gives: (1) a generic call row for every call
+shape, split sends included (the interpreter's call path, as
+`call_pending_ex` already is for the user-call row's fallback), which is
+piece 2's call protocol in its slow form; (2) a generic row for any op
+the tape leaves to the VM (`Ext`, `VmOp`), so that a body never has to be
+refused for a rare op; (3) only then native rows by the counts above.
+(1) and (2) alone make bodies plannable but no faster (a trace of handler
+rows ran slower than the tape, see `helper_only`); the speed comes from
+(3), about 30 row kinds with inline-cache guards, as estimated before.
+That is weeks of work; it stays on `exp/method-jit`.

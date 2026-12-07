@@ -5375,7 +5375,17 @@ fn plan_scan(
                 has_ucall_row = true;
                 (C_ROW, m, step, None)
             } else {
-                skip!(format!("[{i}] call not inlinable"));
+                skip!(format!(
+                    "[{i}] call not inlinable {}",
+                    code.ops
+                        .get(i)
+                        .map(|o| format!("{o:?}")
+                            .split([' ', '(', '{'])
+                            .next()
+                            .unwrap_or("")
+                            .to_owned())
+                        .unwrap_or_default()
+                ));
             }
         } else if matches!(tape[i].op, TOp::FetchObjProp | TOp::FetchObjPropTo) {
             // A property read never spans: the folded `AssignCv` of a
@@ -5423,7 +5433,17 @@ fn plan_scan(
             // A read through the global scope; any other `VmOp` (a
             // frameless call with its handler) stays the interpreter's.
             let Some((mut m, step)) = plan_vm_read(code, i) else {
-                skip!(format!("[{i}] op with the VM not compiled"));
+                skip!(format!(
+                    "[{i}] op with the VM not compiled {}",
+                    code.ops
+                        .get(i)
+                        .map(|o| format!("{o:?}")
+                            .split([' ', '(', '{'])
+                            .next()
+                            .unwrap_or("")
+                            .to_owned())
+                        .unwrap_or_default()
+                ));
             };
             // The slot holds a scalar or an array right now: the trace
             // reads it itself. Else the tape's read, through its helper.
@@ -5476,7 +5496,17 @@ fn plan_scan(
             // else stays the interpreted row).
             match plan_ext(st, code, i) {
                 Some((c, m)) => (c, m, 1, None),
-                None => skip!(format!("[{i}] spec row not inlinable")),
+                None => skip!(format!(
+                    "[{i}] spec row not inlinable {}",
+                    code.ops
+                        .get(i)
+                        .map(|o| format!("{o:?}")
+                            .split([' ', '(', '{'])
+                            .next()
+                            .unwrap_or("")
+                            .to_owned())
+                        .unwrap_or_default()
+                )),
             }
         } else {
             // No code of the trace's own: the tape's handler, if the row
@@ -13796,7 +13826,7 @@ mod layout_tests {
 /// its last, and the rows the trace planner has no code for are printed
 /// (`cover|<name>|<rows>|<op>|<reason>`, or `cover-ok|<name>|<rows>`);
 /// `cover-hot|<name>|<n>` at 1,000 and 10,000 entries.
-pub(crate) fn cover_audit(st: &St, code: &crate::opcode::Code, tape: &[Inst], name: &str) {
+pub(super) fn cover_audit(st: &St, code: &crate::opcode::Code, tape: &[Inst], name: &str) {
     thread_local! {
         static SEEN: std::cell::RefCell<HashMap<usize, u32>> = std::cell::RefCell::new(HashMap::new());
     }
