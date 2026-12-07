@@ -3601,3 +3601,31 @@ computation (`write_keys_in`, ~122 a write, building owned
 `ArrayKey`s where C reads the operand in place), the handler's own
 ~155, and the first string key's hash allocation (`hash_grow` from
 zero capacity, ~106).
+
+### Generic call starts on WordPress, by site (7 Dec 2026, af2f41bc)
+
+`BUZZS_CALL_STATS` with a throwaway per-site counter in `step_ext`
+(three request rounds): 82k `InitFCall`s start the generic way (27k a
+round, 62k to user functions), and 371k `Send`s go through `step_ext`
+(also to methods: `get` 40k, `__construct` 38k, sends of pending calls
+pushed by tape rows). The top sites, and what keeps them off a plan:
+
+| site | calls (3 rounds) | in the arguments |
+|---|---|---|
+| `array_merge( $path, static::PROPERTIES_METADATA[...] )` (class-wp-theme-json 4473) | 9.2k | class constant with a dimension |
+| `apply_filters( "option_{$option}", maybe_unserialize( $value ), $option )` (option.php 256) | 5.5k | a rope and a call |
+| `translate_settings_using_i18n_schema( $i18n_schema->$key, ... )` | 5.7k | dynamic property |
+| `block_has_support( $t, array( '...', $feature ), $d )` | 3.2k | array literal |
+| `preg_replace( ..., trim( ... ) )` | 3.1k | a call |
+| `sanitize_post_field( $field, $post->$field, (int) $post->ID, ... )` | 2.7k | dynamic property, cast |
+
+Tried: letting `stays_prepared` take array-literal rows (as
+`user_call_stays_prepared` does). The call then goes the prepared
+path (`prepare`/`send`/`generic_now`/`run_call`), which for a user
+function is slower than the generic one: a cross-file
+`g($i, ['k', $i])` micro 1,061 -> 1,143. Not kept. A plan
+(`plan_sends`) accepts only sends between the init and the `DoCall`,
+so these sites need the deferral designed above (the outer call made at
+its `DoCall`, temporaries computed in between read from their slots);
+sized at ~27k calls a round x ~600 instructions, ~0.75% of WordPress at
+most, spread over many argument shapes.
