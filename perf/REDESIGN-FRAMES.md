@@ -3216,3 +3216,33 @@ functions, rebuilds `St` and enters the core again. A call row that
 stays inside the core (the callee's bases derived from a frame pointer,
 the plan's tests proven per site) is where the VM-stack work and a
 JIT-to-JIT call meet.
+
+### Calls switched inside the core: measured, slower (7 Dec 2026, `exp/core-calls` 4f97544c)
+
+Tried: a planned call row and a plain return made from inside
+`run_core` (`call_in_core`, `return_in_core`: `call_plain` /
+`return_plain`, then `take_up`, then the core's `St` swapped for the new
+frame's), so that a call never leaves the core. `run_tape` follows a
+frame switched in the core by comparing the top frame with its own.
+
+| | 46b1553f | in-core |
+|---|---|---|
+| leaf / g() / m() | 437 / 681 / 805 | 471 / 768 / 892 |
+| empty loop, per iteration | | +3 (`mut st`: the core's state became loop-carried) |
+| `run_tape` self, g() per call | 279 | 187 |
+| `call_in_core` + `return_in_core` self | | 89 + 93 |
+
+So leaving and re-entering the core costs only ~46 instructions per
+switch (~92 per call): the core's exit, `Out`, the `why` match and
+rebuilding `St`. The out-of-line helpers cost twice that, because they
+redo the plan lookup and `take_up` without `run_tape`'s registers and
+pay their own prologue and a result through memory. Inlining them into
+the core would put their registers on every row (the earlier inlining
+experiments: +4 a call, ~+0.2% WP). Not pursued.
+
+What this settles: the "structural" part (leaving the core per call) is
+at most ~92 of g()'s 681. The bulk is inside `call_plain` (~221) and
+`return_plain` (~203): setting up and releasing the frame's fields and
+the per-call guards. That is the work a slim block header (3.5) and
+per-site proofs remove, so 3.5 goes back to being the next step, with
+the header kept to what C's `zend_execute_data` holds.
