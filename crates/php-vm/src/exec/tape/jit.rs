@@ -3000,21 +3000,8 @@ unsafe extern "C" fn jit_row_gcall(
     let depth = f.calls_mut().len();
     // A temporary receiver (`a()->m()`): an extra handle until the call is
     // made, so that a refusal can restore what the init op took.
-    let mut receiver = match code.ops.get(s.at) {
-        Some(Op::InitMethodCall {
-            obj: Operand::Tmp(t),
-            ..
-        }) => match f.slots.tmps_mut().get_mut(*t as usize) {
-            Some(slot @ php_runtime::Value::Object(_)) => {
-                let held = slot.clone();
-                Some(Receiver {
-                    slot: std::ptr::from_mut(slot),
-                    held: Some(held),
-                })
-            }
-            _ => return false,
-        },
-        _ => None,
+    let Ok(mut receiver) = Receiver::hold(code, f, s.at) else {
+        return false;
     };
     if let Some(Op::InitStaticCall {
         class: class @ ClassSpec::Named(_),
@@ -3113,6 +3100,35 @@ unsafe extern "C" fn jit_row_gcall(
 struct Receiver {
     slot: *mut php_runtime::Value,
     held: Option<php_runtime::Value>,
+}
+
+impl Receiver {
+    /// The receiver of the call the init op at `at` makes, when it is a
+    /// temporary (`Ok(None)` for any other); `Err` when that temporary
+    /// holds no object (the row declines).
+    fn hold(
+        code: &crate::opcode::Code,
+        f: &mut crate::vm::Frame,
+        at: usize,
+    ) -> Result<Option<Self>, ()> {
+        let Some(Op::InitMethodCall {
+            obj: Operand::Tmp(t),
+            ..
+        }) = code.ops.get(at)
+        else {
+            return Ok(None);
+        };
+        match f.slots.tmps_mut().get_mut(*t as usize) {
+            Some(slot @ php_runtime::Value::Object(_)) => {
+                let held = slot.clone();
+                Ok(Some(Self {
+                    slot: std::ptr::from_mut(slot),
+                    held: Some(held),
+                }))
+            }
+            _ => Err(()),
+        }
+    }
 }
 
 impl Drop for Receiver {
