@@ -4313,3 +4313,35 @@ the slots its plan says may hold refcounted values; a `Frame` is
 materialised from the block only when the body leaves early (the
 `light_materialize` pattern). Target for `k()`: ~150 (body) + ~100
 (entry/return) against C's 398.
+
+### Planned calls enter bodies (7 Dec 2026, leaf state `LEAF_BODY`)
+
+The interpreter's planned call bypasses the frame-switch hook that
+enters body traces (`take_up`), so a body ran on about one call in ten;
+testing for bodies there cost the default path WP +0.5% (above). Now a
+plan settled as no light leaf while bodies are on gets leaf state
+`LEAF_BODY` (`calls::not_light`), which rides `call_plain`'s existing
+leaf branch: `call_body` readies the frame as usual, then
+`jit::body_direct` runs the body (counting and compiling it once hot)
+and returns in place. A refused body turns the plan back to state 2.
+Bodies off: no plan gets the state, default path unchanged (WP
+2,142.0M vs 2,142.3M before).
+
+- `k()` from an interpreted top-level loop: 1,094 -> 1,007 per call
+  with bodies (JIT default 1,090).
+- WordPress with bodies on: 2,165.5M vs 2,142.1M off (+1.1%, 2 rounds
+  each, alike within 0.1M); bodies on was +0.37% before, when they ran
+  on one call in ten. Entering WP's bodies on every call makes the loss
+  bigger: they are mostly handler rows (see "Handler-row bodies cannot
+  win"), and each entry pays the glue (~350) and the exit decoding.
+- So the order stands: native generic rows (property read/write of any
+  value, string-key array access, sends) before bodies can pay on
+  WordPress; the call side is now ready for them. Next measurement: per
+  WP body, entries x (body cost - interpreted cost), from
+  `BUZZS_JIT_DEBUG=1` exits and a callgrind per body region, to pick
+  the rows that matter.
+
+Gates: suite 2,544 passed; PHPT gate folders clean with
+`BUZZS_JIT_HOT=1 BUZZS_JIT_BODY=1` at `-j 4` (at `-j 6` the runner was
+OOM-killed twice at 4.5-5.3G while /tmp's tmpfs held 7.5G and other
+builds ran; alone, Zend/tests peaks at 369M).

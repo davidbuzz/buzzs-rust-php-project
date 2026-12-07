@@ -2818,7 +2818,7 @@ unsafe extern "C" fn jit_row_ucall(
 /// (or untouched), when the body is not compiled, leaves early, or the
 /// return is not the plain one: the nested execution goes on from there.
 #[inline(never)]
-fn body_direct(vm: &mut crate::vm::Vm, before: usize) -> bool {
+pub(super) fn body_direct(vm: &mut crate::vm::Vm, before: usize) -> bool {
     let vmp = std::ptr::from_mut(vm);
     let Some(f) = vm.frames.last_mut() else {
         return false;

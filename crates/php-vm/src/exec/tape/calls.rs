@@ -1260,8 +1260,12 @@ pub(super) fn call_plain(vm: &mut Vm, code: &crate::opcode::Code, at: usize, pla
 /// when it is one, else as any other call.
 #[inline(never)]
 fn call_leaf(vm: &mut Vm, code: &OpArray, at: usize, plan: &Plan) -> bool {
-    if plan.leaf.get() == LEAF_NATIVE {
-        return call_native_whole(vm, code, plan) || call_nonleaf(vm, code, at, plan);
+    match plan.leaf.get() {
+        LEAF_NATIVE => {
+            return call_native_whole(vm, code, plan) || call_nonleaf(vm, code, at, plan);
+        }
+        LEAF_BODY => return call_body(vm, code, at, plan),
+        _ => {}
     }
     // SAFETY: no light frame runs (a leaf makes no call).
     if unsafe { super::light_run(vm, code, plan) } != super::LIGHT_NONE {
@@ -1273,6 +1277,47 @@ fn call_leaf(vm: &mut Vm, code: &OpArray, at: usize, plan: &Plan) -> bool {
 /// [`Plan::leaf`] of a call whose callee runs as machine code
 /// ([`call_native_whole`]).
 const LEAF_NATIVE: u8 = 3;
+/// [`Plan::leaf`] of a call, not a light leaf, made while body traces are
+/// on (`BUZZS_JIT_BODY=1`): [`call_body`].
+const LEAF_BODY: u8 = 4;
+
+/// The [`Plan::leaf`] of a call that is no light leaf: [`LEAF_BODY`]
+/// while body traces are on, else 2.
+fn not_light() -> u8 {
+    if super::jit::body_on() {
+        LEAF_BODY
+    } else {
+        2
+    }
+}
+
+/// [`call_plain`] of a [`LEAF_BODY`] plan: the frame readied as for any
+/// other call, then the callee's body trace run on it at once and
+/// returned from in place (`jit::body_direct`, which also counts the
+/// entries and compiles the body once hot), the caller resumed after the
+/// call. A body that leaves early leaves its frame's `ip` where it left,
+/// and the tape takes the frame up there. The planned call bypasses the
+/// frame-switch hook that enters bodies (`take_up`), so without this a
+/// body ran on about one call in ten; the leaf branch carries it, so
+/// other calls pay no test. A callee whose body is refused turns the plan
+/// back into an ordinary one.
+#[inline(never)]
+fn call_body(vm: &mut Vm, code: &OpArray, at: usize, plan: &Plan) -> bool {
+    let before = vm.frames.len();
+    if !call_nonleaf(vm, code, at, plan) {
+        return false;
+    }
+    if vm.frames.len() == before + 1 && !super::jit::body_direct(vm, before) {
+        let refused = vm
+            .frames
+            .last()
+            .is_some_and(|f| f.code().tape.body_fn.get() == super::jit::BODY_REFUSED);
+        if refused {
+            plan.leaf.set(2);
+        }
+    }
+    true
+}
 
 /// The planned call `plan` of a function compiled whole
 /// (`jit::native_call`), made from the caller's operands: each argument a
@@ -9167,7 +9212,7 @@ fn leaf_of(plan: &Plan) -> bool {
         Some(())
     })()
     .is_some();
-    plan.leaf.set(if ok { 1 } else { 2 });
+    plan.leaf.set(if ok { 1 } else { not_light() });
     ok
 }
 
@@ -9180,7 +9225,7 @@ fn leaf_of(plan: &Plan) -> bool {
 fn light_settle(plan: &Plan) -> bool {
     match plan.leaf.get() {
         1 => return true,
-        2 | LEAF_NATIVE => return false,
+        2 | LEAF_NATIVE | LEAF_BODY => return false,
         _ => {}
     }
     if !matches!(
@@ -9192,7 +9237,7 @@ fn light_settle(plan: &Plan) -> bool {
         || plan.fetches
         || plan.bound != plan.n
     {
-        plan.leaf.set(2);
+        plan.leaf.set(not_light());
         return false;
     }
     leaf_of(plan)
