@@ -581,6 +581,11 @@ pub(super) struct Plan {
     getter: u32,
     /// The address of the getter's class scope (its frame's scope).
     getter_scope: usize,
+    /// A function's call whose arguments are all compiled variables, with
+    /// no declared parameter type, default, variadic, fetched argument or
+    /// getter: what [`call_planned`] tests for those settled once, when
+    /// the plan is made, and the call made by [`call_simple`].
+    simple: bool,
 }
 
 /// [`Plan::getter`] of a callee that is no getter.
@@ -869,6 +874,7 @@ fn plan_store(code: &crate::opcode::Code, at: usize, site: usize, callee: Option
         called: None,
         getter: NO_GETTER,
         getter_scope: 0,
+        simple: false,
     };
     plan.uf = Rc::downgrade(&c.uf);
     plan.uf_addr = Rc::as_ptr(&c.uf) as usize;
@@ -907,6 +913,14 @@ fn plan_store(code: &crate::opcode::Code, at: usize, site: usize, callee: Option
     }
     plan.method_scope = c.method_scope;
     plan.called = c.called;
+    plan.simple = matches!(plan.kind, PlanKind::Function)
+        && plan.all_cv
+        && !plan.typed
+        && !plan.fetches
+        && !plan.defaults
+        && plan.bound == plan.n
+        && plan.getter == NO_GETTER
+        && plan.kinds[..plan.n as usize].iter().all(|&k| k == PLAN_CV);
     // (Kept out of `memory_get_usage()`, like the other run-time caches.)
     set_plan(slot, Some(php_memlimit::persistent(|| Box::new(plan))));
 }
@@ -1173,10 +1187,65 @@ pub(super) fn call_plain(vm: &mut Vm, code: &crate::opcode::Code, at: usize, pla
     if plan.leaf.get() != 2 && unsafe { super::light_run(vm, code, plan) } != super::LIGHT_NONE {
         return true;
     }
+    if plan.simple {
+        return call_simple(vm, code, plan);
+    }
     if plan.fetches {
         return call_plain_fetching(vm, code, at, plan);
     }
     call_planned(vm, code, at, plan, None)
+}
+
+/// [`call_planned`] of a [`Plan::simple`] plan: a function, each argument
+/// a compiled variable of the caller copied into the callee's, nothing
+/// else to test or set. `false`, nothing changed, when an argument is
+/// undefined or a reference, or the frame cannot be readied.
+#[inline(never)]
+fn call_simple(vm: &mut Vm, code: &OpArray, plan: &Plan) -> bool {
+    let live = vm.frames.len();
+    if vm.observer.enabled || live == 0 || live > 50_000 {
+        return false;
+    }
+    vm.frames.ensure_pooled(&vm.empty_code, &vm.empty_vars);
+    let (callers, pool) = vm.frames.split_pooled_mut(live);
+    let (Some(caller), Some(frame)) = (
+        callers.last_mut().map(|f| &mut **f),
+        pool.first_mut().map(|f| &mut **f),
+    ) else {
+        return false;
+    };
+    let idx = &plan.idx[..plan.n as usize];
+    let src = caller.slots.cvs();
+    for &i in idx {
+        match src.get(i as usize).and_then(crate::vm::CvSlot::get) {
+            Some(Value::Reference(_)) | None => return false,
+            Some(_) => {}
+        }
+    }
+    if frame.released_direct() && frame.ufn_addr() == plan.uf_addr {
+        frame.set_released_direct(false);
+    } else {
+        let Some(uf) = plan.uf.upgrade() else {
+            return false;
+        };
+        ready_frame_slow(frame, &uf);
+    }
+    for (slot, &i) in frame.slots.cvs_mut().iter_mut().zip(idx) {
+        let Some(v) = src.get(i as usize).and_then(crate::vm::CvSlot::get) else {
+            continue;
+        };
+        let slot = slot.as_mut();
+        debug_assert!(slot.is_none(), "a readied frame's variables are undefined");
+        // SAFETY: the slot of a readied frame is `None`, which owns
+        // nothing: writing over it forgets nothing.
+        unsafe { std::ptr::write(slot, Some(clone_value(v))) };
+    }
+    frame.set_ret(plan.dst.map_or(RetTarget::Discard, RetTarget::Tmp));
+    frame.set_ip(plan.first_op);
+    frame.set_entered(false, code.strict_types, false, true, u32::from(plan.n));
+    caller.set_ip(plan.done);
+    vm.frames.enter_pooled(live);
+    true
 }
 
 /// A getter plan's call without a frame: the receiver is of the plan's
