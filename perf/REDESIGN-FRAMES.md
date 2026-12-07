@@ -4449,13 +4449,13 @@ ints 1,210 vs C ~600; strings 2,310 vs C 4,987 (ours ahead); 100
 one-element arrays 19,110 vs C 10,957, i.e. 155 vs ~100 per small
 array. The loss is the fixed cost per array, and two frees through the
 allocator are most of it (~48 instructions each through
-`CountingAlloc<MiHeap>`, against C's `_efree` ~12). WordPress: alloc +
-dealloc ~79M vs C's `_emalloc`/`_efree`/`_emalloc_56` ~32M.
+`CountingAlloc<MiHeap>`). WordPress: 846k allocs x 45 + 846k frees x 51 =
+81M (+ realloc 7.9M) vs C's ~1.0M `_emalloc*` (27-46 each) and ~0.9M
+`_efree*` (17-33) ~50M: the same number of calls, ~48 vs ~28 each.
 
 Lever (php-memlimit, not started): per-thread free lists for the few
 hottest small sizes (the array header, the 8-slot packed table, short
 strings) in front of mimalloc, counted at our layer so
 `memory_get_usage()` and the limit stay exact, emptied at request end.
-That is C's zend_alloc bin design; worth ~45M on WordPress (~2%) plus
-the array-free fixed cost. Needs the memlimit crate's owner to agree:
+That is C's zend_alloc bin design; worth ~30M on WordPress (~1.4%). Needs the memlimit crate's owner to agree:
 it changes the allocator's structure, not a hot path's code.
