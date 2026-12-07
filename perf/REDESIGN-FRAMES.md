@@ -3246,3 +3246,34 @@ at most ~92 of g()'s 681. The bulk is inside `call_plain` (~221) and
 the per-call guards. That is the work a slim block header (3.5) and
 per-site proofs remove, so 3.5 goes back to being the next step, with
 the header kept to what C's `zend_execute_data` holds.
+
+### Stage 3.5's premise checked at instruction level (7 Dec 2026)
+
+Instruction-level callgrind of the release build (`--dump-instr=yes`
+joined with `objdump`; script `/tmp/vs/insprof.py CG BIN FUNC`), `g()`
+per call at 46b1553f:
+
+* `call_plain` (221): prologue/epilogue 22; guards ~45 (observer, depth,
+  getter, leaf, fetches, kind, typed, all_cv, defaults, bound, the pool's
+  bounds); the argument test loop ~12 and copy loop ~20 per argument
+  (bounds test, tag test, refcount test, a copy through the stack). The
+  **frame header writes are ~10 stores** (`ret`, `ip`, call state, the
+  released mark, the caller's `ip`, the depth): already C's count.
+* `return_plain` (203): prologue/epilogue 15; placement and
+  `plain_releasable` guards ~40; the result move ~15; the temporaries'
+  and variables' release loops ~35 (C frees the variables too); the
+  header's release ~25 (scopes, `$this`/closure tests, `ip`, `ret`,
+  state, the pop).
+
+So a slimmer header cannot give the −20% to −50% the stage was costed
+at: the header is ~35 of 681. What is left over C is guards that re-prove
+per call what the site knows, out-of-line prologues, and indirection
+(VM -> frame vector -> boxed frame -> slot pointers). The bump-allocated
+block stack would save the frame vector's indexing (~8 per side) at
+best. Stage 3.5 as designed is therefore shelved; the lever is
+specialising the protocol per site shape.
+
+First such cut, `call_simple` (a plan's shape settled when it is made:
+a function, variables only, no types/defaults/variadics/fetches/getter):
+g() 681 -> 620; methods and leaves unchanged; Laravel +0.003% (its calls
+are methods: noise or layout).
