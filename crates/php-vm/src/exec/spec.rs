@@ -715,10 +715,12 @@ fn assign_dims(
         return Err(v);
     };
     if rest.is_empty() {
-        return match tbl.get_mut(&key) {
-            Some(slot) if is_plain_value(slot) => Ok(std::mem::replace(slot, v)),
-            Some(_) => Err(v),
-            None => Ok(std::mem::replace(tbl.lookup_ex(key).0, v)),
+        // One search: a new element is a null (plain) until `v` replaces it.
+        let (slot, added) = tbl.lookup_ex(key);
+        return if added || is_plain_value(slot) {
+            Ok(std::mem::replace(slot, v))
+        } else {
+            Err(v)
         };
     }
     let (elem, _) = tbl.lookup_ex(key);

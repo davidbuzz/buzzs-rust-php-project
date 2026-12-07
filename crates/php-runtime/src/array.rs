@@ -2663,23 +2663,28 @@ impl HashTable {
     /// `zend_hash_lookup` / `zend_hash_index_lookup`: the element with key
     /// `key`, added as `null` when there is none.
     pub fn lookup(&mut self, key: impl Into<ArrayKey>) -> &mut Value {
-        let key = key.into();
-        if let Some(v) = self.get_mut(&key) {
-            let v: *mut Value = v;
-            // SAFETY: the element lives as long as the borrow of `self`;
-            // the pointer only ends the first borrow early.
-            return unsafe { &mut *v };
-        }
-        match &key {
+        self.lookup_ex(key).0
+    }
+
+    /// The element just added for `key`, absent before ([`lookup_ex`]):
+    /// a string key is appended without a second search
+    /// (`zend_hash_add_new`), its element the last one.
+    ///
+    /// [`lookup_ex`]: Self::lookup_ex
+    #[inline(never)]
+    fn lookup_absent(&mut self, key: ArrayKey) -> &mut Value {
+        match key {
             ArrayKey::Int(k) => {
-                self.insert_int(*k, Value::Null);
+                self.insert_int(k, Value::Null);
+                self.get_int_mut(k)
+                    .unwrap_or_else(|| unreachable!("the element was just added"))
             }
             ArrayKey::Str(s) => {
-                self.insert_str_raw(s.clone(), Value::Null);
+                self.add_new_str(s, Value::Null);
+                self.last_mut()
+                    .unwrap_or_else(|| unreachable!("the element was just added"))
             }
         }
-        self.get_mut(&key)
-            .unwrap_or_else(|| unreachable!("the element was just added"))
     }
 
     /// `zend_hash_next_index_insert`, returning the new element.
@@ -3348,10 +3353,19 @@ impl HashTable {
     }
 
     /// `zend_hash_lookup`, also saying whether the element was added.
+    ///
+    /// One search when the element is there; when it is not, the key is
+    /// added without searching again (it was three searches and a
+    /// fourth for the flag).
     pub fn lookup_ex(&mut self, key: impl Into<ArrayKey>) -> (&mut Value, bool) {
         let key = key.into();
-        let added = !self.contains_key(&key);
-        (self.lookup(key), added)
+        if let Some(v) = self.get_mut(&key) {
+            let v: *mut Value = v;
+            // SAFETY: the element lives as long as the borrow of `self`;
+            // the pointer only ends the first borrow early.
+            return (unsafe { &mut *v }, false);
+        }
+        (self.lookup_absent(key), true)
     }
 
     /// The key at position `pos`, as a value.
@@ -4486,6 +4500,57 @@ impl WeakZArray {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `lookup_ex` finds an element in one search and adds a missing one
+    /// as null at the end, saying which: packed tables (next index, past
+    /// the end, a hole), hash tables (string and int keys). The order is
+    /// what `/usr/bin/php8.5` prints for `$a = [1, 2]; unset($a[0]);
+    /// $a[0] ??= 0; $a['k'] ??= 0; $a[7] ??= 0;` (`1 => 2, 0 => 0,
+    /// 'k' => 0, 7 => 0`).
+    #[test]
+    fn lookup_ex_finds_or_appends() {
+        let mut t = HashTable::new();
+        t.push(Value::Int(1)).unwrap();
+        t.push(Value::Int(2)).unwrap();
+        let (v, added) = t.lookup_ex(ArrayKey::Int(1));
+        assert!(!added);
+        assert_eq!(*v, Value::Int(2));
+        let (v, added) = t.lookup_ex(ArrayKey::Int(2));
+        assert!(added);
+        assert_eq!(*v, Value::Null);
+        *v = Value::Int(3);
+        assert_eq!(key_order(&t), vec![(0, 1), (1, 2), (2, 3)]);
+
+        let mut t = HashTable::new();
+        t.push(Value::Int(1)).unwrap();
+        t.push(Value::Int(2)).unwrap();
+        t.remove(&ArrayKey::Int(0));
+        let (v, added) = t.lookup_ex(ArrayKey::Int(0));
+        assert!(added);
+        *v = Value::Int(0);
+        let (v, added) = t.lookup_ex(ArrayKey::from("k"));
+        assert!(added);
+        assert_eq!(*v, Value::Null);
+        *v = Value::Int(5);
+        let (v, added) = t.lookup_ex(ArrayKey::from("k"));
+        assert!(!added);
+        assert_eq!(*v, Value::Int(5));
+        let (v, added) = t.lookup_ex(ArrayKey::Int(7));
+        assert!(added);
+        *v = Value::Int(0);
+        assert_eq!(t.get(&ArrayKey::Int(1)), Some(&Value::Int(2)));
+        assert_eq!(t.get(&ArrayKey::Int(0)), Some(&Value::Int(0)));
+        assert_eq!(*t.lookup(ArrayKey::Int(7)), Value::Int(0));
+        let order: Vec<Option<i64>> = t
+            .iter()
+            .map(|(k, _)| match k {
+                ArrayKey::Int(i) => Some(*i),
+                ArrayKey::Str(_) => None,
+            })
+            .collect();
+        assert_eq!(order, vec![Some(1), Some(0), None, Some(7)]);
+        assert_eq!(t.next_free_element(), 8);
+    }
 
     /// The keys and integer values of `t` in order.
     fn key_order(t: &HashTable) -> Vec<(i64, i64)> {

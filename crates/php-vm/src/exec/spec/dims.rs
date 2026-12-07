@@ -798,14 +798,14 @@ fn assign_dims_wide(
         return Err(v);
     };
     if rest.is_empty() {
-        return match tbl.get_mut(&key) {
-            Some(Value::Reference(_)) => Err(v),
-            Some(slot) => Ok(Some(std::mem::replace(slot, v))),
-            None => {
-                // A new element: the null the lookup adds owns nothing.
-                std::mem::forget(std::mem::replace(tbl.lookup_ex(key).0, v));
+        // One search; a new element is a null that owns nothing.
+        return match tbl.lookup_ex(key) {
+            (slot, true) => {
+                std::mem::forget(std::mem::replace(slot, v));
                 Ok(None)
             }
+            (Value::Reference(_), false) => Err(v),
+            (slot, false) => Ok(Some(std::mem::replace(slot, v))),
         };
     }
     let (elem, _) = tbl.lookup_ex(key);
