@@ -4578,3 +4578,47 @@ code directly (JIT-to-JIT calls and native generic rows, the parked
 method-JIT step 2), or C's frame layout (one block of variables and
 temporaries, temporaries freed by their consumer, main's variables in
 the symbol table).
+
+### Can a method JIT pay on WordPress? Operations per entry (8 Dec 2026)
+
+Throwaway census (not committed: a counter per op array at each tape
+dispatch in `run_core`, entries counted by its `Return` dispatches;
+table `target/tmp/opsper-wp.txt` of the worktree), WordPress warm
+rounds, JIT default, 21.0M dispatches over 1,634 op arrays:
+
+| ops per entry | share of dispatches | entries | functions |
+|---|---|---|---|
+| <10 | 12.4% | 506k | 824 |
+| 10-19 | 22.0% | 319k | 291 |
+| 20-29 | 16.2% | 130k | 126 |
+| 30-99 | 18.6% | 73k | 199 |
+| 100-499 | 11.1% | 12k | 76 |
+| >=500 | 18.7% | 2.3k | 29 |
+| no `Return` (main, includes) | 1.1% | | 89 |
+
+Half of all dispatches are in functions that run fewer than 30 ops a
+call. A compiled body saves at most ~12 dispatch instructions an op, so
+it cannot repay even a cheap entry (~60, a JIT-to-JIT call) there, and
+today's ~350 of glue not at all. The functions with 100+ ops a call
+(30%) are loops: `WP_Theme_JSON::sanitize` alone (class-wp-theme-json.php:1276,
+5,050 ops a call) is 7.5% of all dispatches, five theme-json functions
+~15%. That is the loop trace JIT's ground, not a method JIT's.
+
+The loop JIT on the same run (`BUZZS_JIT_DEBUG=1`): 26 loops got hot,
+all 26 rejected by the planner, with 1-16 blocking op kinds each
+(median 9): calls (`DoCall` 16 regions, sends 14), `FramelessQ` 14,
+`Return` 9, `ConcatCv`, `StrlenC`, `EqLitJmpC/T`, `AssignLitC`,
+`FeFetchKV`, `CountC`, `FetchObjProp`, `IssetDimL`, ... Only two
+regions have a single blocker (`FramelessQ`). Compiling WordPress's
+loops therefore needs most of the ~30 native rows at once.
+
+Estimate of the two remaining structural routes, per WordPress round:
+* Loop traces covering the 100+-op functions (~30% of dispatches,
+  ~2.6M): weeks of native rows; an upper bound of ~10% if half of
+  those ops' cost goes (C's own JIT gains 17% on WordPress overall).
+* The call/return protocol (C's frame layout): ~358k calls a round at
+  ~600 (call ~200-250, return ~245 own, two frame switches ~90) against
+  C's ~130: ~170M, ~8%. It pays on every short function (the 50%
+  above), and on MediaWiki and Laravel alike.
+A method JIT (compiled bodies with JIT-to-JIT calls) is the weakest of
+the three on this workload: the method-JIT route is not pursued.
