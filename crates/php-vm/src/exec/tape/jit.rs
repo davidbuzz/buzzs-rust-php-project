@@ -618,6 +618,14 @@ pub(crate) fn has_loop_close(tape: &[Inst]) -> bool {
         .any(|(i, inst)| is_loop_close(inst) && !iterates(tape, i))
 }
 
+/// Whether by-value `foreach` loops (`FeFetchV`/`FeFetchKV`, handler rows
+/// of the planner, [`plan_row`]) earn hot-loop tables: `BUZZS_JIT_FOREACH=1`
+/// (experiment, 7 Dec 2026).
+fn foreach_traces() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BUZZS_JIT_FOREACH").is_some_and(|v| v == "1"))
+}
+
 /// Whether the region a loop closing at row `close` would trace holds a
 /// `foreach` step (`FeFetch*`), which no trace can take (the planner has
 /// no row for it: such a region is always refused). A tape whose loops
@@ -627,9 +635,10 @@ pub(crate) fn has_loop_close(tape: &[Inst]) -> bool {
 fn iterates(tape: &[Inst], close: usize) -> bool {
     let head = jump_target(tape, close);
     tape.get(head..=close).is_some_and(|region| {
-        region
-            .iter()
-            .any(|r| matches!(r.op, TOp::FeFetchA | TOp::FeFetchV | TOp::FeFetchKV))
+        region.iter().any(|r| {
+            r.op == TOp::FeFetchA
+                || (!foreach_traces() && matches!(r.op, TOp::FeFetchV | TOp::FeFetchKV))
+        })
     })
 }
 

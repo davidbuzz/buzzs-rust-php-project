@@ -3318,3 +3318,26 @@ tests/Platforms 7,134.27M vs 7,134.26M. Acceptance PASS. So: safe on, a
 gain only for loops doing real int work around a call. Application gains
 still need native rows for what WordPress loops do (object properties,
 strings, arrays, `global`) and piece 2.
+
+### WordPress loops under the trace JIT, with call rows (7 Dec 2026)
+
+24 warm WordPress requests, `BUZZS_JIT_DEBUG=1`, release: about 30 loop
+regions are attempted and none compiles. WordPress loops are mostly
+`foreach`, and a tape whose loops all hold a `foreach` step gets no
+tables (`iterates`, 85417c24, written when `FeFetchV/KV` had no planner
+row; they are handler rows now, only `FeFetchA` has none).
+
+`BUZZS_JIT_FOREACH=1` (experiment) gives by-value `foreach` loops their
+tables again: 21 regions compile; refusals are then led by calls the
+call row does not take (64: method calls, dynamic calls), `EqLitJmpC`
+17, spec rows 16, VM ops 14, `KeyExistsC` 10, `IssetObjPropDim` 8. But
+WordPress gets slower, 2,191.7M -> 2,204.6M (+0.59%): the frames of the
+tapes that now have tables run the hooked `run_core::<true>` (`run_tape`
++7.9M) and count back edges (`back_edge*` +3.3M), and the 21 traces,
+mostly handler rows, save less than that. Off by default.
+
+So the loop JIT is not WordPress's route even with calls allowed: its
+loops are short and their rows are handler calls. What WordPress runs is
+function bodies (calls ~12% of its time, the rest spread per op): the
+method JIT's pieces 2-3 (direct compiled calls, body traces) and native
+rows for property, array and string operations are the route, as above.
