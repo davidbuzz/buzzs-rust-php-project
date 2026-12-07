@@ -2359,16 +2359,8 @@ fn plan_builtin_row(code: &crate::opcode::Code, i: usize) -> Option<(JitMeta, us
     if OBSERVER_ON.load(Ordering::Relaxed) {
         return None;
     }
-    let Some(Op::InitFCall { name, .. }) = code.ops.get(i) else {
+    let Some(Func::Builtin(b)) = super::calls::fcall_callee(code, i) else {
         return None;
-    };
-    let b = {
-        let cache = code.fcall_cache.try_borrow().ok()?;
-        let cell = cache.get(*name as usize)?.as_ref()?;
-        match cell.get() {
-            Some(Func::Builtin(b)) => b,
-            _ => return None,
-        }
     };
     // An array mutator's array is a variable, which the row changes.
     if matches!(
@@ -2784,19 +2776,11 @@ fn ucall_planned(vm: &mut crate::vm::Vm, f: &mut crate::vm::Frame, s: &UserSite)
 /// generator, `#[\Deprecated]`, `#[\NoDiscard]` or by-reference return.
 fn ucall_callee(code: &crate::opcode::Code, i: usize) -> Option<Func> {
     use crate::func::flags;
-    let Some(Op::InitFCall { name, .. }) = code.ops.get(i) else {
+    let Some(Func::User(uf)) = super::calls::fcall_callee(code, i) else {
         if debug_on() {
             eprintln!("jit:   ucall reject at {i}: {:?}", code.ops.get(i));
         }
         return None;
-    };
-    let uf = {
-        let cache = code.fcall_cache.try_borrow().ok()?;
-        let cell = cache.get(*name as usize)?.as_ref()?;
-        match cell.get() {
-            Some(Func::User(uf)) => uf,
-            _ => return None,
-        }
     };
     if uf.is_generator()
         || uf.flags & (flags::DEPRECATED | flags::NODISCARD | flags::RETURN_REF) != 0
@@ -13868,7 +13852,6 @@ pub(super) fn cover_audit(st: &St, code: &crate::opcode::Code, tape: &[Inst], na
 /// Why a call at op `i` got no row, for the coverage audit: the init op,
 /// the callee kind its cache holds, and the first op between it and its
 /// `DoCall` that is no plain value send.
-#[allow(clippy::redundant_closure_for_method_calls)] // the cell type is a private one
 fn call_refusal(code: &crate::opcode::Code, i: usize) -> String {
     let name = |o: Option<&Op>| {
         o.map(|o| {
@@ -13882,17 +13865,10 @@ fn call_refusal(code: &crate::opcode::Code, i: usize) -> String {
     };
     let init = name(code.ops.get(i));
     let callee = match code.ops.get(i) {
-        Some(Op::InitFCall { name, .. }) => match code.fcall_cache.try_borrow() {
-            Ok(c) => match c
-                .get(*name as usize)
-                .and_then(Option::as_ref)
-                .map(|c| c.get())
-            {
-                Some(Some(Func::User(_))) => "user",
-                Some(Some(Func::Builtin(_))) => "builtin",
-                _ => "uncached",
-            },
-            Err(_) => "busy",
+        Some(Op::InitFCall { .. }) => match super::calls::fcall_callee(code, i) {
+            Some(Func::User(_)) => "user",
+            Some(Func::Builtin(_)) => "builtin",
+            _ => "uncached",
         },
         _ => "-",
     };

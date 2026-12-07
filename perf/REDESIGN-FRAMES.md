@@ -3393,3 +3393,13 @@ tape's call plan (or a namespaced name's fallback) and never fill
 plan (`row.k == CALL_PLAN`, site `row.p`) as well is the first step of
 the generic call row; method and static calls (476 sites) need the
 receiver/class resolution rows next.
+
+Follow-up (7 Dec 2026): the empty cells are not a lookup gap. They are
+call sites that have not run yet on the function's 50th entry (untaken
+branches: `redirect_canonical` alone holds 151). The JIT's planners now
+share `calls::fcall_callee` with the call plan, so a namespaced name
+with a global fallback (`strlen()` inside `namespace A;`) plans as well
+(WordPress audit unchanged, DBAL tests/Platforms 17,034.1M vs 17,034.4M,
+no region compiles there either way). The lever for call sites is a call
+row that resolves its callee when it runs (the generic call row), not a
+planner lookup.
