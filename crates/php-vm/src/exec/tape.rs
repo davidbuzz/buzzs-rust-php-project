@@ -1234,6 +1234,17 @@ macro_rules! tape_ops {
                             return Out { ip, at, why: WHY_POLL };
                         }
                     }
+                    // `global $x` bound in place on its warm path (a
+                    // function's first statements; ~165k a WordPress round
+                    // left the core for it and came back).
+                    TOp::BindGlobalV if !st.vm.is_null() && bind_global_in_core(st.vm, inst) => {
+                        let at = ip;
+                        ip = ip.add(1);
+                        // The VM row's safe point after the op.
+                        if crate::interrupt::safe_point_due_at(st.poll) {
+                            return Out { ip, at, why: WHY_POLL };
+                        }
+                    }
                     TOp::VmOp | TOp::BindGlobalV | TOp::BindStaticV | TOp::EchoV => {
                         return Out { ip, at: ip, why: WHY_VM };
                     }
@@ -4412,6 +4423,22 @@ unsafe fn echo_in_core(vm: *mut Vm, inst: &Inst) -> bool {
     };
     // SAFETY: the caller's contract.
     unsafe { (*vm).echo_op_fast(a) }
+}
+
+/// [`TOp::BindGlobalV`] inside the core ([`St::vm`]): [`bind_global`]'s
+/// warm path, `false` with the variable as it was.
+///
+/// # Safety
+/// `vm` is the VM whose newest frame the core runs on, not otherwise
+/// borrowed while the core runs. The bind leaves the frame's slot vectors
+/// where they are: it stores into the variable's slot in place, releasing
+/// at most a value whose release runs nothing (`bind_target_plain`), and
+/// runs no user code.
+#[inline(never)]
+unsafe fn bind_global_in_core(vm: *mut Vm, inst: &Inst) -> bool {
+    // SAFETY: the caller's contract.
+    let vm = unsafe { &mut *vm };
+    bind_target_plain(vm, inst.a) && vm.bind_global_cached(inst.a, inst.b)
 }
 
 /// [`TOp::BindGlobalV`]: [`bind_global`] of the row's operands.

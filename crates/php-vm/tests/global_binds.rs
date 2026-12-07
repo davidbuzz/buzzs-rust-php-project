@@ -119,3 +119,39 @@ array (
 "##
     );
 }
+
+
+/// `global` binds made inside the tape's core (`bind_global_in_core`):
+/// several functions binding the same globals in a hot loop, a re-bind
+/// inside a loop, a global unset and redefined through `$GLOBALS` between
+/// two binds in one function, a reference taken to a bound global, a
+/// global first defined by the bind, and one defined by the main script
+/// between two calls. Expected output: PHP 8.5.
+#[test]
+fn global_binds_in_the_core() {
+    let src = r#"<?php
+$a = 1; $b = [1, 2]; $c = "x";
+function f() { global $a, $b; $a++; $b[] = $a; return count($b); }
+function g() { global $c; $c .= "y"; return $c; }
+function h() { global $a; unset($GLOBALS['a']); $GLOBALS['a'] = 100; global $a; return $a; }
+function k() { global $d; $d = ($d ?? 0) + 1; return $d; }
+function r() { global $a; $x = &$a; $x += 10; return $a; }
+function loop() { $s = 0; for ($i = 0; $i < 50; $i++) { global $a; $s += $a; } return $s; }
+$t = 0;
+for ($i = 0; $i < 3000; $i++) {
+    $t += f(); g();
+    if ($i == 1500) { echo h(), "\n"; }
+    $t += k() + r() % 7 + loop() % 3;
+    if ($i == 2000) { $a = 5; $c = "reset"; }
+}
+echo $t, " ", $a, " ", count($b), " ", strlen($c), " ", $d, "\n";
+function m() { global $zz; return isset($zz) ? $zz : "unset"; }
+echo m(), "\n"; $zz = "now"; echo m(), "\n";
+"#;
+    let expected = r#"100
+9021005 10994 3002 1004 3000
+unset
+now
+"#;
+    assert_eq!(run(src), expected);
+}

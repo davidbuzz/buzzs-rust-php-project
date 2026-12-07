@@ -4472,3 +4472,23 @@ helper own), ~66M (3%), plus the call side (~150 vs C ~70); this is
 the frame design (the shelved VM stack, stage 3.5). Globals: two stores
 for main's variables (~31M, 1.5%). `foreach` fetch (~58M, 2.5%) and the
 array helpers are per-op ratios of 2-4x without a single waste.
+
+### Core exits on WordPress; `global` bound in the core (7 Dec 2026)
+
+`run_tape`'s core is re-entered ~1.68M times a WordPress round (each
+exit and re-entry ~20-40 instructions: the slot bases reloaded, the
+exit path's checks), on top of a 6-instruction dispatch (C ~3). Exits
+by reason/row/op a round (temporary counter, not committed): Return
+386k, InitFCall 318k, `global` (BindGlobalV) 165k, Send 137k,
+InitMethodCall 89k, DoCall 78k, RecvVariadic 46k, InitStaticCall 44k.
+
+`global` left the core only because its handler needs the VM, which
+the core has (`St::vm`, as `echo` uses it): `bind_global_in_core` runs
+`bind_global`'s warm path in place (the bind stores into the
+variable's slot, releases at most a value whose release runs nothing,
+runs no user code, so the core's slot bases stay valid). WordPress
+2,142.2M -> 2,133.3M (-0.42%, 3 alternating rounds, alike within
+0.7M). Test `global_binds_in_the_core` (crates/php-vm/tests/
+global_binds.rs). Next by the same measure: the Send exits of prepared
+(unplanned) calls, `RecvVariadic`, then whatever of calls/returns can
+switch frames without leaving the core.
