@@ -3305,3 +3305,16 @@ callee that side-exits returns to the caller through it.
 Next: (a) plan call rows only in regions with enough native rows (count
 them in `plan_scan`), then measure WordPress / MediaWiki / DBAL to see
 whether that heuristic may become the default; (b) piece 2.
+
+### Call rows on by default, with a rule (7 Dec 2026, b17af3ef)
+
+Unset `BUZZS_JIT_UCALL` now plans user-call rows only in regions with at
+least 8 rows of their own machine code per call row (`=1` always, `=0`
+never). Release, callgrind, default vs `=0`: `nonleaf` 243.8M either
+way; call + 10 int statements 341.4M -> 308.4M (-9.7%); WordPress
+2,191.42M vs 2,191.43M (no region meets the rule); MediaWiki within its
+noise (two runs each: 1,604.4 / 1,605.9M vs 1,607.8 / 1,605.3M); DBAL
+tests/Platforms 7,134.27M vs 7,134.26M. Acceptance PASS. So: safe on, a
+gain only for loops doing real int work around a call. Application gains
+still need native rows for what WordPress loops do (object properties,
+strings, arrays, `global`) and piece 2.
