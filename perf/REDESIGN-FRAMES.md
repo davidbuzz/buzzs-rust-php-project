@@ -3272,3 +3272,36 @@ helper, callee body called as a function, its exit handled by (1));
 before (3) is measurable on applications; (1)-(3) are the weeks of the
 estimate. Step 1's row and its throw protocol (`jit_threw`) are what (2)
 falls back on.
+
+### Step 2, piece 1: re-entry after a call (7 Dec 2026, branch `exp/method-jit`)
+
+Built: a compiled loop takes a fourth argument, the entry (0: the head;
+else the instruction index of a resume row). After the entry guards the
+prologue jumps to that row's label (`Plan::resume`: the rows right after
+user-call rows; x86-64). With `BUZZS_JIT_REENTER=1` (on top of
+`BUZZS_JIT_UCALL=1`) a call row whose resume row exists does not nest an
+execution. It records a `Reenter` (frame, tape, resume row, trace code,
+closing row) and side-exits to its `CallInit`. The interpreter makes the
+call on its own path, and `run_tape`, taking the caller frame up again at
+the resume row, re-enters the trace there (`jit::take_reenter`,
+`jit::reenter`). Such exits do not count as unproductive. Correct:
+Zend/tests + tests/lang with both switches and `BUZZS_JIT_HOT=1`:
+0 failures; `/tmp/uc` scripts identical; php-vm jit unit tests pass.
+
+Measured (release, callgrind), the first gain of this work:
+
+| micro | interpreter | call row nested | leave + re-enter |
+|---|---|---|---|
+| `nonleaf` (loop is just the call) | 243.8M | 296.4M | 301.8M |
+| `work` (call + 10 int statements) | 341.4M | 308.4M (-9.7%) | 316.2M (-7.4%) |
+
+A loop that calls pays once it has enough native rows around the call
+(break-even somewhere between `nonleaf`'s 2 and `work`'s 10). The
+re-entry path costs ~+290 a call over the interpreter (trace exit
+through `back_edge_slow`, the frame taken up again, guards on entry) and
+is the piece direct compiled-to-compiled calls (piece 2) build on: a
+callee that side-exits returns to the caller through it.
+
+Next: (a) plan call rows only in regions with enough native rows (count
+them in `plan_scan`), then measure WordPress / MediaWiki / DBAL to see
+whether that heuristic may become the default; (b) piece 2.

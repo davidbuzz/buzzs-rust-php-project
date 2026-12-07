@@ -2514,6 +2514,28 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
             // the VM (the frame stack), and the frame is looked up again
             // after each of them.
             let mut fp: *mut Frame = f;
+            // A trace that left a call to the interpreter goes on after it
+            // (`jit::reenter`), and leaves for a due safe point as from a
+            // back edge.
+            if let Some(j) = &jctx {
+                if let Some(rec) = jit::take_reenter(fp, tbase, ip) {
+                    j.set_vm(std::ptr::from_mut(vm));
+                    // SAFETY: `fp` is the current frame, of this tape, at `ip`.
+                    p = unsafe { jit::reenter(fp, j, rec) };
+                    if unsafe { crate::interrupt::safe_point_due_at(poll) } {
+                        flush(vm, &mut prep);
+                        // SAFETY: both point into the tape.
+                        #[allow(clippy::cast_sign_loss)]
+                        let (at, last) = unsafe {
+                            (
+                                p.offset_from(tbase) as usize,
+                                j.poll_at(p).offset_from(tbase) as usize,
+                            )
+                        };
+                        return (at | switched, last);
+                    }
+                }
+            }
             loop {
                 // SAFETY: `fp` is the current frame (`vm.frames`' last
                 // live one), derived after the last use of the VM.
