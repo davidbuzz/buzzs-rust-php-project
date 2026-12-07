@@ -3550,3 +3550,29 @@ per-row record of the slots each row touches).
 Checked: all of Zend/tests with `BUZZS_JIT_BODY=1 BUZZS_JIT_HOT=1
 BUZZS_JIT_UCALL=1`: 0 new failures; a test script of int work, a
 local changing type and a function with no return matches PHP 8.5.
+
+Follow-up (7 Dec 2026): the straight-start rule is replaced by a
+dominance rule (`body_locals`): `add_slot`/`add_defined` log each
+row's variable accesses (`TOUCH`), dominators are computed over the
+region's rows (fall-through and jump edges), and a variable with one
+write-only row dominating every other access takes the weak guard (a
+payload-only `a op b` row, `J_ARITH_CV`/`J_NUMBIN_D`, stores the tag:
+`payload_dst`). Bodies may be up to 1,024 rows (`MAX_BODY`); no resume
+rows in body mode. The entry test moved from every interpreter step to
+every frame switch, behind an inline pre-check (`body_due`: switched on,
+not refused, at the head).
+
+Release, callgrind: a body the whole-function int compiler refuses
+(`strlen`, a user call, a branch and a loop; 1M calls) 6,406M -> 5,268M
+(**-17.8%**). WordPress with `BUZZS_JIT_BODY=1` 4,471.49M vs 4,467.96M
+off (+0.08%: most hot WordPress bodies are refused or are handler rows).
+Off: WordPress 4,467.96M, MediaWiki 3,492.85M (before the body code
+4,466.26M / 3,490.64M: +0.04% / +0.06%, partly build layout; the
+pre-check still runs on returns to a caller, not only on entries).
+Zend/tests with `BUZZS_JIT_BODY=1 BUZZS_JIT_HOT=1 BUZZS_JIT_UCALL=1`:
+0 new failures.
+
+Known limits: a call result stored in a variable later read as an int
+refuses the body (needs a check row); an entry guard failure switches a
+body off for good (one call with a float argument does it); the head's
+poll reports the closing `return` as its row.

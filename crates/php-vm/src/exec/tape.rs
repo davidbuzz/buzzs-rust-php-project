@@ -2544,6 +2544,38 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                     }
                 }
             }
+            // A compiled function body, entered at its head (looked at
+            // once per frame switch, not per instruction).
+            if jit::body_due(c, tbase, p) {
+                // SAFETY: `fp` is the current frame.
+                let f = unsafe { &mut *fp };
+                let st = St {
+                    cvs: f.slots.cvs_mut().as_mut_ptr().cast(),
+                    tmps: f.slots.tmps_mut().as_mut_ptr().cast(),
+                    lits: lits.as_ptr().cast(),
+                    f: std::ptr::from_mut(f),
+                    vm: std::ptr::from_mut(vm),
+                    poll,
+                    prep: std::ptr::from_mut(&mut prep),
+                    tbase,
+                };
+                if let Some((np, prow)) = jit::body_enter(&st, c, tbase, p) {
+                    p = np;
+                    // SAFETY: the safe-point flag outlives the run.
+                    if !prow.is_null() && unsafe { crate::interrupt::safe_point_due_at(poll) } {
+                        flush(vm, &mut prep);
+                        // SAFETY: both point into the tape.
+                        #[allow(clippy::cast_sign_loss)]
+                        let (at, last) = unsafe {
+                            (
+                                p.offset_from(tbase) as usize,
+                                prow.offset_from(tbase) as usize,
+                            )
+                        };
+                        return (at | switched, last);
+                    }
+                }
+            }
             loop {
                 // SAFETY: `fp` is the current frame (`vm.frames`' last
                 // live one), derived after the last use of the VM.
@@ -2571,22 +2603,6 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                 if let Some(uf) = f.ufunc() {
                     let name = format!("{}@{}", uf.name.to_string_lossy(), c.ops.len());
                     jit::cover_audit(&st, c, tape, &name);
-                }
-                // A compiled function body, entered at its head.
-                if let Some((np, prow)) = jit::body_enter(&st, c, tbase, p) {
-                    p = np;
-                    if !prow.is_null() && unsafe { crate::interrupt::safe_point_due_at(poll) } {
-                        flush(vm, &mut prep);
-                        // SAFETY: both point into the tape.
-                        #[allow(clippy::cast_sign_loss)]
-                        let (at, last) = unsafe {
-                            (
-                                p.offset_from(tbase) as usize,
-                                prow.offset_from(tbase) as usize,
-                            )
-                        };
-                        return (at | switched, last);
-                    }
                 }
                 let out = match &jctx {
                     Some(j) => {

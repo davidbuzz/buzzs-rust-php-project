@@ -573,6 +573,28 @@ static HOT_CACHE: AtomicI32 = AtomicI32::new(0);
 /// The largest region compiled (instructions, counting an inlined call as
 /// its full span); larger loops stay interpreted in this version.
 const MAX_REGION: usize = 128;
+/// The most rows a function body's trace covers ([`plan_body`]).
+const MAX_BODY: usize = 1024;
+
+thread_local! {
+    /// While a body is planned: the variable slots each `add_slot` /
+    /// `add_defined` call looked at (offset, and whether it was for an
+    /// int read or a value the row needs defined, else a write), for
+    /// [`body_locals`].
+    static TOUCH: std::cell::RefCell<Option<Vec<(u32, bool)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Logs an access of variable slot `off` for [`TOUCH`].
+fn touch(base: u8, off: u32, read: bool) {
+    if base == KC {
+        TOUCH.with(|t| {
+            if let Some(v) = t.borrow_mut().as_mut() {
+                v.push((off, read));
+            }
+        });
+    }
+}
 /// The largest inlined call body.
 const MAX_CALLEE: usize = 48;
 /// The largest number of guards one region runs.
@@ -3905,6 +3927,7 @@ fn op_arith(e: u8) -> Option<u8> {
 
 /// Add one slot guard (merging with an existing one: exact wins).
 fn add_slot(guards: &mut Vec<Guard>, base: u8, off: u32, exact: bool) -> bool {
+    touch(base, off, exact);
     if let Some(g) = guards.iter_mut().find(|g| g.base == base && g.off == off) {
         if exact {
             g.exact = true;
@@ -3931,6 +3954,7 @@ fn add_slot(guards: &mut Vec<Guard>, base: u8, off: u32, exact: bool) -> bool {
 /// interpreter makes (a send to a parameter the callee never mentions),
 /// and that read warns when the variable is undefined.
 fn add_defined(guards: &mut Vec<Guard>, off: u32) -> bool {
+    touch(KC, off, true);
     if let Some(g) = guards.iter_mut().find(|g| g.base == KC && g.off == off) {
         g.defined = true;
         true
@@ -5804,6 +5828,20 @@ fn plan_any(
     close: usize,
     body: bool,
 ) -> Option<Plan> {
+    let p = plan_any_scan(st, code, tape, head, close, body);
+    // (A refused scan may leave the access log on.)
+    TOUCH.with(|t| *t.borrow_mut() = None);
+    p
+}
+
+fn plan_any_scan(
+    st: &St,
+    code: &crate::opcode::Code,
+    tape: &[Inst],
+    head: usize,
+    close: usize,
+    body: bool,
+) -> Option<Plan> {
     let mut unfused: Vec<usize> = Vec::new();
     loop {
         let before = unfused.len();
@@ -5836,7 +5874,9 @@ fn plan_scan(
     }
     // `head == close` is a loop of one instruction: the fused
     // step-compare-jump of an empty `for` loop, jumping onto itself.
-    if head > close || (audit.is_none() && close - head + 1 > MAX_REGION) {
+    if head > close
+        || (audit.is_none() && close - head + 1 > if body { MAX_BODY } else { MAX_REGION })
+    {
         rej!("not a loop or too big");
     }
     let len = close - head + 1;
@@ -6286,37 +6326,18 @@ fn plan_scan(
     // The compiled variables a row moves a value that may be an array
     // into (they get no guard: the row looks at what they hold).
     let mut counted: Vec<u32> = Vec::new();
-    // A body's straight start: the rows before its first label or branch.
-    // A slot whose guard a row there made for a write (no read before it)
-    // is written before anything reads it whatever the entry holds (a
-    // local): it takes the weak guard ([`plan_body`]).
-    let prefix_end = if body {
-        (0..len)
-            .find(|&j| {
-                class[j] != 0
-                    && (entries.contains(&(head + j))
-                        || is_jump_class(class[j])
-                        || matches!(class[j], C_ROWBR | C_EXIT))
-            })
-            .unwrap_or(len)
-    } else {
-        0
-    };
-    let mut written_first: Vec<(u8, u32)> = Vec::new();
+    // A body's accesses of its variables per row ([`TOUCH`]), for
+    // [`body_locals`] after the pass.
+    let mut touched: Vec<Vec<(u32, bool)>> = vec![Vec::new(); if body { len } else { 0 }];
     let mut tag_stores: Vec<(usize, u8, u32)> = Vec::new();
-    let mut gseen = 0usize;
     let mut j_prev = 0usize;
+    if body {
+        TOUCH.with(|t| *t.borrow_mut() = Some(Vec::new()));
+    }
     for j in 0..len {
         if body {
-            if j_prev < prefix_end {
-                written_first.extend(
-                    guards[gseen..]
-                        .iter()
-                        .filter(|g| !g.exact)
-                        .map(|g| (g.base, g.off)),
-                );
-            }
-            gseen = guards.len();
+            let t = TOUCH.with(|t| t.borrow_mut().as_mut().map(std::mem::take));
+            touched[j_prev].extend(t.unwrap_or_default());
             j_prev = j;
         }
         if class[j] == 0 {
@@ -6493,20 +6514,6 @@ fn plan_scan(
                 frame = true;
             } else if class[j] != C_DIMR && !m.arr && non_int(m.sc, m.sw) {
                 rej!(format!("array row at {} has a non-int operand", head + j));
-            }
-        }
-        // `$local = a op b` in a body's straight start, the variable not
-        // looked at before: the row stores the int's tag too, so the
-        // variable needs no guard at the entry (it may be undefined).
-        if body && j < prefix_end && class[j] == J_ARITH_CV {
-            let inst = &tape[head + j];
-            let d = inst.c;
-            let reads_d = (meta[j].ka == KC && inst.a == d) || (meta[j].kb == KC && inst.b == d);
-            if !reads_d
-                && !cvbools.contains(&d)
-                && !guards.iter().any(|g| g.base == KC && g.off == d)
-            {
-                tag_stores.push((j, KC, d));
             }
         }
         // A body's return: the interpreter reads its operand; nothing
@@ -6946,7 +6953,7 @@ fn plan_scan(
     // The re-entry points after the user-call rows (x86-64: the prologue's
     // entry dispatch is in its emitter only).
     let mut resume: Vec<usize> = Vec::new();
-    if cfg!(target_arch = "x86_64") && has_ucall_row && reenter_on() {
+    if cfg!(target_arch = "x86_64") && has_ucall_row && reenter_on() && !body {
         let ucall = jit_row_ucall as *const () as usize;
         for j in 0..len {
             if class[j] == C_ROW && usize::try_from(meta[j].lit_a).is_ok_and(|a| a == ucall) {
@@ -6992,21 +6999,17 @@ fn plan_scan(
         }
     }
     if body {
-        if j_prev < prefix_end {
-            written_first.extend(
-                guards[gseen..]
-                    .iter()
-                    .filter(|g| !g.exact)
-                    .map(|g| (g.base, g.off)),
-            );
-        }
-        written_first.extend(tag_stores.iter().map(|&(_, b, o)| (b, o)));
-        for g in &mut guards {
-            if written_first.contains(&(g.base, g.off)) {
-                g.exact = false;
-                g.defined = false;
-            }
-        }
+        let t = TOUCH.with(|t| t.borrow_mut().take());
+        touched[j_prev].extend(t.unwrap_or_default());
+        body_locals(
+            tape,
+            head,
+            &class,
+            &meta,
+            &touched,
+            &mut guards,
+            &mut tag_stores,
+        );
     }
     guards.sort_by_key(|g| (g.base, g.off));
     // A pinned cell or constant fold is only as fresh as the runtime
@@ -14600,9 +14603,10 @@ fn call_refusal(code: &crate::opcode::Code, i: usize) -> String {
 /// Whether function bodies are compiled and entered (`BUZZS_JIT_BODY=1`,
 /// an experiment).
 #[inline]
-fn body_on() -> bool {
+pub(super) fn body_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("BUZZS_JIT_BODY").is_some_and(|v| v == "1"))
+    cfg!(target_arch = "x86_64")
+        && *ON.get_or_init(|| std::env::var_os("BUZZS_JIT_BODY").is_some_and(|v| v == "1"))
 }
 
 /// How many times a body is entered before it is compiled
@@ -14634,10 +14638,23 @@ pub(super) fn body_enter(
     tbase: *const Inst,
     p: *const Inst,
 ) -> Option<(*const Inst, *const Inst)> {
-    if !cfg!(target_arch = "x86_64") || !body_on() {
-        return None;
-    }
     body_enter_on(st, code, tbase, p)
+}
+
+/// Whether [`body_enter`] may have something to do for a frame of `code`
+/// about to run from `p` (its tape at `tbase`): bodies are switched on,
+/// the body is not refused, and `p` is its head (or the head is not
+/// worked out yet). Tested in line at every frame switch, before the
+/// frame's state is gathered for [`body_enter`].
+#[inline]
+pub(super) fn body_due(code: &crate::opcode::Code, tbase: *const Inst, p: *const Inst) -> bool {
+    if !body_on() {
+        return false;
+    }
+    let t = &code.tape;
+    let h = t.body_head.get() as usize;
+    // (`wrapping_add`: only compared, never read through.)
+    t.body_fn.get() != BODY_REFUSED && (h == 0 || p == tbase.wrapping_add(h - 1))
 }
 
 /// [`body_enter`] with body traces switched on.
@@ -14748,5 +14765,117 @@ fn body_enter_on(
                 tbase.add((poll - 1).min(tlen - 1))
             },
         ))
+    }
+}
+
+/// The dominance rule of a body's guards ([`plan_body`]): a variable whose
+/// every access is dominated by one row that writes it without reading it
+/// (every path from the body's head to an access runs that row first) is
+/// written before anything reads it, whatever the entry holds (a local):
+/// its guard becomes the weak one (a scalar or nothing). When that row is
+/// `a op b` into the variable ([`payload_dst`]), which stores only an
+/// int's payload over an exact-guarded slot, it stores the tag as well
+/// (`tag_stores`).
+fn body_locals(
+    tape: &[Inst],
+    head: usize,
+    class: &[u16],
+    meta: &[JitMeta],
+    touched: &[Vec<(u32, bool)>],
+    guards: &mut [Guard],
+    tag_stores: &mut Vec<(usize, u8, u32)>,
+) {
+    let len = class.len();
+    let words = len.div_ceil(64);
+    // Predecessors: the previous row unless it always jumps or returns,
+    // and every row jumping here (jumps out of the region are exits).
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); len];
+    for j in 0..len {
+        let c = class[j];
+        if c == 0 {
+            continue;
+        }
+        let mut k = j + 1;
+        while k < len && class[k] == 0 {
+            k += 1;
+        }
+        if c != C_JMP && c != C_EXIT && k < len {
+            preds[k].push(j);
+        }
+        if is_jump_class(c) || c == C_ROWBR {
+            let y = jump_target(tape, head + j);
+            if y >= head && y < head + len && class[y - head] != 0 {
+                preds[y - head].push(j);
+            }
+        }
+    }
+    // Dominator sets, iterated to the fixed point (row 0 is the entry; a
+    // row no path reaches keeps the full set).
+    let mut dom: Vec<Vec<u64>> = vec![vec![u64::MAX; words]; len];
+    dom[0] = vec![0; words];
+    dom[0][0] = 1;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for j in 1..len {
+            if class[j] == 0 || preds[j].is_empty() {
+                continue;
+            }
+            let mut d = vec![u64::MAX; words];
+            for &p in &preds[j] {
+                for (w, pw) in d.iter_mut().zip(&dom[p]) {
+                    *w &= *pw;
+                }
+            }
+            d[j / 64] |= 1 << (j % 64);
+            if d != dom[j] {
+                dom[j] = d;
+                changed = true;
+            }
+        }
+    }
+    let dominates = |w: usize, r: usize| dom[r][w / 64] & (1 << (w % 64)) != 0;
+    let mut slots: Vec<u32> = touched.iter().flatten().map(|&(o, _)| o).collect();
+    slots.sort_unstable();
+    slots.dedup();
+    for s in slots {
+        // The rows that look at the variable, and whether each reads it.
+        let rows: Vec<(usize, bool)> = touched
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.iter().any(|&(o, _)| o == s))
+            .map(|(j, t)| {
+                let inst = &tape[head + j];
+                // `a op b` into the variable: its exact "read" of the
+                // destination is the payload store.
+                let arith_dst = payload_dst(class[j], inst) == Some(s)
+                    && !(meta[j].ka == KC && inst.a == s)
+                    && !(meta[j].kb == KC && inst.b == s);
+                (j, !arith_dst && t.iter().any(|&(o, r)| o == s && r))
+            })
+            .collect();
+        let Some(&(w, _)) = rows
+            .iter()
+            .find(|&&(w, read)| !read && rows.iter().all(|&(r, _)| r == w || dominates(w, r)))
+        else {
+            continue;
+        };
+        if let Some(g) = guards.iter_mut().find(|g| g.base == KC && g.off == s) {
+            g.exact = false;
+            g.defined = false;
+        }
+        if payload_dst(class[w], &tape[head + w]) == Some(s) {
+            tag_stores.push((w, KC, s));
+        }
+    }
+}
+
+/// The variable a row of class `class` stores only an int's payload into
+/// (`keep_int`: `a op b` into a variable), if any.
+fn payload_dst(class: u16, inst: &Inst) -> Option<u32> {
+    match class {
+        J_ARITH_CV => Some(inst.c),
+        J_NUMBIN_D => Some(inst.d),
+        _ => None,
     }
 }
