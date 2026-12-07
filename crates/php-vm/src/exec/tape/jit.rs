@@ -2828,7 +2828,9 @@ fn ucall_planned(vm: &mut crate::vm::Vm, f: &mut crate::vm::Frame, s: &UserSite)
     }
     let before = vm.frames.len();
     f.set_ip(s.ip);
-    if !super::calls::call_plain(vm, code, s.at, s.plan_site) {
+    let called = super::calls::planned(code, s.plan_site)
+        .is_some_and(|plan| super::calls::call_plain(vm, code, s.at, &plan));
+    if !called {
         return None;
     }
     // A leaf the light frame ran to its return: the result is in place.

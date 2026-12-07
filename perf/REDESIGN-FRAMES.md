@@ -4193,3 +4193,15 @@ constants, `TypeCheck`, `count`. Zend/tests with bodies, call rows and
 - Traces now enter through a trampoline that saves rbx/rbp/r12/r13 and mirrors the bases there (cvs, tmps, frame, poll); a handler row saves only r8 and restores the rest by moves (10 push/pop -> 1 push/pop + 4 moves). PHPT gate clean with the JIT default, with BUZZS_JIT_HOT=1 and with bodies on; WP 2,191.8M, MW 1,606.9M, DBAL 7,139.5M (all at base: WP/MW loops rarely compile). The bigger saving (bases permanently in callee-saved registers, every rm3/raw encoding changed) is still open.
 - Bodies are mostly entered by planned calls through `take_up` (ZEND_VM_ENTER), which bypasses the frame-switch hook: t14's `w()` ran its body on 253 of ~2,000 calls. Routing body candidates around `take_up` (a flag test there) made the body run on 1,997 calls but cost the default path WP +0.5%, MW +0.7%, DBAL +0.75% (one flag read per planned call, inlined into run_tape), and t14 with bodies got *worse* (69.74M vs 68.81M off, ~465 instructions per call): the frame-loop entry costs more than the body saves. Reverted.
 - Verdict: body traces entered from the interpreter's frame switch cannot pay on this design. A method JIT that pays needs calls made *from* machine code into machine code (the callee's body entered by the caller's trace or a JIT-to-JIT call protocol, no interpreter frame switch in between) plus native generic rows. Parked: `BUZZS_JIT_BODY` stays opt-in.
+
+### `exp/method-jit` merged with `perf/vm-stack` (7 Dec 2026, branch `perf/vm-stack-mjit`)
+
+The two lines of 7 Dec (call protocol specialisation; trace call rows,
+generic rows and body traces) merged without code conflicts; one
+semantic one: `call_plain` takes the borrowed plan now, so the JIT's
+`ucall_planned` goes through `calls::planned` as the tape does.
+WordPress 2,146.7M -> 2,142.4M (-0.21%, 3 rounds, JIT default),
+Laravel +0.02%. Suite 2,543 passed; PHPT gate clean with the JIT
+default, `BUZZS_JIT_HOT=1`, and `BUZZS_JIT_HOT=1 BUZZS_JIT_BODY=1`.
+This is the base for the next method-JIT step: calls made from machine
+code into machine code (the verdict above).
