@@ -4453,9 +4453,22 @@ allocator are most of it (~48 instructions each through
 81M (+ realloc 7.9M) vs C's ~1.0M `_emalloc*` (27-46 each) and ~0.9M
 `_efree*` (17-33) ~50M: the same number of calls, ~48 vs ~28 each.
 
-Lever (php-memlimit, not started): per-thread free lists for the few
-hottest small sizes (the array header, the 8-slot packed table, short
-strings) in front of mimalloc, counted at our layer so
-`memory_get_usage()` and the limit stay exact, emptied at request end.
-That is C's zend_alloc bin design; worth ~30M on WordPress (~1.4%). Needs the memlimit crate's owner to agree:
-it changes the allocator's structure, not a hot path's code.
+Correction (same day): that lever exists already. `php-memlimit`'s
+`heap.rs` is a port of zend_mm's small bins (free-list pop/push on the
+request thread). On WordPress the fast paths are ~40 (alloc) and ~45
+(free) straight-line instructions: the installed flag (through the GOT
+in the plain PIE build; direct in the standard non-PIE PGO build), the
+thread's heap, the layout's size class (C's `_efree_56` has it at
+compile time), the chunk-map test (Rust frees blocks of either heap),
+the owner test, the push, the accounting and two event counters
+(`allocs`/`frees`, read only by tests and `is_active`: 1 instruction a
+call, ~0.08%). Remaining lever ~5-10 instructions a call (~0.4%): not
+worth a structural change.
+
+Summary of the ledger after this pass: the cheap levers are spent; what
+is left is structural. Calls and returns: `return_plain` alone ~245
+instructions of its own per return against C's ~60 (RETURN + leave
+helper own), ~66M (3%), plus the call side (~150 vs C ~70); this is
+the frame design (the shelved VM stack, stage 3.5). Globals: two stores
+for main's variables (~31M, 1.5%). `foreach` fetch (~58M, 2.5%) and the
+array helpers are per-op ratios of 2-4x without a single waste.
