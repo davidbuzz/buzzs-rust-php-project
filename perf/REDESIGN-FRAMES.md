@@ -3429,3 +3429,35 @@ Laravel flat, and `$this->m()` 698 -> 705 (layout). The census's 106k
 calls are over 24 requests: ~18k in the four measured, at ~60 each
 ~1M at best. Not landed. Next by the census: fetched arguments and
 variadics, larger groups whose per-call saving is larger too.
+
+### Place arguments take the simple shapes (7 Dec 2026)
+
+Census of `call_general` on the current code (24 warm WordPress
+requests): 440k calls left of 1.26M before the simple shapes. Largest
+groups: functions with a place argument 119k, variadic functions 106k,
+temporary receivers 86k, `self::`/`parent::` with a place argument 53k.
+
+Function and static calls whose arguments include places
+(`f($a['k'])`, `f($this->p)`, `self::s($this->p)`) now take
+`Shape::FunctionFetch` / `Shape::StaticFetch`: the places read first by
+`Frame::send_place_hit`, in `call_planned`'s order (a read may release
+a consumed temporary), into a buffer that only the fetching entry
+points allocate. With the buffer in the shared function, the plain
+shapes paid ~80 instructions a call for its setup and drop, so the body
+is `inline(always)` with an `Option` buffer and four out-of-line entry
+points.
+
+| | before | after |
+|---|---|---|
+| `g($arr['k'], $y)` | 916 | 822 |
+| g() / m() / `self::s()` | 608 / 714 / 724 | 608 / 714 / 724 |
+| Laravel route:list / PHPUnit (two rounds) | 706.08M / 1,246.32M | 706.06M / 1,246.34M |
+| WordPress, three rounds (means) | 2,174.02M | 2,171.10M (**−0.14%**) |
+
+Test: the fifth case of `simple_calls.rs` (elements, properties, nested
+dimensions, `$this->p` to functions and `self::`/`static::`, an
+undefined key or property with its warning, `__get`, `ArrayAccess`,
+string offsets, a reference element).
+
+Day total (0cd0a5bf -> now): WordPress 2,188.0M -> 2,171.1M (−0.77%).
+Next: variadic functions (106k).
