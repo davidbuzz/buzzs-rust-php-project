@@ -90,6 +90,117 @@ mod nx;
 /// 2026, through the planned entry `ucall_planned`). A trace call only
 /// pays once the callee is compiled code called directly (method JIT
 /// step 2, perf/REDESIGN-FRAMES.md).
+fn reenter_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BUZZS_JIT_REENTER").is_some_and(|v| v == "1"))
+}
+
+/// A trace that left at a user-call row for the interpreter to make the
+/// call, to be entered again at the row after it ([`reenter`]): the
+/// frame, the tape's base, the resume row, the trace's code and its
+/// closing row.
+#[derive(Clone, Copy)]
+pub(crate) struct Reenter {
+    frame: usize,
+    tbase: usize,
+    ip: usize,
+    func: usize,
+    close: usize,
+}
+
+thread_local! {
+    /// The trace running now (its code, closing row and tape base), for a
+    /// user-call row recording its [`Reenter`].
+    static CUR_TRACE: Cell<(usize, usize, usize)> = const { Cell::new((0, 0, 0)) };
+    /// The pending [`Reenter`], if any.
+    static REENTER: Cell<Option<Reenter>> = const { Cell::new(None) };
+}
+
+/// Whether a [`Reenter`] is pending.
+fn reenter_pending() -> bool {
+    REENTER.with(|r| r.get().is_some())
+}
+
+/// The pending [`Reenter`] for frame `f` resuming at `ip` of the tape at
+/// `tbase`, taken; `None` (and nothing taken) for any other.
+#[inline]
+pub(super) fn take_reenter(
+    f: *const crate::vm::Frame,
+    tbase: *const Inst,
+    ip: usize,
+) -> Option<Reenter> {
+    REENTER.with(|r| {
+        let p = r.get()?;
+        if p.frame != f as usize || p.tbase != tbase as usize || p.ip != ip {
+            return None;
+        }
+        r.set(None);
+        Some(p)
+    })
+}
+
+/// Runs the trace of `rec` again from its resume row, in frame `f` of
+/// the context's tape, once the interpreter made the call the trace left
+/// to it. The instruction to go on at: the resume row itself when the
+/// trace is gone (disarmed, replaced), else where the trace left.
+///
+/// # Safety
+/// `f` is the current frame, running the tape of `ctx`, at `rec.ip`.
+pub(super) unsafe fn reenter(f: *mut crate::vm::Frame, ctx: &JitCtx, rec: Reenter) -> *const Inst {
+    // SAFETY: `rec.ip` is an instruction of this tape (it was the row
+    // after a call of it).
+    let at = unsafe { ctx.tbase.add(rec.ip.min(ctx.tlen - 1)) };
+    if !ctx.alive() {
+        return at;
+    }
+    // SAFETY: the cells cover the whole tape.
+    let cell = unsafe { &*ctx.jtr.get().add(rec.close) };
+    if cell.load(Ordering::Relaxed) != rec.func {
+        return at;
+    }
+    TRACE_VM.with(|vm| vm.set(ctx.vm.get()));
+    CUR_TRACE.with(|t| t.set((rec.func, rec.close, rec.tbase)));
+    ctx.poll_row.set(std::ptr::null());
+    // SAFETY: the cell holds the trace's code (compared above).
+    let func: LoopFn = unsafe { std::mem::transmute(rec.func) };
+    // SAFETY: the current frame of the tape the trace was compiled for;
+    // the entry is one of its resume rows, entered after its guards.
+    let ret = unsafe {
+        let fr = &mut *f;
+        func(
+            fr.slots.cvs_mut().as_mut_ptr().cast(),
+            fr.slots.tmps_mut().as_mut_ptr().cast(),
+            f.cast::<u8>(),
+            rec.ip as u64,
+        )
+    };
+    let r = ret.r;
+    if debug_on() {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let k = N.fetch_add(1, Ordering::Relaxed);
+        if k < 5 || k % 100_000 == 0 {
+            eprintln!("jit: reentry #{k} at={} r={r}", rec.ip);
+        }
+    }
+    let last = (ctx.tlen - 1) as i64;
+    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+    let to = |i: i64| -> *const Inst { unsafe { ctx.tbase.add(i.clamp(0, last) as usize) } };
+    if r < -REPLAN {
+        cell.store(0, Ordering::Release);
+        return to(-(r + REPLAN) - 1);
+    }
+    if r < 0 {
+        cell.store(usize::MAX, Ordering::Release);
+        return to(-(r + 1));
+    }
+    let poll_row = (r >> 32) as usize;
+    if poll_row != 0 {
+        ctx.poll_row
+            .set(unsafe { ctx.tbase.add((poll_row - 1).min(ctx.tlen - 1)) });
+    }
+    to(r & 0xFFFF_FFFF)
+}
+
 fn ucall_rows_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("BUZZS_JIT_UCALL").is_some_and(|v| v == "1"))
@@ -1179,6 +1290,11 @@ struct Plan {
     /// label); sorted, and never the head or a covered slot.
     #[allow(dead_code)] // the plan's shape record (every label is emitted)
     entries: Vec<usize>,
+    /// The rows right after the user-call rows ([`plan_ucall_row`]): where
+    /// the trace is entered again ([`reenter`]) after the interpreter made
+    /// a call the row left to it. Their instruction indexes are the entry
+    /// arguments of [`LoopFn`].
+    resume: Vec<usize>,
     /// Per region instruction: the region instructions its class covers
     /// (1, 2 or 3 for the fused rows; the call's full span for `C_CALL`).
     span: Vec<u32>,
@@ -2466,6 +2582,10 @@ struct UserSite {
     n_consumed: usize,
     /// The result temporary (`u32::MAX`: the result is dropped).
     dst: u32,
+    /// Whether the row after the call is one of the trace's resume rows
+    /// ([`Plan::resume`], set by [`plan_scan`]): only then may the row
+    /// leave the call to the interpreter and the trace be entered again.
+    resumable: Cell<bool>,
 }
 
 /// A user-function call made from a trace (`C_ROW` covering the site's
@@ -2506,6 +2626,26 @@ unsafe extern "C" fn jit_row_ucall(
     // limit the interpreter would not.
     if php_memlimit::is_pending() || vm.depth >= MAX_UCALL_DEPTH || vm.native_stack_exhausted() {
         return false;
+    }
+    // Left to the interpreter's own call path (no nested execution), the
+    // trace entered again after the call ([`reenter`]).
+    if s.plan_site != usize::MAX && s.resumable.get() {
+        let (func, close, tbase) = CUR_TRACE.with(Cell::get);
+        if func != 0 {
+            if debug_on() {
+                eprintln!("jit: ucall leaves for the interpreter, resume at {}", s.ip);
+            }
+            REENTER.with(|r| {
+                r.set(Some(Reenter {
+                    frame: frame as usize,
+                    tbase,
+                    ip: s.ip,
+                    func,
+                    close,
+                }));
+            });
+            return false;
+        }
     }
     if s.plan_site != usize::MAX {
         if let Some(done) = ucall_planned(vm, f, s) {
@@ -2734,6 +2874,7 @@ fn plan_ucall_row(
         consumed,
         n_consumed,
         dst: dst.unwrap_or(u32::MAX),
+        resumable: Cell::new(false),
     };
     // Leaked: the trace's code holds the address and is never freed.
     let site: &'static UserSite = php_memlimit::persistent(|| Box::leak(Box::new(site)));
@@ -6109,6 +6250,30 @@ fn plan_scan(
         rej!("a user call with rows a callee could invalidate");
     }
 
+    // The re-entry points after the user-call rows (x86-64: the prologue's
+    // entry dispatch is in its emitter only).
+    let mut resume: Vec<usize> = Vec::new();
+    if cfg!(target_arch = "x86_64") && has_ucall_row && reenter_on() {
+        let ucall = jit_row_ucall as *const () as usize;
+        for j in 0..len {
+            if class[j] == C_ROW && usize::try_from(meta[j].lit_a).is_ok_and(|a| a == ucall) {
+                let r = j + span[j] as usize;
+                if r < len && class[r] != 0 {
+                    resume.push(head + r);
+                    #[allow(clippy::cast_sign_loss)] // the leaked site's address
+                    // SAFETY: `lit_b` of a user-call row is its leaked
+                    // `UserSite` (`plan_ucall_row`).
+                    unsafe { &*(meta[j].lit_b as usize as *const UserSite) }
+                        .resumable
+                        .set(true);
+                }
+            }
+        }
+    }
+
+    if debug_on() && has_ucall_row {
+        eprintln!("jit:   ucall rows, resume at {resume:?}");
+    }
     guards.sort_by_key(|g| (g.base, g.off));
     // A pinned cell or constant fold is only as fresh as the runtime
     // caches that produced it; the prologue's version guard covers the
@@ -6131,6 +6296,7 @@ fn plan_scan(
         meta,
         guards,
         entries,
+        resume,
         span,
         calls,
         has_calls,
@@ -9854,6 +10020,16 @@ impl Emitter {
                 Target::Stub(self.plan.head),
             );
         }
+        // A re-entry ([`reenter`]): the entry argument (`rcx`, untouched
+        // by the prologue: a plan with resume rows has no global-slot
+        // helper call) names the resume row, entered once the guards
+        // above held.
+        for k in 0..self.plan.resume.len() {
+            let r = self.plan.resume[k];
+            self.put(&[0x81, 0xF9]); // cmp ecx, imm32
+            self.put(&u32::try_from(r).unwrap_or(u32::MAX).to_le_bytes());
+            self.jcc(0x84, Target::Label(r)); // je
+        }
         // The head: per-iteration interrupt poll and iteration cap,
         // both exiting at the head (the interpreter then runs one
         // iteration and services the safe point at its back edge).
@@ -10587,6 +10763,7 @@ fn emit_native(plan: &NPlan) -> (Vec<u8>, usize) {
         meta: Vec::new(),
         guards: Vec::new(),
         entries: Vec::new(),
+        resume: Vec::new(),
         span: Vec::new(),
         calls: Vec::new(),
         has_calls: false,
@@ -10990,7 +11167,10 @@ fn mmap_scratch(total: usize) -> Option<*mut u8> {
 
 /// The compiled entry: `fn(cvs, tmps, frame) -> resume index` (the frame
 /// pointer is only read by `$this` receiver guards; others ignore it).
-type LoopFn = unsafe extern "C" fn(*mut u8, *mut u8, *mut u8) -> TraceRet;
+/// The compiled loop: the frame's variable and temporary bases, the
+/// frame, and the entry (0: the head; else the instruction index of a
+/// resume row, [`Plan::resume`], entered after the entry guards).
+type LoopFn = unsafe extern "C" fn(*mut u8, *mut u8, *mut u8, u64) -> TraceRet;
 
 /// What a compiled loop returns (`rax` and `rdx`, the two-word return of
 /// the C ABI): `r`, where to resume - negative for "disarm this trace
@@ -11403,11 +11583,12 @@ unsafe fn back_edge_slow(
             }
         }
         ctx.poll_row.set(std::ptr::null());
+        CUR_TRACE.with(|t| t.set((c, idx, ctx.tbase as usize)));
         // SAFETY: `f` is the trace's code (above), called with the slot
         // bases of the frame it was compiled for; the region only touches
         // the frame's slots, and exits leave them exactly as an
         // interpreted run would.
-        let ret = unsafe { f(st.cvs, st.tmps, st.f.cast::<u8>()) };
+        let ret = unsafe { f(st.cvs, st.tmps, st.f.cast::<u8>(), 0) };
         let r = ret.r;
         if debug_on() {
             static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -11489,7 +11670,9 @@ unsafe fn back_edge_slow(
         // SAFETY: the counters cover the whole tape, and the context is
         // alive (tested above).
         let exits = unsafe { &*ctx.jcnt.get().add(idx) };
-        if ret.iters == 1 {
+        // (A trace that left to have a call made, to be entered again
+        // after it, [`REENTER`], did its iteration's work so far.)
+        if ret.iters == 1 && !reenter_pending() {
             if exits.fetch_add(1, Ordering::Relaxed) + 1 >= UNPRODUCTIVE_LIMIT {
                 if debug_on() {
                     eprintln!(
@@ -11929,6 +12112,7 @@ mod layout_tests {
             meta: vec![m],
             guards: Vec::new(),
             entries: Vec::new(),
+            resume: Vec::new(),
             span: vec![1],
             calls: Vec::new(),
             has_calls: false,
@@ -12458,6 +12642,7 @@ mod layout_tests {
                 meta: Vec::new(),
                 guards: Vec::new(),
                 entries: Vec::new(),
+                resume: Vec::new(),
                 span: Vec::new(),
                 calls: Vec::new(),
                 has_calls: false,
