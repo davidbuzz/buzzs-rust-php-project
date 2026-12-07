@@ -18,7 +18,11 @@
 //! properties, nested dimensions, `$this->p` to a function and to
 //! `self::`/`static::`, an undefined key or property (its warning, the
 //! call made the usual way), `__get`, `ArrayAccess`, string offsets and a
-//! reference in the element. Expected output: PHP 8.5.
+//! reference in the element; variadic functions, static and instance
+//! methods (extras into the argument buffer): none, some and many
+//! extras, `func_get_args()`, defaults before the variadic, an object
+//! extra's destructor, place and reference arguments. Expected output:
+//! PHP 8.5.
 
 use php_vm::{Vm, VmOptions};
 use std::cell::RefCell;
@@ -568,6 +572,75 @@ NULLB
 'ref'B
 'kp'B
 'deep'Bs:deep:v
+"##
+    );
+}
+
+#[test]
+fn simple_planned_variadic_calls() {
+    let out = run(r##"<?php
+function j($v) { return str_replace(["\n", " "], "", var_export($v, true)); }
+function v($a, ...$rest) { $rest[] = 'v'; return $a . ':' . j($rest) . ':' . func_num_args() . ':' . j(func_get_args()); }
+function v0(...$all) { return count($all) . implode(',', array_map('strval', $all)); }
+function vd($a, $b = 'B', ...$r) { return "$a $b " . count($r); }
+class D { public $n; function __construct($n) { $this->n = $n; } function __destruct() { echo "destruct {$this->n}\n"; } }
+class S { static function sv($x, ...$y) { return static::class . " $x " . count($y); } function mv(...$z) { return 'mv' . count($z); }
+  function run($i) { return $this->mv($i, 'l', $i) . ' ' . self::sv($i, $i, 2) . ' ' . static::sv('only'); } }
+class T extends S {}
+for ($round = 0; $round < 4; $round++) {
+  echo "round $round\n";
+  $x = "x$round"; $arr = [1, 2];
+  echo v($x), ' | ', v($x, 'l', 3), ' | ', v($x, $arr, $x, null, 1.5), "\n";
+  echo v0(), ' ', v0($x), ' ', v0($x, 'b', 3, 4, 5, 6), "\n";
+  echo vd($x), ' ', vd($x, 'b'), ' ', vd($x, 'b', 1, 2), "\n";
+  echo (new S)->run($round), ' ', (new T)->run($round), "\n";
+  $d = new D("arg$round"); echo v('a', $d, $d), "\n"; $d = null; echo "after d\n";
+  $p = ['k' => 'pk']; echo v($p['k'], $p['k'], $arr), "\n";
+  $ref = 1; $alias = &$ref; echo v($x, $ref), "\n"; unset($alias);
+}
+"##);
+    assert_eq!(
+        out,
+        r##"round 0
+x0:array(0=>'v',):1:array(0=>'x0',) | x0:array(0=>'l',1=>3,2=>'v',):3:array(0=>'x0',1=>'l',2=>3,) | x0:array(0=>array(0=>1,1=>2,),1=>'x0',2=>NULL,3=>1.5,4=>'v',):5:array(0=>'x0',1=>array(0=>1,1=>2,),2=>'x0',3=>NULL,4=>1.5,)
+0 1x0 6x0,b,3,4,5,6
+x0 B 0 x0 b 0 x0 b 2
+mv3 S 0 2 S only 0 mv3 T 0 2 T only 0
+a:array(0=>\D::__set_state(array('n'=>'arg0',)),1=>\D::__set_state(array('n'=>'arg0',)),2=>'v',):3:array(0=>'a',1=>\D::__set_state(array('n'=>'arg0',)),2=>\D::__set_state(array('n'=>'arg0',)),)
+destruct arg0
+after d
+pk:array(0=>'pk',1=>array(0=>1,1=>2,),2=>'v',):3:array(0=>'pk',1=>'pk',2=>array(0=>1,1=>2,),)
+x0:array(0=>1,1=>'v',):2:array(0=>'x0',1=>1,)
+round 1
+x1:array(0=>'v',):1:array(0=>'x1',) | x1:array(0=>'l',1=>3,2=>'v',):3:array(0=>'x1',1=>'l',2=>3,) | x1:array(0=>array(0=>1,1=>2,),1=>'x1',2=>NULL,3=>1.5,4=>'v',):5:array(0=>'x1',1=>array(0=>1,1=>2,),2=>'x1',3=>NULL,4=>1.5,)
+0 1x1 6x1,b,3,4,5,6
+x1 B 0 x1 b 0 x1 b 2
+mv3 S 1 2 S only 0 mv3 T 1 2 T only 0
+a:array(0=>\D::__set_state(array('n'=>'arg1',)),1=>\D::__set_state(array('n'=>'arg1',)),2=>'v',):3:array(0=>'a',1=>\D::__set_state(array('n'=>'arg1',)),2=>\D::__set_state(array('n'=>'arg1',)),)
+destruct arg1
+after d
+pk:array(0=>'pk',1=>array(0=>1,1=>2,),2=>'v',):3:array(0=>'pk',1=>'pk',2=>array(0=>1,1=>2,),)
+x1:array(0=>1,1=>'v',):2:array(0=>'x1',1=>1,)
+round 2
+x2:array(0=>'v',):1:array(0=>'x2',) | x2:array(0=>'l',1=>3,2=>'v',):3:array(0=>'x2',1=>'l',2=>3,) | x2:array(0=>array(0=>1,1=>2,),1=>'x2',2=>NULL,3=>1.5,4=>'v',):5:array(0=>'x2',1=>array(0=>1,1=>2,),2=>'x2',3=>NULL,4=>1.5,)
+0 1x2 6x2,b,3,4,5,6
+x2 B 0 x2 b 0 x2 b 2
+mv3 S 2 2 S only 0 mv3 T 2 2 T only 0
+a:array(0=>\D::__set_state(array('n'=>'arg2',)),1=>\D::__set_state(array('n'=>'arg2',)),2=>'v',):3:array(0=>'a',1=>\D::__set_state(array('n'=>'arg2',)),2=>\D::__set_state(array('n'=>'arg2',)),)
+destruct arg2
+after d
+pk:array(0=>'pk',1=>array(0=>1,1=>2,),2=>'v',):3:array(0=>'pk',1=>'pk',2=>array(0=>1,1=>2,),)
+x2:array(0=>1,1=>'v',):2:array(0=>'x2',1=>1,)
+round 3
+x3:array(0=>'v',):1:array(0=>'x3',) | x3:array(0=>'l',1=>3,2=>'v',):3:array(0=>'x3',1=>'l',2=>3,) | x3:array(0=>array(0=>1,1=>2,),1=>'x3',2=>NULL,3=>1.5,4=>'v',):5:array(0=>'x3',1=>array(0=>1,1=>2,),2=>'x3',3=>NULL,4=>1.5,)
+0 1x3 6x3,b,3,4,5,6
+x3 B 0 x3 b 0 x3 b 2
+mv3 S 3 2 S only 0 mv3 T 3 2 T only 0
+a:array(0=>\D::__set_state(array('n'=>'arg3',)),1=>\D::__set_state(array('n'=>'arg3',)),2=>'v',):3:array(0=>'a',1=>\D::__set_state(array('n'=>'arg3',)),2=>\D::__set_state(array('n'=>'arg3',)),)
+destruct arg3
+after d
+pk:array(0=>'pk',1=>array(0=>1,1=>2,),2=>'v',):3:array(0=>'pk',1=>'pk',2=>array(0=>1,1=>2,),)
+x3:array(0=>1,1=>'v',):2:array(0=>'x3',1=>1,)
 "##
     );
 }

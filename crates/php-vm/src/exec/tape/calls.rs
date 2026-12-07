@@ -591,8 +591,8 @@ const NO_GETTER: u32 = u32::MAX;
 
 /// The shape of a planned call ([`Plan::shape`]): the simple ones have
 /// arguments that are all compiled variables, literals or places (or
-/// none), no
-/// declared parameter type, variadic, fetched argument or getter.
+/// none), no declared parameter type or getter (a variadic call's extras
+/// go to the argument buffer, as in `call_planned`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Shape {
     /// Any other call: [`call_general`].
@@ -614,8 +614,9 @@ enum Shape {
 /// The [`Shape`] of `plan`, worked out when it is made.
 fn simple_shape(plan: &Plan) -> Shape {
     let kinds = &plan.kinds[..plan.n as usize];
+    // (A variadic call's extras, `bound < n`, go to the argument buffer
+    // after the copy, as in `call_planned`.)
     let plain_args = !plan.typed
-        && plan.bound == plan.n
         && plan.getter == NO_GETTER
         && kinds
             .iter()
@@ -1454,6 +1455,9 @@ fn call_simple_static(
         bind_planned_defaults(frame, plan, plan.n as usize);
     }
     frame.set_entered(false, code.strict_types, false, true, u32::from(plan.n));
+    if plan.bound < plan.n {
+        variadic_extras_of(plan, frame);
+    }
     caller.set_ip(plan.done);
     vm.frames.enter_pooled(live);
     true
@@ -1529,6 +1533,9 @@ fn call_simple_method(vm: &mut Vm, code: &OpArray, at: usize, plan: &Plan) -> bo
         bind_planned_defaults(frame, plan, plan.n as usize);
     }
     frame.set_entered(false, code.strict_types, false, true, u32::from(plan.n));
+    if plan.bound < plan.n {
+        variadic_extras_of(plan, frame);
+    }
     caller.set_ip(plan.done);
     vm.frames.enter_pooled(live);
     true
@@ -1599,6 +1606,9 @@ fn call_simple(
         bind_planned_defaults(frame, plan, plan.n as usize);
     }
     frame.set_entered(false, code.strict_types, false, true, u32::from(plan.n));
+    if plan.bound < plan.n {
+        variadic_extras_of(plan, frame);
+    }
     caller.set_ip(plan.done);
     vm.frames.enter_pooled(live);
     true
