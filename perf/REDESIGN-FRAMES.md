@@ -3197,3 +3197,22 @@ Revised order:
    alone, no storage change.
 2. Then the block stack (3.5 as designed), when the protocol no longer
    dominates and the storage's ~100 is the bulk of what is left.
+
+### Protocol cuts, first round (7 Dec 2026, `perf/vm-stack`)
+
+| Commit | What | leaf / g() / m() | Laravel routes / tests |
+|---|---|---|---|
+| base 0cd0a5bf | | 465 / 708 / 832 | 707.01M / 1,247.67M |
+| 96dd1281 | `call_plain` takes the plan slot `run_tape`'s site test found | 454 / 697 / 820 | -0.13M / -0.20M |
+| 46b1553f | the plan borrowed once (the test hands its `Ref` over); `take_up` skips `usable` for a frame a planned call entered (`fresh` already assumed it) and polls `run_tape`'s flag (`zts`: no thread-local per switch) | 437 / 681 / 805 | -0.21M / -0.25M |
+
+Per-line profiles of what is left show no item above ~12 instructions:
+the call's entry is a prologue/epilogue (~20) and a dozen guards of 2-6
+each; the return's checks are ~25 tests of 1-4 each plus the slot
+releases (~21, C does those too). Cuts of this kind may take another
+50-80 per call. The rest is structural: each planned call and return
+leaves `run_core` (`Out`, the `why` match), runs out-of-line protocol
+functions, rebuilds `St` and enters the core again. A call row that
+stays inside the core (the callee's bases derived from a frame pointer,
+the plan's tests proven per site) is where the VM-stack work and a
+JIT-to-JIT call meet.
