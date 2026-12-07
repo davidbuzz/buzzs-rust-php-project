@@ -13859,6 +13859,7 @@ pub(super) fn cover_audit(st: &St, code: &crate::opcode::Code, tape: &[Inst], na
 /// Why a call at op `i` got no row, for the coverage audit: the init op,
 /// the callee kind its cache holds, and the first op between it and its
 /// `DoCall` that is no plain value send.
+#[allow(clippy::redundant_closure_for_method_calls)] // the cell type is a private one
 fn call_refusal(code: &crate::opcode::Code, i: usize) -> String {
     let name = |o: Option<&Op>| {
         o.map(|o| {
