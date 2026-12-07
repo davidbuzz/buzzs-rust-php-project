@@ -4294,3 +4294,22 @@ array results, a destructor receiver, a property turning float
 mid-loop) matches php8.5 with the JIT off, on, and with bodies at
 `HOT=1`. Default path: only call rows test the (cached) `body_on()`
 flag, after the callee's frame is readied; bodies stay opt-in.
+
+Where the 967 go (callgrind, per call): the frame protocol
+`call_plain` 153 + `return_plain` 289 (incl. `release_rooted_cv` 43 for
+`$o`) = 442; the glue between trace and body `jit_row_ucall` 63 +
+`ucall_planned` 78 + `body_direct` 107 + `body_enter_on` 100 = 348;
+the body's machine code ~147 (three property reads with class guards,
+three adds, the trampoline). Instruction-level, `body_direct` and
+`body_enter_on` are straight-line already (prologues, the `St`, the
+thread-locals `TRACE_VM`/`CUR_TRACE`, the exit word decoding): fusing
+the four glue layers into one entry is worth ~60-100, not more. The
+lever is the frame: a callee entered from machine code does not need a
+pooled `Frame` readied and released by the interpreter's protocol.
+Next step (design step 1 above): a body-only frame - the call row
+writes the arguments into a slot block, the body runs on it, and its
+`return` stores the result into the caller's slot and releases only
+the slots its plan says may hold refcounted values; a `Frame` is
+materialised from the block only when the body leaves early (the
+`light_materialize` pattern). Target for `k()`: ~150 (body) + ~100
+(entry/return) against C's 398.
