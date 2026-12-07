@@ -4433,3 +4433,29 @@ reference's address), checked before anything else; the name compare
 stays (a freed reference's address can be reused by another name;
 holding a strong count instead would show in `debug_zval_dump`).
 Expected ~20M of the 31M.
+
+### Where the return gap goes; freeing small arrays (7 Dec 2026)
+
+Of `return_plain`'s 218M on WordPress, 88M is its own (the protocol)
+and 122M releasing locals (`release_rooted_cv`, 524k calls), 97M of
+that destroying 75k arrays (`gc::release_rooted_value`, ~1,290 each;
+`free_array_with` 107M incl., `release_element` 80M, dealloc 10.5M).
+C destroys arrays too (`rc_dtor_func` / `zend_array_destroy`, 45-68M),
+so part of the gap is the same work attributed elsewhere.
+
+Per array freed (micro `/tmp/vs/fr/{int,str,arr}.php`: 200 arrays of
+100 elements, freed on reassignment; inclusive cost of the free):
+ints 1,210 vs C ~600; strings 2,310 vs C 4,987 (ours ahead); 100
+one-element arrays 19,110 vs C 10,957, i.e. 155 vs ~100 per small
+array. The loss is the fixed cost per array, and two frees through the
+allocator are most of it (~48 instructions each through
+`CountingAlloc<MiHeap>`, against C's `_efree` ~12). WordPress: alloc +
+dealloc ~79M vs C's `_emalloc`/`_efree`/`_emalloc_56` ~32M.
+
+Lever (php-memlimit, not started): per-thread free lists for the few
+hottest small sizes (the array header, the 8-slot packed table, short
+strings) in front of mimalloc, counted at our layer so
+`memory_get_usage()` and the limit stay exact, emptied at request end.
+That is C's zend_alloc bin design; worth ~45M on WordPress (~2%) plus
+the array-free fixed cost. Needs the memlimit crate's owner to agree:
+it changes the allocator's structure, not a hot path's code.
