@@ -3277,3 +3277,8 @@ First such cut, `call_simple` (a plan's shape settled when it is made:
 a function, variables only, no types/defaults/variadics/fetches/getter):
 g() 681 -> 620; methods and leaves unchanged; Laravel +0.003% (its calls
 are methods: noise or layout).
+WordPress (4 warm requests, php-server, two rounds): 2,188.17M ->
+2,186.26M (**−0.087%**). Next of the same kind: a `simple` method plan
+(receiver a variable or `$this`, the plan's class, borrowed scopes),
+which is where Laravel's and MediaWiki's planned calls are; then the
+return's guards settled per frame shape in the same way.
