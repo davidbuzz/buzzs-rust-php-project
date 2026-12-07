@@ -3686,3 +3686,19 @@ PASS, 83 of 83 within 1.10x C. Closest: `suite:page_render` 1.09,
 as HEAD for these and for `page_render` (within 0.01%): they moved
 between 2 and 6 Dec, not here. Worth a bisect before `page_render`
 crosses 1.10.
+
+### `suite:page_render` (1.09x C): where the margin goes (7 Dec 2026)
+
+Ours 678.8M, C 662.3M (callgrind, opcache off, as acceptance runs it).
+The largest item C has no counterpart for is the direct builtin call
+glue around `htmlspecialchars`/`implode`/`number_format` (240k calls):
+`calls::direct_send` ~253 own instructions a call (53.6M, 7.9%) plus
+`prepare_direct1_at` ~98 (23.4M). `direct_send` walks the op array twice
+per call (forward for the trailing literal/variable `Send`s, then from
+the call's start to collect every argument), decoding `Op` each time.
+Next step: record the argument sources once in `prepare_direct1_at`
+(the `Prepared` value: kinds and indices, as a plan's `plan_sends`)
+and read them in `direct_send` without the scans. Expected ~150-200 a
+call, ~5% of this workload and the margin `page_render` lacks; on
+WordPress, `direct_now`/`generic_now` take ~3% each and would gain the
+same way.
