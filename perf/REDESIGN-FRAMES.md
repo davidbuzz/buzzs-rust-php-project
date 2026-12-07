@@ -3576,3 +3576,24 @@ Known limits: a call result stored in a variable later read as an int
 refuses the body (needs a check row); an entry guard failure switches a
 body off for good (one call with a float argument does it); the head's
 poll reports the closing `return` as its row.
+
+Second follow-up (7 Dec 2026):
+- The body check runs only on a frame just entered (a call made by
+  `run_tape`, or the first frame of a run), not on returns to a caller.
+- A failed entry guard no longer switches a body off for good: it counts
+  with side exits toward the 32-in-a-row limit.
+- `$v = <temporary of unknown kind>` (a call's result) into a variable
+  the plan reads as an int: planned again with that assignment checking
+  for an `Int` (`J_ASSIGN_T`'s checked form, side exit otherwise) instead
+  of moving any value (`INT_ASSIGN`); loops get it too.
+
+Release, callgrind: the micro with a call result read as an int (refused
+before) 6,387M -> 5,256M (-17.7%); the earlier micro 6,414M -> 5,268M.
+Default path: WordPress 4,467.97M, MediaWiki 3,492.98M (the previous
+build 4,467.96M / 3,492.85M). WordPress with bodies 4,471.34M (+0.08%):
+150 bodies planned, 26 compiled, 96 entries failing their guards, 5
+switched off; the refusals are spread over static calls, property
+writes, the call-row ratio rule, by-reference sends, array rows,
+`$x = '<literal>'` (`AssignL`), `global`, `isset($o->p[..])`,
+constants, `TypeCheck`, `count`. Zend/tests with bodies, call rows and
+`BUZZS_JIT_HOT=1`: 0 new failures.

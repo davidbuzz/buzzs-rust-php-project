@@ -2467,6 +2467,8 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
     let mut reload = false;
     // The plain return just tried in the loop declined: not tried again.
     let mut ret_declined = false;
+    // The first frame of this run: it may be a call the VM just entered.
+    let mut first = true;
     'frames: loop {
         let Some(f) = vm.frames.last_mut() else {
             if reload {
@@ -2495,6 +2497,10 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
         // (A frame entered by a call or return here whose op array has no
         // tape yet, and is not worth one yet, runs as an unusable one.)
         let can = fresh || usable(f, c);
+        // A frame just entered (not a caller a return came back to): the
+        // only kind a body trace is entered in (`jit::body_due`).
+        let entered = fresh || first;
+        first = false;
         fresh = false;
         if can && !c.tape.ready(c) {
             // An op array not worth a tape yet: `Vm::run` runs it op by op,
@@ -2546,7 +2552,7 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
             }
             // A compiled function body, entered at its head (looked at
             // once per frame switch, not per instruction).
-            if jit::body_due(c, tbase, p) {
+            if entered && jit::body_due(c, tbase, p) {
                 // SAFETY: `fp` is the current frame.
                 let f = unsafe { &mut *fp };
                 let st = St {

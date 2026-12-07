@@ -585,6 +585,20 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+thread_local! {
+    /// The variables a plan reads as ints that a row also assigns a value
+    /// of unknown kind from a temporary (a call's result): planned again
+    /// with that assignment checking for an `Int` (side exit otherwise)
+    /// instead of moving any value ([`plan_any`]).
+    static INT_ASSIGN: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether `$cv = <temporary>` into variable `cv` checks for an `Int`
+/// ([`INT_ASSIGN`]).
+fn int_assign(cv: u32) -> bool {
+    INT_ASSIGN.with(|v| v.borrow().contains(&cv))
+}
+
 /// Logs an access of variable slot `off` for [`TOUCH`].
 fn touch(base: u8, off: u32, read: bool) {
     if base == KC {
@@ -4070,8 +4084,11 @@ fn add_class_guards(
         // A temporary that may hold an array goes into a variable the row
         // looks at itself (it may hold an array to release): no guard.
         J_ASSIGN_T => {
-            m.cb = ts.kind(inst.b) == TmpKind::Unknown;
-            ts.kind(inst.b) == TmpKind::Val || add_slot(guards, KC, inst.a, false)
+            // (A value of unknown kind into a variable read as an int
+            // elsewhere: checked for an `Int` like an unknown one.)
+            let val = ts.kind(inst.b) == TmpKind::Val && !int_assign(inst.a);
+            m.cb = ts.kind(inst.b) == TmpKind::Unknown || ts.kind(inst.b) == TmpKind::Val;
+            val || add_slot(guards, KC, inst.a, false)
         }
         // Arithmetic into a temporary: the destination is fully stored
         // (tag and payload), so it only needs the weak guard (a scalar
@@ -5828,9 +5845,11 @@ fn plan_any(
     close: usize,
     body: bool,
 ) -> Option<Plan> {
+    INT_ASSIGN.with(|v| v.borrow_mut().clear());
     let p = plan_any_scan(st, code, tape, head, close, body);
     // (A refused scan may leave the access log on.)
     TOUCH.with(|t| *t.borrow_mut() = None);
+    INT_ASSIGN.with(|v| v.borrow_mut().clear());
     p
 }
 
@@ -5845,9 +5864,10 @@ fn plan_any_scan(
     let mut unfused: Vec<usize> = Vec::new();
     loop {
         let before = unfused.len();
+        let ints = INT_ASSIGN.with(|v| v.borrow().len());
         match plan_scan(st, code, tape, head, close, &mut unfused, body, None) {
             Some(p) => return Some(p),
-            None if unfused.len() > before => {}
+            None if unfused.len() > before || INT_ASSIGN.with(|v| v.borrow().len()) > ints => {}
             None => return None,
         }
     }
@@ -6556,6 +6576,7 @@ fn plan_scan(
                 TmpKind::Bool => BOOL_SRC,
                 TmpKind::Null => NULL_SRC,
                 TmpKind::Scalar => SCALAR_SRC,
+                TmpKind::Val if int_assign(tape[head + j].a) => 0,
                 TmpKind::Val => VAL_SRC,
                 TmpKind::Int | TmpKind::Unknown => 0,
             };
@@ -6913,6 +6934,17 @@ fn plan_scan(
         .iter()
         .any(|g| g.base == KC && counted.contains(&g.off))
     {
+        // Those variables' assignments from a temporary check for an
+        // `Int` instead, in a plan made again (once per variable).
+        let more: Vec<u32> = guards
+            .iter()
+            .filter(|g| g.base == KC && counted.contains(&g.off) && !int_assign(g.off))
+            .map(|g| g.off)
+            .collect();
+        if !more.is_empty() {
+            INT_ASSIGN.with(|v| v.borrow_mut().extend(more));
+            return None;
+        }
         rej!("a variable that may hold an array is also written or read as a scalar");
     }
     // With calls in the region, `rdx` holds the scratch base for its
@@ -10819,11 +10851,11 @@ impl Emitter {
                     self.emit_instr(j);
                 }
                 for k in 0..self.plan.tag_stores.len() {
-                    let (r, b, o) = self.plan.tag_stores[k];
-                    if r == j {
+                    let (row, base, off) = self.plan.tag_stores[k];
+                    if row == j {
                         // mov byte [rdi/rsi + off], TAG_INT
-                        self.put(&[0xC6, if b == 1 { 0x86 } else { 0x87 }]);
-                        self.put(&o.to_le_bytes());
+                        self.put(&[0xC6, if base == 1 { 0x86 } else { 0x87 }]);
+                        self.put(&off.to_le_bytes());
                         self.put(&[TAG_INT]);
                     }
                 }
@@ -11986,7 +12018,7 @@ fn compile_region(
     // SAFETY: `st.f` is the running frame, alive through the compile.
     let code = unsafe { &*std::rc::Rc::as_ptr((*st.f).code()) };
     if debug_on() {
-        eprintln!("jit: region {head}..={close} of tape len {}", tlen);
+        eprintln!("jit: region {head}..={close} of tape len {tlen}");
         // Small tapes dump whole (the region alone hides where a
         // region's temp is produced); big tapes dump just the region.
         let (d0, d1) = if tlen <= 64 {
@@ -14665,10 +14697,10 @@ fn body_enter_on(
     tbase: *const Inst,
     p: *const Inst,
 ) -> Option<(*const Inst, *const Inst)> {
-    let t = &code.tape;
+    let tape_st = &code.tape;
     let tlen = code.ops.len() + 1;
     // (Stored plus one: 0 is "not worked out yet".)
-    let mut head = t.body_head.get();
+    let mut head = tape_st.body_head.get();
     if head == 0 {
         let h = code
             .ops
@@ -14681,28 +14713,28 @@ fn body_enter_on(
             })
             .unwrap_or(0);
         head = u32::try_from(h + 1).unwrap_or(u32::MAX);
-        t.body_head.set(head);
+        tape_st.body_head.set(head);
     }
     let head = head as usize - 1;
     // SAFETY: `head` is an op index of this tape, below `tlen`.
     if head + 2 > tlen || p != unsafe { tbase.add(head) } {
         return None;
     }
-    let mut fp = t.body_fn.get();
+    let mut fp = tape_st.body_fn.get();
     if fp == BODY_REFUSED {
         return None;
     }
     // SAFETY: `st.vm` is the live VM running the frame.
     TRACE_VM.with(|vm| vm.set(st.vm));
     if fp == 0 {
-        let n = t.body_runs.get() + 1;
-        t.body_runs.set(n);
+        let n = tape_st.body_runs.get() + 1;
+        tape_st.body_runs.set(n);
         if n < body_hot() {
             return None;
         }
-        t.body_runs.set(0);
+        tape_st.body_runs.set(0);
         if TRACES.load(Ordering::Relaxed) >= MAX_TRACES {
-            t.body_fn.set(BODY_REFUSED);
+            tape_st.body_fn.set(BODY_REFUSED);
             return None;
         }
         if debug_on() {
@@ -14711,49 +14743,51 @@ fn body_enter_on(
         // (`compile_region` takes the compile lock.)
         let addr = compile_region(st, tbase, tlen, head, tlen - 2, true);
         if addr == usize::MAX || addr == REFUSED_FOR_NOW || addr < 16 {
-            t.body_fn.set(BODY_REFUSED);
+            tape_st.body_fn.set(BODY_REFUSED);
             return None;
         }
-        t.body_fn.set(addr);
+        tape_st.body_fn.set(addr);
         fp = addr;
     }
     // SAFETY: a `body_fn` above `BODY_REFUSED` is an entry address
     // `compile_region` placed in executable pages, compiled for the
     // `LoopFn` ABI.
-    let f: LoopFn = unsafe { std::mem::transmute(fp) };
-    CUR_TRACE.with(|c| c.set((0, 0, 0)));
+    let entry: LoopFn = unsafe { std::mem::transmute(fp) };
+    CUR_TRACE.with(|cur| cur.set((0, 0, 0)));
     // SAFETY: the trace of this tape's body, called with the slot bases
     // of the running frame, at the body's head.
-    let ret = unsafe { f(st.cvs, st.tmps, st.f.cast::<u8>(), 0) };
-    let r = ret.r;
+    let ret = unsafe { entry(st.cvs, st.tmps, st.f.cast::<u8>(), 0) };
+    let word = ret.r;
     let clamp = |x: i64| usize::try_from(x).unwrap_or(0).min(tlen - 1);
-    let (resume, poll) = if r < -REPLAN {
-        t.body_fn.set(0);
-        (clamp(-(r + REPLAN) - 1), 0)
-    } else if r < 0 {
+    let (resume, poll) = if word < -REPLAN {
+        tape_st.body_fn.set(0);
+        (clamp(-(word + REPLAN) - 1), 0)
+    } else if word < 0 {
+        // An entry the trace's assumptions do not hold for (a float
+        // argument, say): the interpreter runs it; counted below.
         if debug_on() {
-            eprintln!("jit: body trace at {head}: entry guard failed, off");
+            eprintln!("jit: body trace at {head}: entry guard failed");
         }
-        t.body_fn.set(BODY_REFUSED);
-        (clamp(-(r + 1)), 0)
+        (clamp(-(word + 1)), 0)
     } else {
         #[allow(clippy::cast_sign_loss)]
-        let poll = (r >> 32) as usize;
-        (clamp(r & 0xFFFF_FFFF), poll)
+        let poll = (word >> 32) as usize;
+        (clamp(word & 0xFFFF_FFFF), poll)
     };
-    // A body that keeps leaving through a row (a side exit) gains nothing:
-    // switched off after `UNPRODUCTIVE_LIMIT` such entries in a row.
-    if ret.iters != 0 {
-        let n = t.body_runs.get() + 1;
-        t.body_runs.set(n);
+    // A body that keeps leaving through a row (a side exit) or failing its
+    // entry guards gains nothing: switched off after `UNPRODUCTIVE_LIMIT`
+    // such entries in a row.
+    if ret.iters != 0 || (-REPLAN..0).contains(&word) {
+        let n = tape_st.body_runs.get() + 1;
+        tape_st.body_runs.set(n);
         if n >= UNPRODUCTIVE_LIMIT.unsigned_abs() {
             if debug_on() {
                 eprintln!("jit: body trace at {head} switched off: it keeps leaving early");
             }
-            t.body_fn.set(BODY_REFUSED);
+            tape_st.body_fn.set(BODY_REFUSED);
         }
     } else {
-        t.body_runs.set(0);
+        tape_st.body_runs.set(0);
     }
     // SAFETY: rows of this tape (clamped to it).
     unsafe {
