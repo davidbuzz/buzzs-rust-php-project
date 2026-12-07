@@ -3687,18 +3687,33 @@ as HEAD for these and for `page_render` (within 0.01%): they moved
 between 2 and 6 Dec, not here. Worth a bisect before `page_render`
 crosses 1.10.
 
-### `suite:page_render` (1.09x C): where the margin goes (7 Dec 2026)
+### `suite:page_render`: where its margin goes (7 Dec 2026, corrected)
 
-Ours 678.8M, C 662.3M (callgrind, opcache off, as acceptance runs it).
-The largest item C has no counterpart for is the direct builtin call
-glue around `htmlspecialchars`/`implode`/`number_format` (240k calls):
-`calls::direct_send` ~253 own instructions a call (53.6M, 7.9%) plus
-`prepare_direct1_at` ~98 (23.4M). `direct_send` walks the op array twice
-per call (forward for the trailing literal/variable `Send`s, then from
-the call's start to collect every argument), decoding `Op` each time.
-Next step: record the argument sources once in `prepare_direct1_at`
-(the `Prepared` value: kinds and indices, as a plan's `plan_sends`)
-and read them in `direct_send` without the scans. Expected ~150-200 a
-call, ~5% of this workload and the margin `page_render` lacks; on
-WordPress, `direct_now`/`generic_now` take ~3% each and would gain the
-same way.
+Correction to the acceptance note above: that run scored against
+`target/perfwork/goal-x86.tsv` (the goal file of the 2 Dec runs, for a
+like-for-like comparison). Against the official `perf/bench/goal.tsv`
+the same counts give `page_render` 1.061, `zend:hash2` 1.012,
+`ops:new_obj` 1.012, everything else below 1.0 (plain build; the
+criterion's PGO build is faster still). No workload is near 1.10.
+
+Ours 678.8M, C 662.3M (callgrind, opcache off). Micros against C (JIT
+off, per item):
+
+| | ours | C |
+|---|---|---|
+| `htmlspecialchars($s)` (`direct_now`) | 362 | 475 |
+| `htmlspecialchars($row['n'])` (`direct_send`) | 597 | 598 |
+| `"row $r of {$it}"` | 586 | 431 |
+| `number_format($x, 2)` | 1,538 | 2,021 |
+| `echo` of an item into `ob_start()` | ~312 | ~240 |
+
+So the direct builtin call glue is not the margin (an earlier version
+of this note said it was: `direct_send` re-reads the ops twice, but
+that is ~30-50 instructions a call, and the builtins themselves beat
+C's). The gaps are `echo` into a buffer (~28 an item in the page:
+`echo_op_fast` -> `append_to_top` -> `memcpy`, two out-of-line calls
+where C has `php_output_write`'s) and interpolation (`rope_in`,
+~150). Neither is a structural item; each is ~1-2% of this workload.
+A fresh `ob_start()` buffer also grows on its first write
+(`write_quiet` -> `reserve`, ~275), where C allocates it at
+`ob_start()`: only matters for many short-lived buffers.
