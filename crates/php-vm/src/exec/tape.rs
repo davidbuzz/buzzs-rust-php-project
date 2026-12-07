@@ -1196,6 +1196,25 @@ macro_rules! tape_ops {
                             }
                         }
                     }
+                    // A builtin with a direct function, its arguments at
+                    // hand (`CALL_DIRECT`: `run_call`'s `calls::direct_now`),
+                    // called here; a decline leaves as below, nothing
+                    // changed.
+                    // (`lower` gives `CALL_DIRECT` to no quick, direct1 or
+                    // `new` site.)
+                    TOp::CallInit if inst.e == calls::CALL_DIRECT && !st.prep.is_null() => {
+                        let next = direct_now_in_core(st.vm, st.prep, st.f, st.tbase, ip);
+                        if next == DECLINED {
+                            return Out { ip, at: ip, why: WHY_CALL };
+                        }
+                        // The safe point after the call, as above.
+                        let d = next & !CALLED;
+                        let at = st.tbase.add(d);
+                        ip = st.tbase.add(d + 1);
+                        if crate::interrupt::safe_point_due_at(st.poll) {
+                            return Out { ip, at, why: WHY_POLL };
+                        }
+                    }
                     // A plain argument of the prepared call (`run_call`'s
                     // `calls::send` / `send_ref`), passed in place: no
                     // round out of the core and back for it.
@@ -3309,6 +3328,59 @@ unsafe fn direct_in_core(
             }
         }
         _ => {}
+    }
+    DECLINED
+}
+
+/// The call of a builtin with a direct function whose arguments are at
+/// hand ([`calls::CALL_DIRECT`]) inside the core: [`calls::direct_now`],
+/// as [`run_call`] makes it after a way out of the core, when no prepared
+/// call is waiting (`run_call` would first give it back, which the core
+/// does not do). The `DoCall`'s index with [`CALLED`], or [`DECLINED`],
+/// nothing changed. A direct function runs no user code and throws
+/// nothing (it declines instead), so the core's slot bases stay valid.
+///
+/// # Safety
+/// As [`direct_in_core`].
+#[inline(never)]
+unsafe fn direct_now_in_core(
+    vm: *mut Vm,
+    prep: *mut Option<calls::Prepared>,
+    f: *mut Frame,
+    tbase: *const Inst,
+    ip: *const Inst,
+) -> usize {
+    if vm.is_null() {
+        return DECLINED;
+    }
+    // SAFETY: the caller's contract.
+    let (vm, prep) = unsafe { (&mut *vm, &*prep) };
+    if prep.is_some() {
+        return DECLINED;
+    }
+    // SAFETY: as above; both point into the same tape.
+    #[allow(clippy::cast_sign_loss)]
+    let at = unsafe { ip.offset_from(tbase) } as usize;
+    // SAFETY: the op array is held by the frame (its `Rc`), which a direct
+    // call neither pops nor replaces (as `run_call`'s `code`).
+    let code: &Code = unsafe { &*Rc::as_ptr((*f).code()) };
+    // SAFETY: `ip` is a row of the tape (the caller's contract).
+    let inst = unsafe { &*ip };
+    // As `run_call`: a site that may get a call plan has it worked out
+    // first (for a builtin's site: that it gets none).
+    if inst.k == calls::CALL_PLAN && calls::plan_missing(code, inst.p) {
+        calls::plan_build_fcall(code, at, inst.p);
+    }
+    let ops = &code.ops;
+    if let Some(&Op::InitFCall {
+        name,
+        fallback: None,
+        ..
+    }) = ops.get(at)
+    {
+        if let Some(next) = calls::direct_now(vm, ops, name, at, CALLED) {
+            return next;
+        }
     }
     DECLINED
 }
