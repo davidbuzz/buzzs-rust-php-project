@@ -4515,3 +4515,43 @@ C resets its run-time cache with a memset because it pins nothing. A list of
 the codes that ran (filled at `mark_used`) would save only the walk, ~1.8M
 (0.08%), and it would need the function's statics and keep-marked semantics
 carried along. Not done: at most ~0.1-0.2% even with cheaper drops.
+
+### `foreach` steps and `global` binds, instruction level (8 Dec 2026)
+
+`fe_fetch_v` (318k steps a WordPress round): ~61 straight-line
+instructions a step against C's `FE_FETCH_R` ~23: prologue/epilogue
+~12, the symbol-table and iterator-slot tests, the `Option<ForeachIter>`
+niche tests, the table's layout word, the hole and end tests, the
+string's interned/count test and the old value's tag test. No item
+above ~6. `fe_fetch_kv` declines to `fe_fetch_kv_any` on ~70% of its
+steps (the loop variables hold strings or arrays), which costs 137.
+Both are the per-op ratio the ledger already lists, not one waste.
+
+`bind_global_cached` (174k binds, 193 inclusive, plus ~17 in
+`bind_global_in_core`; C ~34): the frame and literal lookups (~16), the
+literal-keyed slot cache (~8), the table's `RefCell` borrow and slot
+checks (~15), the name compare (13 when the handles differ, which they
+do in ~90% of binds: the table's names come from main's compiled
+variables, the literal is the function's own string), the remembered
+proof (~25 plus a 13-instruction closure), the reference's clone and
+the store into the cleared slot (~20), prologue/epilogue ~16.
+The globals table's names only grow (`VarNames::to_mut` is used for a
+`push` alone; `share` and the clears touch only empty or unique
+private tables; request reset makes a new table and bumps the epoch).
+So a per-site cache (in the code's run-time cache: epoch, slot index)
+could skip the literal, the slot cache and the name compare soundly:
+~30 instructions, ~5M (0.24%). The main-frame check stays (main's
+variable is rebound only while main runs, which bumps the epoch, but
+the current proof re-reads it on every bind and that reasoning was not
+re-established). Not built: the per-site table and its audit for 0.24%.
+
+Direct builtins in the core (same day, `direct_now_in_core`): a
+`CALL_DIRECT` site's call (`run_call`'s `calls::direct_now`) made inside
+the core when no prepared call waits. 57.6k calls a round leave the
+core no more, ~20 instructions each: WordPress 2,128.4M -> 2,127.2M
+(-0.05%, 3 alternating rounds, lower in each). Such sites with plain
+sends are `CALL_PLAN` sites too (their plan settles to none), so the
+arm builds the plan first as `run_call` does; a first version that
+skipped plan sites never fired and cost +0.14% in code layout alone.
+Test `crates/php-cli/tests/direct_calls_in_core.rs` (CLI with every
+extension; JIT on and off).
