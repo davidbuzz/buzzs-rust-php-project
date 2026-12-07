@@ -3511,3 +3511,39 @@ this design (g() 611 vs C 242; the rest is spread over ~30 items of
 The remaining gap is the interpreter's per-op overhead and the
 protocol's structure, which a call made from machine code into machine
 code (the method JIT's prerequisite) would replace as a whole.
+
+### Per-op candidates on WordPress, after the call work (7 Dec 2026)
+
+Self cost on the four warm requests (2,168.4M, release `php-server`),
+the largest after `run_tape` (12.6%) and `return_plain` (4.0%), with
+calls and cost per call (`/tmp/vs/calls.py`):
+
+| Function | Calls | Per call | Against C |
+|---|---|---|---|
+| `isset_dim_lean` | 400k | 117 | `isset($arr['key'])` micro 149 vs C 127 (C without opcache; opcache removes the loop's body): near parity |
+| `fetch_dim_key` | 250k | 181 | |
+| `bind_global_cached` | 173k | 225 | C's `ZEND_BIND_GLOBAL` ~40-60; `fglobal()` micro 1,039 vs C 251 |
+| `HashTable::clone` | 141k | 257 | at parity per copy (4 Dec survey) |
+| `fe_fetch_v` | 318k | 86 | |
+| `ready_frame_slow` | 255k | 78 | 64 straight-line instructions in the alternating micro: the slot fits and the function-handle swap |
+| `generic_now` / `direct_now` | 89k / 67k | 748 / 985 | builtin calls, including the builtins' own work |
+
+`bind_global_cached`'s 235 instructions (micro) are straight-line,
+with no item above ~45: the frame and literal lookup, the global table
+and name check, the main-frame lookup (two tests, `global_top_hint`),
+the main-frame checks, the main variable cache, and the slot
+comparison. The cost is the design: the main script's compiled
+variables and the global table are separate stores, so each `global`
+proves the two still agree; C's main frame keeps its variables in the
+table (`INDIRECT` slots after `zend_attach_symbol_table`) and its bind
+is a cache hit and a reference. A cheaper proof (an epoch bumped by
+anything that can change main's variables while a function runs:
+`$GLOBALS` writes mirrored into an attached main frame, `unset`,
+top-level include/eval frames, the attach and sync paths) is possible,
+~120 a bind or ~0.9% of WordPress at best, but needs every such writer
+listed and tested. Not attempted as a tuning step; it is a design item
+of its own.
+
+So no single per-op function is a large lever either: the gap to C is
+spread over the interpreter's ops, the call/return protocol and the
+global-variable design, each needing a structural change.
