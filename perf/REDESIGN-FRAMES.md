@@ -4393,3 +4393,43 @@ clone 24M, ...). The per-op micros measured earlier (prop read 128 vs
 order. Next: an op-kind ledger - for each frequent WordPress op kind,
 count x (our cost - C's cost) - to rank where the 1.2G goes, instead
 of the method JIT.
+
+### The op ledger: C's WordPress cost per opcode family (7 Dec 2026)
+
+C's hybrid VM inlines every handler into `execute_ex`; its DWARF keeps
+each `HYBRID_CASE` label with an address (`readelf --debug-dump=info`
+on the `php8.5-cli-dbgsym` file, `DW_TAG_label`). `/tmp/vs/cledger.py
+CG` maps every instruction of `execute_ex` in a `--dump-instr` profile
+to the nearest label before it: per handler the execution count (its
+most-run instruction; inflated where a handler loops), its own
+instructions and the inclusive cost of its out-of-line calls. Families
+(operand variants merged): `target/tmp/c-families.txt` next to the
+profiles. Source lines do not work: Ubuntu's build does not line up
+with the php-8.5.4 tag's `zend_vm_execute.h`.
+
+Ours against C on the same round (ours: inclusive cost of the helper
+functions, `calls.py`):
+
+| family | ours | C |
+|---|---|---|
+| return (`return_plain`; C leave helper + RETURN) | 358k x 610 = 218M (88M own) | ~56M |
+| `global` (`bind_global_row` + `bind_global_cached`) | 168k x 220 = 37M | 170k x 34 = 5.8M |
+| isset on a dimension (`isset_dim_lean` + `isset_dims`) | 400k x 117 + 14M = 61M | 526k x 80 = 42M |
+| foreach fetch (`fe_fetch_v`/`kv`/`kv_any`) | 70M | `FE_FETCH_R` 500k x 23 = 12M |
+| property read (`fetch_prop`) | 200k x 104 = 21M | `FETCH_OBJ_R` 260k x 31 = 8M |
+| nested array writes (`assign_dims*`) | 85M | all `ASSIGN_DIM` 61M |
+| builtin calls (`direct_now` + `generic_now` + `call_native`) | 212M incl. | `DO_ICALL` 131M + frameless ~97M |
+
+Largest gaps first: return (~160M), foreach fetch (~58M), `global`
+(~31M), isset dims (~19M), property reads (~13M).
+
+`global` on the hit path, instruction by instruction: ~140 in
+`bind_global_cached` (frame/literal lookups, the name compare, the
+slot's reference, the proof: epoch, main frame, main's variable; then
+the bind) + 25 in the row. C needs 34 because main's compiled
+variables point into the symbol table (one store, nothing to prove).
+Plan: a per-site cache (the epoch, the global slot index, the
+reference's address), checked before anything else; the name compare
+stays (a freed reference's address can be reused by another name;
+holding a strong count instead would show in `debug_zval_dump`).
+Expected ~20M of the 31M.
