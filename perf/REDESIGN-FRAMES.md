@@ -3403,3 +3403,29 @@ with a global fallback (`strlen()` inside `namespace A;`) plans as well
 no region compiles there either way). The lever for call sites is a call
 row that resolves its callee when it runs (the generic call row), not a
 planner lookup.
+
+### The generic call row (7 Dec 2026)
+
+`jit_row_gcall` / `plan_gcall_row`: a `C_ROW` for a call whose callee
+the planner does not know, or that is a method call on a variable or
+`$this`, or a `self::`/`parent::`/`static::` call, followed by value
+sends and its `DoCall`. When the row runs, the init op's generic fast
+path (`hot::step_ext`, on the site's run-time cache hit) readies the
+call; the row pops it, refuses anything but a plain user function
+(closures, `__call`, named arguments, by-reference parameters or return,
+`#[\Deprecated]`, `#[\NoDiscard]`), copies the arguments and makes the
+call with `call_pending_ex`. A refusal drops the readied call, which
+undoes the init op exactly (receivers are variables or `$this`, copied,
+never a moved temporary), and side-exits to the `CallInit`. It counts
+as a call row for the 8-native-rows rule.
+
+WordPress audit: 38 of 625 hot functions plannable whole (25 before).
+Release, callgrind, rows default vs `BUZZS_JIT_UCALL=0` (4 WordPress /
+3 MediaWiki requests): WordPress 4,466.66M vs 4,466.48M, MediaWiki
+3,492.46M vs 3,491.98M (noise; no WordPress region compiles under the
+rule). A by-reference-parameter method, an undefined argument, a
+throwing callee and a receiver replaced mid-loop match PHP 8.5 with the
+rows forced on; Zend objects/closures/namespaces/function_arguments/
+static_variables/traits/generators PHPT with `BUZZS_JIT_HOT=1
+BUZZS_JIT_UCALL=1`: 0 new failures. Next on the list: a generic row for
+`Ext`/`VmOp` ops, then the split-send calls, then native rows.
