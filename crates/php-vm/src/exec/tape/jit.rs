@@ -2238,6 +2238,53 @@ unsafe extern "C" fn jit_row_assign_op_key(
     u32::from(!unsafe { super::dims::assign_op_dim(frame, &*inst) })
 }
 
+/// An element write (`$cv[k] = v`, `$cv[] = v`, `$cv[k] op= v`) as a
+/// [`C_DIMKEY`] row, the tape's own handler running it, for operands the
+/// inline rows take no helper for: a key or a value that is a literal of
+/// any type. The kinds recorded are what the plan's bookkeeping of that
+/// class reads (a key temporary released, a value temporary consumed).
+fn plan_dim_key_write(code: &crate::opcode::Code, inst: &Inst) -> Option<JitMeta> {
+    if !matches!(
+        inst.op,
+        TOp::AssignDimIC | TOp::AssignDimC | TOp::AssignOpDimC
+    ) || inst.a >= super::SLOT_LIMIT
+        || inst.a as usize >= code.cv_names.len()
+    {
+        return None;
+    }
+    let operand = |kind: u8, idx: u32| -> Option<(u8, u32, bool)> {
+        if idx >= super::SLOT_LIMIT {
+            return None;
+        }
+        match kind {
+            DIM_CV if (idx as usize) < code.cv_names.len() => Some((KC, idx << SLOT_SHIFT, false)),
+            DIM_TMP | DIM_TMPKEEP if idx < code.num_tmps => {
+                Some((KT, idx << SLOT_SHIFT, kind == DIM_TMP))
+            }
+            DIM_LIT if (idx as usize) < code.literals.len() => Some((KL, 0, false)),
+            _ => None,
+        }
+    };
+    let dk = inst.k & 7;
+    let (kb, slot) = if dk == DIM_UNUSED {
+        (KSKIP, 0)
+    } else {
+        let (k, o, _) = operand(dk, inst.b)?;
+        (k, o)
+    };
+    let (sc, sw, consume) = operand((inst.k >> 3) & 7, u32::try_from(inst.p).ok()?)?;
+    Some(JitMeta {
+        class: C_DIMKEY,
+        sb: inst.a << SLOT_SHIFT,
+        kb,
+        slot,
+        sc,
+        sw,
+        consume,
+        ..JitMeta::default()
+    })
+}
+
 /// The helper of a keyed element row of op `op`: one made for it, else
 /// [`jit_row_dim_keyed`].
 fn keyed_row_helper(op: TOp) -> usize {
@@ -6077,12 +6124,12 @@ fn plan_scan(
             // `FetchObjPropTo` is scanned and emitted as its own row
             // (the read stores into its temporary and that row moves
             // it, mirroring the interpreted fall-through).
-            match plan_prop_row(scope, code, &tape[i], C_PROP, plan_prop) {
+            match plan_prop_row(scope, code, &tape[i], body, C_PROP, plan_prop) {
                 Some((c, m)) => (c, m, 1, None),
                 None => skip!(format!("[{i}] property read not inlinable")),
             }
         } else if tape[i].op == TOp::AssignObjProp {
-            match plan_prop_row(scope, code, &tape[i], C_PROPW, plan_prop_write) {
+            match plan_prop_row(scope, code, &tape[i], body, C_PROPW, plan_prop_write) {
                 // A body's variable source is usually a parameter the
                 // callers fill with anything (a constructor's `$this->p =
                 // $p`): its exact entry guard would refuse every call that
@@ -6098,17 +6145,17 @@ fn plan_scan(
                 None => skip!(format!("[{i}] property write not inlinable")),
             }
         } else if tape[i].op == TOp::IncDecObjProp {
-            match plan_prop_row(scope, code, &tape[i], C_PROPINC, plan_prop_incdec) {
+            match plan_prop_row(scope, code, &tape[i], body, C_PROPINC, plan_prop_incdec) {
                 Some((c, m)) => (c, m, 1, None),
                 None => skip!(format!("[{i}] property inc/dec not inlinable")),
             }
         } else if tape[i].op == TOp::IssetObjProp {
-            match plan_prop_row(scope, code, &tape[i], C_PROPISSET, plan_prop_isset) {
+            match plan_prop_row(scope, code, &tape[i], body, C_PROPISSET, plan_prop_isset) {
                 Some((c, m)) => (c, m, 1, None),
                 None => skip!(format!("[{i}] property isset/empty not inlinable")),
             }
         } else if tape[i].op == TOp::AssignOpObjProp {
-            match plan_prop_row(scope, code, &tape[i], C_PROPOPA, plan_prop_opa) {
+            match plan_prop_row(scope, code, &tape[i], body, C_PROPOPA, plan_prop_opa) {
                 Some((c, m)) => (c, m, 1, None),
                 None => skip!(format!("[{i}] property op= not inlinable")),
             }
@@ -6178,7 +6225,13 @@ fn plan_scan(
         } else if is_dim_row(tape[i].op) {
             match plan_dim(st, code, &tape[i]) {
                 Some((c, m, step)) => (c, m, step, None),
-                None => skip!(format!("[{i}] array row not inlinable")),
+                // A body writes what the inline rows refuse (a string
+                // literal key, a literal value of any type) through the
+                // tape's own handler.
+                None => match plan_dim_key_write(code, &tape[i]).filter(|_| body) {
+                    Some(m) => (C_DIMKEY, m, 1, None),
+                    None => skip!(format!("[{i}] array row not inlinable")),
+                },
             }
         } else if matches!(
             tape[i].op,
@@ -12890,9 +12943,18 @@ fn plan_prop_row(
     scope: usize,
     code: &crate::opcode::Code,
     inst: &Inst,
+    body: bool,
     class: u16,
     planner: fn(usize, &crate::opcode::Code, &Inst) -> Option<JitMeta>,
 ) -> Option<(u16, JitMeta)> {
+    // A body takes the handler row where there is one: a native row's
+    // guards (the receiver's class, an int value) side-exit on every entry
+    // they miss, and a body has no later iteration to win it back.
+    if body {
+        if let Some((c, m, _)) = plan_extra_row(code, inst) {
+            return Some((c, m));
+        }
+    }
     let before = PLAN_SOFT.with(|s| s.replace(false));
     let planned = planner(scope, code, inst);
     let missed = PLAN_SOFT.with(Cell::get);
@@ -12900,7 +12962,9 @@ fn plan_prop_row(
     if let Some(m) = planned {
         return Some((class, m));
     }
-    if missed {
+    // (A loop waits for the cache entry, for the inline row; a body takes
+    // the handler row at once.)
+    if missed && !body {
         return None;
     }
     plan_extra_row(code, inst).map(|(c, m, _)| (c, m))
