@@ -4032,6 +4032,13 @@ impl ZArray {
     #[cold]
     #[inline(never)]
     fn separate(&mut self) -> &mut HashTable {
+        if self.is_empty_handle() {
+            // The shared empty array (`$a = []; $a[k] = v`): a new table,
+            // nothing to copy and no iterators (`zend_new_array`).
+            *self = ZArray::boxed(HashTable::new());
+            // SAFETY: just allocated, count 1.
+            return unsafe { &mut (*self.0.as_ptr()).table };
+        }
         let src = self.table();
         let new = ZArray::boxed(src.clone());
         if src.has_iterators() {
@@ -4507,6 +4514,29 @@ mod tests {
     /// what `/usr/bin/php8.5` prints for `$a = [1, 2]; unset($a[0]);
     /// $a[0] ??= 0; $a['k'] ??= 0; $a[7] ??= 0;` (`1 => 2, 0 => 0,
     /// 'k' => 0, 7 => 0`).
+    /// Writing into the shared empty array gives the writer a table of
+    /// its own and leaves every other empty array empty, as
+    /// `/usr/bin/php8.5` prints for `$e = []; $a = $e; $a['k'] = 1;
+    /// $a[] = 2;` (`$e` empty, `$a` `'k' => 1, 0 => 2`) and `$b = [];
+    /// $b[] = 1;` (`0 => 1`).
+    #[test]
+    fn make_mut_of_the_empty_array() {
+        let e = ZArray::new();
+        let mut a = e.clone();
+        a.make_mut().insert(ArrayKey::from("k"), Value::Int(1));
+        a.make_mut().push(Value::Int(2)).unwrap();
+        assert!(e.is_empty());
+        assert_eq!(e.refcount(), 2);
+        assert_eq!(a.refcount(), 1);
+        assert_eq!(a.len(), 2);
+        assert_eq!(a.get(&ArrayKey::from("k")), Some(&Value::Int(1)));
+        assert_eq!(a.get(&ArrayKey::Int(0)), Some(&Value::Int(2)));
+        let mut b = ZArray::new();
+        b.make_mut().push(Value::Int(1)).unwrap();
+        assert_eq!(b.get(&ArrayKey::Int(0)), Some(&Value::Int(1)));
+        assert!(ZArray::new().is_empty());
+    }
+
     #[test]
     fn lookup_ex_finds_or_appends() {
         let mut t = HashTable::new();

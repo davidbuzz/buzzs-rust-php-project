@@ -3582,3 +3582,22 @@ None of these is above ~0.5% of WordPress as a mechanical cut; the
 list of per-op levers is exhausted at this size. What is left is the
 structural work already listed: the `global` table model, the per-op
 check tax decided at tape-build time, and machine-code calls.
+
+### Nested array writes: lookups and empty arrays (7 Dec 2026)
+
+- `HashTable::lookup_ex` searched up to four times (`contains_key`,
+  `get_mut`, the insert's own search, `get_mut` again); now one search
+  for a hit and none more for a new key. The leaf of `assign_dims` /
+  `assign_dims_wide` goes through it once. WordPress 2,168.2M ->
+  2,151.3M (-0.78%), Laravel -0.01%.
+- Separating the shared empty array (`$a = []; $a[k] = v`) cloned the
+  empty table (~53 instructions); now a new table, as C's
+  `zend_new_array`. WordPress 2,151.3M -> 2,149.8M (-0.08%), Laravel
+  -0.01%.
+
+Micro `/tmp/vs/ndim.php` (`$a['x'][$k] = $i; $b = []; $b[$k]['n'] =
+$i;`, JIT off): 2,228 -> 1,923 an iteration, C 847. Left: key
+computation (`write_keys_in`, ~122 a write, building owned
+`ArrayKey`s where C reads the operand in place), the handler's own
+~155, and the first string key's hash allocation (`hash_grow` from
+zero capacity, ~106).
