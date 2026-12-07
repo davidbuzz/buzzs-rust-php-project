@@ -586,6 +586,9 @@ pub(super) struct Plan {
     /// getter: what [`call_planned`] tests for those settled once, when
     /// the plan is made, and the call made by [`call_simple`].
     simple: bool,
+    /// The same for a method's call on a variable or `$this` whose
+    /// method has a scope, made by [`call_simple_method`].
+    simple_method: bool,
 }
 
 /// [`Plan::getter`] of a callee that is no getter.
@@ -875,6 +878,7 @@ fn plan_store(code: &crate::opcode::Code, at: usize, site: usize, callee: Option
         getter: NO_GETTER,
         getter_scope: 0,
         simple: false,
+        simple_method: false,
     };
     plan.uf = Rc::downgrade(&c.uf);
     plan.uf_addr = Rc::as_ptr(&c.uf) as usize;
@@ -913,6 +917,20 @@ fn plan_store(code: &crate::opcode::Code, at: usize, site: usize, callee: Option
     }
     plan.method_scope = c.method_scope;
     plan.called = c.called;
+    let plain_args = plan.all_cv
+        && !plan.typed
+        && !plan.fetches
+        && !plan.defaults
+        && plan.bound == plan.n
+        && plan.getter == NO_GETTER
+        && plan.kinds[..plan.n as usize].iter().all(|&k| k == PLAN_CV);
+    plan.simple_method = plain_args
+        && !plan.is_static
+        && plan.method_scope.is_some()
+        && matches!(
+            plan.kind,
+            PlanKind::Method(Operand::Cv(_) | Operand::Unused)
+        );
     plan.simple = matches!(plan.kind, PlanKind::Function)
         && plan.all_cv
         && !plan.typed
@@ -1183,17 +1201,133 @@ pub(super) fn call_plain(vm: &mut Vm, code: &crate::opcode::Code, at: usize, pla
     // (`super::light_run`); the call counts as entered: the tape takes up
     // the current frame, the caller after the call (or the real frame made
     // for what the light frame could not run).
+    //
+    // Only tests and tail calls here, so that this function saves no
+    // registers: with the general path inlined, its prologue and epilogue
+    // cost every planned call 16 instructions.
+    if plan.leaf.get() != 2 {
+        return call_leaf(vm, code, at, plan);
+    }
+    call_nonleaf(vm, code, at, plan)
+}
+
+/// [`call_plain`] of a plan whose callee may be a leaf: on a light frame
+/// when it is one, else as any other call.
+#[inline(never)]
+fn call_leaf(vm: &mut Vm, code: &OpArray, at: usize, plan: &Plan) -> bool {
     // SAFETY: no light frame runs (a leaf makes no call).
-    if plan.leaf.get() != 2 && unsafe { super::light_run(vm, code, plan) } != super::LIGHT_NONE {
+    if unsafe { super::light_run(vm, code, plan) } != super::LIGHT_NONE {
         return true;
     }
+    call_nonleaf(vm, code, at, plan)
+}
+
+/// [`call_plain`] of a plan made on a real frame: the simple shapes, else
+/// [`call_general`].
+#[inline(always)]
+#[allow(clippy::inline_always)] // tests and tail calls, twice
+fn call_nonleaf(vm: &mut Vm, code: &OpArray, at: usize, plan: &Plan) -> bool {
     if plan.simple {
         return call_simple(vm, code, plan);
     }
+    if plan.simple_method {
+        return call_simple_method(vm, code, at, plan);
+    }
+    call_general(vm, code, at, plan)
+}
+
+/// [`call_plain`] of any other plan ([`call_planned`]).
+#[inline(never)]
+fn call_general(vm: &mut Vm, code: &OpArray, at: usize, plan: &Plan) -> bool {
     if plan.fetches {
         return call_plain_fetching(vm, code, at, plan);
     }
     call_planned(vm, code, at, plan, None)
+}
+
+/// [`call_planned`] of a [`Plan::simple_method`] plan: the receiver (a
+/// variable or `$this`) of the plan's class, called from its scope, each
+/// argument a compiled variable copied into the callee's, `$this` set
+/// with the scopes borrowed. A receiver of another class goes to
+/// [`call_planned`], which knows the plan's other classes. `false`,
+/// nothing changed, when the call cannot be made this way.
+#[inline(never)]
+fn call_simple_method(vm: &mut Vm, code: &OpArray, at: usize, plan: &Plan) -> bool {
+    let live = vm.frames.len();
+    if vm.observer.enabled || live == 0 || live > 50_000 {
+        return false;
+    }
+    let PlanKind::Method(obj) = plan.kind else {
+        return false;
+    };
+    let Some(ms) = &plan.method_scope else {
+        return false;
+    };
+    vm.frames.ensure_pooled(&vm.empty_code, &vm.empty_vars);
+    let (callers, pool) = vm.frames.split_pooled_mut(live);
+    let (Some(caller), Some(frame)) = (
+        callers.last_mut().map(|f| &mut **f),
+        pool.first_mut().map(|f| &mut **f),
+    ) else {
+        return false;
+    };
+    let src = caller.slots.cvs();
+    let o = match obj {
+        Operand::Cv(cv) => match src.get(cv as usize).and_then(crate::vm::CvSlot::get) {
+            Some(Value::Object(o)) => o,
+            _ => return false,
+        },
+        _ => match caller.this() {
+            Some(o) => o,
+            None => return false,
+        },
+    };
+    let cls = crate::object::class_of(o);
+    if plan.class_addr != Rc::as_ptr(cls) as usize {
+        return call_planned(vm, code, at, plan, None);
+    }
+    let scope_addr = caller.scope().map_or(0, |s| Rc::as_ptr(s) as usize);
+    if plan.scope_addr != scope_addr || cls.hooks.as_ref().and_then(|h| h.get_method).is_some() {
+        return false;
+    }
+    let idx = &plan.idx[..plan.n as usize];
+    for &i in idx {
+        match src.get(i as usize).and_then(crate::vm::CvSlot::get) {
+            Some(Value::Reference(_)) | None => return false,
+            Some(_) => {}
+        }
+    }
+    if frame.released_direct() && frame.ufn_addr() == plan.uf_addr {
+        frame.set_released_direct(false);
+    } else {
+        let Some(uf) = plan.uf.upgrade() else {
+            return false;
+        };
+        ready_frame_slow(frame, &uf);
+    }
+    for (slot, &i) in frame.slots.cvs_mut().iter_mut().zip(idx) {
+        let Some(v) = src.get(i as usize).and_then(crate::vm::CvSlot::get) else {
+            continue;
+        };
+        let slot = slot.as_mut();
+        debug_assert!(slot.is_none(), "a readied frame's variables are undefined");
+        // SAFETY: the slot of a readied frame is `None`, which owns
+        // nothing: writing over it forgets nothing.
+        unsafe { std::ptr::write(slot, Some(clone_value(v))) };
+    }
+    let cls_ptr: *const crate::class::Class = Rc::as_ptr(cls);
+    let this = o.clone();
+    fill(frame.this_mut(), Some(this));
+    // SAFETY: as in `call_planned`: `$this` was just set, an object of the
+    // plan's class, whose method's scope is that class or an ancestor,
+    // all alive while `$this` is held; the readied frame held neither.
+    unsafe { frame.set_borrowed_scopes(ms.as_ptr(), cls_ptr) };
+    frame.set_ret(plan.dst.map_or(RetTarget::Discard, RetTarget::Tmp));
+    frame.set_ip(plan.first_op);
+    frame.set_entered(false, code.strict_types, false, true, u32::from(plan.n));
+    caller.set_ip(plan.done);
+    vm.frames.enter_pooled(live);
+    true
 }
 
 /// [`call_planned`] of a [`Plan::simple`] plan: a function, each argument
