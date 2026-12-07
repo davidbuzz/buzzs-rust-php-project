@@ -3282,3 +3282,30 @@ WordPress (4 warm requests, php-server, two rounds): 2,188.17M ->
 (receiver a variable or `$this`, the plan's class, borrowed scopes),
 which is where Laravel's and MediaWiki's planned calls are; then the
 return's guards settled per frame shape in the same way.
+
+### `call_simple_method` (7 Dec 2026)
+
+The same shape settled for methods: receiver a variable or `$this`, the
+method with a scope, arguments variables only, no types, defaults,
+variadics, fetches or getter. The receiver's class is compared with the
+plan's; another class is handed to `call_planned` (which knows the
+plan's other classes), so polymorphic sites lose nothing. `$this` is set
+with the scopes borrowed, as the general path does.
+
+| | before | after |
+|---|---|---|
+| `$o->m($x, $y)` / `$this->m($x, $y)` | 807 / 791 | 724 / 708 |
+| Laravel route:list / PHPUnit | 706.64M / 1,247.15M | 706.42M / 1,246.86M (−0.03% / −0.023%) |
+
+Test: `crates/php-vm/tests/simple_calls.rs` (copy-on-write arguments,
+reference and undefined arguments, recursion, four classes at one site,
+`$this` receivers, a private method, a receiver turning `null`,
+destructor order), output from PHP 8.5.
+
+Left on the call side: method plans with literal or temporary
+arguments, and typed parameters (a per-plan "types accept the kinds seen"
+proof would need the argument kinds guarded, which the copy loop's tag
+test can do). On the return side, the guards (~40) and the header's
+release (~25) are the next candidates for the same treatment: a frame
+entered by a simple call knows it has no closure, no extra arguments and
+borrowed scopes.
