@@ -3376,3 +3376,20 @@ refused for a rare op; (3) only then native rows by the counts above.
 rows ran slower than the tape, see `helper_only`); the speed comes from
 (3), about 30 row kinds with inline-cache guards, as estimated before.
 That is weeks of work; it stays on `exp/method-jit`.
+
+The refused calls by shape (1,557 call sites in hot WordPress functions,
+`call_refusal` in the audit: init op / what the site's `fcall_cache`
+holds on the function's 50th entry / argument shape): `InitFCall` with
+an **empty cache cell and plain value arguments 589**, method calls 343
+(`InitMethodCall`, 1-2 plain arguments mostly), static calls 133,
+builtins whose arguments are computed between the sends ("split": an
+element or property read, a rope) 128, user functions with plain
+arguments still refused 94, builtins with plain arguments 85.
+
+The empty cells are the cheapest lever: those sites call through the
+tape's call plan (or a namespaced name's fallback) and never fill
+`fcall_cache`, which is the only place `plan_ucall_row` and
+`plan_builtin_row` look for the callee. Reading the callee from the call
+plan (`row.k == CALL_PLAN`, site `row.p`) as well is the first step of
+the generic call row; method and static calls (476 sites) need the
+receiver/class resolution rows next.

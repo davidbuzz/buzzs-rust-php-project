@@ -5377,14 +5377,7 @@ fn plan_scan(
             } else {
                 skip!(format!(
                     "[{i}] call not inlinable {}",
-                    code.ops
-                        .get(i)
-                        .map(|o| format!("{o:?}")
-                            .split([' ', '(', '{'])
-                            .next()
-                            .unwrap_or("")
-                            .to_owned())
-                        .unwrap_or_default()
+                    call_refusal(code, i)
                 ));
             }
         } else if matches!(tape[i].op, TOp::FetchObjProp | TOp::FetchObjPropTo) {
@@ -13861,4 +13854,51 @@ pub(super) fn cover_audit(st: &St, code: &crate::opcode::Code, tape: &[Inst], na
     for r in bad {
         eprintln!("cover|{name}|{}|{r}", tape.len());
     }
+}
+
+/// Why a call at op `i` got no row, for the coverage audit: the init op,
+/// the callee kind its cache holds, and the first op between it and its
+/// `DoCall` that is no plain value send.
+fn call_refusal(code: &crate::opcode::Code, i: usize) -> String {
+    let name = |o: Option<&Op>| {
+        o.map(|o| {
+            format!("{o:?}")
+                .split([' ', '(', '{'])
+                .next()
+                .unwrap_or("")
+                .to_owned()
+        })
+        .unwrap_or_default()
+    };
+    let init = name(code.ops.get(i));
+    let callee = match code.ops.get(i) {
+        Some(Op::InitFCall { name, .. }) => match code.fcall_cache.try_borrow() {
+            Ok(c) => match c
+                .get(*name as usize)
+                .and_then(|c| c.as_ref())
+                .map(|c| c.get())
+            {
+                Some(Some(Func::User(_))) => "user",
+                Some(Some(Func::Builtin(_))) => "builtin",
+                Some(Some(_)) => "other",
+                _ => "uncached",
+            },
+            Err(_) => "busy",
+        },
+        _ => "-",
+    };
+    let mut ci = i + 1;
+    let mut n = 0;
+    let shape = loop {
+        match code.ops.get(ci) {
+            Some(Op::Send {
+                src: ArgSrc::Val(_) | ArgSrc::Place(_),
+            }) => n += 1,
+            Some(Op::Send { .. }) => break "send-other".to_owned(),
+            Some(Op::DoCall { .. }) => break format!("args{}", n.min(4)),
+            o => break format!("split:{}", name(o)),
+        }
+        ci += 1;
+    };
+    format!("{init}/{callee}/{shape}")
 }
