@@ -3520,3 +3520,20 @@ property (`f($a['k'])`, `Send` of a `Place` with segments) and the rest
 of the calls (91 + 68 hot functions), `VmOp` rest (`Unset`, `Assign`,
 `Fetch`), `AssignDimC` 63, `BindGlobalV` 59 (the sole blocker of 18),
 `FetchObjProp` 54, `TypeCheckX` 44.
+
+## Trace call rows and the trace ABI, handed over (7 Dec 2026)
+
+On `perf/frame-stack` from `exp/method-jit`: user-call rows in loop traces (on where a region has 8 native rows per call), the generic call row (method calls, relative and named static calls, unresolved user calls; callee looked up when the row runs), calls made in steps (init, sends and `DoCall` as rows on the frame's pending calls), rows for frameless calls / `isset` / `empty` / `defined` / `instanceof` through `run_vm_op`, literal compare-and-branch rows, and the trace ABI change: traces enter through a trampoline that saves rbx/rbp/r12/r13 and mirror their bases there, so a handler row saves only `r8` around its call (10 push/pop -> 2 + 4 moves). The `BUZZS_JIT_COVER` audit is included without its `run_tape` hook (a flag test per frame switch cost WordPress +0.3%; the hook lives on `exp/method-jit`).
+
+Measured against `0cd0a5bf` (release, callgrind; apps warm requests on `php-server`):
+
+| | `0cd0a5bf` | handover | |
+|---|---:|---:|---:|
+| WordPress, 4 pages | 2,195.8M | 2,191.5M | −0.19% |
+| MediaWiki, 3 requests | 1,606.4M | 1,606.1M | −0.02% |
+| DBAL `tests/Platforms` | 7,137.8M | 7,134.4M | −0.05% |
+| acceptance, 83 workloads (geomean) | | | −0.52% |
+
+Acceptance: 12 workloads more than 2% cheaper (`zend:ary3` −4.0%, `suite:array_rw` −2.8%, `suite:builtins` −2.5%, `micro:x_eq_hash_v` −4.1%); `suite:float_math` +0.56%; four per-op workloads one instruction up (rounding). PHPT gate (Zend/tests, tests, ext/standard strings+array, ext/spl, ext/reflection) unchanged with the JIT default and with `BUZZS_JIT_HOT=1`.
+
+Left on `exp/method-jit` (not handed over): function-body traces (`BUZZS_JIT_BODY=1`). Entered from `run_tape`'s frame switch they lose even when they run on every call: handler-row bodies only move the tape's own (cheap) dispatch into the trace, and most calls enter through `take_up`, where any extra test costs the default path (WordPress +0.5% for one flag read). A method JIT that pays needs calls from machine code into machine code, which needs a cheap frame first: stage 3.5 above (one block per call, `St` derived from the frame pointer).
