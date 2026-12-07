@@ -13,7 +13,12 @@
 //! `Name::`, `self::`, `parent::` and `static::` with late static binding
 //! forwarded, `parent::` and `self::` instance calls passing `$this`, one
 //! site reached from several classes, static variables, and an instance
-//! method called statically. Expected output: PHP 8.5.
+//! method called statically; arguments read from places
+//! (`Shape::FunctionFetch`, `Shape::StaticFetch`): array elements,
+//! properties, nested dimensions, `$this->p` to a function and to
+//! `self::`/`static::`, an undefined key or property (its warning, the
+//! call made the usual way), `__get`, `ArrayAccess`, string offsets and a
+//! reference in the element. Expected output: PHP 8.5.
 
 use php_vm::{Vm, VmOptions};
 use std::cell::RefCell;
@@ -480,6 +485,89 @@ C:c:3 B>C:c:s
 101112
 A/arr
 Error
+"##
+    );
+}
+
+#[test]
+fn simple_planned_calls_with_place_arguments() {
+    let out = run(r##"<?php
+function f($a, $b = 'B') { if (is_array($a)) { $a[] = 'f'; return count($a) . $b; } return var_export($a, true) . $b; }
+class M { private $d = ['x' => 'mx']; function __get($n) { return "magic $n"; } }
+class AA implements ArrayAccess { function offsetExists($o): bool { return true; } function offsetGet($o): mixed { return "aa[$o]"; }
+  function offsetSet($o, $v): void {} function offsetUnset($o): void {} }
+class K { public $p = 'kp'; public $arr = ['k' => ['n' => 'deep']]; public ?K $next = null; const C = 'kc';
+  static function s($a, $b = 'sb') { return "s:" . (is_array($a) ? count($a) : $a) . ":$b"; }
+  function run($i) { return f($this->p) . ' ' . f($this->arr['k']['n'], $i) . ' ' . self::s($this->p) . ' ' . static::s($this->arr, 'l')
+      . ' ' . f($this->next?->p) . ' ' . f(self::C); } }
+class L extends K { public $p = 'lp'; }
+for ($round = 0; $round < 4; $round++) {
+  echo "round $round\n";
+  $a = ['k' => 'v', 'arr' => [1, 2], 'n' => ['m' => 'nm']];
+  echo f($a['k']), ' ', f($a['arr']), ' ', f($a['n']['m'], $a['k']), ' ', count($a['arr']), "\n";
+  echo @f($a['missing']), "\n";
+  $s = 'hello'; echo f($s[1]), ' ', f($s[-1]), "\n";
+  $o = new K; $l = new L; $l->next = $o;
+  echo $o->run($round), "\n", $l->run($round), "\n";
+  echo f($o->p), ' ', f($l->next->p), ' ', f($o->arr['k']), "\n";
+  $m = new M; echo f($m->zz), "\n";
+  $aa = new AA; echo f($aa['q']), "\n";
+  $r = 'ref'; $a['r'] = &$r; echo f($a['r']), "\n"; unset($a['r']);
+  if ($round === 2) { unset($o->p); }
+  echo @f($o->p), "\n";
+  echo f($o->arr['k']['n']), K::s($o->arr['k']['n'], $a['k']), "\n";
+}
+"##);
+    assert_eq!(
+        out,
+        r##"round 0
+'v'B 3B 'nm'v 2
+NULLB
+'e'B 'o'B
+'kp'B 'deep'0 s:kp:sb s:1:l NULLB 'kc'B
+'lp'B 'deep'0 s:lp:sb s:1:l 'kp'B 'kc'B
+'kp'B 'kp'B 2B
+'magic zz'B
+'aa[q]'B
+'ref'B
+'kp'B
+'deep'Bs:deep:v
+round 1
+'v'B 3B 'nm'v 2
+NULLB
+'e'B 'o'B
+'kp'B 'deep'1 s:kp:sb s:1:l NULLB 'kc'B
+'lp'B 'deep'1 s:lp:sb s:1:l 'kp'B 'kc'B
+'kp'B 'kp'B 2B
+'magic zz'B
+'aa[q]'B
+'ref'B
+'kp'B
+'deep'Bs:deep:v
+round 2
+'v'B 3B 'nm'v 2
+NULLB
+'e'B 'o'B
+'kp'B 'deep'2 s:kp:sb s:1:l NULLB 'kc'B
+'lp'B 'deep'2 s:lp:sb s:1:l 'kp'B 'kc'B
+'kp'B 'kp'B 2B
+'magic zz'B
+'aa[q]'B
+'ref'B
+NULLB
+'deep'Bs:deep:v
+round 3
+'v'B 3B 'nm'v 2
+NULLB
+'e'B 'o'B
+'kp'B 'deep'3 s:kp:sb s:1:l NULLB 'kc'B
+'lp'B 'deep'3 s:lp:sb s:1:l 'kp'B 'kc'B
+'kp'B 'kp'B 2B
+'magic zz'B
+'aa[q]'B
+'ref'B
+'kp'B
+'deep'Bs:deep:v
 "##
     );
 }

@@ -590,7 +590,8 @@ pub(super) struct Plan {
 const NO_GETTER: u32 = u32::MAX;
 
 /// The shape of a planned call ([`Plan::shape`]): the simple ones have
-/// arguments that are all compiled variables or literals (or none), no
+/// arguments that are all compiled variables, literals or places (or
+/// none), no
 /// declared parameter type, variadic, fetched argument or getter.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Shape {
@@ -604,19 +605,32 @@ enum Shape {
     /// `Name::name()`, `self::`, `parent::`, `static::`:
     /// [`call_simple_static`].
     Static,
+    /// [`Shape::Function`] with arguments read from places too.
+    FunctionFetch,
+    /// [`Shape::Static`] with arguments read from places too.
+    StaticFetch,
 }
 
 /// The [`Shape`] of `plan`, worked out when it is made.
 fn simple_shape(plan: &Plan) -> Shape {
+    let kinds = &plan.kinds[..plan.n as usize];
     let plain_args = !plan.typed
-        && !plan.fetches
         && plan.bound == plan.n
         && plan.getter == NO_GETTER
-        && plan.kinds[..plan.n as usize]
+        && kinds
             .iter()
-            .all(|&k| k == PLAN_CV || k == PLAN_LIT);
+            .all(|&k| k == PLAN_CV || k == PLAN_LIT || k == PLAN_PLACE);
     if !plain_args {
         return Shape::General;
+    }
+    // Places read on their specialised paths (`Frame::send_place_hit`):
+    // functions and static calls only.
+    if kinds.contains(&PLAN_PLACE) {
+        return match plan.kind {
+            PlanKind::Function => Shape::FunctionFetch,
+            PlanKind::Static | PlanKind::Relative(_) => Shape::StaticFetch,
+            PlanKind::Method(_) => Shape::General,
+        };
     }
     match plan.kind {
         PlanKind::Function => Shape::Function,
@@ -1242,9 +1256,11 @@ fn call_leaf(vm: &mut Vm, code: &OpArray, at: usize, plan: &Plan) -> bool {
 #[allow(clippy::inline_always)] // tests and tail calls, twice
 fn call_nonleaf(vm: &mut Vm, code: &OpArray, at: usize, plan: &Plan) -> bool {
     match plan.shape {
-        Shape::Function => call_simple(vm, code, plan),
+        Shape::Function => call_simple_plain(vm, code, plan),
+        Shape::FunctionFetch => call_simple_fetching(vm, code, plan),
         Shape::Method => call_simple_method(vm, code, at, plan),
-        Shape::Static => call_simple_static(vm, code, plan),
+        Shape::Static => call_simple_static_plain(vm, code, plan),
+        Shape::StaticFetch => call_simple_static_fetching(vm, code, plan),
         Shape::General => call_general(vm, code, at, plan),
     }
 }
@@ -1287,6 +1303,29 @@ fn simple_args_pass(src: &[crate::vm::CvSlot], plan: &Plan) -> bool {
     true
 }
 
+/// The places a fetching simple plan passes ([`Shape::FunctionFetch`],
+/// [`Shape::StaticFetch`]) read into `buf` on their specialised paths, as
+/// `call_planned` reads them. `false` when one is not read that way or is
+/// a reference: the call is then made the usual way.
+#[inline(always)]
+#[allow(clippy::inline_always)] // once in each fetching shape
+fn simple_args_fetch(
+    caller: &mut crate::vm::Frame,
+    plan: &Plan,
+    buf: &mut [Value; PLAN_ARGS],
+) -> bool {
+    let n = plan.n as usize;
+    for (a, (&k, &i)) in plan.kinds[..n].iter().zip(&plan.idx[..n]).enumerate() {
+        if k == PLAN_PLACE {
+            match caller.send_place_hit(i) {
+                Some(v) if !matches!(v, Value::Reference(_)) => buf[a] = v,
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
 /// The arguments of a simple plan copied into the readied frame's
 /// variables `dst`: from the caller's variables `src` or literals `lits`.
 #[inline(always)]
@@ -1296,6 +1335,7 @@ fn simple_args_copy(
     src: &[crate::vm::CvSlot],
     lits: &[Value],
     plan: &Plan,
+    mut fetched: Option<&mut [Value; PLAN_ARGS]>,
 ) {
     let n = plan.n as usize;
     if plan.all_cv {
@@ -1310,7 +1350,22 @@ fn simple_args_copy(
         }
         return;
     }
-    for ((slot, &k), &i) in dst.iter_mut().zip(&plan.kinds[..n]).zip(&plan.idx[..n]) {
+    for (a, ((slot, &k), &i)) in dst
+        .iter_mut()
+        .zip(&plan.kinds[..n])
+        .zip(&plan.idx[..n])
+        .enumerate()
+    {
+        if k == PLAN_PLACE {
+            // Read by `simple_args_fetch`: moved in.
+            if let Some(buf) = fetched.as_deref_mut() {
+                let slot = slot.as_mut();
+                debug_assert!(slot.is_none(), "a readied frame's variables are undefined");
+                // SAFETY: as below.
+                unsafe { std::ptr::write(slot, Some(std::mem::take(&mut buf[a]))) };
+            }
+            continue;
+        }
         let v = if k == PLAN_CV {
             src.get(i as usize).and_then(crate::vm::CvSlot::get)
         } else {
@@ -1333,7 +1388,28 @@ fn simple_args_copy(
 /// [`call_simple`]. `false`, nothing changed, when the call cannot be made
 /// this way.
 #[inline(never)]
-fn call_simple_static(vm: &mut Vm, code: &OpArray, plan: &Plan) -> bool {
+fn call_simple_static_plain(vm: &mut Vm, code: &OpArray, plan: &Plan) -> bool {
+    call_simple_static(vm, code, plan, None)
+}
+
+/// [`call_simple_static_plain`] of a plan with arguments read from places.
+#[inline(never)]
+fn call_simple_static_fetching(vm: &mut Vm, code: &OpArray, plan: &Plan) -> bool {
+    let mut fetched: [Value; PLAN_ARGS] = std::array::from_fn(|_| Value::Null);
+    call_simple_static(vm, code, plan, Some(&mut fetched))
+}
+
+/// [`call_simple_static_fetching`]'s and the plain shape's call: `fetched`, the
+/// buffer the places are read into, only for the fetching shape (a
+/// buffer of its own in the plain one cost it ~80 instructions).
+#[inline(always)]
+#[allow(clippy::inline_always)] // two instantiations, one of them `None`
+fn call_simple_static(
+    vm: &mut Vm,
+    code: &OpArray,
+    plan: &Plan,
+    mut fetched: Option<&mut [Value; PLAN_ARGS]>,
+) -> bool {
     let live = vm.frames.len();
     if vm.observer.enabled || live == 0 || live > 50_000 {
         return false;
@@ -1349,6 +1425,13 @@ fn call_simple_static(vm: &mut Vm, code: &OpArray, plan: &Plan) -> bool {
     let Some((this, scope, late_bound)) = plan_static_handles(plan, caller) else {
         return false;
     };
+    // Places read first (`call_planned`'s order: a read may release a
+    // consumed temporary), into the fetching shapes' buffer.
+    if let Some(buf) = fetched.as_deref_mut() {
+        if !simple_args_fetch(caller, plan, buf) {
+            return false;
+        }
+    }
     let src = caller.slots.cvs();
     if !simple_args_pass(src, plan) {
         return false;
@@ -1361,7 +1444,7 @@ fn call_simple_static(vm: &mut Vm, code: &OpArray, plan: &Plan) -> bool {
         };
         ready_frame_slow(frame, &uf);
     }
-    simple_args_copy(frame.slots.cvs_mut(), src, &code.literals, plan);
+    simple_args_copy(frame.slots.cvs_mut(), src, &code.literals, plan, fetched);
     fill(frame.this_mut(), this);
     fill(frame.scope_mut(), scope);
     fill(frame.called_mut(), late_bound);
@@ -1432,7 +1515,7 @@ fn call_simple_method(vm: &mut Vm, code: &OpArray, at: usize, plan: &Plan) -> bo
         };
         ready_frame_slow(frame, &uf);
     }
-    simple_args_copy(frame.slots.cvs_mut(), src, &code.literals, plan);
+    simple_args_copy(frame.slots.cvs_mut(), src, &code.literals, plan, None);
     let cls_ptr: *const crate::class::Class = Rc::as_ptr(cls);
     let this = o.clone();
     fill(frame.this_mut(), Some(this));
@@ -1456,7 +1539,28 @@ fn call_simple_method(vm: &mut Vm, code: &OpArray, at: usize, plan: &Plan) -> bo
 /// else to test or set. `false`, nothing changed, when an argument is
 /// undefined or a reference, or the frame cannot be readied.
 #[inline(never)]
-fn call_simple(vm: &mut Vm, code: &OpArray, plan: &Plan) -> bool {
+fn call_simple_plain(vm: &mut Vm, code: &OpArray, plan: &Plan) -> bool {
+    call_simple(vm, code, plan, None)
+}
+
+/// [`call_simple_plain`] of a plan with arguments read from places.
+#[inline(never)]
+fn call_simple_fetching(vm: &mut Vm, code: &OpArray, plan: &Plan) -> bool {
+    let mut fetched: [Value; PLAN_ARGS] = std::array::from_fn(|_| Value::Null);
+    call_simple(vm, code, plan, Some(&mut fetched))
+}
+
+/// [`call_simple_fetching`]'s and the plain shape's call: `fetched`, the
+/// buffer the places are read into, only for the fetching shape (a
+/// buffer of its own in the plain one cost it ~80 instructions).
+#[inline(always)]
+#[allow(clippy::inline_always)] // two instantiations, one of them `None`
+fn call_simple(
+    vm: &mut Vm,
+    code: &OpArray,
+    plan: &Plan,
+    mut fetched: Option<&mut [Value; PLAN_ARGS]>,
+) -> bool {
     let live = vm.frames.len();
     if vm.observer.enabled || live == 0 || live > 50_000 {
         return false;
@@ -1469,6 +1573,13 @@ fn call_simple(vm: &mut Vm, code: &OpArray, plan: &Plan) -> bool {
     ) else {
         return false;
     };
+    // Places read first (`call_planned`'s order: a read may release a
+    // consumed temporary), into the fetching shapes' buffer.
+    if let Some(buf) = fetched.as_deref_mut() {
+        if !simple_args_fetch(caller, plan, buf) {
+            return false;
+        }
+    }
     let src = caller.slots.cvs();
     if !simple_args_pass(src, plan) {
         return false;
@@ -1481,7 +1592,7 @@ fn call_simple(vm: &mut Vm, code: &OpArray, plan: &Plan) -> bool {
         };
         ready_frame_slow(frame, &uf);
     }
-    simple_args_copy(frame.slots.cvs_mut(), src, &code.literals, plan);
+    simple_args_copy(frame.slots.cvs_mut(), src, &code.literals, plan, fetched);
     frame.set_ret(plan.dst.map_or(RetTarget::Discard, RetTarget::Tmp));
     frame.set_ip(plan.first_op);
     if plan.defaults {
