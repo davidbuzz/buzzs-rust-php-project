@@ -3458,3 +3458,15 @@ What still blocks the 576 others is now led by property and array rows
 (`FetchObjProp`, `AssignDimC`, `FetchDimC`, `AssignObjProp`), literal
 compares (`EqLitJmpC/T`), `BindGlobalV`, `TypeCheckX` and frameless
 builtins (`FramelessQ`, `Strlen` rows): the native-row list.
+
+Two follow-ups (7 Dec 2026): the cover audit paired some frames with
+another function's tape (its hook's `tape` is not refreshed on every
+frame switch: 492 of 1,292 audited functions); it now skips a tape that
+is not the op array's, which leaves 370 hot functions, **33** of them
+plannable whole. The leading refusal was then `f($v)` of a callee not
+known at compile time (`Send` of a `Place`, 155 hot functions):
+`plan_split_row` takes it for a plain variable (`send_in` copies it for a
+by-value parameter and declines a by-reference one before changing
+anything). Left after it: `RecvInit` (the parameter prologue, before a
+body trace's start), frameless builtin calls, `unset`, `isset`, `defined`,
+literal compares, array/property rows, `global`.

@@ -3253,6 +3253,17 @@ fn plan_split_row(st: &St, code: &crate::opcode::Code, i: usize) -> Option<(JitM
             m.lit_b = i64::try_from(i + 1).ok()?;
             false
         }
+        // `f($v)` of a callee not known when compiled: `send_in` copies
+        // the variable for a by-value parameter and declines a by-reference
+        // one (which would make the variable a reference) before changing
+        // anything.
+        Op::Send {
+            src: ArgSrc::Place(pid),
+        } if super::calls::place_cv(code, *pid).is_some() => {
+            m.lit_a = i64::try_from(step as usize).ok()?;
+            m.lit_b = i64::try_from(i + 1).ok()?;
+            false
+        }
         Op::Send {
             src: ArgSrc::Val(Operand::Tmp(t)) | ArgSrc::CallResult(Operand::Tmp(t)),
         } => {
@@ -14226,6 +14237,11 @@ pub(super) fn cover_audit(st: &St, code: &crate::opcode::Code, tape: &[Inst], na
     }
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("BUZZS_JIT_COVER").is_some_and(|v| v == "1")) {
+        return;
+    }
+    // The tape of this op array (one row per op and the sentinel): the
+    // hook's `tape` is not refreshed on every frame switch.
+    if tape.len() != code.ops.len() + 1 {
         return;
     }
     let key = std::ptr::from_ref(code) as usize;
