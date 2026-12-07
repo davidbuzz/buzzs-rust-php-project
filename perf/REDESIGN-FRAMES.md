@@ -4555,3 +4555,26 @@ arm builds the plan first as `run_call` does; a first version that
 skipped plan sites never fired and cost +0.14% in code layout alone.
 Test `crates/php-cli/tests/direct_calls_in_core.rs` (CLI with every
 extension; JIT on and off).
+
+### Last mechanical candidates checked (8 Dec 2026)
+
+* `return_plain` own: ~200 a WordPress return (instruction level, 160
+  straight-line + the temporaries' scan ~15 + the variables' loop ~7 a
+  variable), as recorded before: no item above ~25.
+* GC root buffer: `ref_roots::array_released` (111k a round, ~62
+  straight-line: the collection countdown, a free slot's reuse, the
+  store, the counter, the mark, as `gc_possible_root`) and
+  `array_freed` (102k, ~48): at most ~2-4M over C's.
+* `global` per-site cache (above): the literal's address is still
+  needed for the proof, so only the slot cache and the name compare go,
+  ~15 a bind, ~2.6M (0.12%). Not built.
+
+Every remaining item of this kind is <=0.25%. WordPress stands at
+2,127M against C's 731M; the gap is spread over every op (dispatch
+30.5 vs 18.7 a dispatch on the same 8.8M dispatches, handler bodies
+2-4x C's) rather than concentrated, so only a change of execution model
+moves it: machine code for whole function bodies that calls machine
+code directly (JIT-to-JIT calls and native generic rows, the parked
+method-JIT step 2), or C's frame layout (one block of variables and
+temporaries, temporaries freed by their consumer, main's variables in
+the symbol table).
