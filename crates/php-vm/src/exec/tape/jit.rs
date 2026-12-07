@@ -13875,12 +13875,11 @@ fn call_refusal(code: &crate::opcode::Code, i: usize) -> String {
         Some(Op::InitFCall { name, .. }) => match code.fcall_cache.try_borrow() {
             Ok(c) => match c
                 .get(*name as usize)
-                .and_then(|c| c.as_ref())
+                .and_then(Option::as_ref)
                 .map(|c| c.get())
             {
                 Some(Some(Func::User(_))) => "user",
                 Some(Some(Func::Builtin(_))) => "builtin",
-                Some(Some(_)) => "other",
                 _ => "uncached",
             },
             Err(_) => "busy",
