@@ -2998,7 +2998,22 @@ unsafe extern "C" fn jit_row_gcall(
     // SAFETY: the running frame's op array, held by it for the whole call.
     let code: &crate::opcode::Code = unsafe { &*Rc::as_ptr(f.code()) };
     let depth = f.calls_mut().len();
-    if crate::exec::hot::step_ext(f, &code.ops, &code.literals, s.at) == crate::exec::hot::DECLINED
+    if let Some(Op::InitStaticCall {
+        class: class @ ClassSpec::Named(_),
+        name,
+    }) = code.ops.get(s.at)
+    {
+        // `A::m()`: the generic init (`Vm::op_init_static_call`, by the
+        // site's cache once the class is known), after `SAVE_OPLINE()` as
+        // the tape's generic path makes it: the class may be autoloaded.
+        f.set_ip(s.at + 1);
+        if let Err(t) = vm.op_init_static_call(class, *name) {
+            vm.jit_threw = Some(t);
+            crate::interrupt::raise_safe_point();
+            return true;
+        }
+    } else if crate::exec::hot::step_ext(f, &code.ops, &code.literals, s.at)
+        == crate::exec::hot::DECLINED
     {
         return false;
     }
@@ -3088,7 +3103,8 @@ fn plan_gcall_row(st: &St, code: &crate::opcode::Code, i: usize) -> Option<(JitM
             name: Operand::Lit(_),
         }
         | Op::InitStaticCall {
-            class: ClassSpec::SelfClass | ClassSpec::Parent | ClassSpec::Static,
+            class:
+                ClassSpec::Named(_) | ClassSpec::SelfClass | ClassSpec::Parent | ClassSpec::Static,
             name: Operand::Lit(_),
         } => {}
         _ => return None,
@@ -14584,7 +14600,7 @@ pub(super) fn cover_on() -> bool {
 }
 
 /// `exp/jit-cover`: with `BUZZS_JIT_COVER=1`, each function's tape is
-/// scanned once, on its 50th entry, as one region from its first row to
+/// scanned once, on its 50th frame switch into it (calls and returns), as one region from its first row to
 /// its last, and the rows the trace planner has no code for are printed
 /// (`cover|<name>|<rows>|<op>|<reason>`, or `cover-ok|<name>|<rows>`);
 /// `cover-hot|<name>|<n>` at 1,000 and 10,000 entries.

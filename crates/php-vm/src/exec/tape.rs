@@ -2467,8 +2467,6 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
     let mut reload = false;
     // The plain return just tried in the loop declined: not tried again.
     let mut ret_declined = false;
-    // The first frame of this run: it may be a call the VM just entered.
-    let mut first = true;
     'frames: loop {
         let Some(f) = vm.frames.last_mut() else {
             if reload {
@@ -2497,10 +2495,6 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
         // (A frame entered by a call or return here whose op array has no
         // tape yet, and is not worth one yet, runs as an unusable one.)
         let can = fresh || usable(f, c);
-        // A frame just entered (not a caller a return came back to): the
-        // only kind a body trace is entered in (`jit::body_due`).
-        let entered = fresh || first;
-        first = false;
         fresh = false;
         if can && !c.tape.ready(c) {
             // An op array not worth a tape yet: `Vm::run` runs it op by op,
@@ -2550,8 +2544,13 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                     }
                 }
             }
-            // The coverage audit (`BUZZS_JIT_COVER=1`), on frame entry.
-            if entered && jit::hooks() & jit::HOOK_COVER != 0 {
+            // The opt-in hooks (`jit::hooks`), tested from one flag word at
+            // each frame switch: a run-long local for them (or a second
+            // flag) costs WordPress +1% and DBAL +2% in `run_tape` alone. A
+            // body is entered only at its head, which a return to a caller
+            // never resumes at (`jit::body_enter`).
+            let hooks = jit::hooks();
+            if hooks & jit::HOOK_COVER != 0 {
                 // SAFETY: `fp` is the current frame.
                 let f = unsafe { &mut *fp };
                 let st = St {
@@ -2566,12 +2565,7 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                 };
                 jit::cover_frame(&st, c, tape);
             }
-            // (Both tests read one flag word at each switch: a run-long
-            // local for it costs WordPress +1% in register pressure, a
-            // second load +0.1%.)
-            // A compiled function body, entered at its head (looked at
-            // once per frame switch, not per instruction).
-            if entered && jit::hooks() & jit::HOOK_BODY != 0 && jit::body_due(c, tbase, p) {
+            if hooks & jit::HOOK_BODY != 0 && jit::body_due(c, tbase, p) {
                 // SAFETY: `fp` is the current frame.
                 let f = unsafe { &mut *fp };
                 let st = St {
