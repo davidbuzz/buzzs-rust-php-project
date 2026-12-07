@@ -3216,3 +3216,24 @@ sent slots) and run it with `run_base_on_tape` directly, skipping
 `call_pending_ex`'s generic preparation. Target: the row at or below the
 interpreted call's cost (~1,085 an iteration of `nonleaf`). Only then
 does step 2 (compiled function bodies) have a call to build on.
+
+### Step 1 through the planned entry (7 Dec 2026)
+
+`ucall_planned`: the row calls `calls::call_plain` with the site's call
+plan (the interpreter's own entry: pooled frame readied from the caller's
+slots, a leaf on a light frame), then runs a pushed callee with
+`Vm::execute_inner` (the row checks depth and the native stack first and
+declines to the interpreter instead; nested executions are capped at 32).
+`call_pending_ex` stays the fallback. `nonleaf`: 511M -> 304M -> 295M,
+against 244M for the interpreted call (all release, callgrind).
+
+The remaining +256 a call is the nested execution itself (per call:
+`run_tape` entered again ~130, `run_base_on_tape` ~42, the row's helpers
+~90, base return), which the interpreter never pays: it makes the call
+inside its running loop. So no trace row that nests an execution can
+beat the interpreter; step 1 stays opt-in (`BUZZS_JIT_UCALL=1`), correct
+(Zend/tests + tests/lang forced on: 0 failures), as the call protocol's
+correctness scaffold (throws, `exit`, backtraces, the guard rule). Gains
+need step 2: a compiled callee entered from compiled code directly,
+with its frame set up by the caller's code and no `run_tape` in between.
+That is where the method JIT's weeks are.
