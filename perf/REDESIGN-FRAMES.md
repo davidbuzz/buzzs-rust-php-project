@@ -3296,7 +3296,7 @@ with the scopes borrowed, as the general path does.
 |---|---|---|
 | `$o->m($x, $y)` / `$this->m($x, $y)` | 807 / 791 | 724 / 708 |
 | Laravel route:list / PHPUnit | 706.64M / 1,247.15M | 706.42M / 1,246.86M (−0.03% / −0.023%) |
-| WordPress, 4 warm requests | 2,186.26M | 2,184.90M (−0.06%) |
+| WordPress, 4 warm requests | (void: the server measured was built after `calls.rs` had been reverted by mistake, so it compared two builds of the same source; see below) | |
 
 Test: `crates/php-vm/tests/simple_calls.rs` (copy-on-write arguments,
 reference and undefined arguments, recursion, four classes at one site,
@@ -3310,3 +3310,35 @@ test can do). On the return side, the guards (~40) and the header's
 release (~25) are the next candidates for the same treatment: a frame
 entered by a simple call knows it has no closure, no extra arguments and
 borrowed scopes.
+
+### Correction, and `call_plain` without a prologue (7 Dec 2026)
+
+Commit a3654fc8 announced `call_simple_method` but held only its test:
+a clean-up after `cargo fmt` reverted `calls.rs` before it was staged.
+Its micro, Laravel and PHPT figures were taken from the build before the
+revert and stand; its WordPress figure compared two builds of the same
+source and is void. It did show something useful: **two builds of the
+same source differ by 1.1–1.6M on WordPress** (layout), while runs of
+one binary vary by at most 0.5M. A WordPress step under ~2M is not
+evidence on its own.
+
+The code landed again together with a thin `call_plain`: with the
+general path inlined into it, its prologue and epilogue cost every
+planned call ~16 instructions around two tests and a tail jump. It is
+now tests and tail calls into `call_leaf`, `call_simple`,
+`call_simple_method` and `call_general` (6 instructions).
+
+| | 46b1553f | now |
+|---|---|---|
+| leaf / g() / m() / `$this->m()` | 437 / 681 / 805 / 789 | 431 / 601 / 703 / 687 |
+| Laravel route:list / PHPUnit (two rounds) | 706.62M / 1,247.11M | 706.37M / 1,246.79M (−0.035% / −0.026%) |
+| WordPress, three rounds each (means) | 2,188.56M | 2,184.70M (**−0.18%**; `call_simple` alone 2,186.31M) |
+
+`call_simple` itself is 133 instructions per call (entry/exit 16,
+guards ~14, ~11 per argument checked, ~16 per argument copied, header
+~15): the call side is at this design's floor. Left: `return_plain`
+(~200: placement and releasable guards ~40, result ~15, slot releases
+~35, header release ~25, entry/exit 15) and the two frame switches in
+`run_tape` (~140 with `take_up`). A return-side shape bit was costed and
+dropped: the return-type lookup it would skip is ~8 instructions against
+a ~3-instruction bit test.
