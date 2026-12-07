@@ -2606,9 +2606,11 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                 // the tape.  The `JIT` parameter picks the instantation:
                 // with a dead (or absent) context the back-edge hook is
                 // compiled out of the loop entirely.
-                if let Some(uf) = f.ufunc() {
-                    let name = format!("{}@{}", uf.name.to_string_lossy(), c.ops.len());
-                    jit::cover_audit(&st, c, tape, &name);
+                if jit::cover_on() {
+                    if let Some(uf) = f.ufunc() {
+                        let name = format!("{}@{}", uf.name.to_string_lossy(), c.ops.len());
+                        jit::cover_audit(&st, c, tape, &name);
+                    }
                 }
                 let out = match &jctx {
                     Some(j) => {

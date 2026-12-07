@@ -14537,6 +14537,14 @@ mod layout_tests {
     }
 }
 
+/// Whether the coverage audit runs (`BUZZS_JIT_COVER=1`); tested before
+/// anything is formatted for it.
+#[inline]
+pub(super) fn cover_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BUZZS_JIT_COVER").is_some_and(|v| v == "1"))
+}
+
 /// `exp/jit-cover`: with `BUZZS_JIT_COVER=1`, each function's tape is
 /// scanned once, on its 50th entry, as one region from its first row to
 /// its last, and the rows the trace planner has no code for are printed
@@ -14546,8 +14554,7 @@ pub(super) fn cover_audit(st: &St, code: &crate::opcode::Code, tape: &[Inst], na
     thread_local! {
         static SEEN: std::cell::RefCell<HashMap<usize, u32>> = std::cell::RefCell::new(HashMap::new());
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("BUZZS_JIT_COVER").is_some_and(|v| v == "1")) {
+    if !cover_on() {
         return;
     }
     // The tape of this op array (one row per op and the sentinel): the
@@ -14738,7 +14745,15 @@ fn body_enter_on(
             return None;
         }
         if debug_on() {
-            eprintln!("jit: body {head}..={} of tape len {tlen}", tlen - 2);
+            // SAFETY: `st.f` is the running frame.
+            let name = unsafe { &*st.f }
+                .ufunc()
+                .map(|u| u.name.to_string_lossy())
+                .unwrap_or_default();
+            eprintln!(
+                "jit: body {head}..={} of tape len {tlen} ({name})",
+                tlen - 2
+            );
         }
         // (`compile_region` takes the compile lock.)
         let addr = compile_region(st, tbase, tlen, head, tlen - 2, true);
@@ -14766,7 +14781,17 @@ fn body_enter_on(
         // An entry the trace's assumptions do not hold for (a float
         // argument, say): the interpreter runs it; counted below.
         if debug_on() {
-            eprintln!("jit: body trace at {head}: entry guard failed");
+            // SAFETY: `st.f` is the running frame.
+            let f = unsafe { &*st.f };
+            let name = f
+                .ufunc()
+                .map(|u| u.name.to_string_lossy())
+                .unwrap_or_default();
+            let tags: Vec<u8> = (0..f.slots.cvs().len())
+                // SAFETY: the tag byte of variable slot `i` behind `st.cvs`.
+                .map(|i| unsafe { *st.cvs.add(i * 16) })
+                .collect();
+            eprintln!("jit: body trace at {head} ({name}): entry guard failed, cv tags {tags:?}");
         }
         (clamp(-(word + 1)), 0)
     } else {
