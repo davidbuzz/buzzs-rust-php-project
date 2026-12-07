@@ -581,10 +581,11 @@ pub(super) struct Plan {
     getter: u32,
     /// The address of the getter's class scope (its frame's scope).
     getter_scope: usize,
-    /// A function's call whose arguments are all compiled variables, with
-    /// no declared parameter type, default, variadic, fetched argument or
-    /// getter: what [`call_planned`] tests for those settled once, when
-    /// the plan is made, and the call made by [`call_simple`].
+    /// A function's call whose arguments are all compiled variables or
+    /// literals (or none), with no declared parameter type, variadic,
+    /// fetched argument or getter: what [`call_planned`] tests for those
+    /// settled once, when the plan is made, and the call made by
+    /// [`call_simple`].
     simple: bool,
     /// The same for a method's call on a variable or `$this` whose
     /// method has a scope, made by [`call_simple_method`].
@@ -917,13 +918,14 @@ fn plan_store(code: &crate::opcode::Code, at: usize, site: usize, callee: Option
     }
     plan.method_scope = c.method_scope;
     plan.called = c.called;
-    let plain_args = plan.all_cv
-        && !plan.typed
+    // (No argument at all counts: `all_cv` is false for none.)
+    let plain_args = !plan.typed
         && !plan.fetches
-        && !plan.defaults
         && plan.bound == plan.n
         && plan.getter == NO_GETTER
-        && plan.kinds[..plan.n as usize].iter().all(|&k| k == PLAN_CV);
+        && plan.kinds[..plan.n as usize]
+            .iter()
+            .all(|&k| k == PLAN_CV || k == PLAN_LIT);
     plan.simple_method = plain_args
         && !plan.is_static
         && plan.method_scope.is_some()
@@ -931,14 +933,7 @@ fn plan_store(code: &crate::opcode::Code, at: usize, site: usize, callee: Option
             plan.kind,
             PlanKind::Method(Operand::Cv(_) | Operand::Unused)
         );
-    plan.simple = matches!(plan.kind, PlanKind::Function)
-        && plan.all_cv
-        && !plan.typed
-        && !plan.fetches
-        && !plan.defaults
-        && plan.bound == plan.n
-        && plan.getter == NO_GETTER
-        && plan.kinds[..plan.n as usize].iter().all(|&k| k == PLAN_CV);
+    plan.simple = plain_args && matches!(plan.kind, PlanKind::Function);
     // (Kept out of `memory_get_usage()`, like the other run-time caches.)
     set_plan(slot, Some(php_memlimit::persistent(|| Box::new(plan))));
 }
@@ -1245,6 +1240,75 @@ fn call_general(vm: &mut Vm, code: &OpArray, at: usize, plan: &Plan) -> bool {
     call_planned(vm, code, at, plan, None)
 }
 
+/// Whether the arguments of a simple plan ([`Plan::simple`],
+/// [`Plan::simple_method`]) pass as they are: every variable defined and
+/// no reference (a literal always passes).
+#[inline(always)]
+#[allow(clippy::inline_always)] // a loop over a few arguments, twice
+fn simple_args_pass(src: &[crate::vm::CvSlot], plan: &Plan) -> bool {
+    let n = plan.n as usize;
+    // (All variables, the common case, without the kind test per
+    // argument: it cost a two-argument call ~20 instructions.)
+    if plan.all_cv {
+        for &i in &plan.idx[..n] {
+            match src.get(i as usize).and_then(crate::vm::CvSlot::get) {
+                Some(Value::Reference(_)) | None => return false,
+                Some(_) => {}
+            }
+        }
+        return true;
+    }
+    for (&k, &i) in plan.kinds[..n].iter().zip(&plan.idx[..n]) {
+        if k == PLAN_CV {
+            match src.get(i as usize).and_then(crate::vm::CvSlot::get) {
+                Some(Value::Reference(_)) | None => return false,
+                Some(_) => {}
+            }
+        }
+    }
+    true
+}
+
+/// The arguments of a simple plan copied into the readied frame's
+/// variables `dst`: from the caller's variables `src` or literals `lits`.
+#[inline(always)]
+#[allow(clippy::inline_always)] // a loop over a few arguments, twice
+fn simple_args_copy(
+    dst: &mut [crate::vm::CvSlot],
+    src: &[crate::vm::CvSlot],
+    lits: &[Value],
+    plan: &Plan,
+) {
+    let n = plan.n as usize;
+    if plan.all_cv {
+        for (slot, &i) in dst.iter_mut().zip(&plan.idx[..n]) {
+            let Some(v) = src.get(i as usize).and_then(crate::vm::CvSlot::get) else {
+                continue;
+            };
+            let slot = slot.as_mut();
+            debug_assert!(slot.is_none(), "a readied frame's variables are undefined");
+            // SAFETY: as below.
+            unsafe { std::ptr::write(slot, Some(clone_value(v))) };
+        }
+        return;
+    }
+    for ((slot, &k), &i) in dst.iter_mut().zip(&plan.kinds[..n]).zip(&plan.idx[..n]) {
+        let v = if k == PLAN_CV {
+            src.get(i as usize).and_then(crate::vm::CvSlot::get)
+        } else {
+            lits.get(i as usize)
+        };
+        let Some(v) = v else {
+            continue;
+        };
+        let slot = slot.as_mut();
+        debug_assert!(slot.is_none(), "a readied frame's variables are undefined");
+        // SAFETY: the slot of a readied frame is `None`, which owns
+        // nothing: writing over it forgets nothing.
+        unsafe { std::ptr::write(slot, Some(clone_value(v))) };
+    }
+}
+
 /// [`call_planned`] of a [`Plan::simple_method`] plan: the receiver (a
 /// variable or `$this`) of the plan's class, called from its scope, each
 /// argument a compiled variable copied into the callee's, `$this` set
@@ -1290,12 +1354,8 @@ fn call_simple_method(vm: &mut Vm, code: &OpArray, at: usize, plan: &Plan) -> bo
     if plan.scope_addr != scope_addr || cls.hooks.as_ref().and_then(|h| h.get_method).is_some() {
         return false;
     }
-    let idx = &plan.idx[..plan.n as usize];
-    for &i in idx {
-        match src.get(i as usize).and_then(crate::vm::CvSlot::get) {
-            Some(Value::Reference(_)) | None => return false,
-            Some(_) => {}
-        }
+    if !simple_args_pass(src, plan) {
+        return false;
     }
     if frame.released_direct() && frame.ufn_addr() == plan.uf_addr {
         frame.set_released_direct(false);
@@ -1305,16 +1365,7 @@ fn call_simple_method(vm: &mut Vm, code: &OpArray, at: usize, plan: &Plan) -> bo
         };
         ready_frame_slow(frame, &uf);
     }
-    for (slot, &i) in frame.slots.cvs_mut().iter_mut().zip(idx) {
-        let Some(v) = src.get(i as usize).and_then(crate::vm::CvSlot::get) else {
-            continue;
-        };
-        let slot = slot.as_mut();
-        debug_assert!(slot.is_none(), "a readied frame's variables are undefined");
-        // SAFETY: the slot of a readied frame is `None`, which owns
-        // nothing: writing over it forgets nothing.
-        unsafe { std::ptr::write(slot, Some(clone_value(v))) };
-    }
+    simple_args_copy(frame.slots.cvs_mut(), src, &code.literals, plan);
     let cls_ptr: *const crate::class::Class = Rc::as_ptr(cls);
     let this = o.clone();
     fill(frame.this_mut(), Some(this));
@@ -1324,6 +1375,9 @@ fn call_simple_method(vm: &mut Vm, code: &OpArray, at: usize, plan: &Plan) -> bo
     unsafe { frame.set_borrowed_scopes(ms.as_ptr(), cls_ptr) };
     frame.set_ret(plan.dst.map_or(RetTarget::Discard, RetTarget::Tmp));
     frame.set_ip(plan.first_op);
+    if plan.defaults {
+        bind_planned_defaults(frame, plan, plan.n as usize);
+    }
     frame.set_entered(false, code.strict_types, false, true, u32::from(plan.n));
     caller.set_ip(plan.done);
     vm.frames.enter_pooled(live);
@@ -1348,13 +1402,9 @@ fn call_simple(vm: &mut Vm, code: &OpArray, plan: &Plan) -> bool {
     ) else {
         return false;
     };
-    let idx = &plan.idx[..plan.n as usize];
     let src = caller.slots.cvs();
-    for &i in idx {
-        match src.get(i as usize).and_then(crate::vm::CvSlot::get) {
-            Some(Value::Reference(_)) | None => return false,
-            Some(_) => {}
-        }
+    if !simple_args_pass(src, plan) {
+        return false;
     }
     if frame.released_direct() && frame.ufn_addr() == plan.uf_addr {
         frame.set_released_direct(false);
@@ -1364,18 +1414,12 @@ fn call_simple(vm: &mut Vm, code: &OpArray, plan: &Plan) -> bool {
         };
         ready_frame_slow(frame, &uf);
     }
-    for (slot, &i) in frame.slots.cvs_mut().iter_mut().zip(idx) {
-        let Some(v) = src.get(i as usize).and_then(crate::vm::CvSlot::get) else {
-            continue;
-        };
-        let slot = slot.as_mut();
-        debug_assert!(slot.is_none(), "a readied frame's variables are undefined");
-        // SAFETY: the slot of a readied frame is `None`, which owns
-        // nothing: writing over it forgets nothing.
-        unsafe { std::ptr::write(slot, Some(clone_value(v))) };
-    }
+    simple_args_copy(frame.slots.cvs_mut(), src, &code.literals, plan);
     frame.set_ret(plan.dst.map_or(RetTarget::Discard, RetTarget::Tmp));
     frame.set_ip(plan.first_op);
+    if plan.defaults {
+        bind_planned_defaults(frame, plan, plan.n as usize);
+    }
     frame.set_entered(false, code.strict_types, false, true, u32::from(plan.n));
     caller.set_ip(plan.done);
     vm.frames.enter_pooled(live);

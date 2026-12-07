@@ -1,14 +1,15 @@
 // buzzs-rust-php-project - Copyright (c) 2025-2026 David Buzz <davidbuzz@gmail.com>
 // Licensed under the BSD-3-Clause, the license PHP master uses; see LICENSE.
 //! Planned calls of the simple shapes (`calls::call_simple`,
-//! `calls::call_simple_method`: arguments that are all variables, no
-//! types, defaults or variadics), repeated over rounds so that the later
-//! ones take that path: copy-on-write of an array argument, a reference
-//! or undefined argument (the call made the usual way), recursion,
-//! receivers of several classes at one site (handed to the general
-//! planned call), `$this` as receiver, a private method, a receiver that
-//! becomes `null`, and destructor order of an argument. Expected output:
-//! PHP 8.5.
+//! `calls::call_simple_method`: arguments that are variables or
+//! literals, or none, no types or variadics), repeated over rounds so
+//! that the later ones take that path: copy-on-write of an array
+//! argument, a reference or undefined argument (the call made the usual
+//! way), recursion, receivers of several classes at one site (handed to
+//! the general planned call), `$this` as receiver, a private method, a
+//! receiver that becomes `null`, destructor order of an argument;
+//! literal arguments, calls without arguments, defaults filled in, and
+//! too few arguments. Expected output: PHP 8.5.
 
 use php_vm::{Vm, VmOptions};
 use std::cell::RefCell;
@@ -135,6 +136,266 @@ Error: Call to a member function m() on null
 destruct arg3
 end round 3
 destruct r3
+"##
+    );
+}
+
+#[test]
+fn simple_planned_calls_with_literals_and_defaults() {
+    let out = run(r##"<?php
+function xp($v) { return var_export($v, true); }
+function lits($a, $b, $c) { $a[] = 9; return xp([$a, $b, $c]); }
+function none() { static $n = 0; return 'none' . ++$n; }
+function dflt($a, $b = 'B', $c = [1], $d = null) { $c[] = $a; return xp([$a, $b, $c, $d]); }
+function dfltc($a, $b = PHP_INT_MAX, $c = M_PI) { return "$a $b " . round($c, 2); }
+function fargs($a, $b = 2) { return xp(func_get_args()) . func_num_args(); }
+class T { public $v = 't'; private $log = [];
+  function zero() { return "zero {$this->v}"; }
+  function def($x, $y = 'dy') { $this->log[] = $x; return "$x $y " . count($this->log); }
+  function run($i) { return $this->zero() . ' ' . $this->def($i) . ' ' . $this->def('lit', 5) . ' ' . $this->def($i, [1, 2][1]); } }
+class U extends T { function zero() { return 'U zero'; } }
+for ($round = 0; $round < 4; $round++) {
+  echo "round $round\n";
+  echo lits([1, 2], 'str', 3.5), ' ', lits([], null, true), "\n";
+  echo none(), ' ', none(), "\n";
+  $x = "x$round";
+  echo dflt($x), ' ', dflt('l', 'b'), ' ', dflt($x, $x, [7], 'd'), "\n";
+  echo dfltc($round), ' ', fargs($x), ' ', fargs(1, 3), "\n";
+  $t = new T; $u = new U;
+  foreach ([$t, $u, $t] as $o) { echo $o->zero(), ' | ', $o->def($round), ' | ', $o->run($round), "\n"; }
+  try { echo lits(1, 2); } catch (ArgumentCountError $e) { echo get_class($e), "\n"; }
+}
+"##);
+    assert_eq!(
+        out,
+        r##"round 0
+array (
+  0 => 
+  array (
+    0 => 1,
+    1 => 2,
+    2 => 9,
+  ),
+  1 => 'str',
+  2 => 3.5,
+) array (
+  0 => 
+  array (
+    0 => 9,
+  ),
+  1 => NULL,
+  2 => true,
+)
+none1 none2
+array (
+  0 => 'x0',
+  1 => 'B',
+  2 => 
+  array (
+    0 => 1,
+    1 => 'x0',
+  ),
+  3 => NULL,
+) array (
+  0 => 'l',
+  1 => 'b',
+  2 => 
+  array (
+    0 => 1,
+    1 => 'l',
+  ),
+  3 => NULL,
+) array (
+  0 => 'x0',
+  1 => 'x0',
+  2 => 
+  array (
+    0 => 7,
+    1 => 'x0',
+  ),
+  3 => 'd',
+)
+0 9223372036854775807 3.14 array (
+  0 => 'x0',
+)1 array (
+  0 => 1,
+  1 => 3,
+)2
+zero t | 0 dy 1 | zero t 0 dy 2 lit 5 3 0 2 4
+U zero | 0 dy 1 | U zero 0 dy 2 lit 5 3 0 2 4
+zero t | 0 dy 5 | zero t 0 dy 6 lit 5 7 0 2 8
+ArgumentCountError
+round 1
+array (
+  0 => 
+  array (
+    0 => 1,
+    1 => 2,
+    2 => 9,
+  ),
+  1 => 'str',
+  2 => 3.5,
+) array (
+  0 => 
+  array (
+    0 => 9,
+  ),
+  1 => NULL,
+  2 => true,
+)
+none3 none4
+array (
+  0 => 'x1',
+  1 => 'B',
+  2 => 
+  array (
+    0 => 1,
+    1 => 'x1',
+  ),
+  3 => NULL,
+) array (
+  0 => 'l',
+  1 => 'b',
+  2 => 
+  array (
+    0 => 1,
+    1 => 'l',
+  ),
+  3 => NULL,
+) array (
+  0 => 'x1',
+  1 => 'x1',
+  2 => 
+  array (
+    0 => 7,
+    1 => 'x1',
+  ),
+  3 => 'd',
+)
+1 9223372036854775807 3.14 array (
+  0 => 'x1',
+)1 array (
+  0 => 1,
+  1 => 3,
+)2
+zero t | 1 dy 1 | zero t 1 dy 2 lit 5 3 1 2 4
+U zero | 1 dy 1 | U zero 1 dy 2 lit 5 3 1 2 4
+zero t | 1 dy 5 | zero t 1 dy 6 lit 5 7 1 2 8
+ArgumentCountError
+round 2
+array (
+  0 => 
+  array (
+    0 => 1,
+    1 => 2,
+    2 => 9,
+  ),
+  1 => 'str',
+  2 => 3.5,
+) array (
+  0 => 
+  array (
+    0 => 9,
+  ),
+  1 => NULL,
+  2 => true,
+)
+none5 none6
+array (
+  0 => 'x2',
+  1 => 'B',
+  2 => 
+  array (
+    0 => 1,
+    1 => 'x2',
+  ),
+  3 => NULL,
+) array (
+  0 => 'l',
+  1 => 'b',
+  2 => 
+  array (
+    0 => 1,
+    1 => 'l',
+  ),
+  3 => NULL,
+) array (
+  0 => 'x2',
+  1 => 'x2',
+  2 => 
+  array (
+    0 => 7,
+    1 => 'x2',
+  ),
+  3 => 'd',
+)
+2 9223372036854775807 3.14 array (
+  0 => 'x2',
+)1 array (
+  0 => 1,
+  1 => 3,
+)2
+zero t | 2 dy 1 | zero t 2 dy 2 lit 5 3 2 2 4
+U zero | 2 dy 1 | U zero 2 dy 2 lit 5 3 2 2 4
+zero t | 2 dy 5 | zero t 2 dy 6 lit 5 7 2 2 8
+ArgumentCountError
+round 3
+array (
+  0 => 
+  array (
+    0 => 1,
+    1 => 2,
+    2 => 9,
+  ),
+  1 => 'str',
+  2 => 3.5,
+) array (
+  0 => 
+  array (
+    0 => 9,
+  ),
+  1 => NULL,
+  2 => true,
+)
+none7 none8
+array (
+  0 => 'x3',
+  1 => 'B',
+  2 => 
+  array (
+    0 => 1,
+    1 => 'x3',
+  ),
+  3 => NULL,
+) array (
+  0 => 'l',
+  1 => 'b',
+  2 => 
+  array (
+    0 => 1,
+    1 => 'l',
+  ),
+  3 => NULL,
+) array (
+  0 => 'x3',
+  1 => 'x3',
+  2 => 
+  array (
+    0 => 7,
+    1 => 'x3',
+  ),
+  3 => 'd',
+)
+3 9223372036854775807 3.14 array (
+  0 => 'x3',
+)1 array (
+  0 => 1,
+  1 => 3,
+)2
+zero t | 3 dy 1 | zero t 3 dy 2 lit 5 3 3 2 4
+U zero | 3 dy 1 | U zero 3 dy 2 lit 5 3 3 2 4
+zero t | 3 dy 5 | zero t 3 dy 6 lit 5 7 3 2 8
+ArgumentCountError
 "##
     );
 }
