@@ -4622,3 +4622,17 @@ Estimate of the two remaining structural routes, per WordPress round:
   above), and on MediaWiki and Laravel alike.
 A method JIT (compiled bodies with JIT-to-JIT calls) is the weakest of
 the three on this workload: the method-JIT route is not pursued.
+
+Correction (same day): the "C's frame layout" route above is not open
+as an incremental change. It was measured before and lost each time:
+2b's slot stack (f 520 -> 574), option 1 (return inside the core,
+nonleaf 1,115 -> 1,231), option 2 S1 (one slot block per frame, WP
++0.8%, MW +1.3%: 83% of planned calls change the callee, and per-call
+work in the slot count costs more than the pool's length stores), 3.4a
+(flags word, no gain). The ~8% is the size of the call/return gap, not
+what a layout change removes. What remains: (a) native loop rows for
+WordPress's hot loops (~10% at most, all-or-nothing: median 9 blockers
+a loop), (b) a new executor written C's way from the start (frames on a
+VM stack of 16-byte slots, temporaries freed by their consumer, main's
+variables in the symbol table), months, or (c) no further WordPress
+work: the acceptance criterion (83/83 workloads <= 1.10x C) passes.
