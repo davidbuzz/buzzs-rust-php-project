@@ -3717,3 +3717,479 @@ where C has `php_output_write`'s) and interpolation (`rope_in`,
 A fresh `ob_start()` buffer also grows on its first write
 (`write_quiet` -> `reserve`, ~275), where C allocates it at
 `ob_start()`: only matters for many short-lived buffers.
+
+### Method JIT, step 1: the build plan (6 Dec 2026, branch `exp/method-jit`)
+
+Started on the user's go ("build method jit"). The pieces already in the
+tree, found while planning:
+
+- **Template row:** `jit_row_builtin` (`jit.rs`), planned by
+  `plan_builtin_row` as a `C_ROW` covering `CallInit`..`DoCall`, with a
+  leaked per-site record (`BuiltinSite`: sent operands, result slot,
+  resume `ip`) in `lit_b` and the helper's address in `lit_a`. A user
+  call gets the same shape: `plan_ucall_row` for a `CallInit` whose
+  `fcall_cache` cell holds a `Func::User` with a call plan (the sites
+  `plan_store` decided), value sends only, no observer
+  (`OBSERVER_ON`), not a generator.
+- **The call:** the helper runs what `run_call` + `call_plain` do for the
+  site's plan and then the callee as a nested execution on the tape
+  (`Vm::run_base_on_tape`, `return_plain::<true>`, `tape_base_value`),
+  storing the result as `BuiltinSite::finish` does.
+- **A throw must never re-run the call.** `jit_row_builtin` answers
+  `false` on `Err` (a side exit to the `CallInit`, which re-runs it):
+  acceptable only for its pure builtins. The user row instead uses the
+  path `run_call` already has: the throw goes into `Vm::tape_throw`, and
+  `run_tape` returns `(DoCall index, hot::THREW)` (`CALL_THREW`,
+  `tape.rs` ~2609). From a trace: the helper stores the throw and a
+  marker of the `DoCall` index, raises the safe point
+  (`interrupt::request_safe_point`-style), and answers done; the row's
+  poll (`inc: true`) leaves the trace through the existing
+  `Target::Poll` exit, and `run_tape`'s `WHY_POLL` arm (~2729) checks the
+  marker first and returns `hot::THREW` at the `DoCall`. No new exit
+  kind, no change to the emitter.
+- **Declines** (nothing done yet: by-ref sends, unplanned site, full
+  stack, `error_handlers`, pending memory limit): answer `false`, the
+  ordinary side exit to the `CallInit`.
+
+Measure first on `nonleaf` and the 26 hot WordPress loop regions
+(`BUZZS_JIT_DEBUG=1`); the step's own gain is small (~10 instructions a
+call, see "Step 1 measured"), its point is that compiled function bodies
+(step 2) can contain calls.
+
+### Method JIT, step 1 built and measured (7 Dec 2026, branch `exp/method-jit`)
+
+`plan_ucall_row` + `jit_row_ucall` (`jit.rs`): a `C_ROW` for a plain
+user-function call whose site cache holds a `Func::User` (value
+arguments, no generator, `#[\Deprecated]`, `#[\NoDiscard]` or by-reference
+return, no observer), only in a function body without a symbol table,
+and never in a trace that also has rows resting on what a callee can
+reach (`C_GREAD`, static and instance property rows, inlined calls). A
+throw goes to `Vm::jit_threw`; the row answers done, its poll leaves the
+trace and `safe_point_checks` raises the throw with the frame's `ip` past
+the `DoCall`. The call is never run twice.
+
+Correct: with `BUZZS_JIT_UCALL=1 BUZZS_JIT_HOT=1`, Zend/tests +
+tests/lang 5,978 pass, 0 fail; the scripts of `/tmp/uc` (throws caught
+inside the loop, uncaught, `finally`, `exit()`, destructors, backtraces,
+`strict_types`, undefined arguments) print the same with the row on and
+off. `nonleaf`'s loop, refused before, compiles.
+
+Slow: `nonleaf` 244.0M (row off) -> 511.0M (row on), ~1,330 instructions
+a call more. The helper calls through `Vm::call_pending_ex`, the general
+path for calls from Rust (interrupt check, argument normalisation, a
+nested `Vm::execute` with its own entry and exit), where the interpreter's
+planned call is `call_plain` + `light_run` on the same tape loop. So the
+row is off by default (`BUZZS_JIT_UCALL=1` turns it on).
+
+Next, before anything else: enter the callee as `run_call` does for the
+site's call plan (`calls::call_plain` readying the pooled frame from the
+sent slots) and run it with `run_base_on_tape` directly, skipping
+`call_pending_ex`'s generic preparation. Target: the row at or below the
+interpreted call's cost (~1,085 an iteration of `nonleaf`). Only then
+does step 2 (compiled function bodies) have a call to build on.
+
+### Step 1 through the planned entry (7 Dec 2026)
+
+`ucall_planned`: the row calls `calls::call_plain` with the site's call
+plan (the interpreter's own entry: pooled frame readied from the caller's
+slots, a leaf on a light frame), then runs a pushed callee with
+`Vm::execute_inner` (the row checks depth and the native stack first and
+declines to the interpreter instead; nested executions are capped at 32).
+`call_pending_ex` stays the fallback. `nonleaf`: 511M -> 304M -> 295M,
+against 244M for the interpreted call (all release, callgrind).
+
+The remaining +256 a call is the nested execution itself (per call:
+`run_tape` entered again ~130, `run_base_on_tape` ~42, the row's helpers
+~90, base return), which the interpreter never pays: it makes the call
+inside its running loop. So no trace row that nests an execution can
+beat the interpreter; step 1 stays opt-in (`BUZZS_JIT_UCALL=1`), correct
+(Zend/tests + tests/lang forced on: 0 failures), as the call protocol's
+correctness scaffold (throws, `exit`, backtraces, the guard rule). Gains
+need step 2: a compiled callee entered from compiled code directly,
+with its frame set up by the caller's code and no `run_tape` in between.
+That is where the method JIT's weeks are.
+
+### Step 2 scoped against the code (7 Dec 2026)
+
+Reading the planner and emitter for "region = function body":
+
+- **Mechanically close.** Exits to any instruction exist
+  (`Target::Stub(idx)`), so `return` rows could be exits back to the
+  interpreter; a straight body runs the head once and leaves by a stub.
+  What would change: a body mode in `plan`/`plan_scan` (no backward close,
+  `Return*` rows as exits), JIT tables for tapes without loops (today
+  only `has_loop_close` tapes get them; counting every tape cost ~0.25% on
+  MediaWiki when tried), an entry hook where `run_tape` enters a fresh
+  frame (calling `back_edge` with the body's last row as `at`), and an
+  exemption from `UNPRODUCTIVE_LIMIT` (a body always runs one "iteration").
+- **It cannot pay while bodies make calls.** 87% of WordPress functions
+  call something; from a body trace each call is a step-1 row, +256
+  instructions over the interpreted call (the nested execution). And
+  without calls, 22 of 1,260 functions (7 of 410 hot) are coverable.
+- **The crux is re-entry.** For compiled code to call compiled code
+  directly (no `run_tape` in between), a callee that side-exits to the
+  interpreter must, when it returns, resume the *caller's trace* after
+  the call. Traces have one external entry, the head, where the slot
+  guards run (`entries` are internal jump labels only; the guard model is
+  "checked at the head, holds for the iteration"). Re-entry after a call
+  needs an external entry per call-return point with its own guard set,
+  or the caller finishing interpreted (then every callee side exit sends
+  the whole caller to the interpreter: a deoptimisation cascade).
+
+So step 2's order is: (1) per-call-return entries with their own guards
+in the emitter; (2) direct compiled-to-compiled calls (frame pushed by a
+helper, callee body called as a function, its exit handled by (1));
+(3) body mode and the entry hook; (4) the ~25 native row kinds. Nothing
+before (3) is measurable on applications; (1)-(3) are the weeks of the
+estimate. Step 1's row and its throw protocol (`jit_threw`) are what (2)
+falls back on.
+
+### Step 2, piece 1: re-entry after a call (7 Dec 2026, branch `exp/method-jit`)
+
+Built: a compiled loop takes a fourth argument, the entry (0: the head;
+else the instruction index of a resume row). After the entry guards the
+prologue jumps to that row's label (`Plan::resume`: the rows right after
+user-call rows; x86-64). With `BUZZS_JIT_REENTER=1` (on top of
+`BUZZS_JIT_UCALL=1`) a call row whose resume row exists does not nest an
+execution. It records a `Reenter` (frame, tape, resume row, trace code,
+closing row) and side-exits to its `CallInit`. The interpreter makes the
+call on its own path, and `run_tape`, taking the caller frame up again at
+the resume row, re-enters the trace there (`jit::take_reenter`,
+`jit::reenter`). Such exits do not count as unproductive. Correct:
+Zend/tests + tests/lang with both switches and `BUZZS_JIT_HOT=1`:
+0 failures; `/tmp/uc` scripts identical; php-vm jit unit tests pass.
+
+Measured (release, callgrind), the first gain of this work:
+
+| micro | interpreter | call row nested | leave + re-enter |
+|---|---|---|---|
+| `nonleaf` (loop is just the call) | 243.8M | 296.4M | 301.8M |
+| `work` (call + 10 int statements) | 341.4M | 308.4M (-9.7%) | 316.2M (-7.4%) |
+
+A loop that calls pays once it has enough native rows around the call
+(break-even somewhere between `nonleaf`'s 2 and `work`'s 10). The
+re-entry path costs ~+290 a call over the interpreter (trace exit
+through `back_edge_slow`, the frame taken up again, guards on entry) and
+is the piece direct compiled-to-compiled calls (piece 2) build on: a
+callee that side-exits returns to the caller through it.
+
+Next: (a) plan call rows only in regions with enough native rows (count
+them in `plan_scan`), then measure WordPress / MediaWiki / DBAL to see
+whether that heuristic may become the default; (b) piece 2.
+
+### Call rows on by default, with a rule (7 Dec 2026, b17af3ef)
+
+Unset `BUZZS_JIT_UCALL` now plans user-call rows only in regions with at
+least 8 rows of their own machine code per call row (`=1` always, `=0`
+never). Release, callgrind, default vs `=0`: `nonleaf` 243.8M either
+way; call + 10 int statements 341.4M -> 308.4M (-9.7%); WordPress
+2,191.42M vs 2,191.43M (no region meets the rule); MediaWiki within its
+noise (two runs each: 1,604.4 / 1,605.9M vs 1,607.8 / 1,605.3M); DBAL
+tests/Platforms 7,134.27M vs 7,134.26M. Acceptance PASS. So: safe on, a
+gain only for loops doing real int work around a call. Application gains
+still need native rows for what WordPress loops do (object properties,
+strings, arrays, `global`) and piece 2.
+
+### WordPress loops under the trace JIT, with call rows (7 Dec 2026)
+
+24 warm WordPress requests, `BUZZS_JIT_DEBUG=1`, release: about 30 loop
+regions are attempted and none compiles. WordPress loops are mostly
+`foreach`, and a tape whose loops all hold a `foreach` step gets no
+tables (`iterates`, 85417c24, written when `FeFetchV/KV` had no planner
+row; they are handler rows now, only `FeFetchA` has none).
+
+`BUZZS_JIT_FOREACH=1` (experiment) gives by-value `foreach` loops their
+tables again: 21 regions compile; refusals are then led by calls the
+call row does not take (64: method calls, dynamic calls), `EqLitJmpC`
+17, spec rows 16, VM ops 14, `KeyExistsC` 10, `IssetObjPropDim` 8. But
+WordPress gets slower, 2,191.7M -> 2,204.6M (+0.59%): the frames of the
+tapes that now have tables run the hooked `run_core::<true>` (`run_tape`
++7.9M) and count back edges (`back_edge*` +3.3M), and the 21 traces,
+mostly handler rows, save less than that. Off by default.
+
+So the loop JIT is not WordPress's route even with calls allowed: its
+loops are short and their rows are handler calls. What WordPress runs is
+function bodies (calls ~12% of its time, the rest spread per op): the
+method JIT's pieces 2-3 (direct compiled calls, body traces) and native
+rows for property, array and string operations are the route, as above.
+
+### Body traces: what blocks WordPress function bodies (7 Dec 2026)
+
+Before writing the body-mode planner (piece 3), the `BUZZS_JIT_COVER=1`
+audit (cherry-picked onto `exp/method-jit`, now with user-call rows and
+the op kind in the reason) scanned every WordPress function on its 50th
+entry with the planner's rows, `Recv*` and the return excepted. 24
+requests, release: 1,534 functions, 158 coverable whole; of the 627 that
+run 1,000 times or more, **25** are coverable (22 of 1,260 before call
+rows). 37 hot functions have one blocking op kind, 97 have ten or more.
+
+Hot functions containing each blocker (a function counts once per kind):
+`CallInit` 505 (plain `f()` the call rows refuse: builtins with nested or
+many-temporary arguments, non-user callees; then method and static
+calls), `CallSend` 482 and `Ext Send` (the sends of a call whose
+arguments are computed between them, which the tape leaves as separate
+rows), `Ext` 304 (`Send`, `InitFCall`, `RecvInit`, `FetchClassConst`),
+`VmOp` 229 (`FramelessICall`, `Unset`, `Defined`), `EqLitJmpC/T`
+154/128, `FetchObjProp` 116, `BindGlobalV` 96, `AssignDimC` 91,
+`TypeCheckX` 78, `AssignObjProp` 73, `AssignObjPropDim` 68, `FetchDimC`
+64, then a tail of ~30 kinds at 15-60 functions each.
+
+So a body planner would plan almost nothing today: a body trace needs a
+row for every op it holds, and calls alone (fused or split into
+`CallInit`/`CallSend`/`DoCall` rows) are in 80% of the hot functions.
+The order of work this gives: (1) a generic call row for every call
+shape, split sends included (the interpreter's call path, as
+`call_pending_ex` already is for the user-call row's fallback), which is
+piece 2's call protocol in its slow form; (2) a generic row for any op
+the tape leaves to the VM (`Ext`, `VmOp`), so that a body never has to be
+refused for a rare op; (3) only then native rows by the counts above.
+(1) and (2) alone make bodies plannable but no faster (a trace of handler
+rows ran slower than the tape, see `helper_only`); the speed comes from
+(3), about 30 row kinds with inline-cache guards, as estimated before.
+That is weeks of work; it stays on `exp/method-jit`.
+
+The refused calls by shape (1,557 call sites in hot WordPress functions,
+`call_refusal` in the audit: init op / what the site's `fcall_cache`
+holds on the function's 50th entry / argument shape): `InitFCall` with
+an **empty cache cell and plain value arguments 589**, method calls 343
+(`InitMethodCall`, 1-2 plain arguments mostly), static calls 133,
+builtins whose arguments are computed between the sends ("split": an
+element or property read, a rope) 128, user functions with plain
+arguments still refused 94, builtins with plain arguments 85.
+
+The empty cells are the cheapest lever: those sites call through the
+tape's call plan (or a namespaced name's fallback) and never fill
+`fcall_cache`, which is the only place `plan_ucall_row` and
+`plan_builtin_row` look for the callee. Reading the callee from the call
+plan (`row.k == CALL_PLAN`, site `row.p`) as well is the first step of
+the generic call row; method and static calls (476 sites) need the
+receiver/class resolution rows next.
+
+Follow-up (7 Dec 2026): the empty cells are not a lookup gap. They are
+call sites that have not run yet on the function's 50th entry (untaken
+branches: `redirect_canonical` alone holds 151). The JIT's planners now
+share `calls::fcall_callee` with the call plan, so a namespaced name
+with a global fallback (`strlen()` inside `namespace A;`) plans as well
+(WordPress audit unchanged, DBAL tests/Platforms 17,034.1M vs 17,034.4M,
+no region compiles there either way). The lever for call sites is a call
+row that resolves its callee when it runs (the generic call row), not a
+planner lookup.
+
+### The generic call row (7 Dec 2026)
+
+`jit_row_gcall` / `plan_gcall_row`: a `C_ROW` for a call whose callee
+the planner does not know, or that is a method call on a variable or
+`$this`, or a `self::`/`parent::`/`static::` call, followed by value
+sends and its `DoCall`. When the row runs, the init op's generic fast
+path (`hot::step_ext`, on the site's run-time cache hit) readies the
+call; the row pops it, refuses anything but a plain user function
+(closures, `__call`, named arguments, by-reference parameters or return,
+`#[\Deprecated]`, `#[\NoDiscard]`), copies the arguments and makes the
+call with `call_pending_ex`. A refusal drops the readied call, which
+undoes the init op exactly (receivers are variables or `$this`, copied,
+never a moved temporary), and side-exits to the `CallInit`. It counts
+as a call row for the 8-native-rows rule.
+
+WordPress audit: 38 of 625 hot functions plannable whole (25 before).
+Release, callgrind, rows default vs `BUZZS_JIT_UCALL=0` (4 WordPress /
+3 MediaWiki requests): WordPress 4,466.66M vs 4,466.48M, MediaWiki
+3,492.46M vs 3,491.98M (noise; no WordPress region compiles under the
+rule). A by-reference-parameter method, an undefined argument, a
+throwing callee and a receiver replaced mid-loop match PHP 8.5 with the
+rows forced on; Zend objects/closures/namespaces/function_arguments/
+static_variables/traits/generators PHPT with `BUZZS_JIT_HOT=1
+BUZZS_JIT_UCALL=1`: 0 new failures. Next on the list: a generic row for
+`Ext`/`VmOp` ops, then the split-send calls, then native rows.
+
+### Calls made in steps (7 Dec 2026)
+
+A call whose arguments are computed between its sends (`f($i + 1,
+g($x))`) is not one row: its init op, each send and its `DoCall` are rows
+of their own, with the argument rows between them. `plan_split_row`
+makes each a one-op `C_ROW`: the init op (as the generic call row takes
+them) and by-value sends (`Val`/`CallResult` of a literal, variable or
+temporary) through `hot::step_ext` (`jit_row_step`), which keeps the
+call being built on the frame's stack of pending calls exactly as the
+interpreter's generic path does, and the `DoCall` (`jit_row_docall`)
+through `call_pending_ex` for a plain user function. A decline changes
+nothing and side-exits to that op: the interpreter finds the pending
+calls as its own steps would have left them. By-reference sends
+(`Place`) stay refused: they may turn a variable into a reference, which
+the trace's guards rule out. A `DoCall` row counts as a call for the
+8-native-rows rule.
+
+WordPress audit: 49 of 625 hot functions plannable whole (38 before).
+Rows default vs `BUZZS_JIT_UCALL=0`: WordPress 4,467.05M vs 4,466.59M
+(+0.01%: planning gets further before it refuses; still no region
+compiles under the rule), MediaWiki 3,492.64M vs 3,492.72M. With the
+rows forced on and `BUZZS_JIT_HOT=1`: all of Zend/tests, 0 new
+failures; a throw inside a half-built call matches PHP 8.5.
+
+What still blocks the 576 others is now led by property and array rows
+(`FetchObjProp`, `AssignDimC`, `FetchDimC`, `AssignObjProp`), literal
+compares (`EqLitJmpC/T`), `BindGlobalV`, `TypeCheckX` and frameless
+builtins (`FramelessQ`, `Strlen` rows): the native-row list.
+
+Two follow-ups (7 Dec 2026): the cover audit paired some frames with
+another function's tape (its hook's `tape` is not refreshed on every
+frame switch: 492 of 1,292 audited functions); it now skips a tape that
+is not the op array's, which leaves 370 hot functions, **33** of them
+plannable whole. The leading refusal was then `f($v)` of a callee not
+known at compile time (`Send` of a `Place`, 155 hot functions):
+`plan_split_row` takes it for a plain variable (`send_in` copies it for a
+by-value parameter and declines a by-reference one before changing
+anything). Left after it: `RecvInit` (the parameter prologue, before a
+body trace's start), frameless builtin calls, `unset`, `isset`, `defined`,
+literal compares, array/property rows, `global`.
+
+### Rows for ops the VM runs (7 Dec 2026)
+
+The audit now leaves the parameter prologue (`Recv*`) out, a body
+trace's start being after it: at d8793b2c (split calls with `Place`
+sends) **55 of 372** hot WordPress functions were plannable whole.
+
+`plan_vm_row` / `jit_row_vmop`: a frameless builtin call
+(`FramelessICall`, with the `Nop`s of its folded sends), `isset`/`empty`,
+`defined()` and `instanceof`, run with `run_vm_op` as the tape's `VmOp`
+exit runs them. Each writes only its result temporary (a frameless
+call's temporary arguments are counted consumed). A decline changes
+nothing and side-exits to the op; a throw (`CALL_THREW`, in
+`Vm::tape_throw`) goes to `jit_threw` with the frame's `ip` at the op.
+Frameless calls and `isset`/`empty` may run user code (an error handler,
+`__isset`, `offsetExists`) and count as call rows for the rule that
+keeps property and inlined-call rows out of such traces. `unset` and
+closures stay refused (they change a variable's type or make it a
+reference).
+
+WordPress audit: **60 of 370** hot functions plannable whole. Rows
+default vs `BUZZS_JIT_UCALL=0`: WordPress 4,465.56M vs 4,466.10M,
+MediaWiki 3,490.19M vs 3,491.70M. Forced on with `BUZZS_JIT_HOT=1`:
+Zend/tests and ext/standard strings + array PHPT 0 new failures;
+deprecations, a `TypeError` (lines) and `__isset` counts from compiled
+rows match PHP 8.5.
+
+Leading blockers now: `EqLitJmpC/T` (literal compares, ~100/77 hot
+functions), `VmOp` rest (`Unset`, `Assign`, `Fetch`, `MakeClosure`),
+`CallSend`/`CallInit` rest (by-reference sends, `New`), `AssignDimC`,
+`BindGlobalV`, `FetchObjProp`, `TypeCheckX`.
+
+### Literal compares (7 Dec 2026)
+
+`EqLitJmpC/T/K` (`$x == null`, `=== true`, `!= 'str'`, `== []`, as the
+tape fused them) are `C_ROWBR` rows over the tape's own handler
+(`scalar::eq_lit_jmp`, through `jit_row_eq_lit_jmp`): fall, jump or
+decline (an undefined variable, a numeric string, an object: the
+interpreted compare, nothing changed); the temporary form releases its
+operand, as the handler does. WordPress audit: **76 of 371** hot
+functions plannable whole (60 before). WordPress 4,466.26M (previous
+build 4,465.56M: planner work and build-to-build layout, no WordPress
+region compiles), MediaWiki 3,490.64M (3,490.19M). Zend/tests 0 new
+failures with the rows forced on.
+
+Leading blockers now: by-reference-capable sends of a dimension or
+property (`f($a['k'])`, `Send` of a `Place` with segments) and the rest
+of the calls (91 + 68 hot functions), `VmOp` rest (`Unset`, `Assign`,
+`Fetch`), `AssignDimC` 63, `BindGlobalV` 59 (the sole blocker of 18),
+`FetchObjProp` 54, `TypeCheckX` 44.
+
+### Body traces, first cut (7 Dec 2026, opt-in `BUZZS_JIT_BODY=1`)
+
+`plan_body` plans a function body from its first op after the
+parameters to its last op: no back edge, `return` rows are `C_EXIT`
+(a stub exit at the op; the interpreter makes the return), the loop-only
+close checks skipped. `compile_region` is `attempt`'s compile without
+the loop context. `body_enter` (inline switch test, out-of-line body)
+is called at the top of `run_tape`'s loop: when the frame starts at the
+body's head (frames a call plan enters start there; frames entered the
+generic way run their `Recv*` first and are not entered), it counts
+entries in the tape's `body_runs`, compiles at 1,000
+(`BUZZS_JIT_HOT`), runs the trace and maps its exits as the back edge
+does (disarm: off for good; replan: counted again; a poll exit returns
+for the safe point; 32 side exits in a row switch the body off).
+
+Locals are undefined at a body's entry, so the loop rule "every slot read
+as an int has an exact guard" fails them. First rule: a slot whose
+first guarded access in the body's straight start (before its first
+label or branch) is a write takes the weak guard (scalar or nothing),
+and an arithmetic row there storing into a variable not looked at
+before stores the int's tag as well (`Plan::tag_stores`; such rows store
+only the payload of an exact-guarded slot). Locals first assigned after
+a branch still get the exact guard and fail at the entry: the next step
+is a dominance rule (the first write dominates every access, from a
+per-row record of the slots each row touches).
+
+Checked: all of Zend/tests with `BUZZS_JIT_BODY=1 BUZZS_JIT_HOT=1
+BUZZS_JIT_UCALL=1`: 0 new failures; a test script of int work, a
+local changing type and a function with no return matches PHP 8.5.
+
+Follow-up (7 Dec 2026): the straight-start rule is replaced by a
+dominance rule (`body_locals`): `add_slot`/`add_defined` log each
+row's variable accesses (`TOUCH`), dominators are computed over the
+region's rows (fall-through and jump edges), and a variable with one
+write-only row dominating every other access takes the weak guard (a
+payload-only `a op b` row, `J_ARITH_CV`/`J_NUMBIN_D`, stores the tag:
+`payload_dst`). Bodies may be up to 1,024 rows (`MAX_BODY`); no resume
+rows in body mode. The entry test moved from every interpreter step to
+every frame switch, behind an inline pre-check (`body_due`: switched on,
+not refused, at the head).
+
+Release, callgrind: a body the whole-function int compiler refuses
+(`strlen`, a user call, a branch and a loop; 1M calls) 6,406M -> 5,268M
+(**-17.8%**). WordPress with `BUZZS_JIT_BODY=1` 4,471.49M vs 4,467.96M
+off (+0.08%: most hot WordPress bodies are refused or are handler rows).
+Off: WordPress 4,467.96M, MediaWiki 3,492.85M (before the body code
+4,466.26M / 3,490.64M: +0.04% / +0.06%, partly build layout; the
+pre-check still runs on returns to a caller, not only on entries).
+Zend/tests with `BUZZS_JIT_BODY=1 BUZZS_JIT_HOT=1 BUZZS_JIT_UCALL=1`:
+0 new failures.
+
+Known limits: a call result stored in a variable later read as an int
+refuses the body (needs a check row); an entry guard failure switches a
+body off for good (one call with a float argument does it); the head's
+poll reports the closing `return` as its row.
+
+Second follow-up (7 Dec 2026):
+- The body check runs only on a frame just entered (a call made by
+  `run_tape`, or the first frame of a run), not on returns to a caller.
+- A failed entry guard no longer switches a body off for good: it counts
+  with side exits toward the 32-in-a-row limit.
+- `$v = <temporary of unknown kind>` (a call's result) into a variable
+  the plan reads as an int: planned again with that assignment checking
+  for an `Int` (`J_ASSIGN_T`'s checked form, side exit otherwise) instead
+  of moving any value (`INT_ASSIGN`); loops get it too.
+
+Release, callgrind: the micro with a call result read as an int (refused
+before) 6,387M -> 5,256M (-17.7%); the earlier micro 6,414M -> 5,268M.
+Default path: WordPress 4,467.97M, MediaWiki 3,492.98M (the previous
+build 4,467.96M / 3,492.85M). WordPress with bodies 4,471.34M (+0.08%):
+150 bodies planned, 26 compiled, 96 entries failing their guards, 5
+switched off; the refusals are spread over static calls, property
+writes, the call-row ratio rule, by-reference sends, array rows,
+`$x = '<literal>'` (`AssignL`), `global`, `isset($o->p[..])`,
+constants, `TypeCheck`, `count`. Zend/tests with bodies, call rows and
+`BUZZS_JIT_HOT=1`: 0 new failures.
+
+## Method JIT, body traces: where it stands (7 Dec 2026, `exp/method-jit` 9f93208b)
+
+- Default path back at base (f19e7ff9): WP +0.01%, MW ~+0.1% (MW varies ~3M run to run), DBAL tests/Platforms +0.07%. Two traps found on the way: the cover audit formatted a name per tape segment (WP 4.47G instead of 2.23G: every WP/MW figure on this branch between e57555db and 006ae6f9 is void), and any run-long local in `run_tape` (a hooks byte, even a `first` bool) cost WP +1.2% / DBAL +2% in register pressure. Hooks are now one flag word read per frame switch.
+- Bodies on (`BUZZS_JIT_BODY=1`): WP +0.37%, MW +0.68%, DBAL +0.49%. 150 bodies planned on WP, 24 compiled, 0 guard failures (property writes from variables go through the handler row), 3 switched off. The entry test (`body_enter_on`, 2.7M) and run_tape's switch path (3.8M) cost more than the 24 small bodies save.
+- New row coverage this round: `A::m()` through `op_init_static_call`; temporary receivers (`a()->m()`, the handle held until the call is made). Both removed their refusals (14 and ~8) without compiling one more body: each body has several blockers.
+- Cover audit (230 hot WP functions, 46 coverable whole): blockers by function count CallSend 67 (Place sends with segments), VmOp 46, Ext 39, FetchObjProp 38, AssignDimC 38, TypeCheckX 37, AssignObjProp 35, AssignObjPropDim 35, BindGlobalV 32, UnaryT 30, FetchObjPropDim 29; sole blocker in at most 7 functions (BindGlobalV). Bodies pay only once some 15-20 row kinds are covered *and* the rows are native rather than helper calls; one kind at a time shows no gain.
+
+### Handler-row bodies cannot win (7 Dec 2026, 0e93d7d5)
+
+- Bodies now write array elements with literal keys/values through the keyed handler row (`plan_dim_key_write`) and take the property handler rows over the guarded native ones (a native row's class/int guard side-exits on every entry it misses: polymorphic receivers, string values). WP: 27 bodies compiled (was 24), 2 switched off; default path at base (WP 2,191.4M, MW 1,607.1M).
+- But a micro whose body is all handler rows (`w()` in /tmp/uc/g/t14.php: literal-key array writes, property reads/writes on two classes) is *slower* with the body: the tape's dispatch between those handlers was already negligible (run_tape self did not drop), and the body adds its entry test (~23 instructions per call) and its own code (~33). Bodies gain only where rows are native code that replaces handler work.
+- So the method JIT's next step is not coverage but native generic rows, each with an inline fallback to its handler on a guard miss (instead of a side exit): a property read copying any value (class guard, slot load, inline addref), a property write of any value (old value released out of line), string-key array reads/writes with a cached bucket, sends/receives of any value. The int-only native rows (C_PROP/C_PROPW) are of little use on WP, whose properties hold strings, arrays and objects.
+
+### The row-call ABI is the bottleneck (7 Dec 2026, f6b4f685)
+
+- New: bodies read properties of any value inline (`Plan::prop_any`, `emit_prop_any`: class/scope/slot guards, ZVAL_COPY with inline addref, the handler row in place on a miss). Correct (COW, reference slots, `__get` after unset, typed-uninit error, destructor order: /tmp/uc/g/t15, t16), PHPT gate clean, default path at base. Saves ~4 instructions per read; t14 with bodies still +0.5% vs off.
+- Why: every handler row a trace emits is `push rdi; push rsi; push r8; push r10; push r11; mov rax, r10; movabs rcx, inst; xor edx, edx; mov rdi, rax; mov rsi, rcx; mov ecx, imm; movabs rax, fn; call rax; pop r11; pop r10; pop r8; pop rsi; pop rdi; test; jcc; cmp byte [r11], 0; jcc` — ~22 instructions around each call, because the trace keeps its bases (cvs `rdi`, tmps `rsi`, counter `r8`, frame `r10`, poll flag `r11`) in caller-saved registers. The tape's own dispatch between the same handlers is cheaper. Per t14 call: entry test 23, run_tape switch path 13, the body's code ~37 plus the row overhead inside the handlers' calls.
+- So the next lever for any body (and for loop traces with many handler rows) is the trace ABI: keep cvs/tmps/frame/poll in callee-saved registers (rbx, rbp, r12-r15: r12/r13 need SIB/disp care, every `rm3` base encoding changes) so a handler row is `mov rdi, frame; lea rsi, [inst]; call rel32; test; jcc` (~6). That would save ~15 instructions per handler row, ~300 per call for a 20-row body, against a fixed ~60 per call. Only after that do coverage and native rows pay.
+
+### Trace ABI change, and why body traces are parked (7 Dec 2026, 942912a2)
+
+- Traces now enter through a trampoline that saves rbx/rbp/r12/r13 and mirrors the bases there (cvs, tmps, frame, poll); a handler row saves only r8 and restores the rest by moves (10 push/pop -> 1 push/pop + 4 moves). PHPT gate clean with the JIT default, with BUZZS_JIT_HOT=1 and with bodies on; WP 2,191.8M, MW 1,606.9M, DBAL 7,139.5M (all at base: WP/MW loops rarely compile). The bigger saving (bases permanently in callee-saved registers, every rm3/raw encoding changed) is still open.
+- Bodies are mostly entered by planned calls through `take_up` (ZEND_VM_ENTER), which bypasses the frame-switch hook: t14's `w()` ran its body on 253 of ~2,000 calls. Routing body candidates around `take_up` (a flag test there) made the body run on 1,997 calls but cost the default path WP +0.5%, MW +0.7%, DBAL +0.75% (one flag read per planned call, inlined into run_tape), and t14 with bodies got *worse* (69.74M vs 68.81M off, ~465 instructions per call): the frame-loop entry costs more than the body saves. Reverted.
+- Verdict: body traces entered from the interpreter's frame switch cannot pay on this design. A method JIT that pays needs calls made *from* machine code into machine code (the callee's body entered by the caller's trace or a JIT-to-JIT call protocol, no interpreter frame switch in between) plus native generic rows. Parked: `BUZZS_JIT_BODY` stays opt-in.

@@ -5375,6 +5375,12 @@ pub struct Vm {
     /// What a builtin the tape loop called threw (`exec::hot::THREW`),
     /// until `Vm::run` takes it.
     pub(crate) tape_throw: Option<Throw>,
+    /// What a user function a JIT trace called threw (`jit_row_ucall`):
+    /// the trace leaves through its poll after the call's row, and the
+    /// next safe point raises it ([`Vm::safe_point_checks`]) with the
+    /// frame's `ip` past the call's `DoCall`, as the interpreted call
+    /// would have thrown it. The call is never made again.
+    pub(crate) jit_threw: Option<Throw>,
     /// One more than the base of the nested execution whose base frame the
     /// tape is running from `Vm::run_base_on_tape` (0: none): that frame's
     /// plain return may end the execution on the tape

@@ -3394,6 +3394,9 @@ impl Vm {
     /// The four checks of [`Vm::safe_point_work`]; `defers` is whether
     /// the instruction just run [defers](defers_oom) a pending OOM.
     fn safe_point_checks(&mut self, defers: bool) -> VmResult<()> {
+        if let Some(t) = self.jit_threw.take() {
+            return Err(t);
+        }
         if crate::interrupt::take_trace_fatal() {
             return Err(Throw::Fatal);
         }
