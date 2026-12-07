@@ -3357,3 +3357,35 @@ the last `-p php-cli` release build had linked:
   `srv-fin` was built with `-p php-cli`.
 
 Build servers with `cargo build --release -p php-cli`.
+
+### Simple shapes widened: literals, no arguments, defaults (7 Dec 2026)
+
+A census of the planned calls that still took the general path on
+WordPress (a throwaway counter in `call_general`, 24 warm requests,
+1.26M calls) showed the simple shapes missing most of them for reasons
+the shapes can carry: literal arguments (197k function calls, 104k with
+defaults too), no argument at all (`all_cv` is false for none: 110k
+`$this->m()`, 70k `f()`), defaults filled in (55k + 42k + 25k). Other
+large groups, not covered yet: `self::`/`parent::` static calls (114k
++ 53k with fetches), fetched arguments (111k), variadics (109k), method
+calls on a temporary receiver (86k + 20k).
+
+The shapes now take arguments that are variables or literals (or none)
+and bind the plan's defaults as `call_planned` does. The per-argument
+kind test cost a two-variable call ~20 instructions, so all-variable
+plans keep their own loops (`Plan::all_cv`).
+
+| | before | after |
+|---|---|---|
+| leaf / g() / m() / `$this->m()` | 431 / 601 / 703 / 687 | 431 / 605 / 713 / 697 |
+| Laravel route:list / PHPUnit (two rounds) | 706.38M / 1,246.79M | 706.25M / 1,246.62M |
+| WordPress, three rounds (means) | 2,184.81M | 2,176.31M (**−0.39%**) |
+
+The micros pay 4-10 for the defaults test and layout; the apps gain from
+coverage. Test: the second case of `crates/php-vm/tests/simple_calls.rs`.
+PHPT with `BUZZS_JIT_HOT=1` showed 2-3 load-dependent failures (OOM
+tests, `runtime_compile_time_binary_operands`), different from run to
+run, all passing alone.
+
+Next by the census: `self::`/`parent::` static calls (no receiver,
+borrowed scopes: `plan_static_handles`), then temporary receivers.
