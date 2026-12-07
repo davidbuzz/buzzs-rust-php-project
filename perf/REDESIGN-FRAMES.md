@@ -3429,3 +3429,32 @@ rows forced on; Zend objects/closures/namespaces/function_arguments/
 static_variables/traits/generators PHPT with `BUZZS_JIT_HOT=1
 BUZZS_JIT_UCALL=1`: 0 new failures. Next on the list: a generic row for
 `Ext`/`VmOp` ops, then the split-send calls, then native rows.
+
+### Calls made in steps (7 Dec 2026)
+
+A call whose arguments are computed between its sends (`f($i + 1,
+g($x))`) is not one row: its init op, each send and its `DoCall` are rows
+of their own, with the argument rows between them. `plan_split_row`
+makes each a one-op `C_ROW`: the init op (as the generic call row takes
+them) and by-value sends (`Val`/`CallResult` of a literal, variable or
+temporary) through `hot::step_ext` (`jit_row_step`), which keeps the
+call being built on the frame's stack of pending calls exactly as the
+interpreter's generic path does, and the `DoCall` (`jit_row_docall`)
+through `call_pending_ex` for a plain user function. A decline changes
+nothing and side-exits to that op: the interpreter finds the pending
+calls as its own steps would have left them. By-reference sends
+(`Place`) stay refused: they may turn a variable into a reference, which
+the trace's guards rule out. A `DoCall` row counts as a call for the
+8-native-rows rule.
+
+WordPress audit: 49 of 625 hot functions plannable whole (38 before).
+Rows default vs `BUZZS_JIT_UCALL=0`: WordPress 4,467.05M vs 4,466.59M
+(+0.01%: planning gets further before it refuses; still no region
+compiles under the rule), MediaWiki 3,492.64M vs 3,492.72M. With the
+rows forced on and `BUZZS_JIT_HOT=1`: all of Zend/tests, 0 new
+failures; a throw inside a half-built call matches PHP 8.5.
+
+What still blocks the 576 others is now led by property and array rows
+(`FetchObjProp`, `AssignDimC`, `FetchDimC`, `AssignObjProp`), literal
+compares (`EqLitJmpC/T`), `BindGlobalV`, `TypeCheckX` and frameless
+builtins (`FramelessQ`, `Strlen` rows): the native-row list.
