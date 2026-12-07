@@ -4359,3 +4359,37 @@ times a round, ~1,700 of them running a body (23 compiled): counting
 towards the hot limit of functions called a few times per request, plus
 the glue. Next: cheaper counting (or count only functions already hot
 as calls), then native generic rows.
+
+## WordPress against C, top-down (7 Dec 2026, srv-lb2 = 5f0b... JIT default)
+
+Per measured round (4 requests, callgrind): ours 2,142M, C 731M (no
+JIT), C with its tracing JIT 605M (-17%). So even a JIT as good as C's
+would leave us at ~2.4x C-without-JIT: the method JIT is not the lever
+for the gap; per-op work is.
+
+Dispatch counts (executions of indirect jumps, `/tmp/vs/jmpcount.py`
+on `--dump-instr` profiles): C's `execute_ex` 8.83M dispatches at 18.7
+instructions each (165M, handler bodies inlined); ours `run_tape` 8.78M
+at 30.5 (268M), plus `Vm::run` 0.51M, `step_ext` 0.38M, `run_call`
+0.36M, `run_vm_op` 0.24M. Same number of operations as C: no compiler
+or optimizer gap to speak of. The dispatch loops are +103M of the
+1,411M gap; the rest is work outside them.
+
+Builtins are near parity: `json_decode` 21.2M vs C 26.7M,
+`preg_replace` 21.5M vs 20.9M, `preg_match` 12.9M vs ~12.9M,
+`array_keys` 9.3M vs 6.9M; behind: `array_map` 13.8M vs 4.1M (its
+callbacks), `array_merge` ~15M vs 7.4M. C's `zif_*` total ~120M plus
+frameless calls ~100M. Request lifecycle small on both sides
+(`declare_class` 2.5M, shutdown 1M), except `include::clear_function`:
+27,169 calls, 9.6M a round, no counterpart in C (worth a look).
+
+So, per operation of user code: C ~(165M + ~350M helpers) / 8.8M ~ 58
+instructions; ours ~(2,142M - ~250M builtins) / 10.3M ~ 180: ~3x, spread
+over the flat profile (run_tape 268M, return_plain 88M, isset_dim_lean
+45M, dealloc/alloc 79M, run_call 34M, bind_global_cached 31M, Value
+drop 28M, fe_fetch 26M, free_array 40M, call_simple_plain 24M, array
+clone 24M, ...). The per-op micros measured earlier (prop read 128 vs
+49, call+return 611 vs 242, isset_dim 149 vs 127) agree with this
+order. Next: an op-kind ledger - for each frequent WordPress op kind,
+count x (our cost - C's cost) - to rank where the 1.2G goes, instead
+of the method JIT.
