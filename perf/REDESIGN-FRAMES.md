@@ -4345,3 +4345,17 @@ Gates: suite 2,544 passed; PHPT gate folders clean with
 `BUZZS_JIT_HOT=1 BUZZS_JIT_BODY=1` at `-j 4` (at `-j 6` the runner was
 OOM-killed twice at 4.5-5.3G while /tmp's tmpfs held 7.5G and other
 builds ran; alone, Zend/tests peaks at 369M).
+
+Fix (same day): `body_direct` turned away a body not compiled yet
+(`body_fn` 0) before `body_enter` could count it, so under `LEAF_BODY`
+such a body never got hot, compiled or refused, and its plans kept the
+detour (196k `call_body` calls a WP round); calls entering a callee past
+its body's head (defaulted parameters) never settled either. Now an
+uncompiled body is entered (counted), and `call_body` turns a plan back
+to state 2 for a refused body or an entry past the head. WordPress with
+bodies on: +1.1% -> +0.7% (2,157.8M vs 2,142.4M off, 2 rounds); default
+path unchanged. What is left of the loss: `body_enter_on` reached 84k
+times a round, ~1,700 of them running a body (23 compiled): counting
+towards the hot limit of functions called a few times per request, plus
+the glue. Next: cheaper counting (or count only functions already hot
+as calls), then native generic rows.

@@ -1307,12 +1307,21 @@ fn call_body(vm: &mut Vm, code: &OpArray, at: usize, plan: &Plan) -> bool {
     if !call_nonleaf(vm, code, at, plan) {
         return false;
     }
-    if vm.frames.len() == before + 1 && !super::jit::body_direct(vm, before) {
-        let refused = vm
-            .frames
-            .last()
-            .is_some_and(|f| f.code().tape.body_fn.get() == super::jit::BODY_REFUSED);
-        if refused {
+    if vm.frames.len() != before + 1 {
+        return true;
+    }
+    let ip0 = vm.frames.last().map_or(0, crate::vm::Frame::ip);
+    if !super::jit::body_direct(vm, before) {
+        // A refused body, or a call that enters the callee past the
+        // body's head (a defaulted parameter's initialiser to run first),
+        // where no body is ever entered: an ordinary plan from now on.
+        let settled = vm.frames.last().is_some_and(|f| {
+            let t = &f.code().tape;
+            let head = t.body_head.get() as usize;
+            t.body_fn.get() == super::jit::BODY_REFUSED
+                || (head != 0 && f.ip() == ip0 && ip0 + 1 != head)
+        });
+        if settled {
             plan.leaf.set(2);
         }
     }

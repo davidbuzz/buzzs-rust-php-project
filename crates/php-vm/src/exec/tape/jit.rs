@@ -2825,7 +2825,9 @@ pub(super) fn body_direct(vm: &mut crate::vm::Vm, before: usize) -> bool {
     };
     // SAFETY: the callee's op array, held by its frame for the whole call.
     let c: &crate::opcode::Code = unsafe { &*Rc::as_ptr(f.code()) };
-    if c.tape.body_fn.get() <= BODY_REFUSED {
+    // (A body not compiled yet is entered too: `body_enter` counts it and
+    // compiles or refuses it once hot, which settles the plan.)
+    if c.tape.body_fn.get() == BODY_REFUSED {
         return false;
     }
     let tape: &[Inst] = c.tape.get(c);
