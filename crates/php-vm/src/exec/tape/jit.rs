@@ -5996,6 +5996,17 @@ fn plan_scan(
             }
         } else if tape[i].op == TOp::AssignObjProp {
             match plan_prop_row(scope, code, &tape[i], C_PROPW, plan_prop_write) {
+                // A body's variable source is usually a parameter the
+                // callers fill with anything (a constructor's `$this->p =
+                // $p`): its exact entry guard would refuse every call that
+                // passes a string, so a body writes through the handler row.
+                Some((C_PROPW, m)) if body && m.sc == KC => {
+                    if let Some((c, m, _)) = plan_extra_row(code, &tape[i]) {
+                        (c, m, 1, None)
+                    } else {
+                        skip!(format!("[{i}] property write not inlinable"))
+                    }
+                }
                 Some((c, m)) => (c, m, 1, None),
                 None => skip!(format!("[{i}] property write not inlinable")),
             }
@@ -14534,6 +14545,33 @@ mod layout_tests {
         );
         assert_eq!(em.code[17..20], [0x4C, 0x21, 0xC8]); // and rax, r9
         assert_eq!(em.code.len(), 17 + 3 + 7 + 7);
+    }
+}
+
+/// [`hooks`]: body traces are on ([`body_on`]).
+pub(super) const HOOK_BODY: u8 = 1;
+/// [`hooks`]: the coverage audit is on ([`cover_on`]).
+pub(super) const HOOK_COVER: u8 = 2;
+
+/// The opt-in hooks `run_tape` tests on frame entry, as `HOOK_*` bits in
+/// one word (one load and test on the default path).
+#[inline]
+pub(super) fn hooks() -> u8 {
+    static HOOKS: OnceLock<u8> = OnceLock::new();
+    *HOOKS.get_or_init(|| {
+        (if body_on() { HOOK_BODY } else { 0 }) | (if cover_on() { HOOK_COVER } else { 0 })
+    })
+}
+
+/// [`cover_audit`] of the running frame's function, named
+/// `<name>@<ops>` (kept out of `run_tape`'s code).
+#[cold]
+#[inline(never)]
+pub(super) fn cover_frame(st: &St, code: &crate::opcode::Code, tape: &[Inst]) {
+    // SAFETY: `st.f` is the running frame.
+    if let Some(uf) = unsafe { &*st.f }.ufunc() {
+        let name = format!("{}@{}", uf.name.to_string_lossy(), code.ops.len());
+        cover_audit(st, code, tape, &name);
     }
 }
 

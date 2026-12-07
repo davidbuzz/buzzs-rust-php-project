@@ -2550,9 +2550,28 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                     }
                 }
             }
+            // The coverage audit (`BUZZS_JIT_COVER=1`), on frame entry.
+            if entered && jit::hooks() & jit::HOOK_COVER != 0 {
+                // SAFETY: `fp` is the current frame.
+                let f = unsafe { &mut *fp };
+                let st = St {
+                    cvs: f.slots.cvs_mut().as_mut_ptr().cast(),
+                    tmps: f.slots.tmps_mut().as_mut_ptr().cast(),
+                    lits: lits.as_ptr().cast(),
+                    f: std::ptr::from_mut(f),
+                    vm: std::ptr::from_mut(vm),
+                    poll,
+                    prep: std::ptr::from_mut(&mut prep),
+                    tbase,
+                };
+                jit::cover_frame(&st, c, tape);
+            }
+            // (Both tests read one flag word at each switch: a run-long
+            // local for it costs WordPress +1% in register pressure, a
+            // second load +0.1%.)
             // A compiled function body, entered at its head (looked at
             // once per frame switch, not per instruction).
-            if entered && jit::body_due(c, tbase, p) {
+            if entered && jit::hooks() & jit::HOOK_BODY != 0 && jit::body_due(c, tbase, p) {
                 // SAFETY: `fp` is the current frame.
                 let f = unsafe { &mut *fp };
                 let st = St {
@@ -2606,12 +2625,6 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                 // the tape.  The `JIT` parameter picks the instantation:
                 // with a dead (or absent) context the back-edge hook is
                 // compiled out of the loop entirely.
-                if jit::cover_on() {
-                    if let Some(uf) = f.ufunc() {
-                        let name = format!("{}@{}", uf.name.to_string_lossy(), c.ops.len());
-                        jit::cover_audit(&st, c, tape, &name);
-                    }
-                }
                 let out = match &jctx {
                     Some(j) => {
                         // For the rows of a compiled loop that read through
