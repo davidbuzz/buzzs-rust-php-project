@@ -3146,3 +3146,54 @@ tests/Platforms 7,137.3M -> 6,426.8M (-10.0%; DBAL's suite is part of
 the PGO training, so this figure is flattered), PHPT gate 12,630 tests
 with no new failure (the only change: `zend_mm_chunk_alloc_mmap_failure.phpt`
 SKIP -> PASS, as it runs on non-PIE builds only).
+
+## Stage 3.5 restarted: where a non-leaf call goes today (7 Dec 2026, `perf/vm-stack` off 0cd0a5bf)
+
+Micros in `/tmp/vs/` (`mi.sh BIN`; JIT off, 200,000 calls, loop
+subtracted). `g($x, $y)` and `$o->m($x, $y)` are non-leaf (a call in a
+branch never taken), so they take the planned call, not the light frame:
+
+| | ours | C 8.5 |
+|---|---|---|
+| `f2($x, $y)` (leaf, light frame) | 473 | 169 |
+| `g($x, $y)` (non-leaf) | 728 | 242 |
+| `$o->m($x, $y)` (non-leaf method) | 852 | 294 |
+
+Profiling build, callgrind, `g()` per call (708 under `run_tape`):
+
+| Part | Instructions |
+|---|---|
+| `call_plain`: plan slot lookup, `RefCell` borrow, leaf/getter/observer/depth tests | ~86 |
+| `call_plain`: argument tests 23, copies 13, `enter` 17, inlined accessors and slice views ~98 | ~151 |
+| `return_plain`: the frame's release (`release_plain`, `pop_cleared_top`: Frame methods) | ~65 |
+| `return_plain`: placement tests, result slot, return type test, value move | ~138 |
+| `run_tape`: the rows (caller's call row, the callee's 5 ops) | ~91 |
+| `run_tape`: inlined helpers around the rows and the switch | ~137 |
+| `run_tape`: the frame switch (`take_up`, the `WHY_CALL`/`WHY_EXIT` arms) | ~40 |
+
+The frame's own storage work, the part a VM stack replaces (readying,
+which is one test for a same-function call, `enter`, the release, the
+pop), is about **100 of 708**. The proposed first cut (planned calls'
+blocks on a VM stack, the pool kept as fallback) is the 2b prototype
+again, which measured f 520 -> 574: a bump, the slot initialisation and
+the lower cost more than the pool's one-test readying. It would not
+measure the stage's claimed gain, so it was not built.
+
+What 3.5 would really have to remove is the protocol around the storage:
+the plan lookup and guards on entry (~86), the return's placement and
+type tests (~138), the helper code around the rows and the switch
+(~180). Those come from the call being made *by the interpreter for the
+interpreter* (every call re-proves what the site already knew), not from
+where the slots live. The same holds for compiled code: a JIT-to-JIT call
+would check the callee once at compile time and keep the frame pointer
+in a register, so it needs the cheap frame header but none of the
+protocol above.
+
+Revised order:
+1. A call protocol in which the plan's tests are proven once per site
+   (callee identity, argument kinds, return type taking the value) and
+   the call row carries the result: the interpreter's planned call
+   shrinks to the copies, `enter` and the switch. Measurable on `g()`
+   alone, no storage change.
+2. Then the block stack (3.5 as designed), when the protocol no longer
+   dominates and the storage's ~100 is the bulk of what is left.
