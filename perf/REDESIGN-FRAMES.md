@@ -3481,3 +3481,33 @@ the buffer), not the call. Test: the sixth case of `simple_calls.rs`.
 Day total (0cd0a5bf -> now): WordPress 2,188.0M -> 2,168.9M (−0.87%);
 Laravel route:list 707.01M -> 706.08M (−0.13%), PHPUnit 1,247.67M ->
 1,246.36M (−0.11%).
+
+### The return side, instruction by instruction (7 Dec 2026)
+
+`return_plain` for g() is 203 instructions: prologue/epilogue 15;
+placement and observer 8; the frame lookup with bounds 6;
+`plain_releasable` 10; the result slot 8; the return-type lookup 7; the
+operand dispatch 5; the value test and move ~22; the temporaries ~25
+and variables ~26 released (C frees its variables too); `$this`,
+closure, extra arguments and scopes ~16; the header stores 3; the pop
+~9. No item is above ~25, and the large ones are work C does too.
+
+Landed: the pop stores the count `return_plain` already knows
+(`FrameStack::pop_cleared_at`) instead of reloading and testing it
+(the release runs code the compiler cannot see through). Micros −1 per
+call; WordPress 2,168.91M -> 2,168.22M (−0.03%, three rounds, every one
+lower).
+
+Costed and not built: a "no return type" call-state bit set by the
+simple shapes (saves ~5 on the return, costs ~2 on the call); an
+unguarded plan borrow on the call (~5, needs an unsafe argument that no
+mutation of the site's plan slot can happen during the call); caching
+the caller's tape across a call in `run_tape` (run-long locals there
+cost WP +1.2% before). Together under ~0.1% of WordPress.
+
+Conclusion of the day: the call/return protocol is at its floor for
+this design (g() 611 vs C 242; the rest is spread over ~30 items of
+3-25 instructions each, on both sides and in the two frame switches).
+The remaining gap is the interpreter's per-op overhead and the
+protocol's structure, which a call made from machine code into machine
+code (the method JIT's prerequisite) would replace as a whole.
