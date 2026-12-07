@@ -84,11 +84,12 @@ mod nx;
 
 /// Whether traces may contain user-function call rows
 /// ([`plan_ucall_row`]): only with `BUZZS_JIT_UCALL=1`. Off by default:
-/// the row's call goes through the general call path
-/// (`Vm::call_pending_ex`), which costs ~1,330 instructions a call more
-/// than the interpreter's planned call it replaces (`nonleaf` 244M ->
-/// 511M, 7 Dec 2026). It becomes the default once it enters the callee
-/// the way `calls::call_plain` does (perf/REDESIGN-FRAMES.md).
+/// the call runs as a nested execution (a second `run_tape`, the base
+/// return), which costs ~256 instructions a call more than the
+/// interpreter's call inside its own loop (`nonleaf` 244M -> 295M, 7 Dec
+/// 2026, through the planned entry `ucall_planned`). A trace call only
+/// pays once the callee is compiled code called directly (method JIT
+/// step 2, perf/REDESIGN-FRAMES.md).
 fn ucall_rows_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("BUZZS_JIT_UCALL").is_some_and(|v| v == "1"))
@@ -2452,6 +2453,11 @@ struct UserSite {
     func: crate::func::Func,
     /// The caller's `strict_types` (the call's argument coercion).
     strict: bool,
+    /// The `InitFCall`'s op index and the site's call-plan slot
+    /// (`calls::CALL_PLAN` rows; `usize::MAX`: none), for the planned
+    /// entry ([`ucall_planned`]).
+    at: usize,
+    plan_site: usize,
     /// The `ip` after the call (the op past its `DoCall`).
     ip: usize,
     n: usize,
@@ -2494,8 +2500,17 @@ unsafe extern "C" fn jit_row_ucall(
     // callee's frames are pushed above it; `site` is leaked.
     #[allow(clippy::cast_ptr_alignment)] // `site` is the leaked `UserSite`'s address
     let (vm, f, s) = unsafe { (&mut *vm_ptr, &mut *frame, &*site.cast::<UserSite>()) };
-    if php_memlimit::is_pending() {
+    // Each call made here nests a native execution, which an interpreted
+    // call does not: past a few levels the interpreter makes the call,
+    // so a recursion through traced loops never meets a native stack
+    // limit the interpreter would not.
+    if php_memlimit::is_pending() || vm.depth >= MAX_UCALL_DEPTH || vm.native_stack_exhausted() {
         return false;
+    }
+    if s.plan_site != usize::MAX {
+        if let Some(done) = ucall_planned(vm, f, s) {
+            return done;
+        }
     }
     let null = &php_runtime::Value::Null;
     let mut sent = [null; MAX_CALL_ARGS];
@@ -2544,28 +2559,66 @@ unsafe extern "C" fn jit_row_ucall(
     }
 }
 
-/// Plans a `TOp::CallInit` of a plain user-function call (`f(...)` whose
-/// site cache holds a `Func::User`) as a `C_ROW` calling
-/// [`jit_row_ucall`]. Value arguments only (a variable, a temporary or a
-/// literal; a by-reference parameter is refused), at most
-/// [`MAX_CALL_ARGS`], no generator, nothing a call adds to the interpreted
-/// one (`#[\Deprecated]`, `#[\NoDiscard]`), no observer. Only in a function
-/// body (`st`'s frame runs a user function and has no symbol table): the
-/// trace checks its variables once at its entry, and a callee can reach
-/// the variables of the global scope (`global`, `$GLOBALS`) but not a
-/// function's (a variable another frame can reach is a reference, which
-/// the trace's guards refuse). [`plan_scan`] refuses the rows a callee
-/// could invalidate besides (pinned global slots and static properties,
-/// property rows, inlined calls) in a trace with such a row.
-fn plan_ucall_row(st: &St, code: &crate::opcode::Code, i: usize) -> Option<(JitMeta, usize)> {
-    if OBSERVER_ON.load(Ordering::Relaxed) {
+/// How many nested executions deep [`jit_row_ucall`] still makes a call.
+const MAX_UCALL_DEPTH: u32 = 32;
+
+/// [`jit_row_ucall`] through the site's call plan, as the interpreter
+/// makes the call (`calls::call_plain`: the pooled frame readied from the
+/// caller's slots, or a leaf run on a light frame), the callee then run
+/// to its return as a nested execution on the tape. `None`, nothing
+/// changed, when the plan declines (the generic path is tried next);
+/// else the row's answer.
+#[inline(never)]
+fn ucall_planned(vm: &mut crate::vm::Vm, f: &mut crate::vm::Frame, s: &UserSite) -> Option<bool> {
+    // SAFETY: the running frame's op array, held by it for the whole call.
+    let code: &crate::opcode::Code = unsafe { &*Rc::as_ptr(f.code()) };
+    if super::calls::plan_missing(code, s.plan_site) {
+        super::calls::plan_build_fcall(code, s.at, s.plan_site);
+    }
+    let before = vm.frames.len();
+    f.set_ip(s.ip);
+    if !super::calls::call_plain(vm, code, s.at, s.plan_site) {
         return None;
     }
-    // SAFETY: the frame outlives the plan (the trace runs in it).
-    let frame = unsafe { &*st.f };
-    if frame.ufunc().is_none() || frame.symtab_attached() {
-        return None;
+    // A leaf the light frame ran to its return: the result is in place.
+    if vm.frames.len() == before {
+        return Some(true);
     }
+    // `Vm::execute` without its stack and depth checks, which
+    // `jit_row_ucall` made before anything changed (it declines the call
+    // to the interpreter rather than report a stack error the interpreted
+    // call would not), and without a second count of this thread as
+    // executing PHP (the trace's execution counted it).
+    vm.depth += 1;
+    let r = vm.execute_inner(before);
+    vm.depth -= 1;
+    // The caller is the current frame again (the execution returns with
+    // the frames above `before` gone).
+    Some(match r {
+        Ok(v) => {
+            let v = match v {
+                php_runtime::Value::Reference(r) => r.get(),
+                v => v,
+            };
+            match f.slots.tmps_mut().get_mut(s.dst as usize) {
+                Some(slot) if s.dst != u32::MAX => put_tmp(slot, v),
+                _ => drop(v),
+            }
+            true
+        }
+        Err(t) => {
+            vm.jit_threw = Some(t);
+            crate::interrupt::raise_safe_point();
+            true
+        }
+    })
+}
+
+/// The user function the call site at op `i` (an `InitFCall`) calls,
+/// from its `fcall_cache` cell, when [`plan_ucall_row`] can call it: no
+/// generator, `#[\Deprecated]`, `#[\NoDiscard]` or by-reference return.
+fn ucall_callee(code: &crate::opcode::Code, i: usize) -> Option<Func> {
+    use crate::func::flags;
     let Some(Op::InitFCall { name, .. }) = code.ops.get(i) else {
         if debug_on() {
             eprintln!("jit:   ucall reject at {i}: {:?}", code.ops.get(i));
@@ -2580,13 +2633,42 @@ fn plan_ucall_row(st: &St, code: &crate::opcode::Code, i: usize) -> Option<(JitM
             _ => return None,
         }
     };
-    use crate::func::flags;
     if uf.is_generator()
         || uf.flags & (flags::DEPRECATED | flags::NODISCARD | flags::RETURN_REF) != 0
     {
         return None;
     }
-    let func = Func::User(uf);
+    Some(Func::User(uf))
+}
+
+/// Plans a `TOp::CallInit` of a plain user-function call (`f(...)` whose
+/// site cache holds a `Func::User`) as a `C_ROW` calling
+/// [`jit_row_ucall`]. Value arguments only (a variable, a temporary or a
+/// literal; a by-reference parameter is refused), at most
+/// [`MAX_CALL_ARGS`], no generator, nothing a call adds to the interpreted
+/// one (`#[\Deprecated]`, `#[\NoDiscard]`), no observer. Only in a function
+/// body (`st`'s frame runs a user function and has no symbol table): the
+/// trace checks its variables once at its entry, and a callee can reach
+/// the variables of the global scope (`global`, `$GLOBALS`) but not a
+/// function's (a variable another frame can reach is a reference, which
+/// the trace's guards refuse). [`plan_scan`] refuses the rows a callee
+/// could invalidate besides (pinned global slots and static properties,
+/// property rows, inlined calls) in a trace with such a row.
+fn plan_ucall_row(
+    st: &St,
+    code: &crate::opcode::Code,
+    row: &Inst,
+    i: usize,
+) -> Option<(JitMeta, usize)> {
+    if OBSERVER_ON.load(Ordering::Relaxed) {
+        return None;
+    }
+    // SAFETY: the frame outlives the plan (the trace runs in it).
+    let frame = unsafe { &*st.f };
+    if frame.ufunc().is_none() || frame.symtab_attached() {
+        return None;
+    }
+    let func = ucall_callee(code, i)?;
     let params = func.params();
     let by_value = |k: usize| {
         params
@@ -2640,6 +2722,12 @@ fn plan_ucall_row(st: &St, code: &crate::opcode::Code, i: usize) -> Option<(JitM
     let site = UserSite {
         func,
         strict: code.strict_types,
+        at: i,
+        plan_site: if row.k == super::calls::CALL_PLAN {
+            row.p
+        } else {
+            usize::MAX
+        },
         ip: ci + 1,
         n: n_args,
         args,
@@ -5111,7 +5199,7 @@ fn plan_scan(
                 let span = cp.span;
                 (C_CALL, JitMeta::default(), span, Some(cp))
             } else if let Some((m, step)) = ucall_rows_on()
-                .then(|| plan_ucall_row(st, code, i))
+                .then(|| plan_ucall_row(st, code, &tape[i], i))
                 .flatten()
             {
                 has_ucall_row = true;
