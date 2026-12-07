@@ -4255,3 +4255,42 @@ tracing JIT at 33 a call:
    `CallInit`, `TypeCheckJmpC`, `FetchObjProp`, ...), each with a
    native fast path and a call-out fallback, after 1-3, since body
    traces entered from the interpreter cannot pay (see above).
+
+### A trace's call row enters the callee's body directly (7 Dec 2026)
+
+`jit::body_direct`, called from `ucall_planned` after `call_plain`
+readied the callee's frame: when the callee's body trace is compiled it
+runs at once on that frame (`body_enter` with a local `prep`, flushed
+after), and a body that leaves at its `Return` is returned from in place
+(`Vm::return_plain::<false>(val, before - 1, ..)`), with no nested
+execution; anything else sets the frame's ip to where the body left and
+the nested execution goes on from there, as before.
+
+Micro `/tmp/vs/bt/bf.php` (a loop inside a function calling `k($o, $i)`:
+three property reads and adds; per call, empty loop subtracted):
+
+| | per call |
+|---|---|
+| interpreter (`BUZZS_JIT=0`) | 1,050 |
+| call row, no bodies (`BUZZS_JIT_UCALL=1`) | 1,279 |
+| call row + body via nested execution (before) | 1,175 |
+| call row + body entered directly (`body_direct`) | 967 |
+| C, no JIT | 398 |
+
+First time a body run from machine code beats the interpreter. The
+interpreted profile of the same call: `call_plain` 153, `return_plain`
+289 (incl. releasing `$o`), `fetch_prop` 93 per read. What remains of
+the 967 is the frame protocol on both sides (~440) plus the call row's
+own glue; the next cut is a body-only frame (no pooled `Frame` readied:
+arguments into a slot block, return without `release_plain` for
+scalars). `bt.php` (loop at top level) gets no call row at all:
+`plan_ucall_row` refuses frames without a user function.
+
+Gates: suite 2,544 passed; PHPT gate folders clean (0 new failures)
+with `BUZZS_JIT_HOT=1 BUZZS_JIT_BODY=1 BUZZS_JIT_UCALL=1`, run folder
+by folder (all nine in one runner was OOM-killed at 8.8G while /tmp's
+tmpfs held 7G); `/tmp/vs/bd/e.php` (throw inside a body, string and
+array results, a destructor receiver, a property turning float
+mid-loop) matches php8.5 with the JIT off, on, and with bodies at
+`HOT=1`. Default path: only call rows test the (cached) `body_on()`
+flag, after the callee's frame is readied; bodies stay opt-in.

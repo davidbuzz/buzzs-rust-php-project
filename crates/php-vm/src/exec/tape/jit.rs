@@ -2810,6 +2810,63 @@ unsafe extern "C" fn jit_row_ucall(
     }
 }
 
+/// The callee frame [`ucall_planned`] just readied (the newest, index
+/// `before`) run by its compiled body trace and returned from in place
+/// (`Vm::return_plain`, its result into the caller's slot), with no
+/// nested execution: a call from machine code into machine code but for
+/// the frame. `false`, with the callee's `ip` at wherever the body left
+/// (or untouched), when the body is not compiled, leaves early, or the
+/// return is not the plain one: the nested execution goes on from there.
+#[inline(never)]
+fn body_direct(vm: &mut crate::vm::Vm, before: usize) -> bool {
+    let vmp = std::ptr::from_mut(vm);
+    let Some(f) = vm.frames.last_mut() else {
+        return false;
+    };
+    // SAFETY: the callee's op array, held by its frame for the whole call.
+    let c: &crate::opcode::Code = unsafe { &*Rc::as_ptr(f.code()) };
+    if c.tape.body_fn.get() <= BODY_REFUSED {
+        return false;
+    }
+    let tape: &[Inst] = c.tape.get(c);
+    let tbase = tape.as_ptr();
+    let ip = f.ip();
+    if ip >= tape.len() {
+        return false;
+    }
+    let mut prep: Option<super::calls::Prepared> = None;
+    let st = St {
+        cvs: f.slots.cvs_mut().as_mut_ptr().cast(),
+        tmps: f.slots.tmps_mut().as_mut_ptr().cast(),
+        lits: c.literals.as_ptr().cast(),
+        f: std::ptr::from_mut(f),
+        vm: vmp,
+        poll: crate::interrupt::safe_point_flag(),
+        prep: std::ptr::from_mut(&mut prep),
+        tbase,
+    };
+    // SAFETY: `ip` is a row of this tape.
+    let Some((np, prow)) = body_enter(&st, c, tbase, unsafe { tbase.add(ip) }) else {
+        return false;
+    };
+    // SAFETY: both in this tape (`body_enter` clamps).
+    #[allow(clippy::cast_sign_loss)]
+    let at = unsafe { np.offset_from(tbase) } as usize;
+    // SAFETY: `vmp` is the VM borrowed above; `f` is not used again.
+    let vm = unsafe { &mut *vmp };
+    super::flush(vm, &mut prep);
+    if let Some(f) = vm.frames.last_mut() {
+        f.set_ip(at);
+    }
+    if !prow.is_null() || vm.frames.len() != before + 1 {
+        return false;
+    }
+    match c.ops.get(at) {
+        Some(&Op::Return { val }) => vm.return_plain::<false>(val, before - 1, at + 1),
+        _ => false,
+    }
+}
+
 /// How many nested executions deep [`jit_row_ucall`] still makes a call.
 const MAX_UCALL_DEPTH: u32 = 32;
 
@@ -2835,6 +2892,9 @@ fn ucall_planned(vm: &mut crate::vm::Vm, f: &mut crate::vm::Frame, s: &UserSite)
     }
     // A leaf the light frame ran to its return: the result is in place.
     if vm.frames.len() == before {
+        return Some(true);
+    }
+    if body_on() && body_direct(vm, before) {
         return Some(true);
     }
     // `Vm::execute` without its stack and depth checks, which
