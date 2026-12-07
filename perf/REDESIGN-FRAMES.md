@@ -4492,3 +4492,10 @@ runs no user code, so the core's slot bases stay valid). WordPress
 global_binds.rs). Next by the same measure: the Send exits of prepared
 (unplanned) calls, `RecvVariadic`, then whatever of calls/returns can
 switch frames without leaving the core.
+
+Plain sends in the core (same day): a `Send` of the prepared call
+(`St::prep`) that `run_call` would pass with `calls::send` / `send_ref`
+is passed in place (`send_in_core`; quick and direct builtins keep
+their own sends, which make the call). WordPress 2,133.5M -> 2,128.5M
+(-0.23%, 3 alternating rounds). Test `crates/php-vm/tests/core_sends.rs`.
+Day total for the core exits: WordPress 2,142.2M -> 2,128.5M (-0.64%).

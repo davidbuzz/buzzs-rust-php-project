@@ -1196,6 +1196,14 @@ macro_rules! tape_ops {
                             }
                         }
                     }
+                    // A plain argument of the prepared call (`run_call`'s
+                    // `calls::send` / `send_ref`), passed in place: no
+                    // round out of the core and back for it.
+                    TOp::CallSend
+                        if !st.prep.is_null() && send_in_core(st.vm, st.prep, st.f, st.tbase, ip) =>
+                    {
+                        ip = ip.add(1);
+                    }
                     TOp::CallInit | TOp::CallSend => {
                         // `new C` of a class without a constructor is no
                         // call: the object, then the jump over the
@@ -3303,6 +3311,49 @@ unsafe fn direct_in_core(
         _ => {}
     }
     DECLINED
+}
+
+/// A `Send` of the prepared call inside the core ([`St::prep`]):
+/// [`run_call`]'s plain send (`calls::send`, else `calls::send_ref`),
+/// `false`, nothing changed, for any other (a quick or direct builtin's,
+/// whose sends make the call; no prepared call; a declined send).
+///
+/// # Safety
+/// As [`direct_in_core`]: `vm` and `prep` are `run_tape`'s, not otherwise
+/// borrowed while the core runs, `f` its newest frame and `ip` a row of
+/// the tape at `tbase`. A send moves or copies a value into the callee's
+/// slots, or makes the caller's variable a reference in its slot; it
+/// starts no call and runs no user code, so the core's slot bases stay
+/// valid.
+#[inline(never)]
+unsafe fn send_in_core(
+    vm: *mut Vm,
+    prep: *mut Option<calls::Prepared>,
+    f: *mut Frame,
+    tbase: *const Inst,
+    ip: *const Inst,
+) -> bool {
+    if vm.is_null() {
+        return false;
+    }
+    // SAFETY: the caller's contract.
+    let (vm, prep) = unsafe { (&mut *vm, &mut *prep) };
+    let Some(call) = prep.as_mut() else {
+        return false;
+    };
+    if call.quick_id().is_some() || call.direct1_id().is_some() {
+        return false;
+    }
+    // SAFETY: as above; both point into the same tape.
+    #[allow(clippy::cast_sign_loss)]
+    let at = unsafe { ip.offset_from(tbase) } as usize;
+    // SAFETY: the op array is held by the frame (its `Rc`), which a send
+    // neither pops nor replaces.
+    let code: &Code = unsafe { &*Rc::as_ptr((*f).code()) };
+    let Some(Op::Send { src }) = code.ops.get(at) else {
+        return false;
+    };
+    calls::send(vm, call, src) || calls::send_ref(vm, call, src)
 }
 
 /// Runs the call instruction at `at` ([`WHY_CALL`]) with the VM:
