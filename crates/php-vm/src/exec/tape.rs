@@ -2562,8 +2562,8 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                         let site = unsafe { (*out.ip).p };
                         let planned = unsafe { (*out.ip).k } == calls::CALL_PLAN
                             && prep.is_none()
-                            && calls::planned_slot(c, site)
-                                .is_some_and(|slot| calls::call_plain(vm, c, at, slot));
+                            && calls::planned(c, site)
+                                .is_some_and(|plan| calls::call_plain(vm, c, at, &plan));
                         // The callee's tape taken up right here, without a
                         // round through the frame loop (`ZEND_VM_ENTER`):
                         // only from a tape without the JIT's back-edge
@@ -2571,7 +2571,7 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                         if planned && jctx.is_none() {
                             switched = SWITCHED;
                             // SAFETY: the callee's frame is current.
-                            if let Some((nc, nf, nb, np)) = unsafe { take_up(vm) } {
+                            if let Some((nc, nf, nb, np)) = unsafe { take_up::<true>(vm, poll) } {
                                 code = nc;
                                 // SAFETY: held by the frame `nf`.
                                 c = unsafe { &*nc };
@@ -2709,7 +2709,7 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                         }
                         switched = SWITCHED;
                         // SAFETY: the caller's frame is current.
-                        if let Some((nc, nf, nb, np)) = unsafe { take_up(vm) } {
+                        if let Some((nc, nf, nb, np)) = unsafe { take_up::<false>(vm, poll) } {
                             code = nc;
                             // SAFETY: held by the frame `nf`.
                             c = unsafe { &*nc };
@@ -2965,15 +2965,23 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
 /// loop: its op array, the frame, its tape and the instruction at its
 /// resume point. `None` when a safe point is due, its tape has the JIT's
 /// tables (the loop then needs the back-edge hook) or the frame is not
-/// [`usable`].
+/// [`usable`]. `FRESH`: the frame was just entered by a planned call
+/// (readied for its code, or the caller a light frame returned to), which
+/// the frame loop takes as usable without the test too (`fresh`).
 ///
 /// # Safety
-/// The op array returned is held by the frame; it is valid while the frame
-/// stays current, as `run_tape`'s `code` is.
+/// `poll` is this thread's safe-point flag (`run_tape`'s: looked up once,
+/// not per switch, which under `zts` is a thread-local access). The op
+/// array returned is held by the frame; it is valid while the frame stays
+/// current, as `run_tape`'s `code` is.
 #[inline(always)]
 #[allow(clippy::inline_always)] // twice in `run_tape`, a few loads
-unsafe fn take_up(vm: &mut Vm) -> Option<(*const Code, *mut Frame, *const Inst, *const Inst)> {
-    if crate::interrupt::safe_point_due() {
+unsafe fn take_up<const FRESH: bool>(
+    vm: &mut Vm,
+    poll: *const std::sync::atomic::AtomicBool,
+) -> Option<(*const Code, *mut Frame, *const Inst, *const Inst)> {
+    // SAFETY: `run_tape`'s flag, this thread's (the caller's contract).
+    if unsafe { crate::interrupt::safe_point_due_at(poll) } {
         return None;
     }
     let f = vm.frames.last_mut()?;
@@ -2988,7 +2996,7 @@ unsafe fn take_up(vm: &mut Vm) -> Option<(*const Code, *mut Frame, *const Inst, 
         .jit_cnt
         .load(std::sync::atomic::Ordering::Relaxed)
         .is_null()
-        || !usable(f, c)
+        || !(FRESH || usable(f, c))
     {
         return None;
     }

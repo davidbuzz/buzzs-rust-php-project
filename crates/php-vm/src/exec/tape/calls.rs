@@ -760,15 +760,20 @@ fn plan_slot(code: &crate::opcode::Code, site: usize) -> Option<&PlanSlot> {
     code.tape.plans.get()?.get(site)
 }
 
-/// Plan site `site`'s slot, when it has a plan: tested in line where the
-/// core loop's call exit is handled, so that a site without one (an
-/// accessor's, a builtin's) pays three loads and not a call, and handed
-/// to [`call_plain`], which then does not look it up again.
+/// Plan site `site`'s plan, borrowed, when it has one: tested in line
+/// where the core loop's call exit is handled, so that a site without one
+/// (an accessor's, a builtin's) pays three loads and not a call, and
+/// handed to [`call_plain`] with its borrow, which is held while the frame
+/// is set up only: no PHP code runs in between (a nested call of the same
+/// site finds the slot borrowed and is made the usual way).
 #[inline(always)]
 #[allow(clippy::inline_always)] // one test per call exit
-pub(super) fn planned_slot(code: &crate::opcode::Code, site: usize) -> Option<&PlanSlot> {
-    plan_slot(code, site)
-        .filter(|slot| slot.try_borrow().is_ok_and(|p| matches!(*p, Some(Some(_)))))
+pub(super) fn planned(
+    code: &crate::opcode::Code,
+    site: usize,
+) -> Option<std::cell::Ref<'_, Box<Plan>>> {
+    let plan = plan_slot(code, site)?.try_borrow().ok()?;
+    std::cell::Ref::filter_map(plan, |p| p.as_ref().and_then(Option::as_ref)).ok()
 }
 
 /// Whether plan site `site` has not been looked at for a plan yet.
@@ -1159,21 +1164,7 @@ fn plan_static_handles(plan: &Plan, caller: &crate::vm::Frame) -> Option<PlanHan
 /// class is not the plan's, or an argument is not a defined value its
 /// parameter takes as it is: the call is then made the usual way.
 #[inline(never)]
-pub(super) fn call_plain(
-    vm: &mut Vm,
-    code: &crate::opcode::Code,
-    at: usize,
-    slot: &PlanSlot,
-) -> bool {
-    // Borrowed while the frame is set up only: no PHP code runs in between
-    // (a nested call of the same site finds the slot borrowed and is made
-    // the usual way).
-    let Ok(plan) = slot.try_borrow() else {
-        return false;
-    };
-    let Some(Some(plan)) = &*plan else {
-        return false;
-    };
+pub(super) fn call_plain(vm: &mut Vm, code: &crate::opcode::Code, at: usize, plan: &Plan) -> bool {
     // A leaf callee runs on a light frame to its return
     // (`super::light_run`); the call counts as entered: the tape takes up
     // the current frame, the caller after the call (or the real frame made
