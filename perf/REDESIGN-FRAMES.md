@@ -4360,7 +4360,7 @@ towards the hot limit of functions called a few times per request, plus
 the glue. Next: cheaper counting (or count only functions already hot
 as calls), then native generic rows.
 
-## WordPress against C, top-down (7 Dec 2026, srv-lb2 = 5f0b... JIT default)
+## WordPress against C, top-down (7 Dec 2026, server built from b7921fbd, JIT default)
 
 Per measured round (4 requests, callgrind): ours 2,142M, C 731M (no
 JIT), C with its tracing JIT 605M (-17%). So even a JIT as good as C's
