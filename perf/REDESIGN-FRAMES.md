@@ -3461,3 +3461,23 @@ string offsets, a reference element).
 
 Day total (0cd0a5bf -> now): WordPress 2,188.0M -> 2,171.1M (−0.77%).
 Next: variadic functions (106k).
+
+### Variadic calls take the simple shapes (7 Dec 2026)
+
+The census's second group (106k `fn+variadic`): the shapes no longer
+require `bound == n`; after `set_entered` the extras go to the argument
+buffer by `variadic_extras_of`, as in `call_planned`.
+
+| | before | after |
+|---|---|---|
+| `v($x, $y, $x)` (`function v($a, ...$r)`) | 1,697 | 1,613 (C: the array is built by `RECV_VARIADIC` in both) |
+| g() / m() / `self::s()` | 608 / 714 / 724 | 611 / 717 / 727 (the extras test) |
+| Laravel route:list / PHPUnit (two rounds) | 706.06M / 1,246.30M | 706.08M / 1,246.36M (+0.005%) |
+| WordPress, three rounds (means) | 2,171.53M | 2,168.89M (**−0.12%**) |
+
+A variadic call's cost is mostly building `...$r` (RECV_VARIADIC and
+the buffer), not the call. Test: the sixth case of `simple_calls.rs`.
+
+Day total (0cd0a5bf -> now): WordPress 2,188.0M -> 2,168.9M (−0.87%);
+Laravel route:list 707.01M -> 706.08M (−0.13%), PHPUnit 1,247.67M ->
+1,246.36M (−0.11%).
