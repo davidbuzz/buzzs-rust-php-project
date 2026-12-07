@@ -1363,6 +1363,10 @@ struct Plan {
     /// int's payload (`keep_int`): the row index, slot kind and offset of
     /// each, whose tag the emitter stores after the row ([`plan_body`]).
     tag_stores: Vec<(usize, u8, u32)>,
+    /// Property reads of a body that run inline before their handler row
+    /// (a `C_ROW`): the tape row and the inline read's guards
+    /// ([`plan_prop`]'s meta). A miss calls the handler in place.
+    prop_any: Vec<(usize, JitMeta)>,
     /// Per region instruction: the region instructions its class covers
     /// (1, 2 or 3 for the fused rows; the call's full span for `C_CALL`).
     span: Vec<u32>,
@@ -6018,6 +6022,7 @@ fn plan_scan(
     body: bool,
     mut audit: Option<&mut Vec<String>>,
 ) -> Option<Plan> {
+    let mut prop_any: Vec<(usize, JitMeta)> = Vec::new();
     macro_rules! rej {
         ($why:expr) => {{
             if debug_on() {
@@ -6125,7 +6130,17 @@ fn plan_scan(
             // (the read stores into its temporary and that row moves
             // it, mirroring the interpreted fall-through).
             match plan_prop_row(scope, code, &tape[i], body, C_PROP, plan_prop) {
-                Some((c, m)) => (c, m, 1, None),
+                Some((c, m)) => {
+                    // A body's handler read runs its inline read first.
+                    if body && c == C_ROW {
+                        let soft = PLAN_SOFT.with(Cell::get);
+                        if let Some(nm) = plan_prop(scope, code, &tape[i]) {
+                            prop_any.push((i, nm));
+                        }
+                        PLAN_SOFT.with(|s| s.set(soft));
+                    }
+                    (c, m, 1, None)
+                }
                 None => skip!(format!("[{i}] property read not inlinable")),
             }
         } else if tape[i].op == TOp::AssignObjProp {
@@ -7218,6 +7233,7 @@ fn plan_scan(
         entries,
         resume,
         tag_stores,
+        prop_any,
         span,
         calls,
         has_calls,
@@ -8715,6 +8731,16 @@ impl Emitter {
             // value or allocate.
             C_ROW if m.mask == ROW_NEW_RET => self.emit_new_row(m, i, j),
             C_ROW => {
+                // A body's property read: inline when its guards hold.
+                let fast = self.plan.prop_any.iter().find(|e| e.0 == i).map(|e| e.1);
+                let done = fast.map(|nm| {
+                    let miss = self.synth_label();
+                    let done = self.synth_label();
+                    self.emit_prop_any(nm, m.db, Target::Label(miss));
+                    self.jmp(Target::Label(done));
+                    self.set_label(miss);
+                    done
+                });
                 let row = self.row_arg(i);
                 // A builtin call's row carries its [`BuiltinSite`] in `lit_b`.
                 let third = if m.lit_b == 0 {
@@ -8732,6 +8758,9 @@ impl Emitter {
                     let next = i + self.plan.span[j] as usize;
                     self.put(&[0x41, 0x80, 0x3B, 0x00]); // cmp byte [r11], 0
                     self.jcc(0x85, Target::Poll(next, i)); // jne
+                }
+                if let Some(done) = done {
+                    self.set_label(done);
                 }
             }
             // A handler that may jump (`Br`): 1 declined, 2 jumped, 0 goes
@@ -9590,6 +9619,38 @@ impl Emitter {
         // Fully store the destination temporary (tag and payload).
         self.store_int(m.kd, m.db);
         self.store_tag_base(m.kd, m.db, TAG_INT);
+    }
+
+    /// A property read of any value into the temporary at `db`
+    /// ([`Plan::prop_any`]): [`emit_prop_slots`]'s guards, then the slot's
+    /// value copied as `ZVAL_COPY` copies it (its first word, tag and bool
+    /// byte, and its payload, the count a handle's payload points at
+    /// bumped unless the handle is static). `miss` (the handler row) takes
+    /// a reference or an unset slot, and a temporary that holds a counted
+    /// value (the handler releases it).
+    fn emit_prop_any(&mut self, m: JitMeta, db: u32, miss: Target) {
+        // The destination holds no handle (tag 0 to 3).
+        self.cmpb(KT, db, TAG_FLOAT);
+        self.jcc(0x87, miss); // ja
+        self.emit_prop_slots(m, miss);
+        let so = m.slot << SLOT_SHIFT;
+        // rcx: the slot's first word; a tag above `TAG_RESOURCE` (a
+        // reference, or none) is the handler's.
+        self.movrcx_at_rax(so);
+        self.put(&[0x80, 0xF9, TAG_RESOURCE]); // cmp cl, 7
+        self.jcc(0x87, miss); // ja
+                              // r9: the payload.
+        self.put(&[REX_W | REX_R, 0x8B, 0x88]); // mov r9, [rax + disp32]
+        self.put(&so.wrapping_add(PAYLOAD).to_le_bytes());
+        let plain = self.synth_label();
+        self.put(&[0x80, 0xF9, TAG_STR]); // cmp cl, 4
+        self.jcc(0x82, Target::Label(plain)); // jb: no handle
+        self.put(&[REX | REX_B, 0xF6, 0xC1, 0x03]); // test r9b, 3
+        self.jcc(0x85, Target::Label(plain)); // jnz: a static handle
+        self.put(&[REX | REX_B, 0xFF, 0x01]); // inc dword [r9]
+        self.set_label(plain);
+        self.store_rcx_first(KT, db);
+        self.store_int_r9_base(KT, db);
     }
 
     /// The checks one property access (read or write) re-runs every
@@ -11696,6 +11757,7 @@ fn emit_native(plan: &NPlan) -> (Vec<u8>, usize) {
         entries: Vec::new(),
         resume: Vec::new(),
         tag_stores: Vec::new(),
+        prop_any: Vec::new(),
         span: Vec::new(),
         calls: Vec::new(),
         has_calls: false,
@@ -13072,6 +13134,7 @@ mod layout_tests {
             entries: Vec::new(),
             resume: Vec::new(),
             tag_stores: Vec::new(),
+            prop_any: Vec::new(),
             span: vec![1],
             calls: Vec::new(),
             has_calls: false,
@@ -13603,6 +13666,7 @@ mod layout_tests {
                 entries: Vec::new(),
                 resume: Vec::new(),
                 tag_stores: Vec::new(),
+                prop_any: Vec::new(),
                 span: Vec::new(),
                 calls: Vec::new(),
                 has_calls: false,
