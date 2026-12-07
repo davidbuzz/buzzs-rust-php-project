@@ -1429,6 +1429,20 @@ impl FrameStack {
         }
     }
 
+    /// [`FrameStack::pop_cleared_top`] of the top frame at index `top`,
+    /// which the caller holds (`Vm::return_plain`): the count stored, not
+    /// read back and tested (its release ran code the compiler cannot see
+    /// through, so it reloaded the count: ~4 instructions a return).
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // once per plain return
+    pub(crate) fn pop_cleared_at(&mut self, top: usize) {
+        debug_assert_eq!(self.live, top + 1);
+        self.live = top;
+        if self.vec.len() > top + 128 {
+            self.trim_pool();
+        }
+    }
+
     /// Cuts the pool of released frames back to 128 spare frames
     /// ([`FrameStack::pop_cleared_top`] after a deep recursion unwound).
     #[cold]

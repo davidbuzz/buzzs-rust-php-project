@@ -2973,7 +2973,7 @@ impl Vm {
         // `SAVE_OPLINE()`: the release below may report this line.
         frame.set_ip(ip);
         frame.release_plain(caller.this());
-        self.frames.pop_cleared_top();
+        self.frames.pop_cleared_at(fidx);
         true
     }
 
