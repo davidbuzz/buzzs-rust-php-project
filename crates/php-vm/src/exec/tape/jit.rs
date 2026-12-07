@@ -2998,6 +2998,24 @@ unsafe extern "C" fn jit_row_gcall(
     // SAFETY: the running frame's op array, held by it for the whole call.
     let code: &crate::opcode::Code = unsafe { &*Rc::as_ptr(f.code()) };
     let depth = f.calls_mut().len();
+    // A temporary receiver (`a()->m()`): an extra handle until the call is
+    // made, so that a refusal can restore what the init op took.
+    let mut receiver = match code.ops.get(s.at) {
+        Some(Op::InitMethodCall {
+            obj: Operand::Tmp(t),
+            ..
+        }) => match f.slots.tmps_mut().get_mut(*t as usize) {
+            Some(slot @ php_runtime::Value::Object(_)) => {
+                let held = slot.clone();
+                Some(Receiver {
+                    slot: std::ptr::from_mut(slot),
+                    held: Some(held),
+                })
+            }
+            _ => return false,
+        },
+        _ => None,
+    };
     if let Some(Op::InitStaticCall {
         class: class @ ClassSpec::Named(_),
         name,
@@ -3056,6 +3074,11 @@ unsafe extern "C" fn jit_row_gcall(
     {
         call.inline_count = s.n as u8;
     }
+    // Made: the receiver's extra handle goes (the call holds its own).
+    if let Some(r) = receiver.as_mut() {
+        drop(r.held.take());
+    }
+    drop(receiver);
     let tmps = f.slots.tmps_mut();
     for &t in &s.consumed[..s.n_consumed] {
         if let Some(slot) = tmps.get_mut(t as usize) {
@@ -3082,6 +3105,26 @@ unsafe extern "C" fn jit_row_gcall(
     true
 }
 
+/// A temporary method-call receiver held by [`jit_row_gcall`] while its
+/// call may still be refused: the init op moved the object out of the
+/// temporary (or released it, for a static method), so a refusal puts this
+/// handle back, and success takes it (dropped before the call runs, where
+/// the init's own release would have gone).
+struct Receiver {
+    slot: *mut php_runtime::Value,
+    held: Option<php_runtime::Value>,
+}
+
+impl Drop for Receiver {
+    fn drop(&mut self) {
+        if let Some(v) = self.held.take() {
+            // SAFETY: `slot` is the frame's temporary, not moved or
+            // resized while the row has not made its call.
+            unsafe { put_tmp(&mut *self.slot, v) };
+        }
+    }
+}
+
 /// Plans a `TOp::CallInit` whose init op `hot::step_ext` readies (a
 /// function call, a method call on a variable or `$this`, `self::`/
 /// `parent::`/`static::` calls) followed by value sends and its `DoCall`
@@ -3099,7 +3142,7 @@ fn plan_gcall_row(st: &St, code: &crate::opcode::Code, i: usize) -> Option<(JitM
     match code.ops.get(i)? {
         Op::InitFCall { .. }
         | Op::InitMethodCall {
-            obj: Operand::Cv(_) | Operand::Unused,
+            obj: Operand::Cv(_) | Operand::Unused | Operand::Tmp(_),
             name: Operand::Lit(_),
         }
         | Op::InitStaticCall {
@@ -3116,6 +3159,18 @@ fn plan_gcall_row(st: &St, code: &crate::opcode::Code, i: usize) -> Option<(JitM
     let mut args = [SiteArg::Cv(0); MAX_CALL_ARGS];
     let mut consumed = [u32::MAX; MAX_CALL_ARGS];
     let mut n_consumed = 0usize;
+    // A temporary receiver is consumed by the init op.
+    if let Some(Op::InitMethodCall {
+        obj: Operand::Tmp(t),
+        ..
+    }) = code.ops.get(i)
+    {
+        if *t >= code.num_tmps {
+            return None;
+        }
+        tmps[0] = t.checked_shl(SLOT_SHIFT)?;
+        n_tmps = 1;
+    }
     let dst = loop {
         match code.ops.get(ci) {
             Some(Op::Send { src }) => {
