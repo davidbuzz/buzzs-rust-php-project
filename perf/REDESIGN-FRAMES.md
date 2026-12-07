@@ -3389,3 +3389,29 @@ run, all passing alone.
 
 Next by the census: `self::`/`parent::` static calls (no receiver,
 borrowed scopes: `plan_static_handles`), then temporary receivers.
+
+### Static calls take a simple shape too (7 Dec 2026)
+
+`Name::m()`, `self::`, `parent::` and `static::` calls with variable or
+literal arguments (the census's 114k `self::` group) now go through
+`call_simple_static`: the handles from `plan_static_handles` (counted,
+as the general path takes them: no new lifetime argument), the
+arguments and defaults as for `call_simple`, without `call_planned`'s
+other guards. The three shape flags became one `Shape` enum worked out
+by `simple_shape` (one match in `call_nonleaf`).
+
+| | before | after | C |
+|---|---|---|---|
+| `self::s($x, $y)` | 821 | 725 | 315 |
+| Laravel route:list / PHPUnit (two rounds) | 706.25M / 1,246.61M | 706.08M / 1,246.36M |
+| WordPress, three rounds (means) | 2,176.29M | 2,174.13M (**−0.10%**) |
+
+Test: the third case of `crates/php-vm/tests/simple_calls.rs` (late
+static binding forwarded by `self::`/`parent::`/`static::`, `parent::`
+instance calls with `$this`, one site reached from three classes,
+static variables, an instance method called statically).
+
+Over the day (base 0cd0a5bf -> now): WordPress 2,188.0M -> 2,174.1M
+(−0.64%); g() 708 -> 605, m() 832 -> 712, `self::s()` 821 -> 725.
+Next by the census: temporary receivers (`a()->m()`, ~106k), then
+fetched arguments (~111k) and variadics (~109k).
