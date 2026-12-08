@@ -394,10 +394,6 @@ optimization log these came from, with its landed-change tables, is git history:
   frame is missing for some functions. The leaf builtins called without a frame
   (`special::leaf`) print today what they printed with one; once this is fixed their call
   has to show as a frame too.
-- [ ] **A default expression is printed as written, not folded** (27 Nov):
-  `ReflectionParameter::__toString()` shows `[!true, ~1, +1, -PHP_INT_MAX]` where C, whose
-  compiler folds the constant parts, shows `[false, -2, 1, -PHP_INT_MAX]`
-  (`reflection/export.rs`, `export_const_expr_in`).
 - [ ] **Reflection of internal functions against C** (27 Nov;
   `crates/php-cli/tests/differential/refldiff.py` dumps every parameter of every internal
   function and method under both and compares). Of 5,594 parameters both know, 154 differ
