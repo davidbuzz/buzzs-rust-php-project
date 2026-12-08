@@ -430,10 +430,15 @@ optimization log these came from, with its landed-change tables, is git history:
   header callback when output sends the headers, the "output started at" location, the
   `ignore_user_abort` bailout) dates from 3 Nov, and every run `sapi/cli` test passes;
   check each and fix or remove it.
-- [ ] One `#[ignore]`d server test fails (before and after 8 Dec's header work; run:
-  `TEST_PHP_EXECUTABLE=<debug php> cargo test -p php-cli --test suite
-  php_cli_server_tests::server -- --ignored`): `filter_default_reaches_a_jit_server` (the
-  list of input sources now has `_ENV`).
+- [ ] `filter.default` filters per SAPI in php-src, ours filters whole arrays: the CLI runs
+  the input filter only on the five variables it registers itself (`PHP_SELF`,
+  `SCRIPT_NAME`, `SCRIPT_FILENAME`, `PATH_TRANSLATED`, `DOCUMENT_ROOT`), `php -S` only on the
+  request variables it registers (php_cli_server.c:606), both leave environment imports
+  (`php_import_environment_variables`, and `$_ENV`) raw and out of `INPUT_SERVER`; php-cgi
+  filters everything, `$_ENV` with `PARSE_ENV` (cgi_main.c:657). E.g. `FOO='<x>' php -n -d
+  filter.default=special_chars` gives `$_SERVER["FOO"]` `<x>` and `filter_input(INPUT_SERVER,
+  "FOO")` null in C, `&#60;x&#62;` and `<x>` here. Needs the SAPIs to tell ext/filter which
+  keys they register through the input filter.
 - [ ] opcache's own JIT (`opcache.jit=tracing|function`) reports "JIT is not available",
   so 5 `ext/opcache/tests/jit` tests skip (bug80426, gh13400, gh21710,
   preload_restart_function_jit, preload_restart_hot_counters). C's CLI default has it
