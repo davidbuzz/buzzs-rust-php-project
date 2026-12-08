@@ -1583,14 +1583,14 @@ impl A64 {
     /// The receiver in `x10`: its `lazy` cell unborrowed and empty, its
     /// `slots` cell unborrowed and at least `len` long.
     fn obj_state_checks(&mut self, _slots: &[u32], len: u32, jo: Target) {
-        for off in [
-            OBJ_LAZY.wrapping_add(REFCELL_BORROW),
-            OBJ_LAZY.wrapping_add(REFCELL_VALUE),
-            SLOTS_BORROW,
-        ] {
-            self.mem(true, Width::X, T0, RB, off);
-            self.cbnz_x(T0, jo);
-        }
+        // Not a lazy object: `tst w, #LAZY` (one set bit at `k`: the
+        // logical immediate with `imms` 0 and `immr` (32 - k) % 32).
+        self.mem(true, Width::W, T0, RB, OBJ_FLAGS);
+        let k = crate::object::oflags::LAZY.trailing_zeros();
+        self.put(0x7200_001F | (((32 - k) % 32) << 16) | (T0 << 5));
+        self.bcond(NE, jo);
+        self.mem(true, Width::X, T0, RB, SLOTS_BORROW);
+        self.cbnz_x(T0, jo);
         self.mem(true, Width::X, RA, RB, SLOTS_LEN);
         self.mov_imm(T0, i64::from(len));
         self.cmp_x(RA, T0);

@@ -958,7 +958,7 @@ impl Vm {
             if !key.matches(data, scope) {
                 return Probe::Miss;
             }
-            if key.flags & need != need || data.lazy.borrow().is_some() {
+            if key.flags & need != need || data.lazy_is_some() {
                 return Probe::Slow;
             }
             access(&key, obj, data, code)
@@ -1248,7 +1248,7 @@ impl Vm {
                             let fast_val = with_base_obj(frame, entry.base, |obj| {
                                 let data = object::data(obj);
                                 if Rc::as_ptr(&data.class) as usize == entry.class_addr
-                                    && data.lazy.borrow().is_none()
+                                    && data.lazy_is_none()
                                 {
                                     let slot = entry.slot as usize;
                                     if let Ok(slots) = data.slots.try_borrow() {
@@ -1305,7 +1305,7 @@ impl Vm {
         with_base_obj(frame, key.base, |obj| {
             let data = object::data(obj);
             if Rc::as_ptr(&data.class) as usize != key.class
-                || data.lazy.borrow().is_some()
+                || data.lazy_is_some()
                 || data
                     .dynamic
                     .borrow()
@@ -1435,7 +1435,7 @@ impl Vm {
             Some(key) if key.lit == lit && key.matches(data, scope_addr(frame)) => key,
             _ => self.prop_cache_fill_tail(pid, idx, obj, lit)?,
         };
-        if key.flags & need != need || data.lazy.borrow().is_some() {
+        if key.flags & need != need || data.lazy_is_some() {
             return None;
         }
         match access(&key, data, code, idx) {
@@ -1579,7 +1579,7 @@ impl Vm {
                                 let stored = with_base_obj(frame, base, |obj| {
                                     let data = object::data(obj);
                                     if Rc::as_ptr(&data.class) as usize == class_addr
-                                        && data.lazy.borrow().is_none()
+                                        && data.lazy_is_none()
                                     {
                                         if let Ok(mut slots) = data.slots.try_borrow_mut() {
                                             if let Some(cell) = slots.get_mut(slot) {
@@ -1833,7 +1833,7 @@ impl Vm {
         // have run an error handler that changed the object: the direct
         // store needs the property as it was, anything else goes through
         // the property handlers.
-        if accepts(key.accept, &new) && object::data(&obj).lazy.borrow().is_none() {
+        if accepts(key.accept, &new) && object::data(&obj).lazy_is_none() {
             let code: &OpArray = self.frame().code();
             let stored = with_value_mut(&key, object::data(&obj), code, |slot| {
                 store_over(slot, &new)

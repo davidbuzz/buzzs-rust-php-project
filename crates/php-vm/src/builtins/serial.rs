@@ -632,7 +632,7 @@ impl Serializer<'_> {
 fn serialize_table(vm: &mut Vm, o: &Obj) -> VmResult<ZArray> {
     const SKIP_INITIALIZATION_ON_SERIALIZE: i64 = 8;
     let skip = object::data(o)
-        .lazy
+        .lazy()
         .borrow()
         .as_ref()
         .is_some_and(|i| !i.initialized && i.options & SKIP_INITIALIZATION_ON_SERIALIZE != 0);

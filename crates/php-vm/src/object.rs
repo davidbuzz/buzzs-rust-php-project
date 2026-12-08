@@ -114,9 +114,6 @@ pub struct ObjectData {
     pub internal: RefCell<Option<Box<dyn Any>>>,
     /// `oflags`.
     pub flags: Cell<u32>,
-    /// Lazy-object state (`ReflectionClass::newLazyGhost()` & co). Boxed:
-    /// few objects are lazy, and inline it added ~70 bytes to every object.
-    pub lazy: RefCell<Option<Box<crate::lazy::LazyInfo>>>,
 }
 
 thread_local! {
@@ -138,7 +135,12 @@ impl ObjectData {
         // The flag says what the state's cell would: `Some` or being
         // changed (borrowed) only while it is set.
         let not_lazy = self.flags.get() & oflags::LAZY == 0;
-        debug_assert!(!not_lazy || self.lazy.try_borrow().is_ok_and(|l| l.is_none()));
+        debug_assert!(
+            !not_lazy
+                || !LAZY_INFO.with(|m| m
+                    .try_borrow()
+                    .is_ok_and(|m| m.contains_key(&self.handle.get())))
+        );
         not_lazy
     }
 
@@ -228,6 +230,117 @@ impl ObjectData {
                 f & !oflags::UNSET
             });
         }
+    }
+}
+
+/// A lazy object's state ([`ObjectData::lazy`]).
+pub type LazyCell = Rc<RefCell<Option<Box<crate::lazy::LazyInfo>>>>;
+
+thread_local! {
+    /// The lazy-object state (`ReflectionClass::newLazyGhost()` & co) of
+    /// the objects flagged [`oflags::LAZY`], by handle: few objects are
+    /// lazy, and inline the cell took 16 bytes of every object.
+    /// Each entry also holds the address of its object's data, so that a
+    /// late drop never removes the entry of a reused handle.
+    static LAZY_INFO: RefCell<HashMap<u32, (usize, LazyCell)>> = RefCell::new(HashMap::new());
+    /// The empty state every other object reads.
+    static NO_LAZY: LazyCell = Rc::new(RefCell::new(None));
+}
+
+/// Takes a freed object's [`LAZY_INFO`] entry out.
+#[cold]
+#[inline(never)]
+fn take_lazy(handle: u32, addr: usize) -> Option<LazyCell> {
+    LAZY_INFO
+        .try_with(|m| {
+            let mut m = m.try_borrow_mut().ok()?;
+            if m.get(&handle).is_some_and(|(a, _)| *a == addr) {
+                m.remove(&handle).map(|(_, c)| c)
+            } else {
+                None
+            }
+        })
+        .ok()
+        .flatten()
+}
+
+impl Drop for ObjectData {
+    /// Every way an object's data goes drops its lazy-object state with
+    /// it, as the inline cell did.
+    fn drop(&mut self) {
+        if self.flags.get() & oflags::LAZY != 0 {
+            let addr = std::ptr::from_ref(self) as usize;
+            drop(take_lazy(self.handle.get(), addr));
+        }
+    }
+}
+
+impl ObjectData {
+    /// The object's lazy-object state: its own cell while it is flagged
+    /// [`oflags::LAZY`] and has one, else a shared empty cell (never
+    /// written: [`ObjectData::set_lazy`] stores state).
+    #[must_use]
+    pub fn lazy(&self) -> LazyCell {
+        if self.flags.get() & oflags::LAZY != 0 {
+            if let Some(c) = LAZY_INFO.with(|m| {
+                m.borrow()
+                    .get(&self.handle.get())
+                    .map(|(_, c)| Rc::clone(c))
+            }) {
+                return c;
+            }
+        }
+        NO_LAZY.with(Rc::clone)
+    }
+
+    /// Whether the object has lazy-object state (or its cell is borrowed).
+    #[inline]
+    #[must_use]
+    pub fn lazy_is_some(&self) -> bool {
+        self.flags.get() & oflags::LAZY != 0
+            && self.lazy().try_borrow().map_or(true, |l| l.is_some())
+    }
+
+    /// Whether the object has no lazy-object state (its cell borrowed
+    /// counts as having one only for [`ObjectData::lazy_unborrowed_none`]).
+    #[inline]
+    #[must_use]
+    pub fn lazy_is_none(&self) -> bool {
+        self.flags.get() & oflags::LAZY == 0 || self.lazy().borrow().is_none()
+    }
+
+    /// Whether the object has no lazy-object state and its cell is not
+    /// borrowed.
+    #[inline]
+    #[must_use]
+    pub fn lazy_unborrowed_none(&self) -> bool {
+        self.flags.get() & oflags::LAZY == 0 || self.lazy().try_borrow().is_ok_and(|l| l.is_none())
+    }
+
+    /// Stores the object's lazy-object state, the caller having set
+    /// [`oflags::LAZY`] (the old state is dropped after the store, outside
+    /// any borrow); `None` removes its cell.
+    pub fn set_lazy(&self, v: Option<Box<crate::lazy::LazyInfo>>) {
+        let handle = self.handle.get();
+        let addr = std::ptr::from_ref(self) as usize;
+        let cell = LAZY_INFO.with(|m| {
+            let mut m = m.borrow_mut();
+            match (m.get(&handle), &v) {
+                (Some((_, c)), _) => Some(Rc::clone(c)),
+                (None, Some(_)) => Some(Rc::clone(
+                    &m.entry(handle)
+                        .or_insert_with(|| (addr, LazyCell::default()))
+                        .1,
+                )),
+                (None, None) => None,
+            }
+        });
+        let Some(cell) = cell else { return };
+        let old = std::mem::replace(&mut *cell.borrow_mut(), v);
+        if cell.borrow().is_none() {
+            LAZY_INFO.with(|m| m.borrow_mut().remove(&handle));
+        }
+        drop(old);
     }
 }
 
@@ -858,7 +971,11 @@ pub(crate) fn free_object_storage() {
             .unwrap_or_default();
         let dynamic = d.dynamic.try_borrow_mut().ok().and_then(|mut t| t.take());
         let internal = d.internal.try_borrow_mut().ok().and_then(|mut t| t.take());
-        let lazy = d.lazy.try_borrow_mut().ok().and_then(|mut t| t.take());
+        let lazy = if d.flags.get() & oflags::LAZY != 0 {
+            take_lazy(d.handle.get(), std::ptr::from_ref(d) as usize)
+        } else {
+            None
+        };
         if d.flags.get() & oflags::INLINE_NATIVE != 0 {
             // SAFETY: `oflags::INLINE_NATIVE` guarantees `slots.first` holds `InlineNativeOps`.
             unsafe {
@@ -977,6 +1094,7 @@ fn free_object(d: &mut ObjectData, slots: &mut [Option<Value>], cell: usize) {
         && flags & oflags::UNSET == 0
         && d.dynamic.get_mut().is_none()
         && d.internal.get_mut().is_none()
+        && flags & oflags::LAZY == 0
         && slots.iter().all(owns_nothing);
     if flags & oflags::GC_BUFFERED != 0 {
         // `GC_REMOVE_FROM_BUFFER`: an object that was `$this` of a
@@ -1203,7 +1321,7 @@ pub(crate) fn reuse_for_new(
         || cls.has_destructor()
         || d.dynamic.try_borrow().map_or(true, |t| t.is_some())
         || d.internal.try_borrow().map_or(true, |t| t.is_some())
-        || d.lazy.try_borrow().map_or(true, |t| t.is_some())
+        || d.lazy_is_some()
     {
         return None;
     }
@@ -1339,7 +1457,6 @@ fn new_defaults<const N: usize>(class: Rc<Class>, defaults: &[Option<Value>; N])
                     dynamic: RefCell::new(None),
                     internal: RefCell::new(None),
                     flags: Cell::new(0),
-                    lazy: RefCell::new(None),
                 });
             })
         };
@@ -1491,7 +1608,6 @@ fn new_block<const N: usize>(class: Rc<Class>, fill: Fill<'_>) -> Obj {
                     dynamic: RefCell::new(None),
                     internal: RefCell::new(None),
                     flags: Cell::new(0),
-                    lazy: RefCell::new(None),
                 });
             })
         };
@@ -1874,7 +1990,6 @@ pub fn new_native_object<T: 'static>(class: Rc<Class>, state: T, has_gc: bool) -
                     dynamic: RefCell::new(None),
                     internal: RefCell::new(None),
                     flags: Cell::new(flags),
-                    lazy: RefCell::new(None),
                 });
                 ptr::addr_of_mut!((*block).state).write(RefCell::new(Some(state)));
             })
@@ -2231,7 +2346,9 @@ mod tests {
     #[test]
     fn object_data_is_a_compact_cell_payload() {
         use std::mem::{align_of, offset_of, size_of};
-        assert!(size_of::<ObjectData>() <= 96);
+        // 80: with the 32 B header and 16 B slots, an object of 9 slots
+        // (Symfony's `Route`) fits the 256-byte size class.
+        assert!(size_of::<ObjectData>() <= 80);
         assert_eq!(align_of::<ObjectData>(), 8);
         assert_eq!(size_of::<Option<Value>>(), 16);
         assert_eq!(size_of::<Slots>(), 24);

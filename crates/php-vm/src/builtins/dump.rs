@@ -919,7 +919,7 @@ fn var_dump_object(
     let _held = zv.map(|_| HeldMark::new());
     if zv.is_some()
         && !crate::object::data(o)
-            .lazy
+            .lazy()
             .borrow()
             .as_ref()
             .is_some_and(|info| info.proxy && info.initialized)

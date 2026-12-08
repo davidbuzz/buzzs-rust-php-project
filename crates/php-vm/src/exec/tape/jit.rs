@@ -357,12 +357,11 @@ const OBJ_SLOTS: u32 = OBJ_PAYLOAD + std::mem::offset_of!(crate::object::ObjectD
 const SLOTS_BORROW: u32 = OBJ_SLOTS + crate::object::SLOTS_BORROW_OFF as u32;
 const SLOTS_FIRST: u32 = OBJ_SLOTS + crate::object::SLOTS_FIRST_OFF as u32;
 const SLOTS_LEN: u32 = OBJ_SLOTS + crate::object::SLOTS_LEN_OFF as u32;
-/// Byte offset of `ObjectData::lazy` (the inline
-/// `RefCell<Option<Box<LazyInfo>>>`): `None` is a null pointer, and a
-/// borrowed cell has a non-null borrow source.
-const OBJ_LAZY: u32 = OBJ_PAYLOAD + std::mem::offset_of!(crate::object::ObjectData, lazy) as u32;
-/// Inside an inline `RefCell<T>`: the borrow source at 0, the value at 8.
-const REFCELL_BORROW: u32 = 0;
+/// Byte offset of `ObjectData::flags` (a `u32`): an object with
+/// `oflags::LAZY` set may have lazy-object state, which guards leave to
+/// the interpreter.
+const OBJ_FLAGS: u32 = OBJ_PAYLOAD + std::mem::offset_of!(crate::object::ObjectData, flags) as u32;
+/// Inside an inline `RefCell<T>`: the value at 8 (the borrow source at 0).
 const REFCELL_VALUE: u32 = 8;
 /// `Option::None` of a slot: a `Value` tag never reaches it. Which byte
 /// the compiler picks for the niche is its choice (9, the first value
@@ -8470,6 +8469,13 @@ impl Emitter {
         self.put(&[REX_W, 0x85, 0xC0]);
     }
 
+    /// `test dword [r9 + disp32], imm32` (`41 F7 81 d32 imm32`).
+    fn testl_r9(&mut self, off: u32, imm: u32) {
+        self.put(&[REX | REX_B, 0xF7, 0x81]);
+        self.put(&off.to_le_bytes());
+        self.put(&imm.to_le_bytes());
+    }
+
     /// `cmp qword [r9 + disp32], imm8` (`49 83 B9 d32 imm8`).
     fn cmpq_r9(&mut self, off: u32, imm: i8) {
         self.put(&[REX_W | REX_B, 0x83, 0xB9]);
@@ -9315,10 +9321,8 @@ impl Emitter {
         if let (false, Some((rk, roff, _))) = (cp.prop_slots.is_empty(), cp.recv) {
             let jo = Target::Side(cp.callove);
             self.load_receiver_r9(rk, roff);
-            self.cmpq_r9(OBJ_LAZY.wrapping_add(REFCELL_BORROW), 0);
-            self.jcc(0x85, jo); // jne: borrowed
-            self.cmpq_r9(OBJ_LAZY.wrapping_add(REFCELL_VALUE), 0);
-            self.jcc(0x85, jo); // jne: lazy properties present
+            self.testl_r9(OBJ_FLAGS, crate::object::oflags::LAZY);
+            self.jcc(0x85, jo); // jne: a lazy object
             self.cmpq_r9(SLOTS_BORROW, 0);
             self.jcc(0x85, jo); // jne: borrowed
             let top = cp.prop_slots.iter().copied().max().unwrap_or(0);
@@ -9805,10 +9809,8 @@ impl Emitter {
                             // takes the slow path. `try_borrow` only fails on a nonzero
                             // borrow state, so comparing against 0 is stricter than needed,
                             // never looser.
-        self.cmpq_r9(OBJ_LAZY.wrapping_add(REFCELL_BORROW), 0);
-        self.jcc(0x85, jo); // jne: borrowed
-        self.cmpq_r9(OBJ_LAZY.wrapping_add(REFCELL_VALUE), 0);
-        self.jcc(0x85, jo); // jne: lazy properties present
+        self.testl_r9(OBJ_FLAGS, crate::object::oflags::LAZY);
+        self.jcc(0x85, jo); // jne: a lazy object
                             // The `slots` cell must be unborrowed (a live borrow could make
                             // this read alias one that panics) and long enough for the slot
                             // (a slot count shrunk by... never happens, but an entry filled

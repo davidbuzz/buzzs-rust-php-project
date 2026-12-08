@@ -275,7 +275,7 @@ impl Vm {
             return false;
         }
         self.prop_guards.contains(o.handle(), name, kind)
-            || object::data(o).lazy.borrow().as_ref().is_some_and(|info| {
+            || object::data(o).lazy().borrow().as_ref().is_some_and(|info| {
                 info.proxy
                     && info.initialized
                     && info.instance.as_ref().is_some_and(|instance| {
@@ -289,7 +289,7 @@ impl Vm {
                 .filter_map(|f| f.this())
                 .any(|this| {
                     object::data(this)
-                        .lazy
+                        .lazy()
                         .try_borrow()
                         .ok()
                         .as_deref()
@@ -384,7 +384,7 @@ impl Vm {
                 **n == pi.name
                     && f.this().is_some_and(|t| {
                         Obj::ptr_eq(t, o)
-                            || object::data(t).lazy.borrow().as_ref().is_some_and(|i| {
+                            || object::data(t).lazy().borrow().as_ref().is_some_and(|i| {
                                 i.proxy
                                     && i.initialized
                                     && i.instance.as_ref().is_some_and(|x| Obj::ptr_eq(x, o))
@@ -400,7 +400,7 @@ impl Vm {
     /// initializes the object first, an initialized proxy forwards to its
     /// real instance.
     fn lazy_backing(&mut self, o: &Obj, pi: &PropInfo) -> VmResult<Obj> {
-        let lazy = object::data(o).lazy.borrow().as_ref().is_some_and(|i| {
+        let lazy = object::data(o).lazy().borrow().as_ref().is_some_and(|i| {
             if i.initialized {
                 i.proxy
             } else {
@@ -494,7 +494,7 @@ impl Vm {
             || cls.magic.set.is_some()
             || cls.magic.isset.is_some()
             || cls.magic.unset.is_some()
-            || data.lazy.borrow().is_some()
+            || data.lazy_is_some()
             || data.dynamic.borrow().is_some()
         {
             return None;
@@ -531,7 +531,7 @@ impl Vm {
     ) -> Option<usize> {
         let data = object::data(o);
         let cls = &data.class;
-        if cls.hooks.is_some() || data.lazy.borrow().is_some() {
+        if cls.hooks.is_some() || data.lazy_is_some() {
             return None;
         }
         let pi = cls.prop_map.get(name)?;
@@ -673,7 +673,7 @@ impl Vm {
         if self.reads_through_magic(o, name, mode) {
             return self.magic_read(o, name, mode);
         }
-        if object::data(o).lazy.borrow().is_some()
+        if object::data(o).lazy_is_some()
             && !object::class_of(o).prop_map.contains_key(name)
             && !object::data(o)
                 .dynamic
@@ -807,7 +807,7 @@ impl Vm {
     fn reads_through_magic(&self, o: &Obj, name: &ZStr, mode: FetchMode) -> bool {
         let data = object::data(o);
         let cls = &data.class;
-        if cls.magic.get.is_none() || cls.hooks.is_some() || data.lazy.borrow().is_some() {
+        if cls.magic.get.is_none() || cls.hooks.is_some() || data.lazy_is_some() {
             return false;
         }
         let b = name.as_bytes();
@@ -1600,7 +1600,7 @@ impl Vm {
             || name.as_bytes().first() == Some(&0)
             || cls.find_static(name.as_bytes()).is_some()
             || self.has_magic(o, name, G_GET)
-            || object::data(o).lazy.borrow().is_some()
+            || object::data(o).lazy_is_some()
         {
             return Ok(None);
         }
@@ -2664,7 +2664,7 @@ impl Vm {
         let d = object::data(o);
         if !d.class.props.is_empty()
             || d.flags.get() & (oflags::PROP_ORDER | oflags::STALE_PROPS) != 0
-            || d.lazy.borrow().is_some()
+            || d.lazy_is_some()
         {
             return None;
         }
@@ -2908,7 +2908,7 @@ pub(crate) fn clone_plain_raw(o: &Obj) -> Option<Obj> {
                 | oflags::STALE_PROPS
                 | oflags::INLINE_NATIVE)
             != 0
-        || d.lazy.borrow().is_some()
+        || d.lazy_is_some()
         || d.internal.borrow().is_some()
     {
         return None;

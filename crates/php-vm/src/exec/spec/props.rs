@@ -145,9 +145,7 @@ fn with_hit_obj<R>(
         }
     };
     let od = object::data(obj);
-    if Rc::as_ptr(&od.class) as usize != hit.class
-        || !od.lazy.try_borrow().is_ok_and(|l| l.is_none())
-    {
+    if Rc::as_ptr(&od.class) as usize != hit.class || !od.lazy_unborrowed_none() {
         return None;
     }
     access(od)
@@ -207,9 +205,7 @@ fn hit_data<'a>(f: &'a Frame, hit: &Hit) -> Option<&'a ObjectData> {
         }
     };
     let od = object::data(obj);
-    if Rc::as_ptr(&od.class) as usize != hit.class
-        || !od.lazy.try_borrow().is_ok_and(|l| l.is_none())
-    {
+    if Rc::as_ptr(&od.class) as usize != hit.class || !od.lazy_unborrowed_none() {
         return None;
     }
     Some(od)
@@ -2746,7 +2742,7 @@ fn read_tail_hit(f: &Frame, idx: usize, lit: u32, obj: &Obj) -> Option<Value> {
         }
         (e.slot as usize, e.flags)
     };
-    if !od.lazy.try_borrow().is_ok_and(|l| l.is_none()) {
+    if !od.lazy_unborrowed_none() {
         return None;
     }
     let dyn_prop = if flags & PC_DYN == 0 {
@@ -2871,7 +2867,7 @@ fn tail_hit(f: &Frame, idx: usize, lit: u32, obj: &Obj, want: u16) -> Option<Hit
             flags: e.flags,
         }
     };
-    if !od.lazy.try_borrow().is_ok_and(|l| l.is_none()) {
+    if !od.lazy_unborrowed_none() {
         return None;
     }
     Some(hit)
