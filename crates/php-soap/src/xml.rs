@@ -1590,11 +1590,7 @@ mod tests {
         // the document is malformed before the depth check sees it.
         match Doc::parse(&deep).unwrap_err() {
             ParseFailure::TooDeep => {}
-            ParseFailure::Malformed(_)
-                if php_libxml::raw::loaded_version()
-                    .parse::<i64>()
-                    .unwrap_or(0)
-                    >= 21300 => {}
+            ParseFailure::Malformed(_) if php_libxml::constants::libxml_version() >= 21300 => {}
             ParseFailure::Malformed(m) => panic!("{m:?}"),
         }
         let d = Doc::parse(b"<!DOCTYPE a><a/>").unwrap();

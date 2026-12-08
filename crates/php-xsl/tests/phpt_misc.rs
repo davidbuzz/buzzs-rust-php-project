@@ -808,7 +808,7 @@ fn bug71540_unknown_xpath_function() {
     // (2.15 here); the warning below and the aborted result remain.
     assert!(
         text.contains("xmlXPathCompOpEval: function test not found")
-            || php_libxml::raw::loaded_version().parse::<i64>().unwrap_or(0) >= 21300,
+            || php_libxml::constants::libxml_version() >= 21300,
         "{text}"
     );
     assert!(text.contains("Unregistered function"), "{text}");
