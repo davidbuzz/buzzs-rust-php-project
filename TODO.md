@@ -419,9 +419,13 @@ optimization log these came from, with its landed-change tables, is git history:
   `ini_set()`). The server ends only for `oom_hard_limit_exceeded*`, which past the hard limit
   kill C's process too (`Termsig=9`); every soft-limit script ends just its request. The
   earlier deaths seen were a debug build outrunning the client's timeout.
-- [ ] The shared-server check (every php-src test script in order on one `php -S`, against
-  fresh servers) last showed, besides 11 differences C's own `php -S` has too:
-  `Zend/tests/gc/bug70805*`, `generators/gh9801`. Run it again.
+- [x] The shared-server check's leftovers (8 Dec, release build, ours and master's `php -S`):
+  `Zend/tests/gc/bug70805*` now match master on a shared server. `generators/gh9801` (endless
+  `yield from` recursion under `memory_limit=16m`) gives line 4 on a server that already
+  holds memory and line 3 (as C) on a fresh one or the CLI: which allocation of the
+  recursion crosses the limit depends on the starting usage. C's generator creation (line 3)
+  is far larger than its call frame, so it nearly always crosses there; ours are closer in
+  size. A memory-accounting difference, not a server one; left.
 - [ ] `php -S` (CLI built-in web server row): its "Missing" note (session cookies, the
   header callback when output sends the headers, the "output started at" location, the
   `ignore_user_abort` bailout) dates from 3 Nov, and every run `sapi/cli` test passes;
