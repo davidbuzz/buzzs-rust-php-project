@@ -57,6 +57,7 @@ mod php_cli_tests {
     mod release;
     mod server_client_abort;
     mod socket_peek;
+    mod spl_constant_defaults;
     mod static_property_writes;
     mod std_stream_descriptors;
     mod stream_read_all_stats;
