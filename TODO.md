@@ -380,8 +380,12 @@ optimization log these came from, with its landed-change tables, is git history:
   the default 128M under us; C peaks at 119 MB, we at 142 MB. Fixed so far: the AST's
   array item (key boxed, compile peak of the generated file 91.1 -> 69.6 MB, C 64.7) and
   SPL objects (file state boxed, `ArrayObject` 1,130 -> 394 bytes, C 298). Left:
-  a bare `stdClass` costs 205 bytes against C's 78 (an object with 7 declared
-  properties 282 vs 186), 32,770 `Route` objects +16.5 MB vs +11.6 MB, and the
+  a bare object costs 128 bytes against C's 40 (`577a3abb` took it from 160 by
+  moving the unset flags to a side table; a block is 32 B header + 96 B `ObjectData`
+  + 16 B a slot, rounded to 32-byte size classes, so objects with an odd slot count
+  gained nothing: 8 more bytes would need the `Slots` borrow/len as 32-bit, which the
+  x86-64 and AArch64 JITs read as 64-bit, or the header's 16-byte `TypeId` as a
+  reference), 32,770 `Route` objects +16.5 MB vs +11.6 MB, and the
   dumper's peak above what it keeps is ~17 MB vs C's ~9 MB. The Symfony checkout with
   tests is /home/agora/sf-src (`boot.php` puts its components ahead of the Laravel
   vendor); HtmlSanitizer's TextSanitizer tests pass (628/628, as C), and the Routing
