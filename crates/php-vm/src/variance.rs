@@ -1045,7 +1045,7 @@ fn check_property_variance(vm: &Vm, cls: &Rc<Class>, out: &mut ClassCheck) {
         if let Some(setter) = child.hooks.as_ref().and_then(|h| h.set.as_ref()) {
             if let Some(param) = setter.params.first() {
                 let mut accepted = (**child).clone();
-                accepted.ty.clone_from(&param.ty);
+                accepted.ty = param.ty.as_deref().cloned();
                 let setter_scope = setter
                     .class_name
                     .as_ref()
@@ -1109,7 +1109,7 @@ fn check_hook_variance(vm: &Vm, cls: &Rc<Class>, out: &mut ClassCheck) {
                     if child.hooks.as_ref().is_none_or(|h| h.set.is_none()) {
                         if let Some(param) = proto_set.params.first() {
                             let mut accepted = (**proto).clone();
-                            accepted.ty.clone_from(&param.ty);
+                            accepted.ty = param.ty.as_deref().cloned();
                             let need = param.ty.as_ref().map_or_else(
                                 || "mixed".to_string(),
                                 |ty| ty.display(None, None, None),

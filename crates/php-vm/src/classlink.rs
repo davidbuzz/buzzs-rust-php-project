@@ -1197,7 +1197,7 @@ impl Vm {
             ret: Option<&crate::types::TypeDecl>,
             out: &mut Vec<Vec<u8>>,
         ) {
-            let types = params.iter().filter_map(|p| p.ty.as_ref()).chain(ret);
+            let types = params.iter().filter_map(|p| p.ty.as_deref()).chain(ret);
             for t in types {
                 for n in t.classes.iter().chain(t.intersections.iter().flatten()) {
                     out.push(n.as_bytes().to_ascii_lowercase());

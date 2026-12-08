@@ -234,7 +234,7 @@ fn finish(e: &Entry, res: &lower::Resolver<'_>) -> Done {
             .func
             .params
             .iter()
-            .map(|p| passes::decl_type(p.ty.as_ref()))
+            .map(|p| passes::decl_type(p.ty.as_deref()))
             .collect(),
         by_ref: e.func.params.iter().map(|p| p.by_ref).collect(),
         bound: e.func.uses.iter().map(|u| (u.cv, u.by_ref)).collect(),

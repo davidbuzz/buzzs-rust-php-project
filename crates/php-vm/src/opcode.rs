@@ -1553,8 +1553,9 @@ pub struct ParamInfo {
     pub by_ref: bool,
     /// Variadic parameter.
     pub variadic: bool,
-    /// Declared type.
-    pub ty: Option<TypeDecl>,
+    /// Declared type. Boxed: a `TypeDecl` is 104 bytes, and inline every
+    /// parameter paid for it (192 bytes a parameter instead of 96).
+    pub ty: Option<Box<TypeDecl>>,
     /// Whether a default exists (optional parameter).
     pub has_default: bool,
     /// Default value as source text for messages/reflection.
@@ -1590,7 +1591,7 @@ impl ParamInfo {
     /// (`zend_null_arg_deprecated` reads `arg_info->type`) and in
     /// Reflection, the parsed one in a zpp `TypeError`.
     pub fn arginfo_type(&self) -> Option<std::borrow::Cow<'_, TypeDecl>> {
-        let ty = self.ty.as_ref()?;
+        let ty = self.ty.as_deref()?;
         if self.promote & (ZPP_NUMBER | ZPP_NOT_NULL) == 0 {
             return Some(std::borrow::Cow::Borrowed(ty));
         }

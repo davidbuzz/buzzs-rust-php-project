@@ -763,7 +763,7 @@ impl Compiler<'_> {
                 name: ZStr::from(p.name.name.as_ref()),
                 by_ref: p.by_ref,
                 variadic: p.variadic,
-                ty,
+                ty: ty.map(Box::new),
                 has_default: p.default.is_some(),
                 default_text: p.default.as_ref().map(|d| self.const_expr_text(d)),
                 promote,

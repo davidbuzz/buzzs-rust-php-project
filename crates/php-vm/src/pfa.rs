@@ -209,7 +209,7 @@ impl Vm {
                 name: ZStr::from("arguments"),
                 by_ref: false,
                 variadic: true,
-                ty: Some(crate::types::TypeDecl::mixed()),
+                ty: Some(Box::new(crate::types::TypeDecl::mixed())),
                 has_default: false,
                 default_text: None,
                 promote: 0,

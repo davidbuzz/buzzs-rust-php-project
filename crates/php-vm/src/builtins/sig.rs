@@ -669,7 +669,7 @@ pub fn parse_sig_borrowed(sig: &str) -> Sig<&str> {
             name: ZStr::from(p.name),
             by_ref: p.by_ref,
             variadic: p.variadic,
-            ty,
+            ty: ty.map(Box::new),
             has_default: p.default.is_some(),
             default_text: p.default.map(str::to_string),
             promote: p.native,
@@ -880,7 +880,7 @@ mod marker_tests {
         assert_eq!(declared.as_deref(), Some("float"));
         assert_eq!(
             num.ty
-                .as_ref()
+                .as_deref()
                 .map(crate::types::TypeDecl::to_php_string)
                 .as_deref(),
             Some("int|float")

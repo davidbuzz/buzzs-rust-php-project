@@ -454,7 +454,7 @@ fn shape_of(e: &Entry) -> passes::FuncShape {
             .func
             .params
             .iter()
-            .map(|p| passes::decl_type(p.ty.as_ref()))
+            .map(|p| passes::decl_type(p.ty.as_deref()))
             .collect(),
         by_ref: e.func.params.iter().map(|p| p.by_ref).collect(),
         bound: e.func.uses.iter().map(|u| (u.cv, u.by_ref)).collect(),
@@ -2477,7 +2477,7 @@ fn op_type(
             else {
                 return (t::UNKNOWN, None);
             };
-            let (mut ty, mut ce) = convert_type(f.res, p.ty.as_ref());
+            let (mut ty, mut ce) = convert_type(f.res, p.ty.as_deref());
             if p.by_ref {
                 ty |= t::REF;
                 ce = None;

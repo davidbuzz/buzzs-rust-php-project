@@ -193,7 +193,7 @@ mod type_of_tests {
     fn compiled(ty: &str) -> Option<TypeDecl> {
         compiled_function(
             &format!("<?php function __zend_test_type_probe({ty} $x) {{}}"),
-            |f| f.params.first()?.ty.clone(),
+            |f| f.params.first()?.ty.as_deref().cloned(),
         )
     }
 
