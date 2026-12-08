@@ -335,7 +335,13 @@ optimization log these came from, with its landed-change tables, is git history:
   (`cache:clear` of the Symfony demo), were one fault, fixed since: the optimizer folded
   `$key ?? 0` in an arrow function as if the captured `$key` were an undefined local. The
   job runs with `opcache.enable_cli=1`, so it is the one place where whole applications
-  run through the optimizer. Open, to be read again from the next run's log:
+  run through the optimizer. Open, to be read again from the next run's log. (8 Dec,
+  re-checked by hand against 8.5 with and without `opcache.enable_cli`, all the same now:
+  Laravel `Collection::sortBy()` with several keys / closures, `Closure` instantiation through
+  Reflection, Symfony Intl's `GzipStreamWrapper::require()` of small and 260 KB `.php.gz`
+  maps and its `url_stat` warnings, and the string form of an attribute with `new
+  MissingClass` in eval'd and deleted files. Probably fixed since 27 Nov; confirm from the
+  next nightly.)
   - `mysqli.default_socket` has no default here, where `/usr/bin/php8.5` (Debian's build)
     has `/var/run/mysqld/mysqld.sock`, the default our `pdo_mysql.default_socket` already
     has. `mysqli_connect('localhost', ...)` therefore fails here ("No such file or
