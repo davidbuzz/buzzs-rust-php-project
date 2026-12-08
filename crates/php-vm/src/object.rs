@@ -1533,8 +1533,32 @@ impl Fill<'_> {
     }
 }
 
-/// Creates the object in the smallest block that holds its slots (the size
-/// classes waste at most a fifth of the room above eight slots).
+/// The slot counts of the blocks [`create`] makes above eight slots: each
+/// fills one of the allocator's size classes exactly (`BLOCK_BASE` + 16 B a
+/// slot = [`LARGE_BLOCK_BINS`], checked when compiling), as the allocator rounds
+/// a block up to its class anyway. Rounded to other counts, a block wasted
+/// the slot rounding and the class rounding both (9 slots took 320 bytes).
+const LARGE_BLOCKS: [usize; 9] = [9, 13, 17, 21, 25, 33, 41, 49, 57];
+
+/// `ZEND_MM_BINS_INFO` (`Zend/zend_alloc.h`) from 256 bytes, the size
+/// classes of php-memlimit's heap that [`LARGE_BLOCKS`] fill.
+const LARGE_BLOCK_BINS: [usize; 9] = [256, 320, 384, 448, 512, 640, 768, 896, 1024];
+
+// Checked when compiling: a change to the block's fixed part must pick
+// the slot counts again.
+const _: () = {
+    let slot = std::mem::size_of::<Option<Value>>();
+    assert!(BLOCK_BASE + 8 * slot <= 256 - 16);
+    assert!(LARGE_BLOCKS[LARGE_BLOCKS.len() - 1] < MAX_INLINE);
+    let mut i = 0;
+    while i < LARGE_BLOCKS.len() {
+        assert!(BLOCK_BASE + LARGE_BLOCKS[i] * slot == LARGE_BLOCK_BINS[i]);
+        i += 1;
+    }
+};
+
+/// Creates the object in the smallest block that holds its slots: exact up
+/// to eight slots, then the next of [`LARGE_BLOCKS`].
 #[inline]
 fn create(class: Rc<Class>, fill: Fill<'_>) -> Obj {
     match fill.len() {
@@ -1546,15 +1570,16 @@ fn create(class: Rc<Class>, fill: Fill<'_>) -> Obj {
         6 => new_block::<6>(class, fill),
         7 => new_block::<7>(class, fill),
         8 => new_block::<8>(class, fill),
-        9..=10 => new_block::<10>(class, fill),
-        11..=12 => new_block::<12>(class, fill),
-        13..=16 => new_block::<16>(class, fill),
-        17..=20 => new_block::<20>(class, fill),
-        21..=24 => new_block::<24>(class, fill),
-        25..=32 => new_block::<32>(class, fill),
-        33..=40 => new_block::<40>(class, fill),
-        41..=48 => new_block::<48>(class, fill),
-        49..=MAX_INLINE => new_block::<MAX_INLINE>(class, fill),
+        9 => new_block::<9>(class, fill),
+        10..=13 => new_block::<13>(class, fill),
+        14..=17 => new_block::<17>(class, fill),
+        18..=21 => new_block::<21>(class, fill),
+        22..=25 => new_block::<25>(class, fill),
+        26..=33 => new_block::<33>(class, fill),
+        34..=41 => new_block::<41>(class, fill),
+        42..=49 => new_block::<49>(class, fill),
+        50..=57 => new_block::<57>(class, fill),
+        58..=MAX_INLINE => new_block::<MAX_INLINE>(class, fill),
         // No slots, or more than fit inline (a buffer of their own).
         _ => new_block::<0>(class, fill),
     }
