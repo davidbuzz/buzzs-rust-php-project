@@ -397,15 +397,15 @@ optimization log these came from, with its landed-change tables, is git history:
   vendor); HtmlSanitizer's TextSanitizer tests pass (628/628, as C), and the Routing
   suite gives C's failure list except this one test.
 - [ ] **Memory per compiled function** (8 Dec). Statements cost about what C's do
-  (127 vs 113 bytes for `$a = $b + $c * 1;`), but a function costs ~1,480 bytes
-  against C's 437 (a method 1,600 vs 612; from ~1,930 on 8 Dec: `2c1ebbe8` boxed the
-  return type, `0e7900fd` keeps the run-time caches as boxed slices, `a29a3a8e` boxes
-  the op array's rarely used tables): loading `Illuminate\Support\Collection` takes
-  1,125 KB vs 583 KB, Carbon 5.2 MB vs 3.4 MB, so a Laravel request starts
+  (127 vs 113 bytes for `$a = $b + $c * 1;`), but a function with one
+  parameter costs ~1,385 bytes against C's 437 (a method 1,500 vs 612; from ~1,930 on
+  8 Dec: `2c1ebbe8` boxed the return type, `0e7900fd` keeps the run-time caches as
+  boxed slices, `a29a3a8e` boxes the op array's rarely used tables, `bdcdbaab` boxes
+  each parameter's type, 96 bytes a parameter): loading `Illuminate\Support\Collection`
+  takes 1,082 KB vs 583 KB, Carbon 5.1 MB vs 3.4 MB, so a Laravel request starts
   ~2 MB higher. Per function: `UserFunction` 240 bytes (after `2c1ebbe8` boxed its
   104-byte return type), `Code` (its eleven caches are boxed slices since `0e7900fd`, 24 bytes each
-  inline), `OpArray` 224 (256 class, since `a29a3a8e`), `ParamInfo` 192 per parameter (an inline 104-byte
-  `Option<TypeDecl>`). Measure with a file of 2,000 `function fN($x) { return $x; }`.
+  inline), `OpArray` 224 (256 class, since `a29a3a8e`), `ParamInfo` 96 per parameter (since `bdcdbaab`). Measure with a file of 2,000 `function fN($x) { return $x; }`.
 - [ ] **The stack trace of a memory-limit fatal** (27 Nov; mostly fixed 8 Dec, `43476605`).
   C (8.5 and master, checked with a master build: one frame, then `{main}`; master's
   `skip_frame` stops on `ZEND_HAS_OOM()`) lists the builtin that ran into the limit, with
