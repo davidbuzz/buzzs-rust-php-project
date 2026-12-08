@@ -416,35 +416,15 @@ optimization log these came from, with its landed-change tables, is git history:
   function (`#0 t.php(3): f(2)` where C has `str_repeat('x', 100)`): its pending violation is
   raised at the next instruction; it would need the call's frame made when one is pending.
 - [ ] **Reflection of internal functions against C** (27 Nov;
-  `crates/php-cli/tests/differential/refldiff.py` dumps every parameter of every internal
-  function and method under both and compares). Of 5,594 parameters both know, 154 differ
-  from PHP 8.5 (some will be php-src master's own changes: to be separated). A generator of
-  test doubles or proxies reads exactly this; a missing default made one declare
-  `SplFileInfo::setFileClass()` incompatibly and ended a framework's test run (the
-  `X::class` defaults are fixed).
-  - (8 Dec: SPL, Phar, intl, sysv, `mkdir`, `extract`, `debug_backtrace`, `openBlob` done;
-    150 -> 80 differing parameters. Found on the way: `IDNA_DEFAULT` was 0, C has ICU's
-    `UIDNA_DEFAULT` (0x30 since ICU 76), so `idn_to_ascii("faß.de")` gave `fass.de`; fixed.
-    Left of the defaults: (`SplTempFileObject`'s `2 * 1024 * 1024` done 8 Dec), `"\""` quote styles, and `trim()`'s `\f`, which is
-    php-src master's stub, so ours is right.)
-    77 defaults shown as their value where C shows the stub's text (`int $flags = 0` for
-    `= SORT_REGULAR`, `= 4096` for `= FilesystemIterator::KEY_AS_PATHNAME |
-    FilesystemIterator::CURRENT_AS_FILEINFO | ...`), with `isDefaultValueConstant()` false:
-    the SPL binding (`php-ext-spl/src/dispatch.rs`, `signature()`) evaluates each stub
-    default and writes the literal back. Passing the stub's text through needs the VM's
-    signature parser checked for quoted commas and escapes (`","`, `"\\"`), and `A|B`
-    printed as gen_stub prints it (`A | B`: Phar's too).
-  - Types (8 Dec: 51 -> 15; arginfo types written as `@unchecked T` where the builtin checks
-    its argument itself). Left on purpose: intl's `$timezone` stays `object|string|null`
-    (the VM's check of it gives C's TypeError for an array), `getPartsIterator(int)` is
-    master's, and so are `openssl_*()`'s `?string $aad` and `pcntl_signal()`'s `?bool`.
-  - (8 Dec, later: 44 -> 30.) The CSV functions, `session_set_save_handler()`,
-    `Dom\TokenList` and SPL's quote style now match. `ReflectionMethod::invoke()`/`invokeArgs()`
-    and `DatePeriod::__construct()` show their required parameters (`@self-counted`: required
-    for Reflection, counted by the function). Found on the way: a builtin parameter skipped by
-    a named argument now gets its default *as passed* (`zend_handle_undef_args`), so
-    `fputcsv($f, $r, eol: "\r\n")` no longer warns about `$escape`; one with no known default
-    throws "must be passed explicitly" (`mt_rand(max: 5)`).
+  `crates/php-cli/tests/differential/refldiff.py --ours BIN` dumps every parameter of
+  every internal function and method under both and compares). 8 Dec, `eaa2d058`: of
+  5,165 parameters both know, 8 differ from PHP 8.5, all php-src master's own stubs
+  (followed on purpose): `trim()`/`ltrim()`/`rtrim()`/`chop()`'s `\f`,
+  `openssl_encrypt()`/`openssl_decrypt()`'s `?string $aad`, `pcntl_signal()`'s `?bool`,
+  `IntlBreakIterator::getPartsIterator(int)`. intl's `$timezone` now shows the stub's
+  `IntlTimeZone|DateTimeZone|string|null` and is parsed as `object|string|null` (the
+  `@zpp-object` signature marker). The defaults shown as values instead of the stub's
+  text (77 on 27 Nov) are gone. What is left is to rerun it after stub changes.
 - [ ] SAPIs (from PR #9, whose `php-sapi` crate gave every SAPI one `RequestInfo`): the
   SAPI-internal request structs (the CLI's `Request`, CGI's `RequestInfo`, the built-in
   server's `Request`, Apache's accessors) still exist; move them onto `RequestInfo` with a
