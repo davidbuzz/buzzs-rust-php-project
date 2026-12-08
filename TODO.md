@@ -391,7 +391,14 @@ optimization log these came from, with its landed-change tables, is git history:
   dumper's peak above what it keeps was ~17 MB vs C's ~9 MB: the collector's graph,
   now built in `php_memlimit::scratch` (`094a3c92`; before it, a `gc_collect_cycles()`
   under a limit 4 MB above the usage died where C goes on). The test still needs
-  ~140 MB. Next cut (planned 8 Dec, not started): `ObjectData.lazy` (16 bytes inline,
+  ~140 MB. Next cut, built on local branch `wip/lazy-side-table` (`5477a68f`, 8 Dec):
+  objects 128 -> 112 bytes bare, 160 -> 128 with one property, unit tests, suite and
+  `BUZZS_JIT_HOT=1` lazy/hook PHPT clean (the x86-64 guard is `test dword [r9+d32],
+  LAZY`, needs `REX | REX_B`), but `Zend/tests/lazy_objects/gh15999_001.phpt` (proxy
+  part) prints `C::__destruct` after the "released during initialization" Error instead
+  of before: the state is now an `Rc` cell, and some holder of a clone (look at
+  `reflection/lazy.rs` `object_for`/`init_uninit` and `drop(i)` near line 188) keeps the
+  real instance alive past the release. Fix that, regate, run acceptance. The plan: `ObjectData.lazy` (16 bytes inline,
   set only on lazy ghosts/proxies, already flagged by `oflags::LAZY`) into a side table
   keyed by handle, as `577a3abb` did for the unset flags: `ObjectData` 96 -> 80, so a
   9-property `Route` goes from 272 bytes (320 class) to 256 (64 bytes less a route, ~2 MB
