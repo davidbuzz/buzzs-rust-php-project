@@ -1043,7 +1043,7 @@ impl Vm {
             .frame()
             .code()
             .rt_cache
-            .globals
+            .globals()
             .try_borrow()
             .ok()?
             .get(pid as usize)?;
@@ -1101,7 +1101,7 @@ impl Vm {
             .pooled(live.checked_sub(1)?)?
             .code()
             .rt_cache
-            .globals
+            .globals()
             .try_borrow()
             .ok()?
             .get(pid as usize)?;
@@ -1189,7 +1189,7 @@ impl Vm {
         let cached = f
             .code()
             .rt_cache
-            .globals
+            .globals()
             .try_borrow()
             .ok()?
             .get(idx)
@@ -1212,7 +1212,7 @@ impl Vm {
                     .iter()
                     .position(|n| n.as_bytes() == name.as_bytes())?;
                 let cv = u32::try_from(cv).ok()?;
-                let mut cache = f.code().rt_cache.globals.try_borrow_mut().ok()?;
+                let mut cache = f.code().rt_cache.globals().try_borrow_mut().ok()?;
                 if cache.len() <= idx {
                     crate::rtcache::grow_box(&mut cache, idx + 1, || GlobalSlot::Empty);
                 }
@@ -1250,7 +1250,7 @@ impl Vm {
 
         // Fast path: check runtime cache first.
         let cached = if cacheable {
-            let cache = code.rt_cache.globals.borrow();
+            let cache = code.rt_cache.globals().borrow();
             cache.get(pid as usize).copied()
         } else {
             None
@@ -1330,7 +1330,7 @@ impl Vm {
                 if let Some(cv) = cv.filter(|_| main_top) {
                     let cv = cv as u32;
                     if cacheable {
-                        let mut cache = code.rt_cache.globals.borrow_mut();
+                        let mut cache = code.rt_cache.globals().borrow_mut();
                         if cache.len() <= pid as usize {
                             crate::rtcache::grow_box(&mut cache, pid as usize + 1, || {
                                 GlobalSlot::Empty
@@ -1358,7 +1358,7 @@ impl Vm {
         let idx = self.globals.borrow_mut().find(&name_bytes);
         if let Some(idx) = idx {
             if cacheable && !main_cv {
-                let mut cache = code.rt_cache.globals.borrow_mut();
+                let mut cache = code.rt_cache.globals().borrow_mut();
                 if cache.len() <= pid as usize {
                     crate::rtcache::grow_box(&mut cache, pid as usize + 1, || GlobalSlot::Empty);
                 }

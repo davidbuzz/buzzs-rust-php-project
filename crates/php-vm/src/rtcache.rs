@@ -66,7 +66,7 @@ pub struct StaticPropCacheEntry {
 
 thread_local! {
     /// The cell of every unfilled [`StaticPropCacheEntry`]: shared, so that
-    /// growing the entry table ([`grow_slots`], whose fill must not
+    /// growing the entry table ([`grow_box`], whose fill must not
     /// allocate) and later overwriting an unfilled entry allocate and free
     /// nothing. A cell per default entry was allocated outside the counted
     /// heap and freed inside it, so each first fill of a place lowered
@@ -115,8 +115,17 @@ pub struct RuntimeCache {
     pub static_prop_entries: RefCell<Box<[StaticPropCacheEntry]>>,
     /// `InitStaticCall` method resolutions, by method-name literal.
     static_calls: RefCell<Box<[Vec<MemberSlot>]>>,
+    /// The caches few op arrays use, made at their first use: inline,
+    /// their 48 bytes put every [`crate::opcode::Code`] a size class
+    /// higher.
+    rare: std::cell::OnceCell<Box<RareSlots>>,
+}
+
+/// The rarely used caches of a [`RuntimeCache`].
+#[derive(Debug, Default)]
+struct RareSlots {
     /// Global variable resolutions, by place id.
-    pub(crate) globals: RefCell<Box<[GlobalSlot]>>,
+    globals: RefCell<Box<[GlobalSlot]>>,
     /// `Defined` results, by name literal ([`DefinedSlot`]).
     defined: RefCell<Box<[DefinedSlot]>>,
 }
@@ -147,8 +156,27 @@ impl RuntimeCache {
             && self.static_props.borrow().is_empty()
             && self.static_prop_entries.borrow().is_empty()
             && self.static_calls.borrow().is_empty()
-            && self.globals.borrow().is_empty()
-            && self.defined.borrow().is_empty()
+            && self
+                .rare
+                .get()
+                .is_none_or(|r| r.globals.borrow().is_empty() && r.defined.borrow().is_empty())
+    }
+
+    /// The rarely used caches, made at their first use (outside the
+    /// counted heap, as the slots they hold).
+    fn rare(&self) -> &RareSlots {
+        self.rare
+            .get_or_init(|| php_memlimit::persistent(|| Box::new(RareSlots::default())))
+    }
+
+    /// Global variable resolutions, by place id.
+    pub(crate) fn globals(&self) -> &RefCell<Box<[GlobalSlot]>> {
+        &self.rare().globals
+    }
+
+    /// `Defined` results, by name literal ([`DefinedSlot`]).
+    fn defined(&self) -> &RefCell<Box<[DefinedSlot]>> {
+        &self.rare().defined
     }
 
     /// Clears all cached lookups so an op array carries no request state.
@@ -164,8 +192,10 @@ impl RuntimeCache {
         *self.static_props.borrow_mut() = Box::default();
         *self.static_prop_entries.borrow_mut() = Box::default();
         *self.static_calls.borrow_mut() = Box::default();
-        *self.globals.borrow_mut() = Box::default();
-        *self.defined.borrow_mut() = Box::default();
+        if let Some(r) = self.rare.get() {
+            *r.globals.borrow_mut() = Box::default();
+            *r.defined.borrow_mut() = Box::default();
+        }
     }
 }
 
@@ -261,15 +291,9 @@ fn class_addr(c: &Rc<Class>) -> usize {
 /// Grows the run-time cache `v` to `len` slots filled by `fill` (which
 /// must not allocate), outside the counted heap: php-src carves
 /// `run_time_cache` out of the compiler arena (`init_func_run_time_cache`),
-/// so filling a cache slot never moves `memory_get_usage()`.
-pub(crate) fn grow_slots<T>(v: &mut Vec<T>, len: usize, fill: impl FnMut() -> T) {
-    if v.len() < len {
-        php_memlimit::persistent(|| v.resize_with(len, fill));
-    }
-}
-
-/// [`grow_slots`] for a cache kept as a boxed slice (one word less inline
-/// than a `Vec`: every compiled function holds eleven of them).
+/// so filling a cache slot never moves `memory_get_usage()`. A boxed
+/// slice is one word less inline than a `Vec`: every compiled function
+/// holds a dozen of them.
 pub(crate) fn grow_box<T>(v: &mut Box<[T]>, len: usize, fill: impl FnMut() -> T) {
     if v.len() < len {
         php_memlimit::persistent(|| {
@@ -679,7 +703,7 @@ fn static_prop_cache_fill_in(
     };
     let idx = pid as usize;
     if entries.len() <= idx {
-        // Outside the counted heap, as php-src's run-time cache (`grow_slots`).
+        // Outside the counted heap, as php-src's run-time cache (`grow_box`).
         grow_box(&mut entries, idx + 1, StaticPropCacheEntry::default);
     }
     entries[idx] = entry;
@@ -988,7 +1012,7 @@ impl Vm {
     /// otherwise.
     #[inline]
     pub(crate) fn defined_hit(&self, name: u32) -> Option<bool> {
-        let cache = self.frame().code().rt_cache.defined.try_borrow().ok()?;
+        let cache = self.frame().code().rt_cache.defined().try_borrow().ok()?;
         match *cache.get(name as usize)? {
             DefinedSlot::Found => Some(true),
             DefinedSlot::Absent(n) if n == self.constants.len() => Some(false),
@@ -1012,7 +1036,7 @@ impl Vm {
         } else {
             DefinedSlot::Absent(self.constants.len())
         };
-        put(&self.frame().code().rt_cache.defined, name as usize, slot);
+        put(self.frame().code().rt_cache.defined(), name as usize, slot);
     }
 
     // ------------------------------------------------------------------

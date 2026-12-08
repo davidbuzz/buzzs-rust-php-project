@@ -175,8 +175,9 @@ pub(crate) struct Tape {
     /// pointers sit beside the cell so [`run_tape`] reads them with two
     /// plain loads; `kill` nulls them (freeing the traces for later
     /// frames of this tape) while the cell keeps the arrays alive for
-    /// frames already running.
-    jit: OnceCell<jit::Tables>,
+    /// frames already running. Boxed: most op arrays never get them, and
+    /// inline they put every [`crate::opcode::Code`] a size class higher.
+    jit: OnceCell<Box<jit::Tables>>,
     jit_cnt: std::sync::atomic::AtomicPtr<AtomicI32>,
     jit_tr: std::sync::atomic::AtomicPtr<AtomicUsize>,
     /// A trace from this tape has proved useful (see [`Tape::jit_good`]).
@@ -185,7 +186,7 @@ pub(crate) struct Tape {
     /// ran a constructor as stores, by the instruction's site number
     /// (`Inst.p`): see [`calls::NewSite`]. Grown outside the counted heap,
     /// like the op array's other run-time caches.
-    new_sites: std::cell::RefCell<Vec<calls::NewSite>>,
+    new_sites: std::cell::RefCell<Box<[calls::NewSite]>>,
     /// The call plans of this tape's [`calls::CALL_PLAN`] instructions, by
     /// op index (see [`calls::Plan`]).
     plans: OnceCell<Box<[calls::PlanSlot]>>,
@@ -341,7 +342,7 @@ impl Tape {
 
     /// The hot-loop tables, created with the tape.
     fn jit_init(&self, tape: &[Inst]) {
-        let jt = self.jit.get_or_init(|| jit::Tables::new(tape));
+        let jt = self.jit.get_or_init(|| Box::new(jit::Tables::new(tape)));
         self.jit_cnt.store(
             jt.cnt() as *mut AtomicI32,
             std::sync::atomic::Ordering::Relaxed,
@@ -388,11 +389,11 @@ impl Tape {
 impl Drop for Tape {
     fn drop(&mut self) {
         let sites = self.new_sites.get_mut();
-        if sites.capacity() != 0 {
+        if !sites.is_empty() {
             // The class handles go as the counted memory they pin, the
             // buffer as it came.
+            let mut sites = std::mem::take(sites).into_vec();
             sites.clear();
-            let sites = std::mem::take(sites);
             php_memlimit::persistent(|| drop(sites));
         }
     }
@@ -4610,7 +4611,7 @@ pub(super) fn global_slot_addr(vm: &Vm, f: &Frame, at: usize) -> usize {
             let cached = f
                 .code()
                 .rt_cache
-                .globals
+                .globals()
                 .try_borrow()
                 .ok()
                 .and_then(|c| c.get(place as usize).copied());
@@ -5127,3 +5128,14 @@ mod strs;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod size_tests {
+    /// Every compiled function has one `Rc<Code>`: with the 16-byte `Rc`
+    /// header it must stay in the allocator's 384-byte size class (the
+    /// next one is 448).
+    #[test]
+    fn code_stays_in_384_class() {
+        assert!(std::mem::size_of::<crate::opcode::Code>() + 16 <= 384);
+    }
+}

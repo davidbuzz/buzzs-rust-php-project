@@ -2970,7 +2970,7 @@ fn new_checked(
                             })
                         })
                         .unwrap_or(u32::MAX);
-                    crate::rtcache::grow_slots(&mut sites, site_no(inst) + 1, NewSite::default);
+                    crate::rtcache::grow_box(&mut sites, site_no(inst) + 1, NewSite::default);
                     if let Some(slot) = sites.get_mut(site_no(inst)) {
                         *slot = site;
                     }
@@ -2992,7 +2992,7 @@ fn refuse_site(f: &crate::vm::Frame, inst: &Inst, cls: &Rc<crate::class::Class>)
     let no = site_no(inst);
     if no < NEW_SITES {
         if let Ok(mut sites) = f.code().tape.new_sites.try_borrow_mut() {
-            crate::rtcache::grow_slots(&mut sites, no + 1, NewSite::default);
+            crate::rtcache::grow_box(&mut sites, no + 1, NewSite::default);
             if let Some(slot) = sites.get_mut(no) {
                 *slot = NewSite {
                     class: Rc::downgrade(cls),
