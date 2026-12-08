@@ -426,10 +426,10 @@ optimization log these came from, with its landed-change tables, is git history:
   recursion crosses the limit depends on the starting usage. C's generator creation (line 3)
   is far larger than its call frame, so it nearly always crosses there; ours are closer in
   size. A memory-accounting difference, not a server one; left.
-- [ ] `php -S` (CLI built-in web server row): its "Missing" note (session cookies, the
-  header callback when output sends the headers, the "output started at" location, the
-  `ignore_user_abort` bailout) dates from 3 Nov, and every run `sapi/cli` test passes;
-  check each and fix or remove it.
+- [x] `php -S` (CLI built-in web server row): its "Missing" note re-checked 8 Dec against
+  php8.5's and master's `php -S`: session cookies matched; the header callback order and
+  `headers_sent()`'s location fixed (`e0785ab7`); the aborted-connection bailout matches
+  (test `aborted_connection_bails_out_unless_ignored`, passes under master's binary too).
 - [ ] `filter.default` filters per SAPI in php-src, ours filters whole arrays: the CLI runs
   the input filter only on the five variables it registers itself (`PHP_SELF`,
   `SCRIPT_NAME`, `SCRIPT_FILENAME`, `PATH_TRANSLATED`, `DOCUMENT_ROOT`), `php -S` only on the
