@@ -408,6 +408,27 @@ optimization log these came from, with its landed-change tables, is git history:
   tests is /home/agora/sf-src (`boot.php` puts its components ahead of the Laravel
   vendor); HtmlSanitizer's TextSanitizer tests pass (628/628, as C), and the Routing
   suite gives C's failure list except this one test.
+- [ ] **Lazy compilation of function bodies** (8 Dec, step 1 of 4 done: the census).
+  Throwaway patch `target/tmp/census.patch` (`BUZZS_CENSUS=1`: every body `compile_body`
+  makes, marked when a frame first runs it, or its accessor/constructor fold is worked out;
+  wall-clock timers around include compile, parse and top-level bodies). Release build:
+
+  | run | functions run | ops in run functions | compile / parse / bodies (ms) | wall |
+  |---|---|---|---|---|
+  | Laravel skeleton PHPUnit | 2,716 of 15,083 (18%) | 22% | 145 / 67 / 51 | 0.24 s |
+  | Laravel `route:list` | 1,306 of 8,529 (15%) | 17% | 83 / 39 / 30 | 0.14 s |
+  | WordPress `/` (CLI) | 1,625 of 6,295 (26%) | 28% | 134 / 65 / 53 | 0.29 s |
+  | WordPress, 4 pages (server) | 1,834 of 6,295 (29%) | 32% | 438 / 70 / 345 | |
+  | MediaWiki, 4 pages (server) | 4,787 of 13,273 (36%) | 44% | 495 / 92 / 357 | |
+
+  Bodies are ~35-40% of include compile time in the CLI and ~70-80% in the server,
+  where opcache's optimizer runs on them too (once per process). Ceiling of deferring
+  never-run bodies: Laravel CLI ~40 ms of ~240 (~17% wall), WordPress CLI ~40 ms of
+  290 (~14%), server first-request compile ~65-75% (later requests already reuse the
+  cache). Memory: ~70-85% of compiled functions never get their op arrays. Next steps:
+  (2) eager compile, defer optimizer + `Code` to first call (no diagnostic can move);
+  (3) audit compiler diagnostics into `validate.rs`, then compile bodies on first call
+  from the kept source span; (4) optional pre-parse without building body ASTs.
 - [ ] **Memory per compiled function** (8 Dec). Statements cost about what C's do
   (127 vs 113 bytes for `$a = $b + $c * 1;`), but a function with one
   parameter costs ~1,137 bytes against C's 437 (a method 1,256 vs 612; from ~1,930 on
