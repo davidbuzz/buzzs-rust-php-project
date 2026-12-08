@@ -4625,7 +4625,7 @@ fn accessor_read(
             // The implicit `return;`: null, for no return type or `void`.
             return uf
                 .return_type
-                .as_ref()
+                .as_deref()
                 .is_none_or(crate::types::TypeDecl::is_void)
                 .then_some(Value::Null);
         }
@@ -4668,7 +4668,7 @@ fn accessor_read(
                 }
             } else if !uf
                 .return_type
-                .as_ref()
+                .as_deref()
                 .is_none_or(crate::types::TypeDecl::is_void)
             {
                 return None;

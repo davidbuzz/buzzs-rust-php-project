@@ -179,7 +179,9 @@ pub struct UserFunction {
     /// Number of required parameters.
     pub required: u32,
     /// Return type.
-    pub return_type: Option<TypeDecl>,
+    /// Boxed: a `TypeDecl` is 104 bytes, and inline it put every
+    /// function in the 384-byte size class instead of 256.
+    pub return_type: Option<Box<TypeDecl>>,
     /// `ZEND_ACC_*` flags (visibility etc. for methods).
     pub flags: u32,
     /// The code.
@@ -1559,7 +1561,7 @@ impl Func {
     /// Return type.
     pub fn return_type(&self) -> Option<&TypeDecl> {
         match self {
-            Func::User(u) => u.return_type.as_ref(),
+            Func::User(u) => u.return_type.as_deref(),
             Func::Builtin(b) => b.return_type.as_ref(),
         }
     }

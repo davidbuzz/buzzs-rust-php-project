@@ -572,7 +572,7 @@ impl Compiler<'_> {
             name: spec.name.clone(),
             params: Rc::new(params),
             required,
-            return_type,
+            return_type: return_type.map(Box::new),
             flags: fl,
             code: crate::opcode::Code::shared(code),
             line_start: spec.line_start,
@@ -2221,8 +2221,9 @@ impl Compiler<'_> {
                         )?;
                     }
                     if md.name.eq_ignore_case("__tostring") && uf.return_type.is_none() {
-                        uf.return_type =
-                            Some(crate::types::TypeDecl::simple(crate::types::mask::STRING));
+                        uf.return_type = Some(Box::new(crate::types::TypeDecl::simple(
+                            crate::types::mask::STRING,
+                        )));
                     }
                     if is_ctor {
                         uf.flags |= flags::CTOR;
@@ -2843,7 +2844,7 @@ impl Compiler<'_> {
                 non_static(self)?;
                 public(self);
                 ret_type(self, m::ARRAY | m::NULL, "?array")?;
-                if uf.return_type.as_ref().is_some_and(TypeDecl::allows_null) {
+                if uf.return_type.as_deref().is_some_and(TypeDecl::allows_null) {
                     self.warnings.push((8192, format!("Returning null from {cname}::__debugInfo() is deprecated, make the return type non-nullable and return an empty array instead"), line));
                 }
             }

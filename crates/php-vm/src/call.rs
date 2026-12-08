@@ -2639,7 +2639,7 @@ impl Vm {
             if uf.flags & (flags::RETURN_REF | flags::GENERATOR) != 0 {
                 return None;
             }
-            let rt = uf.return_type.as_ref();
+            let rt = uf.return_type.as_deref();
             // A value its declared return type does not take as it is
             // (`return_accepts`) is left to `return_generic`: coercion
             // rules may rewrite it (int 3 returned from a `: string`
@@ -2894,7 +2894,7 @@ impl Vm {
             slots,
             code,
         } = frame.return_parts_mut();
-        let rt = crate::vm::ufn_of(func, ufn).and_then(|u| u.return_type.as_ref());
+        let rt = crate::vm::ufn_of(func, ufn).and_then(|u| u.return_type.as_deref());
         // (The scopes are read only for a declared type.)
         let takes = |v: &Value| {
             rt.is_none() || return_accepts_in(rt, v, in_scope.as_ref(), late_bound.as_ref())
@@ -3057,7 +3057,7 @@ impl Vm {
             if uf.flags & (flags::RETURN_REF | flags::GENERATOR) != 0 {
                 return None;
             }
-            let rt = uf.return_type.as_ref();
+            let rt = uf.return_type.as_deref();
             let (scope, late) = (scope.as_ref(), called.as_ref());
             // `return_accepts` is inline: the closure it replaces was an
             // out-of-line call per return.
@@ -5857,7 +5857,7 @@ impl Vm {
         let Some(uf) = self.frame().ufunc().cloned() else {
             return Ok(v.unwrap_or_default());
         };
-        let Some(rt) = uf.return_type.as_ref() else {
+        let Some(rt) = uf.return_type.as_deref() else {
             return Ok(v.unwrap_or_default());
         };
         if uf.is_generator() {

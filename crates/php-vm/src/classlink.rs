@@ -1190,7 +1190,7 @@ impl Vm {
     /// statement runs, where the check can report the error.
     fn has_unresolved_variance(&self, decl: &ClassDecl) -> bool {
         fn names(f: &UserFunction, out: &mut Vec<Vec<u8>>) {
-            sig_names(&f.params, f.return_type.as_ref(), out);
+            sig_names(&f.params, f.return_type.as_deref(), out);
         }
         fn sig_names(
             params: &[crate::opcode::ParamInfo],
