@@ -8,7 +8,8 @@
 #
 # Usage: perf/bench/app-rounds.sh SERVER ROUNDS [wordpress|mediawiki]
 # The applications are those perf/bench/timing_apps.py installed in target/timing-apps of
-# the main checkout (APP_ROUNDS_APPS=<dir> for another place).
+# the main checkout (APP_ROUNDS_APPS=<dir> for another place; APP_ROUNDS_PATHS='/a /b' for
+# other pages than the usual ones).
 set -u
 server=$(realpath "$1") n=$2 app=${3:-wordpress}
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -19,6 +20,8 @@ case $app in
     mediawiki) port=8796; paths=('/index.php?title=Article' '/index.php?title=Special:RecentChanges' '/api.php?action=parse&page=Article&format=json') ;;
     *) echo "app-rounds: unknown app $app" >&2; exit 2 ;;
 esac
+# APP_ROUNDS_PATHS: other request paths, separated by spaces.
+[ -z "${APP_ROUNDS_PATHS:-}" ] || read -r -a paths <<< "$APP_ROUNDS_PATHS"
 cd "$apps/$app" || exit 2
 "$server" -d memory_limit=1G -d opcache.enable_cli=1 -d zend.assertions=-1 -d display_errors=0 \
     -d log_errors=0 -d error_reporting=E_ALL -d output_buffering=4096 -d date.timezone=UTC \

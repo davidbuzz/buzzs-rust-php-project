@@ -4824,3 +4824,46 @@ So:
   caused;
 * narrowing the hot code means fewer paths an operation, which is the
   executor's design (the call protocol first), not a build setting.
+
+### Why the misses follow the path length, not the number of paths (8 Dec 2026)
+
+By area, the first-level instruction-cache misses of the plain build
+(77.8M a WordPress round): calls and returns 23.4M (30%), arrays 12.5M,
+dispatch loops 11.9M, properties and classes 6.6M, strings 4.2M,
+allocation 3.5M, other 13.9M. Calls and returns: ~65 misses for each of
+the 358k calls, about as many as the 64-byte lines one call and its
+return run through. With a hot set of 256 KB against a 32 KB cache,
+nearly every line a call touches has been evicted since the last call.
+So the misses count the lines an operation runs through, that is its
+instructions: fewer call shapes would not lower them (and the
+size-optimised build, denser but longer, did not), shorter paths and a
+denser layout of the path taken do. The second is what the profile-fed
+steps give.
+
+### What the profile-fed steps are trained on (8 Dec 2026)
+
+WordPress, a round, `php-server` (WordPress is never trained on):
+
+| build | instructions | I1 misses | `CEst` | CPU |
+|---|---|---|---|---|
+| non-PIE | 2,063M | 77.0M | 3,678M | 352 ms |
+| + BOLT trained on 3 MediaWiki pages | 2,055M | 48.5M | 3,367M | 311 ms |
+| + BOLT trained on 10 kinds of MediaWiki pages | 2,055M | 47.7M | 3,356M | 306 ms |
+| + BOLT trained on WordPress itself (the bound) | 2,047M | 42.0M | 3,265M | 293 ms |
+| + BOLT, 3 pages, with `-icf -plt=hot -peepholes -indirect-call-promotion -jump-tables=move -frame-opt=hot` | 2,074M | 48.7M | 3,376M | 307 ms |
+| PGO (benchmarks and php-src tests) | 2,009M | 60.1M | 3,450M | 330 ms |
+| PGO with MediaWiki pages through `php-server` in the training | 1,966M | 56.5M | 3,366M | 315 ms |
+| the same + BOLT (`PGO_NOPIE=1 PGO_BOLT=1 scripts/pgo-build.sh` as it is now) | 1,959M | 47.1M | 3,249M | 302 ms |
+| (PGO + BOLT before the pages were in the PGO training) | 2,005M | 48.0M | 3,305M | 308 ms |
+
+* The PGO training never ran a request through the server: no script
+  cache hit, no request end, no application code as a server runs it.
+  Ten kinds of MediaWiki pages in it (`pgo-build.sh`, when
+  `timing_apps.py` installed MediaWiki) take 2.1% of WordPress's
+  instructions and 4.5% of its CPU time; MediaWiki itself 396 -> 357 ms.
+* More kinds of pages for BOLT help a little; more BOLT passes do not.
+  Training on the measured application itself would give another 3%:
+  that part is the application's own mix of builtins and paths, and is
+  what a site gets by passing its own pages in `PGO_TRAIN`/`BOLT_TRAIN`.
+* The rewritten `php` of the final build passes Zend/tests,
+  ext/standard/tests/array and ext/json (6,635 passed, none failed).

@@ -11,7 +11,8 @@
 #   2. training: that build runs php-src's Zend/bench.php and Zend/micro_bench.php,
 #      perf/bench/suite, and the php-src test folders ordinary application code leans on
 #      (Zend, tests, ext/standard, spl, pcre, json, date, mbstring), with the JIT on and off,
-#      then Doctrine DBAL's test suite when app-tests has fetched it
+#      then Doctrine DBAL's test suite when app-tests has fetched it, and MediaWiki pages through
+#      php-server when perf/bench/timing_apps.py installed it
 #   3. the optimised release build from the merged profile, in target/release as usual
 #
 # Usage: scripts/pgo-build.sh
@@ -20,6 +21,9 @@
 #                             binaries (serve your own application's pages with them, for
 #                             example). A long-running server must end through its own exit
 #                             path (SIGINT or SIGTERM, not SIGKILL): the profile is written then.
+#        PGO_SERVER_APPS      the applications php-server serves pages of during training,
+#                             when perf/bench/timing_apps.py installed them (default
+#                             "mediawiki"; "none" for none)
 #        PGO_APPS=0           leave out the app suite (Doctrine DBAL's tests, used when
 #                             app-tests/apps/doctrine-dbal has been fetched)
 #        PGO_JOBS=<n>         PHPT workers during training (default 3)
@@ -30,9 +34,9 @@
 #                             target/nopie/<host>/release instead of target/release
 #        PGO_BOLT=1           with PGO_NOPIE=1: a fourth step, scripts/bolt-build.sh on php
 #                             and php-server (the code requests run packed together;
-#                             CPU time on top of this build, 8 Dec 2026: MediaWiki -13%,
-#                             WordPress, not trained on, -7.5%; nothing in instruction
-#                             counts). php is trained on the
+#                             CPU time on top of this build, 8 Dec 2026: WordPress, not
+#                             trained on, 315 -> 302 ms a round (-4%), MediaWiki 357 ->
+#                             345; nothing in instruction counts). php is trained on the
 #                             benchmarks, php-server on the pages of the applications
 #                             perf/bench/timing_apps.py installed (PGO_BOLT_APPS, default
 #                             "mediawiki": not WordPress, which the measurements serve);
@@ -65,6 +69,12 @@ if [ -n "${PGO_NOPIE:-}" ]; then
     gen=$work/gen/$host/release out_dir=$root/target/nopie out=target/nopie/$host/release
 fi
 
+# The pages an application is trained on: more kinds than the measurements serve.
+app_paths() {
+    case $1 in
+        mediawiki) echo "/index.php?title=Article /index.php?title=Special:RecentChanges /api.php?action=parse&page=Article&format=json /index.php?title=Article&action=history /index.php?title=Article&action=edit /index.php?title=Special:AllPages /index.php?title=Special:Search&search=article /index.php?title=Special:Version /api.php?action=query&list=allpages&format=json /index.php?title=Special:RecentChanges&feed=rss" ;;
+    esac
+}
 echo "pgo-build: 1/3 instrumented build ($(rustc --version))"
 # -vp-counters-per-site: room for the value profile (the targets of indirect calls) of a
 # program this size; with the default the runtime runs out and says so on every exit.
@@ -104,6 +114,23 @@ if [ "${PGO_APPS:-1}" != 0 ] && [ -x "$dbal/vendor/bin/phpunit" ]; then
 elif [ "${PGO_APPS:-1}" != 0 ]; then
     echo "pgo-build: no app suite: 'app-tests/run-all-app-tests.sh --fetch-only doctrine-dbal' adds one (about -1% on framework code)"
 fi
+# Application pages through php-server: the request cycle (the script cache's hits, the
+# request's end, output through the server) and application code as it is served, which
+# nothing above runs. MediaWiki when perf/bench/timing_apps.py installed it; never
+# WordPress, which the measurements serve.
+# Measured on 8 Dec 2026 (21f1e647), WordPress, a round of four pages: instructions
+# 2,009M -> 1,966M (-2.1%), CPU time 330 -> 315 ms (-4.5%); MediaWiki 396 -> 357 ms. With
+# PGO_BOLT on top WordPress 308 -> 302 ms (the layout pass finds part of it by itself).
+apps=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/target/timing-apps
+for app in ${PGO_SERVER_APPS:-mediawiki}; do
+    [ "$app" != none ] || continue
+    if [ -d "$apps/$app" ]; then
+        echo "pgo-build: application pages: $app"
+        APP_ROUNDS_PATHS=$(app_paths "$app") perf/bench/app-rounds.sh "$gen/php-server" 4 "$app"
+    else
+        echo "pgo-build: no application pages: perf/bench/timing_apps.py installs $app in $apps (WordPress -2% instructions)"
+    fi
+done
 if [ -n "${PGO_TRAIN:-}" ]; then
     echo "pgo-build: PGO_TRAIN"
     PGO_PHP=$gen/php PGO_PHP_CGI=$gen/php-cgi PGO_PHP_FPM=$gen/php-fpm sh -c "$PGO_TRAIN"
@@ -127,9 +154,9 @@ if [ -n "${PGO_BOLT:-}" ]; then
     }
     bolt_one php 'for jit in 1 0; do for s in modules/php-src/Zend/bench.php modules/php-src/Zend/micro_bench.php perf/bench/suite/*.php; do
         BUZZS_JIT=$jit "$BOLT_BIN" -d memory_limit=1G "$s" > /dev/null 2>&1; done; done'
-    apps=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/target/timing-apps train=""
+    train=""
     for app in ${PGO_BOLT_APPS:-mediawiki}; do
-        [ -d "$apps/$app" ] && train="$train perf/bench/app-rounds.sh \"\$BOLT_BIN\" 8 $app;"
+        [ -d "$apps/$app" ] && train="$train APP_ROUNDS_PATHS='$(app_paths "$app")' perf/bench/app-rounds.sh \"\$BOLT_BIN\" 4 $app;"
     done
     if [ -n "$train" ]; then
         bolt_one php-server "$train"
