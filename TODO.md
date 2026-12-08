@@ -394,7 +394,14 @@ optimization log these came from, with its landed-change tables, is git history:
   ~140 MB. `cec3a35a` (8 Dec) moved the lazy-object state to a side table by handle
   (dropped with the object's data, JIT guards test `oflags::LAZY`): a bare object 128 ->
   112 bytes, one property 160 -> 128 (C 40 / 56); acceptance PASS, `micro:new_Foo`
-  0.90 -> 0.93 of C (a flag test per free). Not re-measured: the Routing test itself.
+  0.90 -> 0.93 of C (a flag test per free). `6b165931` sizes blocks above eight slots to
+  fill a size class exactly (9 slots 320 -> 256: `Route`). Still over 128M under PHPUnit
+  (~134 MB). Breakdown 8 Dec, `target/tmp/rt/sfr.php` (the test's steps, peaks C 106.1 /
+  ours 117.1 MB): baseline after boot +1.6 MB, 32,771 routes 15.2 vs 12.2 MB (+3.0;
+  objects 256 vs C 192 for 9 props), the dump +2.4, compiling the generated file (2.4 MB,
+  `rt/req.php` on `rt/large_gen.php`) peaks 71.8 vs 67.3 MB above start (+4.5) while what
+  it keeps is equal (27.7 vs 27.5). The parser's item lists are already exact
+  (`super::exact`); next look at the token buffer and the compiler's literal building.
   Its peak is compiling the generated file while 32,770 routes are live
   (compile peak 69.6 vs 64.7 MB, `Route` ~150 bytes more than C, baseline +2 MB). The Symfony checkout with
   tests is /home/agora/sf-src (`boot.php` puts its components ahead of the Laravel
