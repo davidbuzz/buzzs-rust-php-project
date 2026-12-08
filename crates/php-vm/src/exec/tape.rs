@@ -5138,4 +5138,12 @@ mod size_tests {
     fn code_stays_in_384_class() {
         assert!(std::mem::size_of::<crate::opcode::Code>() + 16 <= 384);
     }
+
+    /// Every compiled function has one `Rc<OpArray>`: with the `Rc` header
+    /// it must stay in the allocator's 224-byte size class (the next one is
+    /// 256).
+    #[test]
+    fn op_array_stays_in_224_class() {
+        assert!(std::mem::size_of::<crate::opcode::OpArray>() + 16 <= 224);
+    }
 }

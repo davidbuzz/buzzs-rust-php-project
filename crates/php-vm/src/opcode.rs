@@ -1967,9 +1967,11 @@ pub struct OpArray {
     /// [`Code::tape`].
     pub(crate) lowered: crate::exec::tape::Lowered,
     /// [`OpArray::cv_named`]'s index of `cv_names`, built on the first
-    /// lookup of an op array with many variables.
-    pub(crate) cv_index:
-        std::cell::OnceCell<std::collections::HashMap<ZStr, u32, php_runtime::ZStrBuildHasher>>,
+    /// lookup of an op array with many variables. Boxed: inline, its 32
+    /// bytes put every shared op array a size class higher.
+    pub(crate) cv_index: std::cell::OnceCell<
+        Box<std::collections::HashMap<ZStr, u32, php_runtime::ZStrBuildHasher>>,
+    >,
 }
 
 impl OpArray {
@@ -1996,7 +1998,7 @@ impl OpArray {
                             m.entry(n.clone()).or_insert(i);
                         }
                     }
-                    m
+                    Box::new(m)
                 })
             })
             .get(name)
