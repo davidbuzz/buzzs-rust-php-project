@@ -386,7 +386,11 @@ optimization log these came from, with its landed-change tables, is git history:
   gained nothing: 8 more bytes would need the `Slots` borrow/len as 32-bit, which the
   x86-64 and AArch64 JITs read as 64-bit, or the header's 16-byte `TypeId` as a
   reference), 32,770 `Route` objects +16.5 MB vs +11.6 MB, and the
-  dumper's peak above what it keeps is ~17 MB vs C's ~9 MB. The Symfony checkout with
+  dumper's peak above what it keeps was ~17 MB vs C's ~9 MB: the collector's graph,
+  now built in `php_memlimit::scratch` (`094a3c92`; before it, a `gc_collect_cycles()`
+  under a limit 4 MB above the usage died where C goes on). The test still needs
+  ~140 MB: its peak is compiling the generated file while 32,770 routes are live
+  (compile peak 69.6 vs 64.7 MB, `Route` ~150 bytes more than C, baseline +2 MB). The Symfony checkout with
   tests is /home/agora/sf-src (`boot.php` puts its components ahead of the Laravel
   vendor); HtmlSanitizer's TextSanitizer tests pass (628/628, as C), and the Routing
   suite gives C's failure list except this one test.
