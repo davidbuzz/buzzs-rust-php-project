@@ -433,15 +433,17 @@ optimization log these came from, with its landed-change tables, is git history:
   ours 600 ms (317 with `opcache.optimization_level=0`), C 289 (161): our optimizer
   ~283 ms against C's ~128. Callgrind of the optimizer on one WordPress page
   (`--toggle-collect='php_vm::compiler::optimizer::optimize_op_array_with*'` on
-  `/tmp/wp1.php` with `opcache.enable_cli=1`): 2.12G -> 1.79G after `fd5adc37` (two walks
+  `/tmp/wp1.php` with `opcache.enable_cli=1`): 2.12G -> 1.72G after `fd5adc37` (two walks
   per assignment/place in `remove_unused_variables` made it quadratic) and the commit
   after it (no repeat of that pass after settled rounds; one successor buffer per
-  reachability walk). Check every such change against the optimized-code dumps of
+  reachability walk) and the Fx-hashing commit. With line tables nothing is hot line by
+  line: what is left is many full walks per round, each with its own allocations.
+  Check every such change against the optimized-code dumps of
   16,139 files: `target/tmp/optid/` (`dump.php files.txt` with
   `opcache.opt_debug_level=0x20000`, baseline `base.gz`; compare from the first `###`).
   Left, spread thin (exclusive): `run_block_pass` ~195M, `remove_unused_variables`
   ~180M, `run_sccp` ~127M, `optimize_rounds` ~125M, `run_dce` ~108M, `never_written`
-  ~100M, alloc/free ~180M, SipHash ~108M (the `LitKey`/`u32` sets: a faster hasher).
+  ~100M, alloc/free ~180M.
   Next: a build with line tables (`CARGO_PROFILE_RELEASE_DEBUG=line-tables-only`, own
   target dir) to see lines; then lazy optimization on first call (TODO above).
 - [ ] **Memory per compiled function** (8 Dec). Statements cost about what C's do
