@@ -44,6 +44,7 @@ mod php_cli_tests {
     mod dom_register_node_class;
     mod fast_value_builtins;
     mod fastcgi;
+    mod fiber_callable_cycles;
     mod filter_default_jit_globals;
     mod fork_threads;
     mod fpm_e2e;

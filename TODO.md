@@ -356,7 +356,11 @@ optimization log these came from, with its landed-change tables, is git history:
     (`GeneratorDeriverTest`, 8: `Closure` is given a constructor to call, "Instantiation
     of class Closure is not allowed"; three end-to-end tests of it print something else).
   - ReactPHP async, 2: `AwaitTest::testAwaitShouldNotCreateAnyGarbageReferences...` counts
-    8 collected cycles where it expects 0.
+    collected cycles where it expects 0. Not ours (8 Dec): php-src master keeps a finished
+    fiber's callable until the fiber is freed (fc76b3aae2, #23994), so `async()`'s fiber,
+    whose closure captures `&$fiber`, becomes a cycle; 8.5 released it when the fiber
+    returned. Master's own CLI gives the same counts as ours (test
+    `fiber_callable_cycles`).
   - Symfony, other than the fault above, about 96: FrameworkBundle's secrets vault
     (sodium, about 12), Routing's compiled URL generator for route names with special
     characters (11), HtmlSanitizer's `UrlSanitizer::parse()` giving null (8), Ldap's
