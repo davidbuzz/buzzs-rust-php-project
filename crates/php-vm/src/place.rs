@@ -4579,6 +4579,61 @@ impl Vm {
         }
     }
 
+    /// The value of `place op= val`, read for the operation: when reading
+    /// it throws (an undefined variable's warning turned into an exception
+    /// by the error handler), see [`Vm::assign_op_after_failed_read`].
+    #[inline]
+    pub(crate) fn read_assign_op_value(
+        &mut self,
+        place: PlaceId,
+        op: BinaryOp,
+        val: Operand,
+    ) -> VmResult<Value> {
+        match self.read(val) {
+            Ok(v) => Ok(v),
+            Err(e) => Err(self.assign_op_after_failed_read(place, op, e)),
+        }
+    }
+
+    /// `place op= val` whose value threw `err` when read: php-src's
+    /// `ZEND_ASSIGN_OP` handlers go on with null for the value (what
+    /// `zval_undefined_cv()` gives back) while the exception is pending.
+    /// The place is read without diagnostics (the user handler is not
+    /// called, [`Vm::with_diagnostics_lost`]) and gets the result
+    /// (`$g .= $g` stores `""`); an operand type error is not raised
+    /// (`zend_binop_error()` returns with `EG(exception)` set), any other
+    /// exception of the operation (`DivisionByZeroError`) is thrown with
+    /// `err` as its previous one. Returns the exception to throw.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn assign_op_after_failed_read(
+        &mut self,
+        place: PlaceId,
+        op: BinaryOp,
+        err: Throw,
+    ) -> Throw {
+        let Throw::Exception(first) = &err else {
+            return err;
+        };
+        let first = first.clone();
+        match self.with_diagnostics_lost(|vm| vm.place_assign_op(place, op, Value::Null)) {
+            Ok(_) => err,
+            Err(Throw::Exception(new)) => {
+                let operand_types = object::class_of(&new).name.as_bytes() == b"TypeError"
+                    && crate::exceptions::get_base_prop(&new, "message").is_some_and(|m| {
+                        matches!(m, Value::Str(s) if s.as_bytes().starts_with(b"Unsupported operand types"))
+                    });
+                if operand_types {
+                    err
+                } else {
+                    crate::exceptions::chain_previous(&new, &first);
+                    Throw::Exception(new)
+                }
+            }
+            Err(other) => other,
+        }
+    }
+
     /// Runs `f` as php-src runs code while an exception is pending: the
     /// user error handler is not called (`zend_call_function()` returns at
     /// once, and `zend_error_impl()` then reports nothing), so a

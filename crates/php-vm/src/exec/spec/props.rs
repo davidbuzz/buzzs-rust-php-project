@@ -2237,7 +2237,7 @@ impl Vm {
         if self.assign_op_obj_prop_fast(place, op, val, dst) {
             return Ok(Flow::Next);
         }
-        let v = self.read(val)?;
+        let v = self.read_assign_op_value(place, op, val)?;
         let r = if op == BinaryOp::Concat {
             match self.prop_cache_concat(place, &v) {
                 Some(r) => r,
@@ -2266,7 +2266,7 @@ impl Vm {
             return Ok(Flow::Next);
         }
         let key = self.peek_dim_key(dim);
-        let v = self.read(val)?;
+        let v = self.read_assign_op_value(place, op, val)?;
         let r = if let Some(key) = key {
             match self.prop_cache_assign_op_elem(place, &key, op, &v) {
                 Some(r) => {

@@ -451,11 +451,6 @@ optimization log these came from, with its landed-change tables, is git history:
   drops to a non-zero value (`$b = $a; unset($b);` is 1 root there, 0 here; `implode()`
   releases its array with `GC_TRY_DTOR_NO_REF`). `gc_collect_cycles()` results are not
   affected (cycles always pass through an object or a reference here).
-- [ ] `$g .= $g` with `$g` undefined and an error handler that throws: C reads the right
-  operand first (the handler throws), suppresses the left operand's warning while the
-  exception is pending and stores `""`; ours stops at the first warning. (The other
-  compound assignments now store their result before throwing, as php-src does.)
-
 - [ ] `php -S` (CLI built-in web server row): its "Missing" note (session cookies, the
   header callback when output sends the headers, the "output started at" location, the
   `ignore_user_abort` bailout) dates from 3 Nov, and every run `sapi/cli` test passes;

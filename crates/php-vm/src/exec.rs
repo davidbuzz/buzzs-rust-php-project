@@ -2268,7 +2268,7 @@ impl Vm {
                             && (self.concat_assign_cv_lit(*place, *val, *dst)
                                 || (dst.is_none() && self.concat_dims_cv_fast(*place, *val))))
                         {
-                            let v = self.read(*val)?;
+                            let v = self.read_assign_op_value(*place, *op, *val)?;
                             if !(concat && self.concat_assign_cv(*place, &v, *dst)) {
                                 let r = self.place_assign_op(*place, *op, v)?;
                                 self.set_dst(*dst, r);
@@ -2286,7 +2286,7 @@ impl Vm {
                     }
                     Op::AssignOpCvCmpJmp { place, op, val, .. }
                     | Op::AssignOpCvJmp { place, op, val, .. } => {
-                        let v = self.read(*val)?;
+                        let v = self.read_assign_op_value(*place, *op, *val)?;
                         let r = self.place_assign_op(*place, *op, v)?;
                         self.set_dst(None, r);
                         Flow::Next
@@ -3196,7 +3196,7 @@ impl Vm {
                         {
                             continue 'ops;
                         }
-                        let v = self.read(*val)?;
+                        let v = self.read_assign_op_value(*place, *op, *val)?;
                         let r = self.place_assign_op(*place, *op, v)?;
                         self.set_dst(*dst, r);
                         Flow::Next
@@ -3239,7 +3239,7 @@ impl Vm {
                     Op::ConcatCv {
                         val, dst, place, ..
                     } => {
-                        let v = self.read(*val)?;
+                        let v = self.read_assign_op_value(*place, BinaryOp::Concat, *val)?;
                         if !self.concat_assign_cv(*place, &v, *dst) {
                             let r = self.place_assign_op(*place, BinaryOp::Concat, v)?;
                             self.set_dst(*dst, r);
