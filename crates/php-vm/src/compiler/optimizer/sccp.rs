@@ -2197,6 +2197,8 @@ pub(crate) fn run_sccp(op_array: &mut OpArray, ctx: &OptContext<'_>) -> bool {
         let mut in_worklist = vec![false; num_blocks];
         in_worklist[0] = true;
 
+        // One buffer for every block's successors, not a vector per block.
+        let mut successors: Vec<usize> = Vec::new();
         while let Some(b) = worklist.pop_front() {
             in_worklist[b] = false;
             let b_start = block_starts[b];
@@ -2237,7 +2239,7 @@ pub(crate) fn run_sccp(op_array: &mut OpArray, ctx: &OptContext<'_>) -> bool {
             let last_idx = (b_start..b_end)
                 .rev()
                 .find(|&i| !matches!(op_array.ops[i], Op::Nop));
-            let mut successors = Vec::new();
+            successors.clear();
 
             if let Some(idx) = last_idx {
                 match &op_array.ops[idx] {
@@ -2447,7 +2449,7 @@ pub(crate) fn run_sccp(op_array: &mut OpArray, ctx: &OptContext<'_>) -> bool {
                 }
             }
 
-            for succ in successors {
+            for succ in successors.drain(..) {
                 if succ >= num_blocks {
                     continue;
                 }

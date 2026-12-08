@@ -533,6 +533,9 @@ fn optimize_rounds(op_array: &mut OpArray, level: u32, ctx: &OptContext<'_>) {
     if (level & PASS_5) != 0 {
         dce::drop_unreachable(op_array);
     }
+    // Whether the rounds stopped on a round that changed nothing: its
+    // `remove_unused_variables` then already ran on the final code.
+    let mut settled = false;
     for round in 0..8 {
         let mut changed = false;
 
@@ -573,12 +576,14 @@ fn optimize_rounds(op_array: &mut OpArray, level: u32, ctx: &OptContext<'_>) {
         }
 
         if !changed {
+            settled = true;
             break;
         }
     }
 
-    // Pass 13: Remove unused variables
-    if (level & PASS_13) != 0 {
+    // Pass 13: Remove unused variables (a no-op after a settled round, which
+    // ran it last on this same code; skipping it halved the pass's cost).
+    if (level & PASS_13) != 0 && !settled {
         compact::remove_unused_variables(op_array, ctx);
     }
 

@@ -51,6 +51,9 @@ pub(crate) fn drop_unreachable(op_array: &mut OpArray) -> bool {
     let mut reachable = vec![false; num_blocks];
     let mut worklist = vec![0];
     reachable[0] = true;
+    // One buffer for every block's successors (a vector per block was
+    // ~400k allocations for a WordPress page).
+    let mut successors: Vec<usize> = Vec::new();
     loop {
         while let Some(b) = worklist.pop() {
             let b_start = block_starts[b];
@@ -60,7 +63,7 @@ pub(crate) fn drop_unreachable(op_array: &mut OpArray) -> bool {
             let last_idx = (b_start..b_end)
                 .rev()
                 .find(|&i| !matches!(op_array.ops[i], Op::Nop));
-            let mut successors = Vec::new();
+            successors.clear();
 
             if let Some(idx) = last_idx {
                 let op = &op_array.ops[idx];
@@ -155,7 +158,7 @@ pub(crate) fn drop_unreachable(op_array: &mut OpArray) -> bool {
                 successors.push(b + 1);
             }
 
-            for succ in successors {
+            for succ in successors.drain(..) {
                 if succ < num_blocks && !reachable[succ] {
                     reachable[succ] = true;
                     worklist.push(succ);
