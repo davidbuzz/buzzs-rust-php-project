@@ -638,7 +638,16 @@ fn substr_replace_array(
 
 /// `implode()` and `join()` of an array of strings and integers (ref:
 /// `ext/standard/string.c` `php_implode`).
-fn implode(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+fn implode(vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let r = implode_join(vm, args)?;
+    if let Some(Value::Array(p)) = args.last() {
+        crate::gc::implode_released(p);
+    }
+    Some(r)
+}
+
+/// [`implode`]'s join.
+fn implode_join(_vm: &Vm, args: &[&Value]) -> Option<Value> {
     let empty = ZStr::empty();
     let (glue, pieces) = match args {
         [Value::Array(p)] => (&empty, p),

@@ -429,10 +429,6 @@ optimization log these came from, with its landed-change tables, is git history:
   `c6419b5a` fixed 5 of them (mbstring regex state), 11 of them also in C's own `php -S`;
   the rest: `Zend/tests/gc/bug70805*`, `generators/gh9801`. Run it again after this.
 
-- [ ] `gc_status()["roots"]` counts objects only: php-src also buffers an array whose count
-  drops to a non-zero value (`$b = $a; unset($b);` is 1 root there, 0 here; `implode()`
-  releases its array with `GC_TRY_DTOR_NO_REF`). `gc_collect_cycles()` results are not
-  affected (cycles always pass through an object or a reference here).
 - [ ] `php -S` (CLI built-in web server row): its "Missing" note (session cookies, the
   header callback when output sends the headers, the "output started at" location, the
   `ignore_user_abort` bailout) dates from 3 Nov, and every run `sapi/cli` test passes;

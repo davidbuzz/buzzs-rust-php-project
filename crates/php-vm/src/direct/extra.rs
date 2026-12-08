@@ -143,6 +143,15 @@ fn htmlspecialchars_decode(_vm: &Vm, args: &[&Value]) -> Option<Value> {
 /// piece, a NaN, a glue that is not a string and a result the memory limit
 /// may not allow are left to the handler.
 fn implode(vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let r = implode_join(vm, args)?;
+    if let Some(Value::Array(p)) = args.last() {
+        crate::gc::implode_released(p);
+    }
+    Some(r)
+}
+
+/// [`implode`]'s join.
+fn implode_join(vm: &Vm, args: &[&Value]) -> Option<Value> {
     let (glue, pieces) = match args {
         [Value::Str(g), Value::Array(p)] => (g.as_bytes(), p),
         [Value::Array(p)] => (&[][..], p),
