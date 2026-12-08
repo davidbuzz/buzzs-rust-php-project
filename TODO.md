@@ -394,6 +394,18 @@ optimization log these came from, with its landed-change tables, is git history:
   tests is /home/agora/sf-src (`boot.php` puts its components ahead of the Laravel
   vendor); HtmlSanitizer's TextSanitizer tests pass (628/628, as C), and the Routing
   suite gives C's failure list except this one test.
+- [ ] **Memory per compiled function** (8 Dec). Statements cost about what C's do
+  (127 vs 113 bytes for `$a = $b + $c * 1;`), but a function costs ~1,800 bytes
+  against C's 437 (a method 1,920 vs 612): loading `Illuminate\Support\Collection`
+  takes 1,257 KB vs 583 KB, Carbon 5.5 MB vs 3.4 MB, so a Laravel request starts
+  ~2 MB higher. Per function: `UserFunction` 240 bytes (after `2c1ebbe8` boxed its
+  104-byte return type), `Code` 520 (ten `RefCell<Vec>` caches inline, 32 bytes each
+  though empty: `fcall_cache`, `class_cache`, `prop_cache`, `method_cache` and the
+  six of `RuntimeCache`; they are read on hot paths, so boxing them lazily needs an
+  acceptance run), `OpArray` 312 (eleven `Vec`s, of which `static_vars`, `try_table`,
+  `live_tmps`, `dropped_tmps` are mostly empty: one `Option<Box<_>>` for them would put
+  it in the 256 class), `ParamInfo` 192 per parameter (an inline 104-byte
+  `Option<TypeDecl>`). Measure with a file of 2,000 `function fN($x) { return $x; }`.
 - [ ] **The stack trace of a memory-limit fatal** (27 Nov; mostly fixed 8 Dec, `43476605`).
   C (8.5 and master, checked with a master build: one frame, then `{main}`; master's
   `skip_frame` stops on `ZEND_HAS_OOM()`) lists the builtin that ran into the limit, with
