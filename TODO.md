@@ -369,11 +369,13 @@ optimization log these came from, with its landed-change tables, is git history:
     security listener (10, `Call to a member function escape() on null`), Intl's
     `GzipStreamWrapper` (`require` through a user wrapper returns an int;
     `url_stat`/`mkdir` "is not implemented"), DependencyInjection's `AbstractKernelTest`
-    (5), VarDumper's closure caster (4), Config's `ReflectionClassResourceTest` (4: the
+    (5), VarDumper's closure caster (4; 8 Dec: `VarDumper/Tests/Caster` fails the same 5 tests as
+    C here, all for missing Twig/Messenger, and skips FFI's), Config's `ReflectionClassResourceTest` (4: the
     string form of an attribute evaluates `new MissingClass` when the source cannot be
     read again), Security/Http's stubbed `refreshUser()` returning null (3), Cache's
     `PhpArrayAdapter` (2: "Warm up should create a PHP file that OPCache can load in
-    memory"), AssetMapper (4), Messenger's configuration (4) and its AMPHP SQL transport
+    memory"; 8 Dec: both tests' checks, run standalone against the Symfony checkout in
+    /home/agora/sf-src, give C's output with OPcache off, on, and with the tracing JIT), AssetMapper (4), Messenger's configuration (4) and its AMPHP SQL transport
     (4, needs a database service).
 - [ ] **Memory per object and per array element** (8 Dec). Symfony Routing's
   `CompiledUrlGeneratorDumperTest::testDumpWithTooManyRoutes` (32,770 routes) exhausts
