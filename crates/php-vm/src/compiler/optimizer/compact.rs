@@ -526,8 +526,9 @@ pub(crate) fn compact_literals(op_array: &mut OpArray) -> bool {
     // kind and bits; anything else is equal to nothing), found by its key:
     // comparing each literal with every one kept before it cost a file of
     // a few thousand literals more than the rest of its compilation.
-    let mut first: std::collections::HashMap<LitKey<'_>, u32> =
-        std::collections::HashMap::with_capacity(old_literals.len());
+    // (Fx: the default SipHash was ~4% of the optimizer's time.)
+    let mut first: rustc_hash::FxHashMap<LitKey<'_>, u32> =
+        rustc_hash::FxHashMap::with_capacity_and_hasher(old_literals.len(), Default::default());
 
     for old_val in old_literals {
         let key = LitKey::of(old_val);
@@ -1611,7 +1612,7 @@ pub(crate) fn remove_unused_variables(op_array: &mut OpArray, ctx: &OptContext<'
     // is used some other way (passed to a call, returned, echoed, iterated...)
     // and counts as a read: only writes are listed, so an opcode missing from
     // the list below can never make a live variable look unused.
-    let plain_assign_places: std::collections::HashSet<u32> = op_array
+    let plain_assign_places: rustc_hash::FxHashSet<u32> = op_array
         .ops
         .iter()
         .filter_map(|op| match op {

@@ -879,8 +879,8 @@ fn names_tmp(op: &Op, places: &[Place], t: u32) -> bool {
 fn partial_array_builds(
     op_array: &mut OpArray,
     leaders: &[bool],
-) -> std::collections::HashMap<usize, u32> {
-    let mut built = std::collections::HashMap::new();
+) -> rustc_hash::FxHashMap<usize, u32> {
+    let mut built = rustc_hash::FxHashMap::default();
     for start in 0..op_array.ops.len() {
         let Op::InitArray { dst: tmp } = op_array.ops[start] else {
             continue;
@@ -959,7 +959,7 @@ fn partial_array_builds(
 /// array build goes to there ([`partial_array_builds`]) holds its known
 /// elements.
 fn take_built(
-    built: &std::collections::HashMap<usize, u32>,
+    built: &rustc_hash::FxHashMap<usize, u32>,
     at: usize,
     op: &Op,
     cur_state: &mut [CvLattice],
