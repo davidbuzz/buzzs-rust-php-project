@@ -570,7 +570,7 @@ impl Compiler<'_> {
         }
         Ok(UserFunction {
             name: spec.name.clone(),
-            params: Rc::new(params),
+            params: Rc::from(params),
             required,
             return_type: return_type.map(Box::new),
             flags: fl,

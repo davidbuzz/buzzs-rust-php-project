@@ -656,7 +656,7 @@ impl<'r, 'a> Decoder<'r, 'a> {
         }
         let f = Rc::new(UserFunction {
             name: self.r.zstr()?,
-            params: Rc::new(self.params()?),
+            params: Rc::from(self.params()?),
             required: self.r.u32()?,
             return_type: Option::decode(self.r)?,
             flags: self.r.u32()?,

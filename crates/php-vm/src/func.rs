@@ -175,7 +175,7 @@ pub struct UserFunction {
     pub name: ZStr,
     /// Parameters; shared by the copies a trait's method gets in each
     /// class using it.
-    pub params: Rc<Vec<ParamInfo>>,
+    pub params: Rc<[ParamInfo]>,
     /// Number of required parameters.
     pub required: u32,
     /// Return type.
