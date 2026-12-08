@@ -363,7 +363,9 @@ optimization log these came from, with its landed-change tables, is git history:
     `fiber_callable_cycles`).
   - Symfony, other than the fault above, about 96: FrameworkBundle's secrets vault
     (sodium, about 12), Routing's compiled URL generator for route names with special
-    characters (11), HtmlSanitizer's `UrlSanitizer::parse()` giving null (8), Ldap's
+    characters (11; a dump-and-generate probe with dots, accents, quotes, backslash, `$`,
+    braces, newline and numeric names plus an alias gives C's output byte for byte, 8 Dec:
+    needs the test suite itself), HtmlSanitizer's `UrlSanitizer::parse()` giving null (8), Ldap's
     security listener (10, `Call to a member function escape() on null`), Intl's
     `GzipStreamWrapper` (`require` through a user wrapper returns an int;
     `url_stat`/`mkdir` "is not implemented"), DependencyInjection's `AbstractKernelTest`
