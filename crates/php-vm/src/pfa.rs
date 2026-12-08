@@ -815,8 +815,8 @@ impl Vm {
                                 statics: std::cell::RefCell::new(statics),
                                 class_name: function.class_name.clone(),
                                 call_shape: crate::func::CallShape::default(),
+                                doc_comment: function.doc_comment().cloned(),
                                 extra: crate::func::FnExtra {
-                                    doc_comment: function.doc_comment().cloned(),
                                     uses: function.uses().into(),
                                     attributes: attributes.into(),
                                     hook_prop: function.hook_prop().cloned(),

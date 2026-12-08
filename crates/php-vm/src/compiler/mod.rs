@@ -1001,8 +1001,8 @@ impl<'f> Compiler<'f> {
             statics: std::cell::RefCell::new(Vec::new()),
             class_name: None,
             call_shape: crate::func::CallShape::default(),
+            doc_comment: None,
             extra: crate::func::FnExtra {
-                doc_comment: None,
                 uses: Box::default(),
                 attributes: Box::default(),
                 hook_prop: None,

@@ -195,6 +195,8 @@ pub struct UserFunction {
     /// Name of the class the function was declared in (methods, closures in
     /// methods), as written.
     pub class_name: Option<ZStr>,
+    /// Doc comment (most methods of a code base have one: inline).
+    pub doc_comment: Option<ZStr>,
     /// What few functions have ([`FnExtra`]), `None` when all of it is
     /// empty.
     pub extra: Option<Box<FnExtra>>,
@@ -205,12 +207,10 @@ pub struct UserFunction {
 }
 
 /// The parts of a [`UserFunction`] few functions have, boxed together:
-/// inline, their 48 bytes put every function a size class higher (256 to
-/// 320 bytes with its `Rc` header).
-#[derive(Clone, Default)]
+/// inline, their 40 bytes put every function a size class higher (224 to
+/// 256 bytes with its `Rc` header).
+#[derive(Clone, Debug, Default)]
 pub struct FnExtra {
-    /// Doc comment.
-    pub doc_comment: Option<ZStr>,
     /// Closure `use` variables.
     pub uses: Box<[ClosureUse]>,
     /// Attributes (name, args) for reflection.
@@ -223,11 +223,8 @@ impl FnExtra {
     /// `self` boxed, or `None` when all of it is empty.
     #[must_use]
     pub fn boxed(self) -> Option<Box<Self>> {
-        (self.doc_comment.is_some()
-            || !self.uses.is_empty()
-            || !self.attributes.is_empty()
-            || self.hook_prop.is_some())
-        .then(|| Box::new(self))
+        (!self.uses.is_empty() || !self.attributes.is_empty() || self.hook_prop.is_some())
+            .then(|| Box::new(self))
     }
 }
 
@@ -235,7 +232,7 @@ impl UserFunction {
     /// Doc comment.
     #[must_use]
     pub fn doc_comment(&self) -> Option<&ZStr> {
-        self.extra.as_ref()?.doc_comment.as_ref()
+        self.doc_comment.as_ref()
     }
 
     /// Closure `use` variables.
@@ -461,7 +458,7 @@ pub struct CallShape {
     kind: Cell<u8>,
     /// [`first_op_after_recv`] of the code for `n` arguments, at index `n`
     /// (`0..=6`, the pending call's inline buffer); filled with `kind`.
-    first_ops: [Cell<u32>; FIRST_OPS],
+    first_ops: [Cell<u16>; FIRST_OPS],
     /// The machine code of a function compiled whole (`exec/tape/jit.rs`,
     /// "whole functions": a pure int function, its recursion included): 0
     /// while its plain calls are being counted, 1 once it was refused,
@@ -785,7 +782,11 @@ impl UserFunction {
         let mut first_op: u32 = 0;
         let mut walking = true;
         for (n, slot) in self.call_shape.first_ops.iter().enumerate() {
-            slot.set(first_op);
+            // (An index past `u16` makes the declaration not plain.)
+            let Ok(at) = u16::try_from(first_op) else {
+                return CallShape::NOT_PLAIN;
+            };
+            slot.set(at);
             if walking {
                 match self.code.ops.get(first_op as usize) {
                     Some(crate::opcode::Op::Recv { n: k, .. }) if *k as usize == n => first_op += 1,

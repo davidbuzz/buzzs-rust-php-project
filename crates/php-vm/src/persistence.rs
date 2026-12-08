@@ -233,8 +233,8 @@ impl ImageBuilder {
             statics: RefCell::new(Vec::new()),
             class_name: original.class_name.clone(),
             call_shape: crate::func::CallShape::default(),
+            doc_comment: original.doc_comment().cloned(),
             extra: crate::func::FnExtra {
-                doc_comment: original.doc_comment().cloned(),
                 uses: original.uses().into(),
                 attributes: self.attributes(original.attributes()).into_boxed_slice(),
                 hook_prop: original.hook_prop().cloned(),

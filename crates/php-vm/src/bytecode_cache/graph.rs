@@ -667,12 +667,11 @@ impl<'r, 'a> Decoder<'r, 'a> {
             statics: RefCell::new(Vec::new()),
             // (Read in the stream's order: `class_name` between the uses
             // and the attributes.)
+            doc_comment: Option::decode(self.r)?,
             extra: {
-                let doc_comment = Option::decode(self.r)?;
                 let uses = Vec::decode(self.r)?.into_boxed_slice();
                 class_name = Option::decode(self.r)?;
                 crate::func::FnExtra {
-                    doc_comment,
                     uses,
                     attributes: self.attributes()?.into_boxed_slice(),
                     hook_prop: Option::decode(self.r)?,

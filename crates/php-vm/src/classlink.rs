@@ -2527,6 +2527,7 @@ fn trait_method_copy(f: &Func, name: &ZStr) -> Func {
             statics: RefCell::new(Vec::new()),
             class_name: u.class_name.clone(),
             call_shape: crate::func::CallShape::default(),
+            doc_comment: u.doc_comment.clone(),
             extra: u.extra.clone(),
         })),
         Func::Builtin(_) => f.clone(),

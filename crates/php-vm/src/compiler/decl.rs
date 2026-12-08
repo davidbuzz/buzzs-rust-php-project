@@ -580,8 +580,8 @@ impl Compiler<'_> {
             statics: RefCell::new(Vec::new()),
             class_name: self.current_class().map(|c| c.name.clone()),
             call_shape: crate::func::CallShape::default(),
+            doc_comment: spec.doc_comment.map(|d| ZStr::from(d.as_slice())),
             extra: crate::func::FnExtra {
-                doc_comment: spec.doc_comment.map(|d| ZStr::from(d.as_slice())),
                 uses: ctx_uses.into_boxed_slice(),
                 attributes: attributes.into_boxed_slice(),
                 hook_prop: None,
