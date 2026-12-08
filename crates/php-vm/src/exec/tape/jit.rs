@@ -7712,7 +7712,7 @@ fn plan_call(st: &St, code: &crate::opcode::Code, init: usize) -> Option<CallPla
         }
     };
     let shape = uf.call_shape();
-    if shape == crate::func::CallShape::NOT_PLAIN || !uf.uses.is_empty() {
+    if shape == crate::func::CallShape::NOT_PLAIN || !uf.uses().is_empty() {
         rj!("callee not plain or has `use`s");
     }
     // (Its extra sends would be its variadic parameter's, not dead.)
@@ -11643,7 +11643,7 @@ fn plan_native_in(
     let code = &uf.code;
     let (ncvs, ntmps, nparams) = (code.cv_names.len(), code.num_tmps as usize, uf.params.len());
     if uf.call_shape() == crate::func::CallShape::NOT_PLAIN
-        || !uf.uses.is_empty()
+        || !uf.uses().is_empty()
         || uf.flags & crate::func::flags::VARIADIC != 0
     {
         no!("its declaration rules out a plain call");

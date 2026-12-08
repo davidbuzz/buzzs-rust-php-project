@@ -224,7 +224,7 @@ fn reusable(unit: &CompiledUnit) -> bool {
 /// (`Vm::make_closure`: a static closure binding no variable and without
 /// static variables).
 pub(crate) fn declaration_cached(f: &UserFunction) -> bool {
-    f.flags & flags::STATIC != 0 && f.uses.is_empty() && f.code.num_statics == 0
+    f.flags & flags::STATIC != 0 && f.uses().is_empty() && f.code.num_statics == 0
 }
 
 impl Vm {

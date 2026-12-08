@@ -377,11 +377,11 @@ impl Vm {
             return false;
         };
         let Some(uf) = f.ufunc() else { return false };
-        match &uf.hook_prop {
+        match &uf.hook_prop() {
             // `zend_should_call_hook`: the hook's `$this`, or the real
             // instance of an initialized lazy proxy.
             Some(n) => {
-                *n == pi.name
+                **n == pi.name
                     && f.this().is_some_and(|t| {
                         Obj::ptr_eq(t, o)
                             || object::data(t).lazy.borrow().as_ref().is_some_and(|i| {

@@ -3307,7 +3307,7 @@ impl Vm {
     /// `zend_nodiscard_function`.
     pub(crate) fn check_nodiscard_call(&mut self, call: &PendingCall) -> VmResult<()> {
         let (attrs, code) = match &call.func {
-            Func::User(uf) => (uf.attributes.to_vec(), crate::errors::level::USER_WARNING),
+            Func::User(uf) => (uf.attributes().to_vec(), crate::errors::level::USER_WARNING),
             Func::Builtin(b) => {
                 // Stub attributes (`zend_add_function_attribute`), keyed
                 // like `builtin_key`: lowercase `name` or `class::method`.
@@ -3390,7 +3390,7 @@ impl Vm {
             let (suffix, scope, code) = match &call.func {
                 Func::User(uf) => {
                     let scope = call.scope.clone();
-                    let suffix = self.deprecation_suffix(&uf.attributes, scope.as_ref())?;
+                    let suffix = self.deprecation_suffix(&uf.attributes(), scope.as_ref())?;
                     (suffix, scope, crate::errors::level::USER_DEPRECATED)
                 }
                 Func::Builtin(b) => {

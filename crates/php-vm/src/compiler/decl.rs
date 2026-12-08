@@ -401,7 +401,7 @@ impl Compiler<'_> {
                 implicit: true,
             });
         }
-        uf.uses = uses.into_boxed_slice();
+        uf.extra_mut().uses = uses.into_boxed_slice();
         uf.flags |= flags::ARROW;
         let idx = self.add_function(uf);
         let t = self.tmp();
@@ -577,13 +577,16 @@ impl Compiler<'_> {
             code: crate::opcode::Code::shared(code),
             line_start: spec.line_start,
             line_end: spec.line_end,
-            doc_comment: spec.doc_comment.map(|d| ZStr::from(d.as_slice())),
             statics: RefCell::new(Vec::new()),
-            uses: ctx_uses.into_boxed_slice(),
             class_name: self.current_class().map(|c| c.name.clone()),
-            attributes: attributes.into_boxed_slice(),
-            hook_prop: None,
             call_shape: crate::func::CallShape::default(),
+            extra: crate::func::FnExtra {
+                doc_comment: spec.doc_comment.map(|d| ZStr::from(d.as_slice())),
+                uses: ctx_uses.into_boxed_slice(),
+                attributes: attributes.into_boxed_slice(),
+                hook_prop: None,
+            }
+            .boxed(),
         })
     }
 
@@ -2618,7 +2621,7 @@ impl Compiler<'_> {
             let r = self.compile_body(&spec, body);
             self.hook_prop = saved;
             let mut uf = r?;
-            uf.hook_prop = Some(ZStr::from(prop));
+            uf.extra_mut().hook_prop = Some(ZStr::from(prop));
             let vis = if prop_flags & flags::PRIVATE != 0 {
                 flags::PRIVATE
             } else {

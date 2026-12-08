@@ -298,12 +298,12 @@ pub(crate) fn check_override(cls: &Rc<Class>) -> Option<(String, u32)> {
     // A class's own methods come from its declaration or its traits:
     // those are walked when the class has a declaration, not the whole
     // table with its inherited methods.
-    let marked = |m: &Rc<crate::func::Method>| matches!(&m.func, Func::User(uf) if has_attr(&uf.attributes, b"override"));
+    let marked = |m: &Rc<crate::func::Method>| matches!(&m.func, Func::User(uf) if has_attr(&uf.attributes(), b"override"));
     let any_marked = match &cls.decl {
         Some(decl) => {
             decl.methods
                 .iter()
-                .any(|md| has_attr(&md.func.attributes, b"override"))
+                .any(|md| has_attr(&md.func.attributes(), b"override"))
                 || cls.traits.iter().any(|t| t.methods.values().any(marked))
         }
         None => cls.methods.values().any(|m| m.is_scope(cls) && marked(m)),
@@ -326,7 +326,7 @@ pub(crate) fn check_override(cls: &Rc<Class>) -> Option<(String, u32)> {
         }
         seen += 1;
         let Func::User(uf) = &m.func else { continue };
-        if !has_attr(&uf.attributes, b"override") {
+        if !has_attr(&uf.attributes(), b"override") {
             continue;
         }
         let in_parent = if lc.as_bytes() == b"__construct" {
@@ -401,7 +401,7 @@ pub(crate) fn check_override(cls: &Rc<Class>) -> Option<(String, u32)> {
         let Some(h) = &p.hooks else { continue };
         for (kind, f) in [("get", &h.get), ("set", &h.set)] {
             let Some(f) = f else { continue };
-            if !has_attr(&f.attributes, b"override") {
+            if !has_attr(&f.attributes(), b"override") {
                 continue;
             }
             // `property_has_operation`.

@@ -1532,7 +1532,7 @@ mod tests {
             "<?php $v = null; $f = function () use (&$v) { $v = 0; };",
             DEFAULT_OPTIMIZATION_LEVEL,
         );
-        let code = find_code(&unit, |f| f.uses.iter().any(|u| u.by_ref));
+        let code = find_code(&unit, |f| f.uses().iter().any(|u| u.by_ref));
         let v = cv_index(&code, b"v");
         assert_eq!(writes_of(&code, v), 1, "write removed: {:?}", code.ops);
     }
@@ -1546,8 +1546,8 @@ mod tests {
             DEFAULT_OPTIMIZATION_LEVEL,
         );
         let funcs = unit.decls.functions.borrow();
-        let closure = funcs.iter().find(|f| f.uses.len() == 2).expect("closure");
-        for u in &closure.uses {
+        let closure = funcs.iter().find(|f| f.uses().len() == 2).expect("closure");
+        for u in closure.uses() {
             let slot = closure.code.cv_names.get(u.cv as usize).expect("slot");
             assert_eq!(slot.as_bytes(), u.name.as_bytes());
         }

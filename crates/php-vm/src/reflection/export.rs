@@ -842,7 +842,7 @@ pub(crate) fn function_string(
     let fl = f.flags();
     let fscope = f.scope(vm);
     if let (Func::User(u), true) = (&f.func, f.is_user()) {
-        if let Some(d) = &u.doc_comment {
+        if let Some(d) = &u.doc_comment() {
             b.s(indent).z(d).c(b'\n');
         }
     } else if let Some(d) = super::function::builtin_doc_comment(vm, f) {

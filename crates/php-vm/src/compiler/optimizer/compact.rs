@@ -1273,7 +1273,7 @@ fn scalar_array_vars(
         rule_out(cv);
     }
     for f in op_array.decls.functions.borrow().iter() {
-        for u in &f.uses {
+        for u in f.uses() {
             rule_out(u.parent_cv);
         }
     }
@@ -1363,7 +1363,7 @@ pub(crate) fn remove_unused_variables(op_array: &mut OpArray, ctx: &OptContext<'
 
     // Mark closure captures as read
     for f in op_array.decls.functions.borrow().iter() {
-        for u in &f.uses {
+        for u in f.uses() {
             if (u.parent_cv as usize) < num_cvs {
                 read_counts[u.parent_cv as usize] += 1;
             }
@@ -1920,7 +1920,7 @@ pub(crate) fn compact_cvs(op_array: &mut OpArray, ctx: &OptContext<'_>) -> bool 
 
     // Closures
     for f in op_array.decls.functions.borrow().iter() {
-        for u in &f.uses {
+        for u in f.uses() {
             if (u.parent_cv as usize) < num_cvs {
                 is_referenced[u.parent_cv as usize] = true;
             }

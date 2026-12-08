@@ -1962,7 +1962,7 @@ pub(crate) fn clear_function(f: &crate::func::UserFunction, keep: bool) {
         }
         clear_attributes(&p.attributes, keep);
     }
-    clear_attributes(&f.attributes, keep);
+    clear_attributes(&f.attributes(), keep);
 }
 
 /// [`CompiledUnit::clear_runtime_caches`] of a constant expression's code.

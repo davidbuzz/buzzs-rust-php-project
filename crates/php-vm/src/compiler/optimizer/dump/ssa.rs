@@ -457,7 +457,7 @@ fn shape_of(e: &Entry) -> passes::FuncShape {
             .map(|p| passes::decl_type(p.ty.as_deref()))
             .collect(),
         by_ref: e.func.params.iter().map(|p| p.by_ref).collect(),
-        bound: e.func.uses.iter().map(|u| (u.cv, u.by_ref)).collect(),
+        bound: e.func.uses().iter().map(|u| (u.cv, u.by_ref)).collect(),
         ret: e
             .func
             .return_type

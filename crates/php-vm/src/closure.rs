@@ -134,8 +134,8 @@ impl Vm {
 
     /// Creates a closure for a declared function in the current frame.
     pub(crate) fn make_closure(&mut self, f: &Rc<UserFunction>) -> VmResult<Value> {
-        let mut vars = Vec::with_capacity(f.uses.len());
-        for u in &f.uses {
+        let mut vars = Vec::with_capacity(f.uses().len());
+        for u in f.uses() {
             if u.by_ref {
                 let fr = self.frame_mut();
                 let idx = u.parent_cv as usize;
@@ -184,7 +184,7 @@ impl Vm {
         // static variables never uses its function's static slots, so slot 0
         // holds the cached object.
         let cacheable = is_static
-            && f.uses.is_empty()
+            && f.uses().is_empty()
             && f.code.num_statics == 0
             && fr.kind() == FrameKind::Function;
         let cached = if cacheable {

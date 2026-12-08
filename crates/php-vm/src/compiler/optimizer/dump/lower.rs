@@ -814,7 +814,7 @@ impl<'a> Lower<'a> {
     pub(crate) fn run(mut self) -> Lowered {
         let n = self.ops.len();
         let mut first_z = Vec::with_capacity(n + 1);
-        let mut bound = self.func.uses.is_empty();
+        let mut bound = self.func.uses().is_empty();
         for i in 0..n {
             first_z.push(u32::try_from(self.lines.len()).unwrap_or(u32::MAX));
             self.note_allocations(i);
@@ -1595,7 +1595,7 @@ impl<'a> Lower<'a> {
                         .b(Z::Num(n)),
                 );
                 if let Some(f) = f {
-                    for u in &f.uses {
+                    for u in f.uses() {
                         let l = ZLine::new("BIND_LEXICAL")
                             .x(if u.by_ref { " (ref)" } else { "" })
                             .a(Z::Tmp(*dst))
@@ -2029,7 +2029,7 @@ impl<'a> Lower<'a> {
     /// `use` variables (`BIND_STATIC`), after the parameters.
     fn bind_uses(&mut self) {
         let f = self.func;
-        for u in &f.uses {
+        for u in f.uses() {
             let x = if u.by_ref { " (ref)" } else { "" };
             self.push(ZLine::new("BIND_STATIC").x(x).a(Z::Cv(u.cv)));
         }

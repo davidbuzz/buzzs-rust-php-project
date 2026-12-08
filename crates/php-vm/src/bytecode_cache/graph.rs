@@ -253,11 +253,11 @@ impl<'w> Encoder<'w> {
         self.code(&f.code)?;
         self.w.u32(f.line_start);
         self.w.u32(f.line_end);
-        f.doc_comment.encode(self.w)?;
-        f.uses.encode(self.w)?;
+        f.doc_comment().cloned().encode(self.w)?;
+        f.uses().to_vec().encode(self.w)?;
         f.class_name.encode(self.w)?;
-        self.attributes(&f.attributes)?;
-        f.hook_prop.encode(self.w)
+        self.attributes(f.attributes())?;
+        f.hook_prop().cloned().encode(self.w)
     }
 
     fn opt_function(&mut self, f: Option<&Rc<UserFunction>>) -> EResult {
@@ -654,6 +654,7 @@ impl<'r, 'a> Decoder<'r, 'a> {
         if let Some(f) = self.functions.lookup(id)? {
             return Ok(f);
         }
+        let class_name;
         let f = Rc::new(UserFunction {
             name: self.r.zstr()?,
             params: Rc::from(self.params()?),
@@ -663,12 +664,22 @@ impl<'r, 'a> Decoder<'r, 'a> {
             code: self.code()?,
             line_start: self.r.u32()?,
             line_end: self.r.u32()?,
-            doc_comment: Option::decode(self.r)?,
             statics: RefCell::new(Vec::new()),
-            uses: Vec::decode(self.r)?.into_boxed_slice(),
-            class_name: Option::decode(self.r)?,
-            attributes: self.attributes()?.into_boxed_slice(),
-            hook_prop: Option::decode(self.r)?,
+            // (Read in the stream's order: `class_name` between the uses
+            // and the attributes.)
+            extra: {
+                let doc_comment = Option::decode(self.r)?;
+                let uses = Vec::decode(self.r)?.into_boxed_slice();
+                class_name = Option::decode(self.r)?;
+                crate::func::FnExtra {
+                    doc_comment,
+                    uses,
+                    attributes: self.attributes()?.into_boxed_slice(),
+                    hook_prop: Option::decode(self.r)?,
+                }
+                .boxed()
+            },
+            class_name,
             call_shape: crate::func::CallShape::default(),
         });
         Ok(self.functions.fill(id, f))

@@ -769,7 +769,7 @@ impl Obligation {
             Status::Warning => {
                 let rtwc = match &self.child.func {
                     Func::User(u) => u
-                        .attributes
+                        .attributes()
                         .iter()
                         .any(|a| a.name.eq_ignore_ascii_case(b"ReturnTypeWillChange")),
                     Func::Builtin(_) => true,

@@ -1341,7 +1341,7 @@ fn cvs_may_be_refs(op_array: &OpArray, ctx: &OptContext<'_>) -> bool {
         // `function () use (&$v)` turns `$v` into a reference here.
         Op::MakeClosure { idx, .. } => decls
             .get(*idx as usize)
-            .is_none_or(|f| f.uses.iter().any(|u| u.by_ref)),
+            .is_none_or(|f| f.uses().iter().any(|u| u.by_ref)),
         _ => false,
     });
     ref_op

@@ -4335,7 +4335,7 @@ fn run_vm_op(vm: &mut Vm, ops: &[Op], at: usize) -> usize {
                     .is_none()
             };
             if func
-                .uses
+                .uses()
                 .iter()
                 .any(|u| !u.by_ref && !u.implicit && undefined(u.parent_cv))
             {

@@ -949,7 +949,7 @@ pub(crate) fn remove_unused_const_statics(op_array: &mut OpArray, bound_cv_prefi
         super::compact::for_each_place_cv(place, &mut mark);
     }
     for f in op_array.decls.functions.borrow().iter() {
-        for u in &f.uses {
+        for u in f.uses() {
             mark(&u.parent_cv);
         }
     }

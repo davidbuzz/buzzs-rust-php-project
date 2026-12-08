@@ -190,23 +190,76 @@ pub struct UserFunction {
     pub line_start: u32,
     /// Last line.
     pub line_end: u32,
-    /// Doc comment.
-    pub doc_comment: Option<ZStr>,
     /// Static variables (`static $x`), shared by all calls.
     pub statics: RefCell<Vec<Option<PhpRef>>>,
-    /// Closure `use` variables.
-    pub uses: Box<[ClosureUse]>,
     /// Name of the class the function was declared in (methods, closures in
     /// methods), as written.
     pub class_name: Option<ZStr>,
-    /// Attributes (name, args) for reflection.
-    pub attributes: Box<[crate::class::AttributeInfo]>,
-    /// For property hooks: the property name.
-    pub hook_prop: Option<ZStr>,
+    /// What few functions have ([`FnExtra`]), `None` when all of it is
+    /// empty.
+    pub extra: Option<Box<FnExtra>>,
     /// What the plain-call test of `Vm::push_simple_ucall` needs to know
     /// about the declaration, worked out on the first call
     /// ([`UserFunction::call_shape`]).
     pub call_shape: CallShape,
+}
+
+/// The parts of a [`UserFunction`] few functions have, boxed together:
+/// inline, their 48 bytes put every function a size class higher (256 to
+/// 320 bytes with its `Rc` header).
+#[derive(Clone, Default)]
+pub struct FnExtra {
+    /// Doc comment.
+    pub doc_comment: Option<ZStr>,
+    /// Closure `use` variables.
+    pub uses: Box<[ClosureUse]>,
+    /// Attributes (name, args) for reflection.
+    pub attributes: Box<[crate::class::AttributeInfo]>,
+    /// For property hooks: the property name.
+    pub hook_prop: Option<ZStr>,
+}
+
+impl FnExtra {
+    /// `self` boxed, or `None` when all of it is empty.
+    #[must_use]
+    pub fn boxed(self) -> Option<Box<Self>> {
+        (self.doc_comment.is_some()
+            || !self.uses.is_empty()
+            || !self.attributes.is_empty()
+            || self.hook_prop.is_some())
+        .then(|| Box::new(self))
+    }
+}
+
+impl UserFunction {
+    /// Doc comment.
+    #[must_use]
+    pub fn doc_comment(&self) -> Option<&ZStr> {
+        self.extra.as_ref()?.doc_comment.as_ref()
+    }
+
+    /// Closure `use` variables.
+    #[must_use]
+    pub fn uses(&self) -> &[ClosureUse] {
+        self.extra.as_ref().map_or(&[], |e| &e.uses)
+    }
+
+    /// Attributes (name, args) for reflection.
+    #[must_use]
+    pub fn attributes(&self) -> &[crate::class::AttributeInfo] {
+        self.extra.as_ref().map_or(&[], |e| &e.attributes)
+    }
+
+    /// For property hooks: the property name.
+    #[must_use]
+    pub fn hook_prop(&self) -> Option<&ZStr> {
+        self.extra.as_ref()?.hook_prop.as_ref()
+    }
+
+    /// The [`FnExtra`] to change, made when there is none.
+    pub fn extra_mut(&mut self) -> &mut FnExtra {
+        self.extra.get_or_insert_default()
+    }
 }
 
 /// What a user method does when its whole body is one statement that
@@ -670,7 +723,7 @@ impl UserFunction {
     fn compute_fold(&self) -> Option<Box<[FoldStep]>> {
         use crate::opcode::{Op, Operand, PlaceBase, Seg};
         if self.call_shape() == CallShape::NOT_PLAIN
-            || !self.uses.is_empty()
+            || !self.uses().is_empty()
             || self.return_type.is_some()
         {
             return None;
@@ -2057,10 +2110,10 @@ mod plain_call_tests {
 #[cfg(test)]
 mod size_tests {
     /// Every compiled function is one `Rc<UserFunction>`: with the 16-byte
-    /// `Rc` header it must stay in the allocator's 256-byte size class
-    /// (the next one is 320, 64 bytes more per function).
+    /// `Rc` header it must stay in the allocator's 224-byte size class
+    /// (the next one is 256).
     #[test]
-    fn user_function_stays_in_256_class() {
-        assert!(std::mem::size_of::<super::UserFunction>() + 16 <= 256);
+    fn user_function_stays_in_224_class() {
+        assert!(std::mem::size_of::<super::UserFunction>() + 16 <= 224);
     }
 }

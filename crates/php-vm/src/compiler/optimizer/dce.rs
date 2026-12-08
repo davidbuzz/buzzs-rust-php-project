@@ -627,7 +627,7 @@ pub(crate) fn remove_overwritten_arrays(
         *slot = true;
     }
     for f in op_array.decls.functions.borrow().iter() {
-        for u in &f.uses {
+        for u in f.uses() {
             if let Some(slot) = pinned.get_mut(u.parent_cv as usize) {
                 *slot = true;
             }
@@ -837,7 +837,7 @@ fn pinned_cvs(op_array: &OpArray, ctx: &super::OptContext<'_>) -> Vec<bool> {
         *slot = true;
     }
     for f in op_array.decls.functions.borrow().iter() {
-        for u in &f.uses {
+        for u in f.uses() {
             if let Some(slot) = pinned.get_mut(u.parent_cv as usize) {
                 *slot = true;
             }

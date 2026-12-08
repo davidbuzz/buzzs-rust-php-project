@@ -230,13 +230,16 @@ impl ImageBuilder {
             code: self.code(&original.code),
             line_start: original.line_start,
             line_end: original.line_end,
-            doc_comment: original.doc_comment.clone(),
             statics: RefCell::new(Vec::new()),
-            uses: original.uses.clone(),
             class_name: original.class_name.clone(),
-            attributes: self.attributes(&original.attributes).into_boxed_slice(),
-            hook_prop: original.hook_prop.clone(),
             call_shape: crate::func::CallShape::default(),
+            extra: crate::func::FnExtra {
+                doc_comment: original.doc_comment().cloned(),
+                uses: original.uses().into(),
+                attributes: self.attributes(original.attributes()).into_boxed_slice(),
+                hook_prop: original.hook_prop().cloned(),
+            }
+            .boxed(),
         });
         self.functions.insert(key, function.clone());
         function
