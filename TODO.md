@@ -422,9 +422,6 @@ optimization log these came from, with its landed-change tables, is git history:
   `SapiModule` trait after `sapi_module_struct`. `crates/php-vm/src/include.rs` still
   resolves include paths with `std::fs::canonicalize`, not the realpath cache
   (`tsrm_realpath`); measure before changing it, it is on the include path.
-- [ ] Startup warnings in php-cgi: an invalid INI value given with `-d` (`pcre.backtrack_limit
-  =xyz`) is reported before the output and as text; php-cgi 8.5 prints it after the output
-  and as HTML (`html_errors=1` in CGI).
 - [ ] The opcache file cache in file-cache-only mode serves the first cached copy of an
   include the script rewrote within the same second
   (`Zend/tests/partial_application/cache_freed_declaring_site_005`, with run-tests'

@@ -26,19 +26,19 @@ mod php_calendar_tests {
 #[path = "."]
 mod php_cli_tests {
     mod accessor_method_calls;
+    mod assign_op_failed_value;
     mod attribute_argument_text;
+    mod builtin_constant_defaults;
+    mod builtin_named_skips;
     mod call_plans;
     mod cgi_requests;
+    mod cgi_startup_errors;
     mod cli_options;
     mod closure_constructor;
     mod closure_static_variables;
     mod concat_empty_literal;
     mod curl_stream_options;
     mod curl_verbose_log;
-    mod builtin_constant_defaults;
-    mod builtin_named_skips;
-    mod assign_op_failed_value;
-    mod oom_builtin_trace;
     mod direct_calls_in_core;
     mod dom_register_node_class;
     mod fast_value_builtins;
@@ -56,6 +56,7 @@ mod php_cli_tests {
     mod leaf_builtins;
     mod memory_size_classes;
     mod multibyte;
+    mod oom_builtin_trace;
     mod opcache_multiprocess;
     mod reflection_folded_defaults;
     mod release;
@@ -625,6 +626,7 @@ mod php_vm_tests {
     mod class_tables;
     mod class_vars;
     mod compiler_notices;
+    mod core_sends;
     mod corpus;
     mod ct_constants;
     mod cv_access;
@@ -648,8 +650,6 @@ mod php_vm_tests {
     mod generator_frames;
     mod generator_release;
     mod global_binds;
-    mod core_sends;
-    mod native_whole_calls;
     mod include_detach;
     mod include_globals;
     mod include_paths;
@@ -684,6 +684,7 @@ mod php_vm_tests {
     mod native_method_calls;
     mod native_nx_rows;
     mod native_spaceship;
+    mod native_whole_calls;
     mod nested_access_paths;
     mod nested_returns;
     mod object_as_array_errors;
