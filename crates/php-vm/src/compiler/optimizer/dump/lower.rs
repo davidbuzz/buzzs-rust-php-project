@@ -360,7 +360,7 @@ pub(crate) fn literal_return_value(
         || f.params
             .iter()
             .any(|p| p.by_ref || p.variadic || p.ty.is_some())
-        || !f.code.static_vars.is_empty()
+        || !f.code.static_vars().is_empty()
         || f.code.num_statics != 0
         || super::reduced_to_literal(&f.code)
     {
@@ -704,13 +704,13 @@ impl<'a> Lower<'a> {
     /// (`zend_compile_try` allocates it before the body).
     fn note_allocations(&mut self, i: usize) {
         let at = u32::try_from(i).unwrap_or(u32::MAX);
-        if self.oa.dropped_tmps.contains(&at) {
+        if self.oa.dropped_tmps().contains(&at) {
             let t = self.tmp();
             self.pre.push(t);
         }
         let fins: Vec<u32> = self
             .oa
-            .try_table
+            .try_table()
             .iter()
             .filter(|e| e.try_start == at)
             .filter_map(|e| e.finally.map(|(fin, _, _)| fin))

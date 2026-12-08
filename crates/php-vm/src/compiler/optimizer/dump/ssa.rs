@@ -369,7 +369,7 @@ fn dump_entry(out: &mut Vec<u8>, e: &Entry, res: &Resolver<'_>, debug: i64, main
         Lower::new(&e.func, e.scope.clone(), &e.dyn_defs, res).run();
     passes::resolve_labels(&mut lines, &first_z);
     // No SSA for code with try/catch or indirect variable access.
-    if !e.func.code.try_table.is_empty() || !passes::dfa_allowed(&lines) {
+    if !e.func.code.try_table().is_empty() || !passes::dfa_allowed(&lines) {
         return;
     }
     let shape = shape_of(e);

@@ -43,12 +43,20 @@ pub(crate) fn remove_nops(op_array: &mut OpArray) -> bool {
     }
 
     // 2. Remap try table regions
-    for at in &mut op_array.dropped_tmps {
+    for at in op_array
+        .rare
+        .iter_mut()
+        .flat_map(|r| r.dropped_tmps.iter_mut())
+    {
         if (*at as usize) < remap.len() {
             *at = remap[*at as usize];
         }
     }
-    for entry in &mut op_array.try_table {
+    for entry in op_array
+        .rare
+        .iter_mut()
+        .flat_map(|r| r.try_table.iter_mut())
+    {
         if (entry.try_start as usize) < remap.len() {
             entry.try_start = remap[entry.try_start as usize];
         }
@@ -74,7 +82,11 @@ pub(crate) fn remove_nops(op_array: &mut OpArray) -> bool {
     }
 
     // 3. Remap live temporaries
-    for live in &mut op_array.live_tmps {
+    for live in op_array
+        .rare
+        .iter_mut()
+        .flat_map(|r| r.live_tmps.iter_mut())
+    {
         if (live.start as usize) < remap.len() {
             live.start = remap[live.start as usize];
         }
@@ -82,7 +94,9 @@ pub(crate) fn remove_nops(op_array: &mut OpArray) -> bool {
             live.end = remap[live.end as usize];
         }
     }
-    op_array.live_tmps.retain(|live| live.start < live.end);
+    if let Some(r) = op_array.rare.as_deref_mut() {
+        r.live_tmps.retain(|live| live.start < live.end);
+    }
 
     // 4. Compact ops and lines
     let mut new_ops = Vec::with_capacity(new_idx as usize);
@@ -139,7 +153,7 @@ pub(crate) fn compact_tmps(op_array: &mut OpArray) -> bool {
         });
     }
 
-    for live in &op_array.live_tmps {
+    for live in op_array.live_tmps() {
         mark_tmp(live.tmp);
     }
 
@@ -182,7 +196,7 @@ pub(crate) fn share_tmps(op_array: &mut OpArray) -> bool {
     // a later temporary sharing the slot would free it at another point
     // (a destructor, the order of freed object handles). Without a `try`,
     // an exception leaves the function, releasing every temporary as now.
-    if n < 2 || !op_array.try_table.is_empty() {
+    if n < 2 || !op_array.try_table().is_empty() {
         return false;
     }
     let mut first = vec![NONE; n];
@@ -308,7 +322,7 @@ pub(crate) fn share_tmps(op_array: &mut OpArray) -> bool {
             }
         });
     }
-    for live in &op_array.live_tmps {
+    for live in op_array.live_tmps() {
         let t = live.tmp as usize;
         if t >= n {
             return false;
@@ -494,7 +508,11 @@ fn apply_tmp_map(op_array: &mut OpArray, remap: &[u32]) {
     }
 
     // Remap live temporaries
-    for live in &mut op_array.live_tmps {
+    for live in op_array
+        .rare
+        .iter_mut()
+        .flat_map(|r| r.live_tmps.iter_mut())
+    {
         remap_tmp(&mut live.tmp);
     }
 }
@@ -2088,7 +2106,7 @@ mod tests {
             ],
             2,
         );
-        oa.try_table.push(TryEntry::default());
+        oa.rare_mut().try_table.push(TryEntry::default());
         assert!(!share_tmps(&mut oa));
         assert_eq!(oa.num_tmps, 2);
     }

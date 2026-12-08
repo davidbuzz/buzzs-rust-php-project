@@ -1008,7 +1008,7 @@ fn closure_debug_table(d: &ClosureData) -> HashTable {
 /// compile time; others start as `null`.
 fn static_var_names(u: &UserFunction) -> Vec<(u32, ZStr, Value)> {
     u.code
-        .static_vars
+        .static_vars()
         .iter()
         .zip(0u32..)
         .map(|(d, idx)| (idx, d.name.clone(), d.init.clone().unwrap_or_default()))

@@ -1844,6 +1844,84 @@ impl std::ops::Deref for Code {
     }
 }
 
+/// The tables of an [`OpArray`] most code leaves empty.
+#[derive(Debug, Default, Clone)]
+pub struct OpArrayRare {
+    /// The `static` variable declarations, indexed by slot (php-src's
+    /// `op_array->static_variables`): reflection and closures read this
+    /// table, so the optimizer may delete the `BindStatic`/`InitStatic` of
+    /// an unused static without losing the variable.
+    pub static_vars: Vec<StaticVarDecl>,
+    /// Try regions, innermost first.
+    pub try_table: Vec<TryEntry>,
+    /// Live ranges of temporaries released on exceptions.
+    pub live_tmps: Vec<LiveTmp>,
+    /// The instructions an optimizer pass dropped while their result
+    /// temporary keeps its number in php-src (a `BOOL_NOT` the block pass
+    /// folds into a jump): without pass 9 the dump counts them where they
+    /// stood.
+    pub dropped_tmps: Vec<u32>,
+}
+
+impl OpArrayRare {
+    /// The tables, boxed, or `None` when all are empty.
+    #[must_use]
+    pub fn boxed(
+        static_vars: Vec<StaticVarDecl>,
+        try_table: Vec<TryEntry>,
+        live_tmps: Vec<LiveTmp>,
+        dropped_tmps: Vec<u32>,
+    ) -> Option<Box<Self>> {
+        let empty = static_vars.is_empty()
+            && try_table.is_empty()
+            && live_tmps.is_empty()
+            && dropped_tmps.is_empty();
+        (!empty).then(|| {
+            Box::new(Self {
+                static_vars,
+                try_table,
+                live_tmps,
+                dropped_tmps,
+            })
+        })
+    }
+}
+
+impl OpArray {
+    /// The `static` variable declarations, indexed by slot.
+    #[inline]
+    #[must_use]
+    pub fn static_vars(&self) -> &[StaticVarDecl] {
+        self.rare.as_deref().map_or(&[], |r| &r.static_vars)
+    }
+
+    /// Try regions, innermost first.
+    #[inline]
+    #[must_use]
+    pub fn try_table(&self) -> &[TryEntry] {
+        self.rare.as_deref().map_or(&[], |r| &r.try_table)
+    }
+
+    /// Live ranges of temporaries released on exceptions.
+    #[inline]
+    #[must_use]
+    pub fn live_tmps(&self) -> &[LiveTmp] {
+        self.rare.as_deref().map_or(&[], |r| &r.live_tmps)
+    }
+
+    /// The dropped temporaries (see [`OpArrayRare::dropped_tmps`]).
+    #[inline]
+    #[must_use]
+    pub fn dropped_tmps(&self) -> &[u32] {
+        self.rare.as_deref().map_or(&[], |r| &r.dropped_tmps)
+    }
+
+    /// The rare tables to change, made when there are none yet.
+    pub fn rare_mut(&mut self) -> &mut OpArrayRare {
+        self.rare.get_or_insert_with(Box::default)
+    }
+}
+
 /// A compiled function body (also used for files and `eval`).
 #[derive(Debug, Default)]
 pub struct OpArray {
@@ -1865,15 +1943,11 @@ pub struct OpArray {
     pub num_finally: u32,
     /// Number of `static` variables.
     pub num_statics: u32,
-    /// The `static` variable declarations, indexed by slot (php-src's
-    /// `op_array->static_variables`): reflection and closures read this
-    /// table, so the optimizer may delete the `BindStatic`/`InitStatic` of
-    /// an unused static without losing the variable.
-    pub static_vars: Vec<StaticVarDecl>,
-    /// Try regions, innermost first.
-    pub try_table: Vec<TryEntry>,
-    /// Live ranges of temporaries released on exceptions.
-    pub live_tmps: Vec<LiveTmp>,
+    /// The tables most code leaves empty (`static` variables, try
+    /// regions, live ranges, dropped temporaries), boxed together: inline,
+    /// their four `Vec`s put every compiled function in the 384-byte size
+    /// class instead of 256. Read through [`OpArray::static_vars`] & co.
+    pub rare: Option<Box<OpArrayRare>>,
     /// The file the code comes from.
     pub filename: ZStr,
     /// `declare(strict_types=1)`.
@@ -1891,11 +1965,6 @@ pub struct OpArray {
     /// change once it exists. What a thread keeps beside them is
     /// [`Code::tape`].
     pub(crate) lowered: crate::exec::tape::Lowered,
-    /// The instructions an optimizer pass dropped while their result
-    /// temporary keeps its number in php-src (a `BOOL_NOT` the block pass
-    /// folds into a jump): without pass 9 the dump counts them where they
-    /// stood.
-    pub dropped_tmps: Vec<u32>,
     /// [`OpArray::cv_named`]'s index of `cv_names`, built on the first
     /// lookup of an op array with many variables.
     pub(crate) cv_index:

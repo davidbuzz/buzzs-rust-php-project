@@ -236,7 +236,7 @@ pub(crate) fn close_on_release(g: &Obj) -> bool {
             && d.frame.as_ref().is_none_or(|f| {
                 let ip = u32::try_from(f.ip().saturating_sub(1)).unwrap_or(u32::MAX);
                 f.calls().is_empty()
-                    && !f.code().try_table.iter().any(|e| {
+                    && !f.code().try_table().iter().any(|e| {
                         e.finally
                             .is_some_and(|(_, fs, _)| ip >= e.try_start && ip < fs)
                     })
@@ -1126,7 +1126,7 @@ impl Vm {
         let in_finally_scope = with(g, |d| {
             d.frame.as_ref().is_some_and(|f| {
                 let ip = u32::try_from(f.ip().saturating_sub(1)).unwrap_or(u32::MAX);
-                f.code().try_table.iter().any(|e| {
+                f.code().try_table().iter().any(|e| {
                     e.finally
                         .is_some_and(|(_, fs, _)| ip >= e.try_start && ip < fs)
                 })

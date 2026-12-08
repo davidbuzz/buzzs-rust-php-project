@@ -271,7 +271,7 @@ fn finish(e: &Entry, res: &lower::Resolver<'_>) -> Done {
             .unwrap_or(0)
     };
     let mut exc: Vec<[Option<u32>; 4]> = oa
-        .try_table
+        .try_table()
         .iter()
         .rev()
         .map(|t| {

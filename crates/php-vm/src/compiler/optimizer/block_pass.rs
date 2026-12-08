@@ -70,7 +70,7 @@ pub(crate) fn find_leaders(op_array: &OpArray) -> Vec<bool> {
         }
     }
 
-    for entry in &op_array.try_table {
+    for entry in op_array.try_table() {
         if (entry.try_start as usize) <= len {
             leaders[entry.try_start as usize] = true;
         }
@@ -95,7 +95,7 @@ pub(crate) fn find_leaders(op_array: &OpArray) -> Vec<bool> {
         }
     }
 
-    for live in &op_array.live_tmps {
+    for live in op_array.live_tmps() {
         if (live.start as usize) <= len {
             leaders[live.start as usize] = true;
         }
@@ -218,7 +218,7 @@ fn skipped_chain(op_array: &OpArray, from: usize, end: usize, dst: u32) -> bool 
             }
         }
     }
-    op_array.try_table.iter().all(|e| {
+    op_array.try_table().iter().all(|e| {
         let entered = |at: u32| (at as usize) > from && (at as usize) <= end;
         !e.catch_start.is_some_and(entered)
             && !e.finally.is_some_and(|(_, start, _)| entered(start))
@@ -534,6 +534,7 @@ pub(crate) fn run_block_pass(op_array: &mut OpArray, merge_echoes: bool) -> bool
                     op_array.ops[next_i] = new_jmp;
                     op_array.ops[i] = Op::Nop;
                     op_array
+                        .rare_mut()
                         .dropped_tmps
                         .push(u32::try_from(i).unwrap_or(u32::MAX));
                     changed = true;
@@ -551,6 +552,7 @@ pub(crate) fn run_block_pass(op_array: &mut OpArray, merge_echoes: bool) -> bool
                     op_array.ops[next_i] = new_jmp;
                     op_array.ops[i] = Op::Nop;
                     op_array
+                        .rare_mut()
                         .dropped_tmps
                         .push(u32::try_from(i).unwrap_or(u32::MAX));
                     changed = true;
@@ -568,6 +570,7 @@ pub(crate) fn run_block_pass(op_array: &mut OpArray, merge_echoes: bool) -> bool
                     op_array.ops[next_i] = new_jmp;
                     op_array.ops[i] = Op::Nop;
                     op_array
+                        .rare_mut()
                         .dropped_tmps
                         .push(u32::try_from(i).unwrap_or(u32::MAX));
                     changed = true;
@@ -585,6 +588,7 @@ pub(crate) fn run_block_pass(op_array: &mut OpArray, merge_echoes: bool) -> bool
                     op_array.ops[next_i] = new_jmp;
                     op_array.ops[i] = Op::Nop;
                     op_array
+                        .rare_mut()
                         .dropped_tmps
                         .push(u32::try_from(i).unwrap_or(u32::MAX));
                     changed = true;
@@ -873,7 +877,7 @@ fn fold_tmp_copy(op_array: &mut OpArray, b_start: usize, b_end: usize, use_count
 /// variable a parameter, closure `use` binding or nested closure captures.
 pub(crate) fn remove_unused_const_statics(op_array: &mut OpArray, bound_cv_prefix: u32) -> bool {
     if op_array.num_statics == 0
-        || !op_array.try_table.is_empty()
+        || !op_array.try_table().is_empty()
         || super::compact::has_dynamic_var_access(op_array)
     {
         return false;
@@ -957,7 +961,11 @@ pub(crate) fn remove_unused_const_statics(op_array: &mut OpArray, bound_cv_prefi
         let Some(v) = op_array.literals.get(lit as usize).cloned() else {
             continue;
         };
-        let Some(d) = op_array.static_vars.get_mut(idx as usize) else {
+        let Some(d) = op_array
+            .rare
+            .as_deref_mut()
+            .and_then(|r| r.static_vars.get_mut(idx as usize))
+        else {
             continue;
         };
         d.init = Some(v);
@@ -977,7 +985,7 @@ pub(crate) fn remove_unused_const_statics(op_array: &mut OpArray, bound_cv_prefi
 /// returns check a declared type (php-src's `VERIFY_RETURN_TYPE` before the
 /// `RETURN` makes that block two ops long; the VM folds it into `Return`).
 pub(crate) fn jmp_to_return(op_array: &mut OpArray) -> bool {
-    if op_array.try_table.iter().any(|e| e.finally.is_some()) {
+    if op_array.try_table().iter().any(|e| e.finally.is_some()) {
         return false;
     }
     let len = op_array.ops.len();

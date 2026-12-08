@@ -212,13 +212,10 @@ impl<'w> Encoder<'w> {
             num_iters,
             num_finally,
             num_statics,
-            static_vars,
-            try_table,
-            live_tmps,
+            rare,
             filename,
             strict_types,
             decls,
-            dropped_tmps,
             lowered: _,
             cv_index: _,
         } = data;
@@ -231,13 +228,14 @@ impl<'w> Encoder<'w> {
         self.w.u32(*num_iters);
         self.w.u32(*num_finally);
         self.w.u32(*num_statics);
-        static_vars.encode(self.w)?;
-        try_table.encode(self.w)?;
-        live_tmps.encode(self.w)?;
+        let rare = rare.as_deref().cloned().unwrap_or_default();
+        rare.static_vars.encode(self.w)?;
+        rare.try_table.encode(self.w)?;
+        rare.live_tmps.encode(self.w)?;
         self.w.zstr(filename);
         self.w.bool(*strict_types);
         self.table(decls);
-        dropped_tmps.encode(self.w)?;
+        rare.dropped_tmps.encode(self.w)?;
         Ok(())
     }
 
@@ -620,16 +618,28 @@ impl<'r, 'a> Decoder<'r, 'a> {
             num_iters: self.r.u32()?,
             num_finally: self.r.u32()?,
             num_statics: self.r.u32()?,
-            static_vars: Vec::decode(self.r)?,
-            try_table: Vec::decode(self.r)?,
-            live_tmps: Vec::decode(self.r)?,
+            rare: Some(Box::new(crate::opcode::OpArrayRare {
+                static_vars: Vec::decode(self.r)?,
+                try_table: Vec::decode(self.r)?,
+                live_tmps: Vec::decode(self.r)?,
+                dropped_tmps: Vec::new(),
+            })),
             filename: self.r.zstr()?,
             strict_types: self.r.bool()?,
             decls: self.table()?,
-            dropped_tmps: Vec::decode(self.r)?,
             lowered: crate::exec::tape::Lowered::default(),
             cv_index: std::cell::OnceCell::new(),
         };
+        // `dropped_tmps` follows the declarations in the stream.
+        let dropped_tmps: Vec<u32> = Vec::decode(self.r)?;
+        if let Some(r) = code.rare.take() {
+            code.rare = crate::opcode::OpArrayRare::boxed(
+                r.static_vars,
+                r.try_table,
+                r.live_tmps,
+                dropped_tmps,
+            );
+        }
         if code.lines.len() != code.ops.len() {
             return Err(DecodeError("line table does not match ops"));
         }

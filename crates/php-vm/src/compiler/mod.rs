@@ -1337,10 +1337,12 @@ impl Compiler<'_> {
             num_iters: f.num_iters,
             num_finally: f.num_finally,
             num_statics: f.num_statics,
-            static_vars: f.static_vars,
-            try_table: try_table.into_iter().map(|(e, _)| e).collect(),
-            live_tmps: f.live_tmps,
-            dropped_tmps: Vec::new(),
+            rare: crate::opcode::OpArrayRare::boxed(
+                f.static_vars,
+                try_table.into_iter().map(|(e, _)| e).collect(),
+                f.live_tmps,
+                Vec::new(),
+            ),
             filename: self.filename.clone(),
             strict_types: self.strict_types,
             decls: f.decls.unwrap_or_else(|| self.empty_decls.clone()),
@@ -1452,8 +1454,10 @@ impl Compiler<'_> {
         trim(&mut op_array.literals);
         trim(&mut op_array.places);
         trim(&mut op_array.cv_names);
-        trim(&mut op_array.live_tmps);
-        trim(&mut op_array.static_vars);
+        if let Some(r) = op_array.rare.as_deref_mut() {
+            trim(&mut r.live_tmps);
+            trim(&mut r.static_vars);
+        }
         // (Shared here: returned by value, the 760-byte op array was moved
         // once more on its way into the `Rc` each caller made.)
         Ok(Rc::new(op_array))
@@ -1922,7 +1926,10 @@ fn refresh_static_inits(op_array: &mut OpArray) {
         } = op
         {
             if let (Some(d), Some(v)) = (
-                op_array.static_vars.get_mut(*idx as usize),
+                op_array
+                    .rare
+                    .as_deref_mut()
+                    .and_then(|r| r.static_vars.get_mut(*idx as usize)),
                 op_array.literals.get(*l as usize),
             ) {
                 d.init = Some(v.clone());

@@ -169,8 +169,8 @@ pub(crate) fn drop_unreachable(op_array: &mut OpArray) -> bool {
         // the finally block and the end of a live try block are live.
         let block_at = |at: u32| inst_to_block[(at as usize).min(len)];
         let mut more = false;
-        for j in 0..op_array.try_table.len() {
-            let entry = op_array.try_table[j].clone();
+        for j in 0..op_array.try_table().len() {
+            let entry = op_array.try_table()[j].clone();
             let mut try_start = entry.try_start;
             if !reachable.get(block_at(try_start)).copied().unwrap_or(false) {
                 if let Some(cs) = entry.catch_start {
@@ -197,7 +197,7 @@ pub(crate) fn drop_unreachable(op_array: &mut OpArray) -> bool {
                     }
                 }
                 if try_start != entry.try_start {
-                    op_array.try_table[j].try_start = try_start;
+                    op_array.rare_mut().try_table[j].try_start = try_start;
                     changed = true;
                 }
             }
@@ -536,7 +536,7 @@ pub(crate) fn remove_dead_entry_stores(
     if ctx.is_main
         || refs_possible
         || num_cvs == 0
-        || !op_array.try_table.is_empty()
+        || !op_array.try_table().is_empty()
         || super::compact::has_dynamic_var_access(op_array)
     {
         return false;
@@ -613,7 +613,7 @@ pub(crate) fn remove_overwritten_arrays(
     if ctx.is_main
         || refs_possible
         || num_cvs == 0
-        || !op_array.try_table.is_empty()
+        || !op_array.try_table().is_empty()
         || super::compact::has_dynamic_var_access(op_array)
     {
         return false;
@@ -1141,7 +1141,7 @@ impl Assigned {
         let mut from = vec![usize::MAX; op_array.cv_names.len()];
         // An exception leaves a try block at any op, the assignment that
         // threw not made; `extract()` and the like unset by name.
-        if !op_array.try_table.is_empty() || super::compact::has_dynamic_var_access(op_array) {
+        if !op_array.try_table().is_empty() || super::compact::has_dynamic_var_access(op_array) {
             return Assigned { from };
         }
         // Bound before the first op: by-value parameters and `use`

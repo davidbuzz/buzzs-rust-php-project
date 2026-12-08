@@ -278,10 +278,7 @@ fn trial_copy(op_array: &OpArray) -> OpArray {
         num_iters: op_array.num_iters,
         num_finally: op_array.num_finally,
         num_statics: op_array.num_statics,
-        static_vars: op_array.static_vars.clone(),
-        try_table: op_array.try_table.clone(),
-        live_tmps: op_array.live_tmps.clone(),
-        dropped_tmps: op_array.dropped_tmps.clone(),
+        rare: op_array.rare.clone(),
         filename: op_array.filename.clone(),
         strict_types: op_array.strict_types,
         decls: op_array.decls.clone(),
@@ -296,7 +293,7 @@ fn trial_copy(op_array: &OpArray) -> OpArray {
 fn fold_local_objects(op_array: &mut OpArray, level: u32, ctx: &OptContext<'_>) {
     if ctx.is_main
         || ctx.has_ref_binding()
-        || !op_array.try_table.is_empty()
+        || !op_array.try_table().is_empty()
         || compact::has_dynamic_var_access(op_array)
     {
         return;
@@ -353,10 +350,7 @@ fn fold_local_objects(op_array: &mut OpArray, level: u32, ctx: &OptContext<'_>) 
     op_array.num_iters = trial.num_iters;
     op_array.num_finally = trial.num_finally;
     op_array.num_statics = trial.num_statics;
-    op_array.static_vars = trial.static_vars;
-    op_array.try_table = trial.try_table;
-    op_array.live_tmps = trial.live_tmps;
-    op_array.dropped_tmps = trial.dropped_tmps;
+    op_array.rare = trial.rare;
 }
 
 /// [`OptContext::inline`]: (name, arguments sent, result used) to the
@@ -1178,7 +1172,7 @@ pub(crate) fn count_tmp_uses(op_array: &OpArray, counts: &mut [u32]) {
         });
     }
 
-    for live in &op_array.live_tmps {
+    for live in op_array.live_tmps() {
         if let Some(c) = counts.get_mut(live.tmp as usize) {
             *c += 1;
         }

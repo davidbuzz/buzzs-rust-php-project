@@ -181,7 +181,7 @@ pub(crate) fn static_vars(vm: &Vm, f: &FnRef) -> Vec<(ZStr, Value)> {
             None => read(&u.statics.borrow()),
         }
     };
-    for (idx, decl) in u.code.static_vars.iter().enumerate() {
+    for (idx, decl) in u.code.static_vars().iter().enumerate() {
         let name = decl.name.clone();
         let v = match slots.get(idx).cloned().flatten() {
             Some(v) => v,

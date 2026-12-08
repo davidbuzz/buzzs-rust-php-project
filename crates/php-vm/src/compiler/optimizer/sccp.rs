@@ -2117,7 +2117,7 @@ pub(crate) fn run_sccp(op_array: &mut OpArray, ctx: &OptContext<'_>) -> bool {
     // skip it there: an exception leaves a block at any op, so the catch
     // sees a CV's value from the middle of the try block, and a `finally`
     // returns to the op after its `FastCall` with the values it assigned.
-    let has_hazard = refs_possible || !op_array.try_table.is_empty();
+    let has_hazard = refs_possible || !op_array.try_table().is_empty();
 
     let num_cvs = op_array.cv_names.len();
     let len = op_array.ops.len();
@@ -2430,7 +2430,7 @@ pub(crate) fn run_sccp(op_array: &mut OpArray, ctx: &OptContext<'_>) -> bool {
             }
 
             // Check try_table entries overlapping block b
-            for entry in &op_array.try_table {
+            for entry in op_array.try_table() {
                 let try_start = entry.try_start as usize;
                 let try_end = entry.try_end as usize;
                 if b_start < try_end && b_end > try_start {
@@ -2997,7 +2997,7 @@ fn narrow_type_checks(op_array: &mut OpArray) -> bool {
     let ncv = op_array.cv_names.len();
     let len = op_array.ops.len();
     if ncv == 0
-        || !op_array.try_table.is_empty()
+        || !op_array.try_table().is_empty()
         || super::compact::has_dynamic_var_access(op_array)
         || !op_array.ops.iter().any(|op| {
             matches!(

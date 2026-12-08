@@ -1303,7 +1303,7 @@ impl Vm {
                     self.error_reporting = silence_restore(self.error_reporting, old);
                 }
             }
-            if !self.frame().code().live_tmps.is_empty() {
+            if !self.frame().code().live_tmps().is_empty() {
                 exc = match self.release_live_tmps(exc) {
                     Ok(e) => e,
                     Err(t) => return Err(self.abandon_unwinding(t, base)),
@@ -1312,7 +1312,7 @@ impl Vm {
             let f = self.frames.last_mut().expect("frame");
             let throw_ip = u32::try_from(f.ip().saturating_sub(1)).unwrap_or(u32::MAX);
             let code = f.code().clone();
-            for entry in &code.try_table {
+            for entry in code.try_table() {
                 let in_try = throw_ip >= entry.try_start && throw_ip < entry.try_end;
                 if in_try {
                     if let Some(cs) = entry.catch_start {
@@ -1448,7 +1448,7 @@ impl Vm {
         let throw_ip = f.ip().saturating_sub(1) as u32;
         let code = f.code().clone();
         let mut dead = Vec::new();
-        for l in &code.live_tmps {
+        for l in code.live_tmps() {
             if (l.start..l.end).contains(&throw_ip) {
                 if let Some(v) = f.slots.tmps_mut().get_mut(l.tmp as usize) {
                     dead.push(std::mem::take(v));

@@ -493,10 +493,19 @@ mod tests {
     fn roundtrip_op_array(code: &OpArray, names: &mut BTreeSet<String>) {
         let mut w = Writer::new();
         code.ops.encode(&mut w).expect("encode ops");
-        code.try_table.encode(&mut w).expect("encode try table");
-        code.live_tmps.encode(&mut w).expect("encode live tmps");
+        code.try_table()
+            .to_vec()
+            .encode(&mut w)
+            .expect("encode try table");
+        code.live_tmps()
+            .to_vec()
+            .encode(&mut w)
+            .expect("encode live tmps");
         code.places.encode(&mut w).expect("encode places");
-        code.static_vars.encode(&mut w).expect("encode static vars");
+        code.static_vars()
+            .to_vec()
+            .encode(&mut w)
+            .expect("encode static vars");
         let (table, body) = w.finish();
         let mut r = Reader::new(&table, &body).expect("string table");
         let ops = Vec::<Op>::decode(&mut r).expect("decode ops");
@@ -521,11 +530,11 @@ mod tests {
                 assert_eq!(t2.target(&Value::Null), t1.default);
             }
         }
-        assert_eq!(format!("{:?}", code.try_table), format!("{try_table:?}"));
-        assert_eq!(format!("{:?}", code.live_tmps), format!("{live_tmps:?}"));
+        assert_eq!(format!("{:?}", code.try_table()), format!("{try_table:?}"));
+        assert_eq!(format!("{:?}", code.live_tmps()), format!("{live_tmps:?}"));
         assert_eq!(format!("{:?}", code.places), format!("{places:?}"));
         assert_eq!(
-            format!("{:?}", code.static_vars),
+            format!("{:?}", code.static_vars()),
             format!("{static_vars:?}")
         );
     }
