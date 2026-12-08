@@ -375,6 +375,17 @@ optimization log these came from, with its landed-change tables, is git history:
     `PhpArrayAdapter` (2: "Warm up should create a PHP file that OPCache can load in
     memory"), AssetMapper (4), Messenger's configuration (4) and its AMPHP SQL transport
     (4, needs a database service).
+- [ ] **Memory per object and per array element** (8 Dec). Symfony Routing's
+  `CompiledUrlGeneratorDumperTest::testDumpWithTooManyRoutes` (32,770 routes) exhausts
+  the default 128M under us; C peaks at 119 MB, we at 142 MB. Fixed so far: the AST's
+  array item (key boxed, compile peak of the generated file 91.1 -> 69.6 MB, C 64.7) and
+  SPL objects (file state boxed, `ArrayObject` 1,130 -> 394 bytes, C 298). Left:
+  a bare `stdClass` costs 205 bytes against C's 78 (an object with 7 declared
+  properties 282 vs 186), 32,770 `Route` objects +16.5 MB vs +11.6 MB, and the
+  dumper's peak above what it keeps is ~17 MB vs C's ~9 MB. The Symfony checkout with
+  tests is /home/agora/sf-src (`boot.php` puts its components ahead of the Laravel
+  vendor); HtmlSanitizer's TextSanitizer tests pass (628/628, as C), and the Routing
+  suite gives C's failure list except this one test.
 - [ ] **The stack trace of a memory-limit fatal** (27 Nov; mostly fixed 8 Dec, `43476605`).
   C (8.5 and master, checked with a master build: one frame, then `{main}`; master's
   `skip_frame` stops on `ZEND_HAS_OOM()`) lists the builtin that ran into the limit, with
