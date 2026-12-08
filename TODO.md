@@ -401,7 +401,8 @@ optimization log these came from, with its landed-change tables, is git history:
   objects 256 vs C 192 for 9 props), the dump +2.4, compiling the generated file (2.4 MB,
   `rt/req.php` on `rt/large_gen.php`) peaks 71.8 vs 67.3 MB above start (+4.5) while what
   it keeps is equal (27.7 vs 27.5). The parser's item lists are already exact
-  (`super::exact`); next look at the token buffer and the compiler's literal building.
+  (`super::exact`) and tokens stream through a small buffer (`Parser::peek`): the lead
+  left is the compiler's literal building (AST and folded arrays alive together).
   Its peak is compiling the generated file while 32,770 routes are live
   (compile peak 69.6 vs 64.7 MB, `Route` ~150 bytes more than C, baseline +2 MB). The Symfony checkout with
   tests is /home/agora/sf-src (`boot.php` puts its components ahead of the Laravel
