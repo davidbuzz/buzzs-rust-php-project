@@ -486,10 +486,9 @@ optimization log these came from, with its landed-change tables, is git history:
   newer-libzip paths (seekable streams, torrentzip, zstd).
 - [ ] No test covers (FEATURE_GAP "Missing"): http `ftp://` proxying; ext/zip callbacks
   when a stream closes the last reference.
-- [ ] New php-src tests (pin cb90f9a2377) still failing:
-  - `ext/fileinfo` gh25051, hwpx_mime: master's bundled libmagic database (5.48, format
-    21; the system libmagic 5.45 reads format 18) gives `font/ttf` for TrueType and
-    detects HWPX/NuGet zips; port its entries into `php-fileinfo`'s overlay.
+- [x] New php-src tests (pin cb90f9a2377): `ext/fileinfo` gh25051 and hwpx_mime pass since
+  `439e2d5b` (the 5.48 `sfnt-font` and `msooxml` entries in `php-fileinfo`'s overlay);
+  checked 8 Dec, ext/fileinfo with no baseline entries.
 
 ## D. Housekeeping
 
