@@ -408,11 +408,12 @@ optimization log these came from, with its landed-change tables, is git history:
   `SapiModule` trait after `sapi_module_struct`. `crates/php-vm/src/include.rs` still
   resolves include paths with `std::fs::canonicalize`, not the realpath cache
   (`tsrm_realpath`); measure before changing it, it is on the include path.
-- [ ] The opcache file cache in file-cache-only mode serves the first cached copy of an
+- [x] The opcache file cache in file-cache-only mode serves the first cached copy of an
   include the script rewrote within the same second
-  (`Zend/tests/partial_application/cache_freed_declaring_site_005`, with run-tests'
-  `opcache.file_update_protection=0` and `validate_timestamps=0`); check what php-src's
-  `zend_file_cache_script_load` does there.
+  (`Zend/tests/partial_application/cache_freed_declaring_site_005`): not a divergence. With
+  `opcache.enable_cli=1 opcache.file_cache_only=1 opcache.file_update_protection=0
+  opcache.validate_timestamps=0` php-src master prints the same 51 "got 1|B|C|D" lines as
+  ours (checked 8 Dec, diff empty); with the defaults both print `Done`.
 - [x] A long-running `php -S` after scripts that exhaust a lowered `memory_limit` (8 Dec:
   re-checked by replaying the 63 `Zend/tests/oom_*` scripts and
   `json_decode_oom_utf8_substitute` on one `php -S`, each test's `--INI--` applied with
