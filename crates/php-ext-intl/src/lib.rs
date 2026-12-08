@@ -334,7 +334,7 @@ mod tests {
             .map(|m| m.sig);
         assert!(
             create.is_some_and(|s| s.contains("int $dateType = IntlDateFormatter::FULL")
-                && s.contains("object|string|null $timezone"))
+                && s.contains("@zpp-object IntlTimeZone|DateTimeZone|string|null $timezone"))
         );
         let extract = stubs::FUNCTIONS
             .iter()
