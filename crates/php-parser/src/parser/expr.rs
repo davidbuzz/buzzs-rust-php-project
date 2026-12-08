@@ -1793,7 +1793,7 @@ impl Parser<'_> {
             _ => (self.parse_expr()?, false),
         };
         items.push(Some(ArrayItem {
-            key: Some(first),
+            key: Some(Box::new(first)),
             value,
             by_ref,
             unpack: false,

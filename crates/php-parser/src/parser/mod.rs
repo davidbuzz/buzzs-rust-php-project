@@ -941,6 +941,13 @@ mod tok_tests {
         assert!(std::mem::size_of::<Tok<'static>>() <= 80);
     }
 
+    /// Large array literals (generated route and config files) hold one
+    /// item per element: the key is boxed so an item is not two `Expr`s.
+    #[test]
+    fn array_item_stays_small() {
+        assert!(std::mem::size_of::<crate::ast::ArrayItem>() <= 104);
+    }
+
     #[test]
     fn tok_text_prefers_owned_text() {
         let span = Span::new(0, 3, 1);
