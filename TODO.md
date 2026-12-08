@@ -312,11 +312,6 @@ optimization log these came from, with its landed-change tables, is git history:
   - `get_declared_classes()` in a request does not list what C lists for preloaded
     code: a class alias made by the preload script (C lists its lowercase key where
     `class_alias()` ran) and a preloaded anonymous class.
-  - The same list without preloading: C lists an anonymous class from the moment its
-    file is compiled, in the file's order (`class A {} function mk() { return new class {};
-    } class_alias('A', 'X');` gives `A, class@anonymous, x` before `mk()` ever runs); ours
-    lists it only once its `new` has run, and last (`A, x`, then `A, x, class@anonymous`).
-    `Vm::order_unit_classes` (include.rs) leaves anonymous classes out.
   - Preloaded classes are linked again in every request (`install_persistent_declarations`),
     where C links them once at startup: the same result, but a cost per request that grows
     with the preload. Not measured yet.
