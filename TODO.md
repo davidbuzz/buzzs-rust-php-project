@@ -417,6 +417,11 @@ optimization log these came from, with its landed-change tables, is git history:
   `special::leaf`, e.g. a small `str_repeat('x', 100)` in a loop) still shows the user
   function (`#0 t.php(3): f(2)` where C has `str_repeat('x', 100)`): its pending violation is
   raised at the next instruction; it would need the call's frame made when one is pending.
+  8 Dec: making a direct call that left a violation pending again the framed way
+  (`direct::eval` returning `None`) did not change the trace of
+  `$a[] = str_repeat("x", 100)` in a loop: here the limit is crossed elsewhere (the
+  array's growth), while C crosses it taking a new 2 MB chunk inside `str_repeat`. The
+  frame follows from where the accounting crosses, so this needs that to match first.
 - [ ] **Reflection of internal functions against C** (27 Nov;
   `crates/php-cli/tests/differential/refldiff.py --ours BIN` dumps every parameter of
   every internal function and method under both and compares). 8 Dec, `eaa2d058`: of
