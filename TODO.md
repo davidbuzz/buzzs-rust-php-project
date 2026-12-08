@@ -300,8 +300,8 @@ optimization log these came from, with its landed-change tables, is git history:
     (`opcache_get_status()['jit']['buffer_free']` does not shrink in the parent after a
     forked child compiled), `jit/preload_restart_function_jit` and
     `jit/preload_restart_hot_counters` ("Call to undefined function preloaded_sum()" after
-    an opcache restart: preloading is wired for the CLI and, since 8 Dec, `php -S` and php-cgi
-    (`1fecd1eb`); not for FPM; `php -S` does not write opcache's own log lines for preloading, and with
+    an opcache restart: preloading is wired for every SAPI since 8 Dec (`php -S`, php-cgi
+    with its FastCGI mode, FPM); `php -S` does not write opcache's own log lines for preloading, and with
     `PHP_CLI_SERVER_WORKERS` each worker runs the preload script itself). All three are skipped or pass in the default run. (`jit/bug80426` is fixed:
     `458b370a`.)
   - the observer variant (`-d zend_test.observer.enabled=1 -d
