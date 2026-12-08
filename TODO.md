@@ -391,7 +391,14 @@ optimization log these came from, with its landed-change tables, is git history:
   dumper's peak above what it keeps was ~17 MB vs C's ~9 MB: the collector's graph,
   now built in `php_memlimit::scratch` (`094a3c92`; before it, a `gc_collect_cycles()`
   under a limit 4 MB above the usage died where C goes on). The test still needs
-  ~140 MB: its peak is compiling the generated file while 32,770 routes are live
+  ~140 MB. Next cut (planned 8 Dec, not started): `ObjectData.lazy` (16 bytes inline,
+  set only on lazy ghosts/proxies, already flagged by `oflags::LAZY`) into a side table
+  keyed by handle, as `577a3abb` did for the unset flags: `ObjectData` 96 -> 80, so a
+  9-property `Route` goes from 272 bytes (320 class) to 256 (64 bytes less a route, ~2 MB
+  in that test) and objects with an odd slot count drop a 32-byte class. 44 uses in 11
+  files; the JIT guards read the cell itself (`OBJ_LAZY` borrow and value, jit.rs ~9318
+  and ~9808, a64.rs ~1587) and must test the flag word instead on both backends.
+  Its peak is compiling the generated file while 32,770 routes are live
   (compile peak 69.6 vs 64.7 MB, `Route` ~150 bytes more than C, baseline +2 MB). The Symfony checkout with
   tests is /home/agora/sf-src (`boot.php` puts its components ahead of the Laravel
   vendor); HtmlSanitizer's TextSanitizer tests pass (628/628, as C), and the Routing
