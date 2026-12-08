@@ -429,6 +429,31 @@ optimization log these came from, with its landed-change tables, is git history:
   (2) eager compile, defer optimizer + `Code` to first call (no diagnostic can move);
   (3) audit compiler diagnostics into `validate.rs`, then compile bodies on first call
   from the kept source span; (4) optional pre-parse without building body ASTs.
+  Step 2 weighed (8 Dec), not started. What it pays: only the optimizer is deferred, and
+  it runs only with opcache on, so the CLI gains nothing; the server gains on the one
+  request per process that compiles a script before the SHM/file cache holds it:
+  WordPress `/` first request 568 ms, 316 ms at `optimization_level=0`, so about 170 ms
+  (68% of the ~250 ms optimizer time goes to bodies that never run). Steady state is
+  untouched: warm requests (`/tmp/many.sh ours|c PORT N`) take 107-111 ms against C's
+  30-32 ms with the optimizer on or off. That is the per-op gap of REDESIGN-FRAMES.md, not
+  compile work. Without opcache ours is 170 ms per request.
+  What it costs. There is no single first-run choke point:
+  - `UserFunction::code` is a plain `Rc<Code>`, with ~800 `.code` readers in php-vm.
+  - `call_shape`/`first_ops` are worked out from the optimized ops at declaration and
+    choose the prologue-free call paths, so they would need `Cell`s and recomputation.
+  - Frame sizes (`ready_frame_cold`) are read before `CodeHandle::new`. The tape
+    (`lowered`) and the per-op caches in `Code` are sized from the ops.
+  - The `OptContext` closures read compiler state that is gone after compilation: the
+    file's functions and classes compiled so far, and the hoisted lists. The lazy form
+    must snapshot their prefix lengths and hold a `Weak` to the unit's decls, or optimize
+    differently from C's order.
+  - The SHM and file cache encode the unit right after compiling, so pending bodies (the
+    raw op array plus that snapshot) must be encodable through `bytecode_cache`.
+  The one route without per-path hooks: a pending `Code` whose ops are a one-op stub
+  (`optimize, swap the views, restart at op 0`), with frames sized for the unoptimized
+  op array. That needs proof that the optimizer never grows the CV or tmp count, and
+  that params keep CV 0..n. Several days of work, for a cold-start gain only. A cheaper
+  win on the same metric is the optimizer's own cost (next item: ours ~250 ms, C ~128).
 - [ ] **The optimizer's own cost** (8 Dec). WordPress's first request on a fresh server:
   ours 600 ms (317 with `opcache.optimization_level=0`), C 289 (161): our optimizer
   ~283 ms against C's ~128. Callgrind of the optimizer on one WordPress page
