@@ -195,12 +195,12 @@ pub struct UserFunction {
     /// Static variables (`static $x`), shared by all calls.
     pub statics: RefCell<Vec<Option<PhpRef>>>,
     /// Closure `use` variables.
-    pub uses: Vec<ClosureUse>,
+    pub uses: Box<[ClosureUse]>,
     /// Name of the class the function was declared in (methods, closures in
     /// methods), as written.
     pub class_name: Option<ZStr>,
     /// Attributes (name, args) for reflection.
-    pub attributes: Vec<crate::class::AttributeInfo>,
+    pub attributes: Box<[crate::class::AttributeInfo]>,
     /// For property hooks: the property name.
     pub hook_prop: Option<ZStr>,
     /// What the plain-call test of `Vm::push_simple_ucall` needs to know
@@ -2051,5 +2051,16 @@ mod plain_call_tests {
         let b = builtin("f(array &$a): void", flags::DEPRECATED);
         assert_eq!(b.plain_call_upto(), (PlainCall::No, usize::MAX));
         assert_eq!(b.plain_call(), PlainCall::No);
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    /// Every compiled function is one `Rc<UserFunction>`: with the 16-byte
+    /// `Rc` header it must stay in the allocator's 256-byte size class
+    /// (the next one is 320, 64 bytes more per function).
+    #[test]
+    fn user_function_stays_in_256_class() {
+        assert!(std::mem::size_of::<super::UserFunction>() + 16 <= 256);
     }
 }

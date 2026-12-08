@@ -1000,9 +1000,9 @@ impl<'f> Compiler<'f> {
             line_end: 0,
             doc_comment: None,
             statics: std::cell::RefCell::new(Vec::new()),
-            uses: Vec::new(),
+            uses: Box::default(),
             class_name: None,
-            attributes: Vec::new(),
+            attributes: Box::default(),
             hook_prop: None,
             call_shape: crate::func::CallShape::default(),
         });

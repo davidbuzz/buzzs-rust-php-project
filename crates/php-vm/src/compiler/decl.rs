@@ -401,7 +401,7 @@ impl Compiler<'_> {
                 implicit: true,
             });
         }
-        uf.uses = uses;
+        uf.uses = uses.into_boxed_slice();
         uf.flags |= flags::ARROW;
         let idx = self.add_function(uf);
         let t = self.tmp();
@@ -579,9 +579,9 @@ impl Compiler<'_> {
             line_end: spec.line_end,
             doc_comment: spec.doc_comment.map(|d| ZStr::from(d.as_slice())),
             statics: RefCell::new(Vec::new()),
-            uses: ctx_uses,
+            uses: ctx_uses.into_boxed_slice(),
             class_name: self.current_class().map(|c| c.name.clone()),
-            attributes,
+            attributes: attributes.into_boxed_slice(),
             hook_prop: None,
             call_shape: crate::func::CallShape::default(),
         })

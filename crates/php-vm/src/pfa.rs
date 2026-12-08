@@ -816,7 +816,7 @@ impl Vm {
                                 statics: std::cell::RefCell::new(statics),
                                 uses: function.uses.clone(),
                                 class_name: function.class_name.clone(),
-                                attributes,
+                                attributes: attributes.into(),
                                 hook_prop: function.hook_prop.clone(),
                                 call_shape: crate::func::CallShape::default(),
                             }));

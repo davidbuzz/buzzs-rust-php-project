@@ -665,9 +665,9 @@ impl<'r, 'a> Decoder<'r, 'a> {
             line_end: self.r.u32()?,
             doc_comment: Option::decode(self.r)?,
             statics: RefCell::new(Vec::new()),
-            uses: Vec::decode(self.r)?,
+            uses: Vec::decode(self.r)?.into_boxed_slice(),
             class_name: Option::decode(self.r)?,
-            attributes: self.attributes()?,
+            attributes: self.attributes()?.into_boxed_slice(),
             hook_prop: Option::decode(self.r)?,
             call_shape: crate::func::CallShape::default(),
         });
