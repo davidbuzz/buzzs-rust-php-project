@@ -68,6 +68,7 @@ mod php_cli_tests {
     mod stream_read_all_stats;
     mod superglobals;
     mod typed_param_plain_calls;
+    mod user_stream_stat_warning;
     mod zts_threads;
 }
 
