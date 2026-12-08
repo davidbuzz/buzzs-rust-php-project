@@ -376,19 +376,15 @@ optimization log these came from, with its landed-change tables, is git history:
   One without that method gets "`V::stream_stat is not implemented!`": C prints it straight
   after `stream_open()`, ours after the read has finished (the warning is raised when the
   call returns to the VM). The text and count match; only the place in the output differs.
-- [ ] **The stack trace of a memory-limit fatal** (27 Nov). With `fatal_error_backtraces`
-  on (the default), C 8.5 prints one frame under "Allowed memory size of N bytes
-  exhausted", then `{main}`: the innermost call. That is the builtin that was allocating
-  (`#0 t.php(2): array_merge(Array, Array)`, `array_fill(0, 200000, 1)`,
-  `str_repeat('a', 4000000)`) or, when user code allocated, the function it runs in
-  (`#0 t.php(3): f(1)`); the functions that called it are not listed. Here the trace lists
-  every user frame (`f(...)`, `g(...)`, ...), and the builtin's own frame is there for
-  `str_repeat()` but not for `array_merge()` or `array_fill()`. Other fatals
-  (`trigger_error("x", E_USER_ERROR)`) list the same frames in both. Not established: why
-  php-src stops after one frame, whether master does as 8.5 does, and why our builtin
-  frame is missing for some functions. The leaf builtins called without a frame
-  (`special::leaf`) print today what they printed with one; once this is fixed their call
-  has to show as a frame too.
+- [ ] **The stack trace of a memory-limit fatal** (27 Nov; mostly fixed 8 Dec, `43476605`).
+  C (8.5 and master, checked with a master build: one frame, then `{main}`; master's
+  `skip_frame` stops on `ZEND_HAS_OOM()`) lists the builtin that ran into the limit, with
+  its arguments, as the error is raised at the call's interrupt check while its frame is
+  current. Done for builtins called with a frame and for the reservations of stdstr, pcre,
+  mbstring, hash, dom, fileinfo. Left: a builtin answered without a frame (`direct/`,
+  `special::leaf`, e.g. a small `str_repeat('x', 100)` in a loop) still shows the user
+  function (`#0 t.php(3): f(2)` where C has `str_repeat('x', 100)`): its pending violation is
+  raised at the next instruction; it would need the call's frame made when one is pending.
 - [ ] **Reflection of internal functions against C** (27 Nov;
   `crates/php-cli/tests/differential/refldiff.py` dumps every parameter of every internal
   function and method under both and compares). Of 5,594 parameters both know, 154 differ
