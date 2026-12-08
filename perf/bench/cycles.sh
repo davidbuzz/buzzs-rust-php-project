@@ -54,7 +54,7 @@ callgrind_control -i off "$srv" >/dev/null 2>&1
 kill -INT "$srv"; wait "$srv" 2>/dev/null || true
 trap - EXIT
 [ "$codes" = "200 " ] || echo "cycles: warning: status codes $codes" >&2
-callgrind_annotate "$out" | python3 -c '
+callgrind_annotate "$out" 2>/dev/null | python3 -c '
 import re, sys
 ev = tot = None
 for l in sys.stdin:
@@ -70,7 +70,7 @@ print("CEst %.0fM = Ir %s + misses %.0fM  (I1 %s  D1 %.1fM  LL %.2fM  branch: co
 if [ -n "${CYCLES_TOP:-}" ]; then
     for e in I1mr DLmr Bcm; do
         echo "== $e"
-        callgrind_annotate --show=$e --sort=$e "$out" | sed -n '/file:function/,$p' | sed -n "3,$((CYCLES_TOP + 2))p" |
+        callgrind_annotate --show=$e --sort=$e "$out" 2>/dev/null | sed -n '/file:function/,$p' | sed -n "3,$((CYCLES_TOP + 2))p" |
             sed -E 's# [^ ]*/([^/ ]+:)# \1#; s/ \[.*//' | cut -c1-150
     done
 fi

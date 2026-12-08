@@ -4682,38 +4682,82 @@ the honest pair (the application trained on gains ~13%, the other
 ext/standard/tests/array and ext/json like the build before the rewrite
 (6,635 passed, none failed, no change against the baseline).
 
-### Request-end cache clearing: where its misses are (not built)
+### Request-end cache clearing: where its misses are, and its bound (not built)
 
 `CompiledUnit::clear_runtime_caches` (at each cached include, through
 `opcache_precompiled_hook`) is 0.5% of the instructions and 40% of the
-last-level data-read misses (444k of 1,116k a round; line-level profile
-of a `--profile profiling` build). It is not the walk over the 27k
-functions that did not run: `clear_function`'s own reads are ~60-100k
-of them. 310k are in `Code::clear_caches` of the ~8k codes that did
-run, 266k of those in dropping the entries of `fcall_cache`,
-`class_cache`, `prop_cache` and `method_cache`: every entry owns a
-count (`Weak<Class>`, `Rc<UserFunction>`) in an object that is cold by
-then, ~33 misses a used code. `Vm::request_reset` adds 141k (its passes
-over the function and class tables).
+last-level data-read misses: 444k of 1,116k a round, with 612k
+first-level misses (line-level profile of a `--profile profiling`
+build). `Vm::request_reset` adds 141k (its passes over the function and
+class tables, reading each function's `used` mark).
 
-So a list of the codes that ran would not help much; what would is
-caches that own nothing: raw pointers checked against a request epoch,
-dropped by forgetting the box (php-src's run-time cache is zeroed, not
-walked). That changes what keeps a class or function alive while a
-cache names it, a soundness question for every cache reader, and is
-worth 1.3-2.6% of `CEst` at 100-200 cycles a miss. Not started: it
-needs its own design pass, and CPU time on this box resolves ~1%.
-(Clearing cannot simply be skipped: WordPress answers 500 without it.)
+Two parts, told apart by an experiment (throwaway: `mem::forget` in
+place of the drop of each cache box, chosen by an environment mask;
+`perf/bench/cycles.sh`, deterministic):
 
-### The return path's branches (not built)
+| not dropped | last-level misses | `CEst` |
+|---|---|---|
+| (all dropped, as built) | 1.66M | 3,682M |
+| `fcall_cache` | 1.59M | 3,673M |
+| `class_cache` | 1.64M | 3,676M |
+| `prop_cache` | 1.61M | 3,675M |
+| `method_cache` | 1.51M | 3,665M |
+| the run-time cache's boxes | 1.66M | 3,681M |
+| the call plans | 1.64M | 3,679M |
+| all six | 1.47M | 3,658M (-0.65%) |
 
-`return_plain` shows ~1.9M mispredicted conditional branches a round
-(~5 a return) under callgrind's predictor: 1.06M in the inlined
-`release_plain` (10% of its branches) and 0.6M in its slot loops (18%:
-the loop ends and each slot's type test), `release_rooted_cv` another
-0.3M. These are the per-variable type tests php-src's
-`i_free_compiled_variables` has too, and callgrind's predictor keeps no
-global history, so a processor does better than this on both sides.
-There is no single branch to remove; a per-function release plan would
-have to be proven by CPU time, which cannot resolve a gain this size
-here. Left as it is.
+* Dropping the entries of the ~8k codes that ran (each owns counts in
+  objects that are cold by then: `Weak<Class>`, `Rc<UserFunction>`, a
+  name) is worth 0.65% of `CEst` at most, 0.46% of it the method cache.
+  That is the whole prize of caches that own nothing (raw pointers
+  checked against a request epoch), which would change what keeps a
+  class or function alive for every cache reader. Not worth it. (CPU
+  time cannot show it either way: the forgetting build leaks, and runs
+  ~3% slower for that.)
+* The rest, ~250k last-level misses, is the walk itself: for each of the
+  27k functions of the included units, its `UserFunction`, its `Code`
+  (the `used` mark sits at the end of it), its parameters and
+  attributes, ~9 cold lines a function to find that it did not run.
+  (The first reading of the profile put these under the drops: the
+  `ptr/mod.rs` lines inlined into `Code::clear_caches` are the reads of
+  the marks.) With `request_reset`'s pass that is ~0.75-1.1% of `CEst`
+  for a clear that visits only what ran.
+
+What a clear proportional to the codes that ran needs: a per-thread
+list a code joins when it is first marked (`CodeHandle::new`'s rare
+store) and leaves when dropped (an index beside the mark, or `eval` in
+a loop keeps a million dead entries), emptied when the request ends;
+the include-time walk then stays only for a unit cleared a second time
+in one request (the `keep` case). What stands in the way is not the
+list but what else the walk does: it clears the static variables of
+functions no table holds (closures, property hooks), which a list of
+`Code`s cannot reach (the mark is set with only the code at hand, and
+`Code` has no room for a pointer under its size guard), and it runs on
+paths with no request end between two uses of a unit (a second `Vm` on
+one thread, the file cache's load). A cached list of raw pointers per
+unit (one line a function instead of nine) fails on the same kind of
+question: `DeclTable`'s vectors are replaced whole by the file cache
+(`persistence.rs`, `bytecode_cache/graph.rs`), and nothing ties a
+`ClassDecl`'s methods to the list. Each variant is a soundness design
+for ~1% of estimated cycles that CPU time on this box (resolution ~1%)
+cannot confirm; none was built. (Clearing cannot be skipped: WordPress
+answers 500 without it.)
+
+### The return path's branches: line level (not built)
+
+Under callgrind's predictor the release of a frame's variables is where
+a return mispredicts: `release_cv_in_place`'s `match slot` 848k of 4.7M
+executions a round (18%), the "is it counted" tests behind it
+(`wrapping_sub(TAG_HANDLE) < HANDLE_TAGS` 608k of 3.4M, `rc.addr() & 3
+== 0` 400k of 2.7M, shared with every other release and copy), the
+slot loops' ends; ~2.5M with `release_rooted_cv`, of 32M in all. For
+scale, the hash lookup's chain walk and key compare mispredict 680k.
+
+These are one decision a variable (nothing, a scalar, something
+counted) seen as two or three branches. Folding them into one test
+would lower callgrind's count, not a processor's: after the first
+misprediction the dependent branches are fetched with the right
+history. php-src's `i_free_compiled_variables` makes the same decision
+per variable. The whole of it is 0.7% of `CEst` under the pessimistic
+predictor, a fraction of that on hardware, and there are no hardware
+counters here to see it. Left as it is.
