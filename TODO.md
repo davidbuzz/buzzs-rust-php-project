@@ -307,9 +307,11 @@ optimization log these came from, with its landed-change tables, is git history:
     `ext/standard/tests/serialize/bug81142` pass on 8 Dec's debug and release builds.
 - [ ] **Preloading, found with a Symfony application's preload file** (1,750 classes; it
   preloads and runs since `f81aea0d`). Open:
-  - Preloaded classes are linked again in every request (`install_persistent_declarations`),
-    where C links them once at startup: the same result, but a cost per request that grows
-    with the preload. Not measured yet.
+  - Preloaded code is installed in every request (`install_persistent_declarations`), where
+    C keeps it in the class table: since 8 Dec the image is built once per thread and its
+    classes keep their links (`classlink`), so a preload of 1,000 classes and 300 functions
+    costs ~0.36 ms per request (was ~2.2 ms; release `php-cgi -T`); C ~0. What is left is
+    declaring each class and function in the request's tables.
   - The SAPIs (8 Dec: `php -S`, php-cgi with `-b`, FPM preload too) do not write opcache's own
     log lines for preloading (`file_cache_only`, `preload_user` as root), and with
     `PHP_CLI_SERVER_WORKERS` each `php -S` worker runs the preload script itself (C: once,
