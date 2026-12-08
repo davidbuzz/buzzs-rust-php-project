@@ -18,7 +18,8 @@
 #
 #   1. an instrumented copy of the executable (counts every branch itself: no `perf`,
 #      no hardware counters needed)
-#   2. training: BOLT_TRAIN runs with BOLT_BIN set to that copy
+#   2. training: BOLT_TRAIN runs with BOLT_BIN set to that copy; every process of it
+#      writes its own counts when it ends, and the counts are added up
 #   3. the executable rewritten from the profile
 #
 # Usage: BOLT_TRAIN='<command using $BOLT_BIN>' scripts/bolt-build.sh IN OUT
@@ -39,17 +40,24 @@ set -u
 in=$(realpath "$1") out=$(realpath -m "$2")
 bolt=${BOLT:-$(command -v llvm-bolt-21 || command -v llvm-bolt)}
 [ -x "$bolt" ] || { echo "bolt-build: no llvm-bolt (apt install bolt-21)" >&2; exit 2; }
+merge=$(command -v merge-fdata-21 || command -v merge-fdata || echo "$(dirname "$(realpath "$bolt")")/merge-fdata")
+[ -x "$merge" ] || { echo "bolt-build: no merge-fdata beside $bolt" >&2; exit 2; }
 readelf -S "$in" | grep -q '\.rela\.text' || { echo "bolt-build: $in has no relocations: link it with -Wl,--emit-relocs" >&2; exit 2; }
 readelf -h "$in" | grep -q 'Type: *EXEC' || { echo "bolt-build: $in is position-independent: build it with scripts/nopie-build.sh" >&2; exit 2; }
 mkdir -p "$(dirname "$out")" || exit 2
 inst=$out.bolt-inst prof=$out.fdata
-rm -f "$prof"
+rm -f "$prof" "$prof".*
 echo "bolt-build: 1/3 instrumented copy"
-"$bolt" "$in" -instrument -o "$inst" --instrumentation-file="$prof" > "$out.bolt-inst.log" 2>&1 ||
+"$bolt" "$in" -instrument -o "$inst" --instrumentation-file="$prof" --instrumentation-file-append-pid \
+    > "$out.bolt-inst.log" 2>&1 ||
     { echo "bolt-build: instrumenting failed, see $out.bolt-inst.log" >&2; exit 2; }
 echo "bolt-build: 2/3 training"
 BOLT_BIN=$inst sh -c "$BOLT_TRAIN"
-[ -s "$prof" ] || { echo "bolt-build: the training wrote no profile ($prof)" >&2; exit 2; }
+ls "$prof".* > /dev/null 2>&1 || { echo "bolt-build: the training wrote no profile ($prof.<pid>)" >&2; exit 2; }
+# One file per process (`<prof>.<pid>.fdata`): the same branch's counts added up.
+"$merge" -o "$prof" "$prof".* > /dev/null 2>&1 || { echo "bolt-build: merging the profiles failed" >&2; exit 2; }
+echo "bolt-build: profile of $(ls "$prof".* | wc -l) process(es), $(wc -l < "$prof") branches"
+rm -f "$prof".*
 echo "bolt-build: 3/3 rewrite"
 "$bolt" "$in" -o "$out" -data="$prof" -reorder-blocks=ext-tsp -reorder-functions=cdsort \
     -split-functions -split-all-cold -split-eh -dyno-stats > "$out.bolt.log" 2>&1 ||

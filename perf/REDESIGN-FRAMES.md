@@ -4636,3 +4636,84 @@ a loop), (b) a new executor written C's way from the start (frames on a
 VM stack of 16-byte slots, temporaries freed by their consumer, main's
 variables in the symbol table), months, or (c) no further WordPress
 work: the acceptance criterion (83/83 workloads <= 1.10x C) passes.
+
+## Cycles, not instructions (8 Dec 2026, branch `perf/cycles`)
+
+Everything above ranks work by instruction counts. On application
+requests that ruler misses about 40% of the time. WordPress, one round
+of four warm requests, `php-server` against `/usr/bin/php8.5` with
+opcache (CPU time: `perf/bench/app-rounds.sh`; the misses: callgrind's
+cache and branch simulation, `perf/bench/cycles.sh`; this VM has no
+hardware counters):
+
+| | C | ours, plain | ours, PGO non-PIE |
+|---|---|---|---|
+| instructions | 733M | 2,132M (2.9x) | 2,034M |
+| CPU time | ~100 ms | ~370 ms (3.7x) | ~340 ms (3.4x) |
+| first-level instruction-cache misses | 7.3M | 77.8M | 55.9M - 65M |
+| last-level data-read misses | 0.10M | 1.12M | 1.23M |
+| conditional branches mispredicted (simple predictor) | 8.4M | 32.2M | 34.4M |
+| `CEst` = Ir + 10 L1m + 10 Bm + 100 LLm | 1.08G | 3.77G (3.5x) | 3.48G |
+
+`CEst` follows the CPU time; the instruction count does not. C's JIT
+gains nothing on WordPress in CPU time (99.7 against 100 ms).
+
+### Code layout: BOLT (`scripts/bolt-build.sh`, `PGO_BOLT=1 scripts/pgo-build.sh`)
+
+The hot code is spread over a 32 MB text segment (C: 8.7 MB). LLVM BOLT
+rewrites the linked executable from a branch profile of its own
+instrumented copy: hot functions together, the common path straight,
+cold parts split away. CPU time a round:
+
+| build, trained on | WordPress | MediaWiki |
+|---|---|---|
+| non-PIE, WordPress | 350 -> 299 ms (-15%) | 439 -> 378 (-14%) |
+| PGO non-PIE (6 Dec profile), WordPress | 341 -> 301 ms (-12%) | 411 -> 368 (-10%) |
+| `PGO_NOPIE=1 PGO_BOLT=1 scripts/pgo-build.sh` (fresh profile), MediaWiki | 334 -> 309 ms (-7.5%) | 394 -> 342 (-13%) |
+
+Instructions -0.8%; instruction-cache misses 65M -> 41M. The gain holds
+on the application the profile did not see. A PIE build does not
+survive the rewrite (BOLT 21 fails on its thread-local relocations: a
+segmentation fault when the first thread starts), so BOLT goes with the
+non-PIE build only. `pgo-build.sh` trains `php-server` on MediaWiki and
+leaves WordPress, which the measurements serve, unseen: the last row is
+the honest pair (the application trained on gains ~13%, the other
+~7.5%). The rewritten `php` of that build passes Zend/tests,
+ext/standard/tests/array and ext/json like the build before the rewrite
+(6,635 passed, none failed, no change against the baseline).
+
+### Request-end cache clearing: where its misses are (not built)
+
+`CompiledUnit::clear_runtime_caches` (at each cached include, through
+`opcache_precompiled_hook`) is 0.5% of the instructions and 40% of the
+last-level data-read misses (444k of 1,116k a round; line-level profile
+of a `--profile profiling` build). It is not the walk over the 27k
+functions that did not run: `clear_function`'s own reads are ~60-100k
+of them. 310k are in `Code::clear_caches` of the ~8k codes that did
+run, 266k of those in dropping the entries of `fcall_cache`,
+`class_cache`, `prop_cache` and `method_cache`: every entry owns a
+count (`Weak<Class>`, `Rc<UserFunction>`) in an object that is cold by
+then, ~33 misses a used code. `Vm::request_reset` adds 141k (its passes
+over the function and class tables).
+
+So a list of the codes that ran would not help much; what would is
+caches that own nothing: raw pointers checked against a request epoch,
+dropped by forgetting the box (php-src's run-time cache is zeroed, not
+walked). That changes what keeps a class or function alive while a
+cache names it, a soundness question for every cache reader, and is
+worth 1.3-2.6% of `CEst` at 100-200 cycles a miss. Not started: it
+needs its own design pass, and CPU time on this box resolves ~1%.
+(Clearing cannot simply be skipped: WordPress answers 500 without it.)
+
+### The return path's branches (not built)
+
+`return_plain` shows ~1.9M mispredicted conditional branches a round
+(~5 a return) under callgrind's predictor: 1.06M in the inlined
+`release_plain` (10% of its branches) and 0.6M in its slot loops (18%:
+the loop ends and each slot's type test), `release_rooted_cv` another
+0.3M. These are the per-variable type tests php-src's
+`i_free_compiled_variables` has too, and callgrind's predictor keeps no
+global history, so a processor does better than this on both sides.
+There is no single branch to remove; a per-function release plan would
+have to be proven by CPU time, which cannot resolve a gain this size
+here. Left as it is.

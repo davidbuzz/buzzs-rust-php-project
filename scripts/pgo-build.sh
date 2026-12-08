@@ -28,6 +28,17 @@
 #                             (`--target <host>`, `-C relocation-model=static`; both builds
 #                             alike, or the profile matches no function); the result is in
 #                             target/nopie/<host>/release instead of target/release
+#        PGO_BOLT=1           with PGO_NOPIE=1: a fourth step, scripts/bolt-build.sh on php
+#                             and php-server (the code requests run packed together;
+#                             CPU time on top of this build, 8 Dec 2026: MediaWiki -13%,
+#                             WordPress, not trained on, -7.5%; nothing in instruction
+#                             counts). php is trained on the
+#                             benchmarks, php-server on the pages of the applications
+#                             perf/bench/timing_apps.py installed (PGO_BOLT_APPS, default
+#                             "mediawiki": not WordPress, which the measurements serve);
+#                             without them php-server is left as built. The builds before
+#                             the rewrite are kept as php.nobolt and php-server.nobolt.
+#                             Needs llvm-bolt (apt: bolt-21).
 # Needs: the compiler's llvm-profdata (`rustup component add llvm-tools`) and the php-src
 #        tests (scripts/fetch-phpt-tests.sh).
 # Note:  a later plain `cargo build --release` builds without the profile again: the profile
@@ -48,6 +59,7 @@ jobs=${PGO_JOBS:-3}
 # PGO_NOPIE: the same target triple and code model in both builds (the symbol names, by
 # which the profile is matched, differ between a build with `--target` and one without).
 extra="" tgt=() gen=$work/gen/release out_dir=${CARGO_TARGET_DIR:-$root/target} out=$out_dir/release
+[ -z "${PGO_BOLT:-}" ] || [ -n "${PGO_NOPIE:-}" ] || { echo "pgo-build: PGO_BOLT needs PGO_NOPIE=1 (BOLT does not rewrite the PIE build correctly)" >&2; exit 2; }
 if [ -n "${PGO_NOPIE:-}" ]; then
     extra=' -C relocation-model=static' tgt=(--target "$host")
     gen=$work/gen/$host/release out_dir=$root/target/nopie out=target/nopie/$host/release
@@ -102,7 +114,28 @@ unset LLVM_PROFILE_FILE
 "$profdata" merge --failure-mode=all -o "$work/php.profdata" "$raw" || exit 2
 
 echo "pgo-build: 3/3 optimised build"
-RUSTFLAGS="-Cprofile-use=$work/php.profdata$extra" \
+# PGO_BOLT: the relocations kept in the executables, for the rewrite (no code changes).
+relocs=""
+[ -z "${PGO_BOLT:-}" ] || relocs=' -C link-arg=-Wl,--emit-relocs'
+RUSTFLAGS="-Cprofile-use=$work/php.profdata$extra$relocs" \
     cargo build --release -p php-cli --target-dir "$out_dir" "${tgt[@]}" || exit 2
+if [ -n "${PGO_BOLT:-}" ]; then
+    echo "pgo-build: 4/4 BOLT"
+    bolt_one() { # binary, training command
+        mv "$out/$1" "$out/$1.nobolt" || exit 2
+        BOLT_TRAIN=$2 scripts/bolt-build.sh "$out/$1.nobolt" "$out/$1" || { mv "$out/$1.nobolt" "$out/$1"; exit 2; }
+    }
+    bolt_one php 'for jit in 1 0; do for s in modules/php-src/Zend/bench.php modules/php-src/Zend/micro_bench.php perf/bench/suite/*.php; do
+        BUZZS_JIT=$jit "$BOLT_BIN" -d memory_limit=1G "$s" > /dev/null 2>&1; done; done'
+    apps=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/target/timing-apps train=""
+    for app in ${PGO_BOLT_APPS:-mediawiki}; do
+        [ -d "$apps/$app" ] && train="$train perf/bench/app-rounds.sh \"\$BOLT_BIN\" 8 $app;"
+    done
+    if [ -n "$train" ]; then
+        bolt_one php-server "$train"
+    else
+        echo "pgo-build: php-server not rewritten: no application in $apps (perf/bench/timing_apps.py installs them)"
+    fi
+fi
 [ -n "${PGO_KEEP:-}" ] || rm -rf "$work/gen" "$raw"
 echo "pgo-build: done: $out/php, php-cgi and php-fpm are profile-guided builds (profile: $work/php.profdata)"
