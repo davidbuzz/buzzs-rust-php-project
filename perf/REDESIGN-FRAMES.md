@@ -4761,3 +4761,66 @@ history. php-src's `i_free_compiled_variables` makes the same decision
 per variable. The whole of it is 0.7% of `CEst` under the pessimistic
 predictor, a fraction of that on hardware, and there are no hardware
 counters here to see it. Left as it is.
+
+### Shrinking the code: what the compiler can do, and how wide the hot code is (8 Dec 2026)
+
+The text segment is 33 MB against C's 8.7 MB. Does a smaller build miss
+the instruction cache less? Non-PIE release builds of `php-server`,
+WordPress, a round (`perf/bench/cycles.sh`, `app-rounds.sh`):
+
+| build | text | instructions | I1 misses | `CEst` | CPU |
+|---|---|---|---|---|---|
+| `opt-level = 3` (as built) | 33.2 MB | 2,063M | 77.0M | 3,678M | 352 ms |
+| `opt-level = 2` | 31.6 MB | 2,094M | 77.0M | 3,699M | 353 ms |
+| `opt-level = "s"` | 25.5 MB | 2,256M | 80.0M | 3,908M | 377 ms |
+| `"s"`, but php-vm, php-runtime, php-memlimit at 3 | 27.2 MB | 2,118M | 77.3M | 3,744M | 363 ms |
+| `opt-level = 3` + BOLT (trained on MediaWiki) | | 2,055M | 48.5M | 3,367M | 311 ms |
+| the same with BOLT's `-hugify` | | | | | 310 ms |
+
+No. Optimizing for size removes a quarter of the text and not one
+instruction-cache miss; it adds instructions. The misses do not come
+from the size of the executable, and no profile setting is changed.
+Huge pages for the hot text show nothing either.
+
+What they come from (`perf/bench/hotset.py` on a `--dump-instr=yes`
+profile: the 64-byte lines of code that carry a share of the
+instructions):
+
+| share of instructions | ours | C |
+|---|---|---|
+| 50% | 30 KB | 9 KB |
+| 90% | 256 KB in 652 functions | 71 KB in 298 functions |
+| 99% | 762 KB | 230 KB |
+
+A request runs through 3.6x as much distinct code as C's, the same
+factor as its instruction count, and a first-level cache holds 32-48 KB.
+It is not one large function: `run_tape`'s hot part is 11 KB (C's
+`execute_ex` 13 KB); the rest is a tail of hundreds of helpers of
+1-5 KB each. By area, of the 256 KB:
+
+| | hot code | functions |
+|---|---|---|
+| calls and returns | 68 KB | 98 |
+| arrays | 51 KB | 117 |
+| properties, objects, classes | 29 KB | 75 |
+| dispatch loops | 19 KB | 9 |
+| strings, memcpy | 16 KB | 69 |
+| allocation, freeing, GC | 11 KB | 65 |
+| pcre, json, hashes | 11 KB | 24 |
+| other | 53 KB | 195 |
+
+Calls and returns alone are as wide as everything C runs. That is the
+other side of the per-shape call protocols (`call_simple_plain`,
+`call_simple_method`, `call_simple_static_plain`, `call_simple_fetching`,
+`leaf_now`, `direct_now`, `direct_send`, `generic_now`, `call_native`,
+`call_general`, ...): each shape saved instructions and added a path,
+and the instruction count, the only ruler then, could not see the cost.
+So:
+
+* the layout pass (BOLT) is the remedy for the width there is: it puts
+  the 256 KB side by side (77M -> 48.5M misses);
+* a change that adds a specialised path must now be judged by `CEst`
+  as well as by `Ir`: an instruction saved costs a tenth of a miss
+  caused;
+* narrowing the hot code means fewer paths an operation, which is the
+  executor's design (the call protocol first), not a build setting.
