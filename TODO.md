@@ -413,14 +413,15 @@ optimization log these came from, with its landed-change tables, is git history:
   (`Zend/tests/partial_application/cache_freed_declaring_site_005`, with run-tests'
   `opcache.file_update_protection=0` and `validate_timestamps=0`); check what php-src's
   `zend_file_cache_script_load` does there.
-- [ ] A long-running `php -S` dies (`_exit(137)` from the memory limit's hard-limit path)
-  after scripts that exhaust a lowered `memory_limit` (`Zend/tests/oom_*`,
-  `json_decode_oom_utf8_substitute`); C ends only the request with "Allowed memory size
-  exhausted". Found by the shared-server check (every php-src test script in order on one
-  `php -S`), which otherwise showed 19 differences against fresh servers before
-  `c6419b5a` fixed 5 of them (mbstring regex state), 11 of them also in C's own `php -S`;
-  the rest: `Zend/tests/gc/bug70805*`, `generators/gh9801`. Run it again after this.
-
+- [x] A long-running `php -S` after scripts that exhaust a lowered `memory_limit` (8 Dec:
+  re-checked by replaying the 63 `Zend/tests/oom_*` scripts and
+  `json_decode_oom_utf8_substitute` on one `php -S`, each test's `--INI--` applied with
+  `ini_set()`). The server ends only for `oom_hard_limit_exceeded*`, which past the hard limit
+  kill C's process too (`Termsig=9`); every soft-limit script ends just its request. The
+  earlier deaths seen were a debug build outrunning the client's timeout.
+- [ ] The shared-server check (every php-src test script in order on one `php -S`, against
+  fresh servers) last showed, besides 11 differences C's own `php -S` has too:
+  `Zend/tests/gc/bug70805*`, `generators/gh9801`. Run it again.
 - [ ] `php -S` (CLI built-in web server row): its "Missing" note (session cookies, the
   header callback when output sends the headers, the "output started at" location, the
   `ignore_user_abort` bailout) dates from 3 Nov, and every run `sapi/cli` test passes;
