@@ -106,19 +106,19 @@ const POLY_ENTRIES: usize = 8;
 #[derive(Debug, Default)]
 pub struct RuntimeCache {
     /// `FetchConst` results, by name literal.
-    consts: RefCell<Vec<ConstSlot>>,
+    consts: RefCell<Box<[ConstSlot]>>,
     /// `FetchClassConst` results, by constant-name literal.
-    class_consts: RefCell<Vec<Vec<MemberSlot>>>,
+    class_consts: RefCell<Box<[Vec<MemberSlot>]>>,
     /// Static property slots of `A::$name` places, by name literal.
-    static_props: RefCell<Vec<Vec<MemberSlot>>>,
+    static_props: RefCell<Box<[Vec<MemberSlot>]>>,
     /// Fast static property entries, by place id.
-    pub static_prop_entries: RefCell<Vec<StaticPropCacheEntry>>,
+    pub static_prop_entries: RefCell<Box<[StaticPropCacheEntry]>>,
     /// `InitStaticCall` method resolutions, by method-name literal.
-    static_calls: RefCell<Vec<Vec<MemberSlot>>>,
+    static_calls: RefCell<Box<[Vec<MemberSlot>]>>,
     /// Global variable resolutions, by place id.
-    pub(crate) globals: RefCell<Vec<GlobalSlot>>,
+    pub(crate) globals: RefCell<Box<[GlobalSlot]>>,
     /// `Defined` results, by name literal ([`DefinedSlot`]).
-    defined: RefCell<Vec<DefinedSlot>>,
+    defined: RefCell<Box<[DefinedSlot]>>,
 }
 
 /// A cached `ZEND_DEFINED` result, php-src's `CACHED_PTR(extended_value)`
@@ -159,13 +159,13 @@ impl RuntimeCache {
         if self.is_empty() {
             return;
         }
-        self.consts.borrow_mut().clear();
-        self.class_consts.borrow_mut().clear();
-        self.static_props.borrow_mut().clear();
-        self.static_prop_entries.borrow_mut().clear();
-        self.static_calls.borrow_mut().clear();
-        self.globals.borrow_mut().clear();
-        self.defined.borrow_mut().clear();
+        *self.consts.borrow_mut() = Box::default();
+        *self.class_consts.borrow_mut() = Box::default();
+        *self.static_props.borrow_mut() = Box::default();
+        *self.static_prop_entries.borrow_mut() = Box::default();
+        *self.static_calls.borrow_mut() = Box::default();
+        *self.globals.borrow_mut() = Box::default();
+        *self.defined.borrow_mut() = Box::default();
     }
 }
 
@@ -268,11 +268,23 @@ pub(crate) fn grow_slots<T>(v: &mut Vec<T>, len: usize, fill: impl FnMut() -> T)
     }
 }
 
+/// [`grow_slots`] for a cache kept as a boxed slice (one word less inline
+/// than a `Vec`: every compiled function holds eleven of them).
+pub(crate) fn grow_box<T>(v: &mut Box<[T]>, len: usize, fill: impl FnMut() -> T) {
+    if v.len() < len {
+        php_memlimit::persistent(|| {
+            let mut grown = std::mem::take(v).into_vec();
+            grown.resize_with(len, fill);
+            *v = grown.into_boxed_slice();
+        });
+    }
+}
+
 /// Stores `x` at `i`, growing the slot vector as needed.
-fn put<T: Default>(slots: &RefCell<Vec<T>>, i: usize, x: T) {
+fn put<T: Default>(slots: &RefCell<Box<[T]>>, i: usize, x: T) {
     let mut v = slots.borrow_mut();
     if v.len() <= i {
-        grow_slots(&mut v, i + 1, T::default);
+        grow_box(&mut v, i + 1, T::default);
     }
     v[i] = x;
 }
@@ -280,10 +292,10 @@ fn put<T: Default>(slots: &RefCell<Vec<T>>, i: usize, x: T) {
 /// Adds `x` to the member slot `i`: it replaces the entry for the same
 /// class (filled under another scope or by another spelling of the class),
 /// and the oldest entry once the slot is full.
-fn put_member(slots: &RefCell<Vec<Vec<MemberSlot>>>, i: usize, x: MemberSlot) {
+fn put_member(slots: &RefCell<Box<[Vec<MemberSlot>]>>, i: usize, x: MemberSlot) {
     let mut v = slots.borrow_mut();
     if v.len() <= i {
-        grow_slots(&mut v, i + 1, Vec::new);
+        grow_box(&mut v, i + 1, Vec::new);
     }
     let entries = &mut v[i];
     entries.retain(|e| e.addr != x.addr);
@@ -668,7 +680,7 @@ fn static_prop_cache_fill_in(
     let idx = pid as usize;
     if entries.len() <= idx {
         // Outside the counted heap, as php-src's run-time cache (`grow_slots`).
-        grow_slots(&mut entries, idx + 1, StaticPropCacheEntry::default);
+        grow_box(&mut entries, idx + 1, StaticPropCacheEntry::default);
     }
     entries[idx] = entry;
 }
@@ -753,7 +765,7 @@ impl Vm {
         let mut cache = code.class_cache.borrow_mut();
         let slot = lit as usize;
         if cache.len() <= slot {
-            grow_slots(&mut cache, slot + 1, Weak::new);
+            grow_box(&mut cache, slot + 1, Weak::new);
         }
         cache[slot] = Rc::downgrade(cls);
     }

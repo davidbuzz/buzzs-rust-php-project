@@ -1214,7 +1214,7 @@ impl Vm {
                 let cv = u32::try_from(cv).ok()?;
                 let mut cache = f.code().rt_cache.globals.try_borrow_mut().ok()?;
                 if cache.len() <= idx {
-                    crate::rtcache::grow_slots(&mut cache, idx + 1, || GlobalSlot::Empty);
+                    crate::rtcache::grow_box(&mut cache, idx + 1, || GlobalSlot::Empty);
                 }
                 cache[idx] = GlobalSlot::GlobalCv(cv);
                 cv
@@ -1332,7 +1332,7 @@ impl Vm {
                     if cacheable {
                         let mut cache = code.rt_cache.globals.borrow_mut();
                         if cache.len() <= pid as usize {
-                            crate::rtcache::grow_slots(&mut cache, pid as usize + 1, || {
+                            crate::rtcache::grow_box(&mut cache, pid as usize + 1, || {
                                 GlobalSlot::Empty
                             });
                         }
@@ -1360,7 +1360,7 @@ impl Vm {
             if cacheable && !main_cv {
                 let mut cache = code.rt_cache.globals.borrow_mut();
                 if cache.len() <= pid as usize {
-                    crate::rtcache::grow_slots(&mut cache, pid as usize + 1, || GlobalSlot::Empty);
+                    crate::rtcache::grow_box(&mut cache, pid as usize + 1, || GlobalSlot::Empty);
                 }
                 cache[pid as usize] = GlobalSlot::GlobalStore(idx);
             }

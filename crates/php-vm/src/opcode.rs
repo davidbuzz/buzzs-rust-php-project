@@ -1639,11 +1639,11 @@ pub struct Code {
     /// Per-call-site cache of `InitFCall` resolutions, indexed by the
     /// name literal (like php-src's runtime cache slot: once a call site
     /// resolved a function it keeps calling it).
-    pub fcall_cache: RefCell<Vec<Option<CachedFunc>>>,
+    pub fcall_cache: RefCell<Box<[Option<CachedFunc>]>>,
     /// Per-literal cache of resolved `ClassSpec::Named` classes (classes
     /// are never unregistered once declared). Weak: a method's op array
     /// naming its own class would otherwise form an `Rc` cycle.
-    pub class_cache: RefCell<Vec<std::rc::Weak<crate::class::Class>>>,
+    pub class_cache: RefCell<Box<[std::rc::Weak<crate::class::Class>]>>,
     /// Run-time cache of constant, class constant, static property and
     /// static method lookups (php-src's `run_time_cache`; see
     /// [`crate::rtcache`]).
@@ -1655,10 +1655,10 @@ pub struct Code {
     /// `$cv->name` / `$this->name` head, otherwise its last `->name`
     /// segment; entry `places.len() + pid` the last segment of a place
     /// that has both (`$this->a->b`). See `place::propcache`.
-    pub prop_cache: RefCell<Vec<PropCacheEntry>>,
+    pub prop_cache: RefCell<Box<[PropCacheEntry]>>,
     /// Monomorphic call-site cache of method calls (`InitMethodCall`),
     /// indexed by instruction pointer (op index).
-    pub method_cache: RefCell<Vec<Option<MethodCallCacheEntry>>>,
+    pub method_cache: RefCell<Box<[Option<MethodCallCacheEntry>]>>,
     /// This thread's state for the instructions the op array's tape holds:
     /// call plans, `new` sites, the trace JIT's tables.
     pub(crate) tape: crate::exec::tape::Tape,
@@ -2174,9 +2174,9 @@ impl OpArray {
 }
 
 /// Empties a run-time cache unless it is empty already.
-fn clear_if_used<T>(cache: &RefCell<Vec<T>>) {
+fn clear_if_used<T>(cache: &RefCell<Box<[T]>>) {
     if !cache.borrow().is_empty() {
-        cache.borrow_mut().clear();
+        *cache.borrow_mut() = Box::default();
     }
 }
 

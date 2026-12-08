@@ -293,7 +293,7 @@ impl Vm {
             let size = self.frame().code().literals.len().max(slot + 1);
             let mut cache = self.frame().code().fcall_cache.borrow_mut();
             if cache.len() <= slot {
-                crate::rtcache::grow_slots(&mut cache, size, || None);
+                crate::rtcache::grow_box(&mut cache, size, || None);
             }
             cache[slot] = Some(crate::opcode::CachedFunc::new(&func));
         }
@@ -331,7 +331,7 @@ impl Vm {
         let size = (code.literals.len() + code.ops.len()).max(slot + 1);
         let mut cache = code.fcall_cache.borrow_mut();
         if cache.len() <= slot {
-            crate::rtcache::grow_slots(&mut cache, size, || None);
+            crate::rtcache::grow_box(&mut cache, size, || None);
         }
         cache[slot] = Some(crate::opcode::CachedFunc::new(func));
     }
@@ -359,7 +359,7 @@ impl Vm {
         let size = (code.literals.len() + code.ops.len()).max(slot + 1);
         let mut cache = code.fcall_cache.borrow_mut();
         if cache.len() <= slot {
-            crate::rtcache::grow_slots(&mut cache, size, || None);
+            crate::rtcache::grow_box(&mut cache, size, || None);
         }
         cache[slot] = Some(crate::opcode::CachedFunc::new_static(func, scope, called));
     }
@@ -710,7 +710,7 @@ impl Vm {
         let mut cache = f.code().method_cache.borrow_mut();
         if cache.len() <= slot {
             let size = f.code().ops.len().max(slot + 1);
-            crate::rtcache::grow_slots(&mut cache, size, || None);
+            crate::rtcache::grow_box(&mut cache, size, || None);
         }
         // The entry of another class this one replaces becomes the site's
         // second entry ([`method_entry_hit`]).
@@ -718,7 +718,7 @@ impl Vm {
             if old.class_addr != cls_addr {
                 let second = second_method_slot(f.code(), slot);
                 if cache.len() <= second {
-                    crate::rtcache::grow_slots(&mut cache, second + 1, || None);
+                    crate::rtcache::grow_box(&mut cache, second + 1, || None);
                 }
                 cache[second] = Some(old);
             }
@@ -837,7 +837,7 @@ impl Vm {
                 let mut cache = self.frame().code().method_cache.borrow_mut();
                 if cache.len() <= slot {
                     let size = self.frame().code().ops.len().max(slot + 1);
-                    crate::rtcache::grow_slots(&mut cache, size, || None);
+                    crate::rtcache::grow_box(&mut cache, size, || None);
                 }
                 cache[slot] = Some(entry);
                 drop(cache);
@@ -880,7 +880,7 @@ impl Vm {
             let mut cache = self.frame().code().method_cache.borrow_mut();
             if cache.len() <= slot {
                 let size = self.frame().code().ops.len().max(slot + 1);
-                crate::rtcache::grow_slots(&mut cache, size, || None);
+                crate::rtcache::grow_box(&mut cache, size, || None);
             }
             cache[slot] = Some(entry);
         }
@@ -1324,7 +1324,7 @@ impl Vm {
         };
         if cache.len() <= slot {
             let size = f.code().ops.len();
-            crate::rtcache::grow_slots(&mut cache, size, || None);
+            crate::rtcache::grow_box(&mut cache, size, || None);
         }
         cache[slot] = Some(entry);
     }
@@ -8543,7 +8543,7 @@ impl Vm {
                 let mut cache = code.fcall_cache.borrow_mut();
                 if cache.len() <= slot {
                     let size = (code.literals.len() + code.ops.len()).max(slot + 1);
-                    crate::rtcache::grow_slots(&mut cache, size, || None);
+                    crate::rtcache::grow_box(&mut cache, size, || None);
                 }
                 cache[slot] = Some(crate::opcode::CachedFunc::new(&call.func));
             }
@@ -8598,7 +8598,7 @@ impl Vm {
                 };
                 if cache.len() <= slot {
                     let size = f.code().ops.len().max(slot + 1);
-                    crate::rtcache::grow_slots(&mut cache, size, || None);
+                    crate::rtcache::grow_box(&mut cache, size, || None);
                 }
                 cache[slot] = Some(entry);
             }
@@ -8652,7 +8652,7 @@ impl Vm {
         };
         if cache.len() <= slot {
             let size = f.code().ops.len().max(slot + 1);
-            crate::rtcache::grow_slots(&mut cache, size, || None);
+            crate::rtcache::grow_box(&mut cache, size, || None);
         }
         cache[slot] = Some(entry);
     }

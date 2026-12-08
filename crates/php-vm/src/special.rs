@@ -2423,7 +2423,7 @@ impl Vm {
         let size = (code.literals.len() + code.ops.len()).max(slot + 1);
         let mut cache = code.fcall_cache.borrow_mut();
         if cache.len() <= slot {
-            crate::rtcache::grow_slots(&mut cache, size, || None);
+            crate::rtcache::grow_box(&mut cache, size, || None);
         }
         cache[slot] = Some(crate::opcode::CachedFunc::new(&func));
         Some(func)

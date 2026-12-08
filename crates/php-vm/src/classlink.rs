@@ -205,7 +205,7 @@ impl Vm {
                 let c = self.lookup_class_or_error(&n)?;
                 let mut cache = self.frame().code().class_cache.borrow_mut();
                 if cache.len() <= slot {
-                    crate::rtcache::grow_slots(&mut cache, slot + 1, Weak::new);
+                    crate::rtcache::grow_box(&mut cache, slot + 1, Weak::new);
                 }
                 cache[slot] = Rc::downgrade(&c);
                 Ok(c)

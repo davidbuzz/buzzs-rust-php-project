@@ -4551,9 +4551,15 @@ impl Vm {
             return usize::MAX;
         }
         // The real thread stack must never be smashed, whatever the INI says.
-        let hard = self
-            .native_stack_size
-            .saturating_sub((self.native_stack_size / 8).max(256 << 10));
+        // A debug build's frames are several times a release build's (one
+        // nesting level through a destructor came to over 256 KiB): it keeps
+        // a wider margin, or the guard page is reached between two checks.
+        let margin = if cfg!(debug_assertions) {
+            (self.native_stack_size / 4).max(512 << 10)
+        } else {
+            (self.native_stack_size / 8).max(256 << 10)
+        };
+        let hard = self.native_stack_size.saturating_sub(margin);
         let budget = if max > 0 {
             // `zend.max_allowed_stack_size` is sized for php-src's frames;
             // the interpreter's are ~4x larger (same scale as fiber stacks).

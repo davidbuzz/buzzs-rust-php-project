@@ -230,7 +230,7 @@ fn store_entry(code: &crate::opcode::Code, idx: usize, len: usize, entry: PropCa
         return false;
     };
     if cache.len() < len {
-        crate::rtcache::grow_slots(&mut cache, len, PropCacheEntry::default);
+        crate::rtcache::grow_box(&mut cache, len, PropCacheEntry::default);
     }
     let stored = match cache.get_mut(idx) {
         Some(slot) => {
