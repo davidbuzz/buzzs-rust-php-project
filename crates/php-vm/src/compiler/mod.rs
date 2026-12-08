@@ -1838,9 +1838,11 @@ impl Compiler<'_> {
     }
 }
 
-/// Gives back `v`'s spare capacity when it is at least 64 bytes.
+/// Gives back `v`'s spare capacity when it is at least 16 bytes, about
+/// where the allocator's size classes start to differ: a function with
+/// one variable kept the 64-byte `cv_names` buffer made for eight.
 fn trim<T>(v: &mut Vec<T>) {
-    if (v.capacity() - v.len()) * std::mem::size_of::<T>() >= 64 {
+    if (v.capacity() - v.len()) * std::mem::size_of::<T>() >= 16 {
         v.shrink_to_fit();
     }
 }
@@ -1949,6 +1951,19 @@ mod lower_into_tests {
         let dst = &mut buf[..src.len()];
         super::lower_into(dst, src);
         assert_eq!(dst, "app\\ns_9\\Étéclass".as_bytes());
+    }
+
+    /// `trim` shrinks a vector with 16 spare bytes or more, not one with 8.
+    #[test]
+    fn trim_gives_back_sixteen_spare_bytes_or_more() {
+        let mut v: Vec<u64> = Vec::with_capacity(8);
+        v.push(1);
+        super::trim(&mut v);
+        assert_eq!(v.capacity(), 1);
+        let mut w: Vec<u64> = Vec::with_capacity(2);
+        w.push(1);
+        super::trim(&mut w);
+        assert_eq!(w.capacity(), 2);
     }
 
     /// A finished function's vectors are copied out at their length and
