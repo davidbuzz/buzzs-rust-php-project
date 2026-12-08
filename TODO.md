@@ -430,15 +430,10 @@ optimization log these came from, with its landed-change tables, is git history:
   php8.5's and master's `php -S`: session cookies matched; the header callback order and
   `headers_sent()`'s location fixed (`e0785ab7`); the aborted-connection bailout matches
   (test `aborted_connection_bails_out_unless_ignored`, passes under master's binary too).
-- [ ] `filter.default` filters per SAPI in php-src, ours filters whole arrays: the CLI runs
-  the input filter only on the five variables it registers itself (`PHP_SELF`,
-  `SCRIPT_NAME`, `SCRIPT_FILENAME`, `PATH_TRANSLATED`, `DOCUMENT_ROOT`), `php -S` only on the
-  request variables it registers (php_cli_server.c:606), both leave environment imports
-  (`php_import_environment_variables`, and `$_ENV`) raw and out of `INPUT_SERVER`; php-cgi
-  filters everything, `$_ENV` with `PARSE_ENV` (cgi_main.c:657). E.g. `FOO='<x>' php -n -d
-  filter.default=special_chars` gives `$_SERVER["FOO"]` `<x>` and `filter_input(INPUT_SERVER,
-  "FOO")` null in C, `&#60;x&#62;` and `<x>` here. Needs the SAPIs to tell ext/filter which
-  keys they register through the input filter.
+- [x] `filter.default` filters per SAPI as php-src does (8 Dec): the CLI only its five
+  script names, `php -S` only the request's variables, both leaving the environment raw and
+  out of `INPUT_SERVER`; php-cgi everything (`Vm::server_input_filter_keys`). php-cgi's
+  side is unchanged and unchecked against C (no php-cgi with ext/filter on this box).
 - [ ] opcache's own JIT (`opcache.jit=tracing|function`) reports "JIT is not available",
   so 5 `ext/opcache/tests/jit` tests skip (bug80426, gh13400, gh21710,
   preload_restart_function_jit, preload_restart_hot_counters). C's CLI default has it

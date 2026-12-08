@@ -767,7 +767,9 @@ fn header_callback_runs_after_the_default_content_type() {
     );
     let resp = request(srv.port, "GET /cb.php HTTP/1.0\r\n\r\n");
     let (head, body) = split(&resp);
-    let ct = head.find("Content-type: text/html; charset=UTF-8").expect(head);
+    let ct = head
+        .find("Content-type: text/html; charset=UTF-8")
+        .expect(head);
     let cb = head.find("X-From-Callback: 1").expect(head);
     assert!(ct < cb, "{head}");
     assert_eq!(body, "body\n");
@@ -832,4 +834,29 @@ fn aborted_connection_bails_out_unless_ignored() {
         };
         assert_eq!(text, expected, "{t}");
     }
+}
+
+/// `filter.default` under `php -S`: the request's variables (headers,
+/// `QUERY_STRING`) go through the input filter and into `INPUT_SERVER`,
+/// the server's own (`DOCUMENT_ROOT`) do not (`sapi_cli_server_register_variable`
+/// against `_known_var_char`). Expected from php8.5's own built-in server.
+#[test]
+#[ignore = "needs target/debug/php"]
+fn filter_default_scope_under_the_server() {
+    let files = [(
+        "h.php",
+        "<?php echo $_SERVER[\"HTTP_X_FOO\"], \"|\", var_export(filter_input(INPUT_SERVER, \"HTTP_X_FOO\"), true), \"|\", var_export(filter_input(INPUT_SERVER, \"DOCUMENT_ROOT\") !== null, true), \"|\", var_export(filter_input(INPUT_SERVER, \"QUERY_STRING\"), true), \"\\n\";\n",
+    )];
+    let args = [
+        "-d",
+        "filter.default=special_chars",
+        "-d",
+        "error_reporting=24575",
+    ];
+    let srv = start_with("srvscope", &files, None, &args);
+    let r = request(
+        srv.port,
+        "GET /h.php?a=%3Cq%3E HTTP/1.1\r\nHost: x\r\nX-Foo: <b>\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(split(&r).1, "&#60;b&#62;|'<b>'|false|'a=%3Cq%3E'\n");
 }
