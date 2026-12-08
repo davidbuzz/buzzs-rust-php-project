@@ -307,9 +307,6 @@ optimization log these came from, with its landed-change tables, is git history:
     `ext/standard/tests/serialize/bug81142` pass on 8 Dec's debug and release builds.
 - [ ] **Preloading, found with a Symfony application's preload file** (1,750 classes; it
   preloads and runs since `f81aea0d`). Open:
-  - `get_declared_classes()` in a request does not list what C lists for preloaded
-    code: a class alias made by the preload script (C lists its lowercase key where
-    `class_alias()` ran) and a preloaded anonymous class.
   - Preloaded classes are linked again in every request (`install_persistent_declarations`),
     where C links them once at startup: the same result, but a cost per request that grows
     with the preload. Not measured yet.

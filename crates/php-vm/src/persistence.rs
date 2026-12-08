@@ -840,7 +840,12 @@ impl Vm {
         linked?;
         for (alias, name) in &persistent.aliases {
             if let Some(class) = self.classes.get(name).cloned() {
-                self.classes.entry(alias.clone()).or_insert(class);
+                if self.classes.get(alias).is_none() {
+                    self.classes.entry(alias.clone()).or_insert(class);
+                    // Listed by `get_declared_classes()` under its key,
+                    // after the preloaded classes (as php-src's table).
+                    self.class_order.push(alias.clone());
+                }
             }
         }
         self.units.extend(units);
