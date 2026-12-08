@@ -1965,7 +1965,7 @@ fn opcache_compile_hook(
 
     let dirs = Directives::current(vm);
     if !ACCEL_STARTUP_OK.load(Ordering::Acquire) || !dirs.enable || !dirs.for_sapi {
-        return vm.compile_source_default(src, filename, false, skip_shebang);
+        return vm.compile_source_unoptimized(src, filename, skip_shebang);
     }
 
     let (accel_enabled, request_time, root_hash) = ZCG.with(|g| {
@@ -1976,7 +1976,7 @@ fn opcache_compile_hook(
 
     // Uncacheable stream wrappers bypass opcache.
     if matches!(stream_path_kind(filename.as_bytes()), Some(false)) {
-        return vm.compile_source_default(src, filename, false, skip_shebang);
+        return vm.compile_source_unoptimized(src, filename, skip_shebang);
     }
 
     let missed = ZCG.with(|g| {
@@ -2072,7 +2072,7 @@ fn opcache_compile_hook(
                 shm.count_blacklist_miss();
             }
         }
-        return vm.compile_source_default(src, filename, false, skip_shebang);
+        return vm.compile_source_unoptimized(src, filename, skip_shebang);
     }
 
     // Timestamp, file_update_protection, and max_file_size checks
@@ -2084,11 +2084,11 @@ fn opcache_compile_hook(
                 None => script_timestamp(&realpath),
             };
             let Some(mtime) = mtime else {
-                return vm.compile_source_default(src, filename, false, skip_shebang);
+                return vm.compile_source_unoptimized(src, filename, skip_shebang);
             };
             if dirs.file_update_protection > 0 && request_time - dirs.file_update_protection < mtime
             {
-                return vm.compile_source_default(src, filename, false, skip_shebang);
+                return vm.compile_source_unoptimized(src, filename, skip_shebang);
             }
             if dirs.max_file_size > 0
                 && src.len() > usize::try_from(dirs.max_file_size).unwrap_or(usize::MAX)
@@ -2098,7 +2098,7 @@ fn opcache_compile_hook(
                         shm.count_blacklist_miss();
                     }
                 }
-                return vm.compile_source_default(src, filename, false, skip_shebang);
+                return vm.compile_source_unoptimized(src, filename, skip_shebang);
             }
             mtime
         } else {
@@ -2170,7 +2170,7 @@ fn compile_for_file_cache_only(
         None => return vm.compile_source_default(src, filename, false, skip_shebang),
     };
     if dirs.file_update_protection > 0 && request_time - dirs.file_update_protection < mtime {
-        return vm.compile_source_default(src, filename, false, skip_shebang);
+        return vm.compile_source_unoptimized(src, filename, skip_shebang);
     }
     let res = vm.with_ignore_other_files(|vm| {
         vm.compile_source_default(src, filename, false, skip_shebang)
