@@ -296,18 +296,15 @@ optimization log these came from, with its landed-change tables, is git history:
     owner's call: report the limit the process started with (it has to survive the
     re-execution), or keep the true figure and the failure.
   - opcache with the tracing JIT asked for (`-d opcache.enable_cli=1 -d opcache.jit=tracing
-    -d opcache.jit_buffer_size=64M`): `ext/opcache/tests/jit/gh13400`
+    -d opcache.jit_buffer_size=64M`): only `ext/opcache/tests/jit/gh13400` is left
     (`opcache_get_status()['jit']['buffer_free']` does not shrink in the parent after a
-    forked child compiled), `jit/preload_restart_function_jit` and
-    `jit/preload_restart_hot_counters` ("Call to undefined function preloaded_sum()" after
-    an opcache restart: preloading is wired for every SAPI since 8 Dec (`php -S`, php-cgi
-    with its FastCGI mode, FPM); `php -S` does not write opcache's own log lines for preloading, and with
-    `PHP_CLI_SERVER_WORKERS` each worker runs the preload script itself). All three are skipped or pass in the default run. (`jit/bug80426` is fixed:
-    `458b370a`.)
-  - the observer variant (`-d zend_test.observer.enabled=1 -d
-    zend_test.observer.show_output=0`): `ext/openssl/tests/bug79881` and
-    `ext/standard/tests/serialize/bug81142` compare `memory_get_usage()` before and after
-    (192 bytes more with the observer on).
+    forked child compiled: our `JitBuffer` is an accounting model nothing charges, as no
+    machine code is generated for `opcache.jit`; a real figure needs a hot-function count
+    and a counter in memory shared across `fork`). `jit/preload_restart_function_jit` and
+    `jit/preload_restart_hot_counters` pass since the SAPIs preload (8 Dec, `6f965fdc`,
+    `1fecd1eb`). (`jit/bug80426` is fixed: `458b370a`.)
+  - The observer variant's `ext/openssl/tests/bug79881` and
+    `ext/standard/tests/serialize/bug81142` pass on 8 Dec's debug and release builds.
 - [ ] **Preloading, found with a Symfony application's preload file** (1,750 classes; it
   preloads and runs since `f81aea0d`). Open:
   - `get_declared_classes()` in a request does not list what C lists for preloaded
@@ -316,6 +313,10 @@ optimization log these came from, with its landed-change tables, is git history:
   - Preloaded classes are linked again in every request (`install_persistent_declarations`),
     where C links them once at startup: the same result, but a cost per request that grows
     with the preload. Not measured yet.
+  - The SAPIs (8 Dec: `php -S`, php-cgi with `-b`, FPM preload too) do not write opcache's own
+    log lines for preloading (`file_cache_only`, `preload_user` as root), and with
+    `PHP_CLI_SERVER_WORKERS` each `php -S` worker runs the preload script itself (C: once,
+    before it forks).
   - Not ours to fix: php-src master warns that a class implementing
     `SessionHandlerInterface` lacks `create_sid()` (8.5 does not), and a Symfony 8.1
     application in debug mode turns that warning into an exception.
