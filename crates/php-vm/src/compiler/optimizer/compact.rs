@@ -1388,12 +1388,18 @@ pub(crate) fn remove_unused_variables(op_array: &mut OpArray, ctx: &OptContext<'
     // definition).
     let mut tmp_defs = vec![0u32; op_array.num_tmps as usize];
     super::dce::count_defs(op_array, &mut tmp_defs);
+    // (Each worked out in one walk over the ops, not one per assignment:
+    // a walk per assignment made this pass quadratic in the body's size.)
+    let mut init_array = vec![false; tmp_defs.len()];
+    for op in &op_array.ops {
+        if let Op::InitArray { dst } = op {
+            if let Some(slot) = init_array.get_mut(*dst as usize) {
+                *slot = true;
+            }
+        }
+    }
     let array_tmp = |t: u32| {
-        tmp_defs.get(t as usize) == Some(&1)
-            && op_array
-                .ops
-                .iter()
-                .any(|op| matches!(op, Op::InitArray { dst } if *dst == t))
+        tmp_defs.get(t as usize) == Some(&1) && init_array.get(t as usize).copied().unwrap_or(false)
     };
     // A key that is, or may be, the largest int: an append after it
     // throws ("the next element is already occupied").
@@ -1409,15 +1415,28 @@ pub(crate) fn remove_unused_variables(op_array: &mut OpArray, ctx: &OptContext<'
         _ => true,
     };
     // Whether the array built in `t` has every key appended or fixed
-    // below the largest int.
-    let build_keeps_room = |t: u32| {
-        op_array.ops.iter().all(|op| match op {
-            Op::ArrayAdd { arr, key, .. } if *arr == t => {
-                key.as_ref().is_none_or(|k| !may_be_last_key(k))
+    // below the largest int: no `ArrayAdd` into it with a key that may be
+    // the largest int, and no other op building it.
+    let mut no_room = vec![false; tmp_defs.len()];
+    for op in &op_array.ops {
+        let mark = match op {
+            Op::ArrayAdd { arr, key, .. } => {
+                if key.as_ref().is_some_and(|k| may_be_last_key(k)) {
+                    if let Some(slot) = no_room.get_mut(*arr as usize) {
+                        *slot = true;
+                    }
+                }
+                // (For another array, the op is one that builds the
+                // array it names.)
+                super::array_build_tmp(op).filter(|a| a != arr)
             }
-            other => super::array_build_tmp(other).is_none_or(|a| a != t),
-        })
-    };
+            other => super::array_build_tmp(other),
+        };
+        if let Some(slot) = mark.and_then(|a| no_room.get_mut(a as usize)) {
+            *slot = true;
+        }
+    }
+    let build_keeps_room = |t: u32| !no_room.get(t as usize).copied().unwrap_or(false);
     // The variables whose array always has room for an append: every
     // assignment is a literal array without the largest int key or an
     // array built in place with such keys, and every store names such a
@@ -1618,6 +1637,61 @@ pub(crate) fn remove_unused_variables(op_array: &mut OpArray, ctx: &OptContext<'
         });
     }
 
+    // The places an op other than a plain assignment reads or writes as a
+    // whole (one walk over the ops, not one per place).
+    let mut read_place = vec![false; op_array.places.len()];
+    for op in &op_array.ops {
+        if let Some(p) = match op {
+            Op::AssignOp { place: p, .. }
+            | Op::IncDec { place: p, .. }
+            | Op::AssignRef { place: p, .. }
+            | Op::MakeRef { place: p, .. }
+            | Op::ListFetchRef { place: p, .. }
+            | Op::Fetch { place: p, .. }
+            | Op::Isset { place: p, .. }
+            | Op::Empty { place: p, .. }
+            | Op::Unset { place: p, .. }
+            | Op::ReturnRef { place: p }
+            | Op::YieldRef { place: p, .. }
+            | Op::ArrayAddRef { place: p, .. }
+            | Op::FeReset { place: Some(p), .. }
+            | Op::IncDecCv { place: p, .. }
+            | Op::AssignOpCv { place: p, .. }
+            | Op::AssignOpDimCv { place: p, .. }
+            | Op::IncDecDimCv { place: p, .. }
+            | Op::FetchDimCv { place: p, .. }
+            | Op::FetchDimsCv { place: p, .. }
+            | Op::IssetDimCv { place: p, .. }
+            | Op::AssignDimCv { place: p, .. }
+            | Op::FetchStaticProp { place: p, .. }
+            | Op::FetchGlobal { place: p, .. }
+            | Op::AssignStaticProp { place: p, .. }
+            | Op::AssignOpStaticProp { place: p, .. }
+            | Op::IssetStaticProp { place: p, .. }
+            | Op::ConcatCv { place: p, .. }
+            | Op::AssignDimsCv { place: p, .. }
+            | Op::AssignOpDimsCv { place: p, .. }
+            | Op::IncDecCvCmpJmp { place: p, .. }
+            | Op::AssignOpCvCmpJmp { place: p, .. }
+            | Op::AssignOpCvJmp { place: p, .. }
+            | Op::FetchObjProp { place: p, .. }
+            | Op::FetchObjPropDim { place: p, .. }
+            | Op::AssignObjProp { place: p, .. }
+            | Op::AssignObjPropDim { place: p, .. }
+            | Op::AssignOpObjProp { place: p, .. }
+            | Op::AssignOpObjPropDim { place: p, .. }
+            | Op::IncDecObjProp { place: p, .. }
+            | Op::IncDecObjPropDim { place: p, .. }
+            | Op::IssetObjProp { place: p, .. }
+            | Op::IssetObjPropDim { place: p, .. } => Some(*p),
+            _ => None,
+        } {
+            if let Some(slot) = read_place.get_mut(p as usize) {
+                *slot = true;
+            }
+        }
+    }
+
     // Count reads from places
     for (pid, place) in op_array.places.iter().enumerate() {
         let pid_u32 = pid as u32;
@@ -1633,61 +1707,7 @@ pub(crate) fn remove_unused_variables(op_array: &mut OpArray, ctx: &OptContext<'
                     *c += 1;
                 }
             } else {
-                for op in &op_array.ops {
-                    match op {
-                        Op::Assign { place: p, .. } if *p == pid_u32 => {
-                            // Plain write
-                        }
-                        Op::AssignOp { place: p, .. }
-                        | Op::IncDec { place: p, .. }
-                        | Op::AssignRef { place: p, .. }
-                        | Op::MakeRef { place: p, .. }
-                        | Op::ListFetchRef { place: p, .. }
-                        | Op::Fetch { place: p, .. }
-                        | Op::Isset { place: p, .. }
-                        | Op::Empty { place: p, .. }
-                        | Op::Unset { place: p, .. }
-                        | Op::ReturnRef { place: p }
-                        | Op::YieldRef { place: p, .. }
-                        | Op::ArrayAddRef { place: p, .. }
-                        | Op::FeReset { place: Some(p), .. }
-                        | Op::IncDecCv { place: p, .. }
-                        | Op::AssignOpCv { place: p, .. }
-                        | Op::AssignOpDimCv { place: p, .. }
-                        | Op::IncDecDimCv { place: p, .. }
-                        | Op::FetchDimCv { place: p, .. }
-                        | Op::FetchDimsCv { place: p, .. }
-                        | Op::IssetDimCv { place: p, .. }
-                        | Op::AssignDimCv { place: p, .. }
-                        | Op::FetchStaticProp { place: p, .. }
-                        | Op::FetchGlobal { place: p, .. }
-                        | Op::AssignStaticProp { place: p, .. }
-                        | Op::AssignOpStaticProp { place: p, .. }
-                        | Op::IssetStaticProp { place: p, .. }
-                        | Op::ConcatCv { place: p, .. }
-                        | Op::AssignDimsCv { place: p, .. }
-                        | Op::AssignOpDimsCv { place: p, .. }
-                        | Op::IncDecCvCmpJmp { place: p, .. }
-                        | Op::AssignOpCvCmpJmp { place: p, .. }
-                        | Op::AssignOpCvJmp { place: p, .. }
-                        | Op::FetchObjProp { place: p, .. }
-                        | Op::FetchObjPropDim { place: p, .. }
-                        | Op::AssignObjProp { place: p, .. }
-                        | Op::AssignObjPropDim { place: p, .. }
-                        | Op::AssignOpObjProp { place: p, .. }
-                        | Op::AssignOpObjPropDim { place: p, .. }
-                        | Op::IncDecObjProp { place: p, .. }
-                        | Op::IncDecObjPropDim { place: p, .. }
-                        | Op::IssetObjProp { place: p, .. }
-                        | Op::IssetObjPropDim { place: p, .. }
-                            if *p == pid_u32 =>
-                        {
-                            used_in_non_plain_assign = true;
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
+                used_in_non_plain_assign |= read_place.get(pid).copied().unwrap_or(false);
                 if used_in_non_plain_assign {
                     if let Some(c) = read_counts.get_mut(cv as usize) {
                         *c += 1;
