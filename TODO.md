@@ -398,12 +398,12 @@ optimization log these came from, with its landed-change tables, is git history:
   suite gives C's failure list except this one test.
 - [ ] **Memory per compiled function** (8 Dec). Statements cost about what C's do
   (127 vs 113 bytes for `$a = $b + $c * 1;`), but a function with one
-  parameter costs ~1,265 bytes against C's 437 (a method 1,384 vs 612; from ~1,930 on
+  parameter costs ~1,169 bytes against C's 437 (a method 1,288 vs 612; from ~1,930 on
   8 Dec: `2c1ebbe8` boxed the return type, `0e7900fd` keeps the run-time caches as
   boxed slices, `a29a3a8e` boxes the op array's rarely used tables, `bdcdbaab` boxes
   each parameter's type, 96 bytes a parameter; `83ae5dfa` keeps `UserFunction` in the
-  256-byte class, `38bd6600` `Code` in the 384 one, `64070bbc` `OpArray` in the 224 one): loading `Illuminate\Support\Collection`
-  takes 1,032 KB vs 583 KB, Carbon 4.98 MB vs 3.4 MB, so a Laravel request starts
+  256-byte class, `38bd6600` `Code` in the 384 one, `64070bbc` `OpArray` in the 224 one, `1303a7a2` trims a vector with 16 spare bytes): loading `Illuminate\Support\Collection`
+  takes 1,013 KB vs 583 KB, Carbon 4.94 MB vs 3.4 MB, so a Laravel request starts
   ~2 MB higher. Per function: `UserFunction` 240 bytes (after `2c1ebbe8` boxed its
   104-byte return type), `Code` (its eleven caches are boxed slices since `0e7900fd`, 24 bytes each
   inline), `OpArray` 224 (256 class, since `a29a3a8e`), `ParamInfo` 96 per parameter (since `bdcdbaab`). Measure with a file of 2,000 `function fN($x) { return $x; }`.
@@ -413,6 +413,9 @@ optimization log these came from, with its landed-change tables, is git history:
   `OpArray` and `UserFunction`. What is left is structural: C has one `zend_op_array`
   (~230 bytes) and a lazily made run-time cache where we have `UserFunction`, `Code`
   (its caches made at compile time) and `OpArray`; merging them is the next step.
+  Making `Code` (384 bytes) only at a function's first run would save it for every
+  function never called, but `UserFunction.code` has ~430 uses (the JIT among them) and
+  each call would test it: a planned refactor with acceptance checks, not a side step.
 - [ ] **The stack trace of a memory-limit fatal** (27 Nov; mostly fixed 8 Dec, `43476605`).
   C (8.5 and master, checked with a master build: one frame, then `{main}`; master's
   `skip_frame` stops on `ZEND_HAS_OOM()`) lists the builtin that ran into the limit, with
