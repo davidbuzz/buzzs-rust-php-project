@@ -191,11 +191,19 @@ impl StreamOps for ZipStreamOps {
     /// `php_zip_ops_stat()`: re-opens the archive named by the stream path.
     /// `php_stream_zipio_seek_ops` when libzip can seek in the entry
     /// (`zip_file_is_seekable(zf) > 0`), else `php_stream_zipio_ops`.
+    /// Before libzip 1.9.1 (`LIBZIP_ATLEAST(1,9,1)` false) never.
+    #[cfg(libzip_1_9_1)]
     fn can_seek(&self) -> bool {
         self.zf
             .as_ref()
             // SAFETY: an open entry.
             .is_some_and(|z| unsafe { ffi::zip_file_is_seekable(z.0) } > 0)
+    }
+
+    #[cfg(not(libzip_1_9_1))]
+    #[allow(clippy::unused_self)] // the 1.9.1+ variant reads the entry
+    fn can_seek(&self) -> bool {
+        false
     }
 
     /// `php_zip_ops_seek()`: `zip_fseek()`, the new offset `zip_ftell()`.
