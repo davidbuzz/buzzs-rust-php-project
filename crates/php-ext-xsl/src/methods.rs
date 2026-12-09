@@ -253,8 +253,8 @@ fn clone_object(vm: &mut Vm, o: &Obj) -> VmResult<Obj> {
         for (slot, v) in dst.slots.borrow_mut().iter_mut().zip(slots) {
             *slot = v;
         }
-        let dynamic = src.dynamic.borrow().clone();
-        *dst.dynamic.borrow_mut() = dynamic;
+        let dynamic = src.dynamic().borrow().clone();
+        *dst.dynamic_w().borrow_mut() = dynamic;
     }
     if let Some(f) = cls.hooks.as_ref().and_then(|h| h.clone) {
         f(vm, o, &n)?;

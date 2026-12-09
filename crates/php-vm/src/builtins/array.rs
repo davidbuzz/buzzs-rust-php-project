@@ -100,7 +100,7 @@ impl sa::ArrayContext for Vm {
         }
         // A dynamic property (numeric names are integer keys in the
         // `(array)` table but string keys in the object).
-        let mut dynamic = d.dynamic.borrow_mut();
+        let mut dynamic = d.dynamic().borrow_mut();
         let Some(t) = dynamic.as_mut() else {
             return Ok(None);
         };
@@ -138,7 +138,7 @@ impl Vm {
             }
             PropLookup::Inaccessible(_) => false,
             PropLookup::NotFound => object::data(obj)
-                .dynamic
+                .dynamic()
                 .borrow()
                 .as_ref()
                 .is_some_and(|t| t.get(&php_runtime::ArrayKey::Str(name.clone())).is_some()),

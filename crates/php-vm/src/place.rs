@@ -3915,7 +3915,7 @@ impl Vm {
                         let obj = self.lazy_object_for(&obj, Some(name))?;
                         let walk = |sg: &[RSeg], w: &mut WOp, d: &mut Diags| {
                             let data = object::data(&obj);
-                            let mut dynp = data.dynamic.borrow_mut();
+                            let mut dynp = data.dynamic_w().borrow_mut();
                             let t = dynp.get_or_insert_with(Box::default);
                             let slot = t.lookup(key.clone());
                             descend(slot, sg, i + 1, w, d, false)
@@ -6480,7 +6480,7 @@ fn stored_property(obj: &Obj, name: &ZStr) -> Option<Value> {
             .and_then(|s| s.as_ref().map(Value::deref)),
         Some(_) => None,
         None => d
-            .dynamic
+            .dynamic()
             .borrow()
             .as_ref()
             .and_then(|t| t.get(&ArrayKey::Str(name.clone())).map(Value::deref)),

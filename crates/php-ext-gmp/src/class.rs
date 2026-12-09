@@ -211,7 +211,7 @@ fn cast_impl(o: &Obj, target: CastTarget) -> VmResult<Option<Value>> {
 /// the dynamic ones).
 fn std_props(o: &Obj) -> HashTable {
     data(o)
-        .dynamic
+        .dynamic()
         .borrow()
         .as_deref()
         .cloned()
@@ -352,7 +352,7 @@ fn unserialize_legacy(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
             return Err(op_throw(vm, &gmp::unserialize_properties_error()));
         };
         // `zend_hash_copy` into the property table (no deprecation).
-        let mut dynamic = data(&o).dynamic.borrow_mut();
+        let mut dynamic = data(&o).dynamic_w().borrow_mut();
         let t = dynamic.get_or_insert_with(Box::default);
         for (k, v) in props.iter() {
             t.insert(k.clone(), v.clone());

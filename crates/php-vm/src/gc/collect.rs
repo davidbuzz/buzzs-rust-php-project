@@ -327,7 +327,7 @@ impl Vm {
                 garbage_slots += counted + leaves;
                 if let Some(d) = node.data() {
                     if d.flags.get() & oflags::PROPS_TABLE != 0
-                        || d.dynamic.try_borrow().is_ok_and(|t| t.is_some())
+                        || d.dynamic().try_borrow().is_ok_and(|t| t.is_some())
                     {
                         garbage_slots += 1;
                     }
@@ -564,12 +564,12 @@ fn clear_object(d: &ObjectData, trash: &mut Vec<Value>, states: &mut Vec<Box<dyn
     if let Ok(mut slots) = d.slots.try_borrow_mut() {
         trash.extend(slots.iter_mut().filter_map(Option::take));
     }
-    if let Ok(mut dynamic) = d.dynamic.try_borrow_mut() {
+    if let Ok(mut dynamic) = d.dynamic().try_borrow_mut() {
         if let Some(t) = dynamic.take() {
             trash.push(Value::Array(php_runtime::ZArray::from_table(*t)));
         }
     }
-    if let Ok(mut state) = d.internal.try_borrow_mut() {
+    if let Ok(mut state) = d.internal().try_borrow_mut() {
         if state.as_ref().is_some_and(|s| is_traversed(&**s)) {
             states.extend(state.take());
         }

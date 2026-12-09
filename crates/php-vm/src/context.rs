@@ -645,7 +645,7 @@ impl RuntimeContext for Vm {
     fn create_std_object(&mut self, props: ZArray) -> RtResult<Value> {
         let o = self.create_std_object_vm().map_err(|t| self.to_rt(t))?;
         if let Value::Object(obj) = &o {
-            *object::data(obj).dynamic.borrow_mut() = Some(Box::new(props.to_proptable()));
+            *object::data(obj).dynamic_w().borrow_mut() = Some(Box::new(props.to_proptable()));
         }
         Ok(o)
     }
@@ -1076,7 +1076,7 @@ mod tests {
         vm.write_mangled_prop(&o, &ZStr::from(&b"\0*\0c"[..]), Value::Int(2));
         vm.write_mangled_prop(&o, &ZStr::from("d"), Value::Int(3));
         let keys: Vec<Vec<u8>> = object::data(&o)
-            .dynamic
+            .dynamic()
             .borrow()
             .as_ref()
             .map(|t| {

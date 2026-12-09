@@ -543,7 +543,7 @@ impl Graph {
             }
             Err(_) => self.pin(me),
         }
-        match d.dynamic.try_borrow() {
+        match d.dynamic().try_borrow() {
             Ok(dynamic) => {
                 if let Some(t) = dynamic.as_ref() {
                     for v in t.values() {
@@ -561,7 +561,7 @@ impl Graph {
         }) {
             self.pin(me);
         }
-        match d.internal.try_borrow() {
+        match d.internal().try_borrow() {
             Ok(state) => {
                 if let Some(state) = state.as_ref() {
                     let any: &dyn std::any::Any = &**state;

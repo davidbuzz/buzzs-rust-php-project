@@ -571,7 +571,7 @@ fn get_object_vars(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     // without a table.
     if object::class_of(&o).props.is_empty()
         && object::data(&o)
-            .dynamic
+            .dynamic()
             .borrow()
             .as_ref()
             .is_none_or(|t| t.is_empty())
@@ -618,7 +618,7 @@ fn get_object_vars(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
         };
         t.push(Some(pi.slot), ArrayKey::from_zstr(name), v);
     }
-    if let Some(dyn_t) = object::data(&o).dynamic.borrow().as_ref() {
+    if let Some(dyn_t) = object::data(&o).dynamic().borrow().as_ref() {
         let declared = !cls.props.is_empty();
         for (k, v) in dyn_t.iter() {
             let key = match k {
@@ -1014,7 +1014,7 @@ fn property_exists(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
                 return Ok(Value::Bool(true));
             }
         }
-        let d = object::data(o).dynamic.borrow();
+        let d = object::data(o).dynamic().borrow();
         if d.as_ref()
             .is_some_and(|t| t.contains_key(&ArrayKey::Str(p.clone())))
         {

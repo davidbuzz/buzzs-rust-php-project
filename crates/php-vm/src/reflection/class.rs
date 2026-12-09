@@ -569,9 +569,14 @@ pub(crate) fn prop_value(
 
 /// Whether `o` has a dynamic property `name`.
 pub(crate) fn has_dynamic(o: &Obj, name: &ZStr) -> bool {
-    object::data(o).dynamic.borrow().as_ref().is_some_and(|t| {
-        t.contains_key(&ArrayKey::from_zstr(name)) || t.contains_key(&ArrayKey::Str(name.clone()))
-    })
+    object::data(o)
+        .dynamic()
+        .borrow()
+        .as_ref()
+        .is_some_and(|t| {
+            t.contains_key(&ArrayKey::from_zstr(name))
+                || t.contains_key(&ArrayKey::Str(name.clone()))
+        })
 }
 
 fn rc_get_properties(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
@@ -587,7 +592,7 @@ fn rc_get_properties(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     if let (Some(o), true) = (obj, filter & 1 != 0) {
         vm.sync_native_props(&o)?;
         let names: Vec<ZStr> = object::data(&o)
-            .dynamic
+            .dynamic()
             .borrow()
             .as_ref()
             .map(|t| {

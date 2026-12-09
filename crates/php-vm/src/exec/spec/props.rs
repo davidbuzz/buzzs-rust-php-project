@@ -229,7 +229,7 @@ fn base_is_ref(f: &Frame, hit: &Hit) -> bool {
 #[inline(always)]
 fn read_in(od: &ObjectData, slot: usize, dyn_prop: Option<&ZStr>) -> Option<Value> {
     if let Some(name) = dyn_prop {
-        let table = od.dynamic.try_borrow().ok()?;
+        let table = od.dynamic().try_borrow().ok()?;
         let v = match table.as_deref()?.get_str(name)? {
             Value::Reference(r) => r.try_borrow().map(|inner| copy_value(&inner)),
             v => Some(copy_value(v)),
@@ -264,7 +264,7 @@ pub(in crate::exec) fn is_miss_hit(f: &Frame, pid: PlaceId) -> bool {
         if od.class.magic.get.is_some() || od.class.magic.isset.is_some() {
             return Some(false);
         }
-        let table = od.dynamic.try_borrow().ok()?;
+        let table = od.dynamic().try_borrow().ok()?;
         Some(table.as_deref().is_none_or(|t| t.get_str(name).is_none()))
     };
     if let Some(od) = hit_data(f, &hit) {
@@ -880,7 +880,7 @@ fn isset_in(
     no_magic: bool,
 ) -> Option<bool> {
     if let Some(name) = dyn_prop {
-        let table = od.dynamic.try_borrow().ok()?;
+        let table = od.dynamic().try_borrow().ok()?;
         match table.as_deref().and_then(|t| t.get_str(name)) {
             Some(v) => isset_deref(v, empty),
             // A magic-free dynamic name that is absent: simply not set
@@ -953,7 +953,7 @@ fn store_in(
         // property`'s `zend_update_dynamic_property` with a silent
         // `zend_check_dynamic_properties`.
         if hit.flags & PC_NO_MAGIC_SET != 0 {
-            let mut table = od.dynamic.try_borrow_mut().ok()?;
+            let mut table = od.dynamic_w().try_borrow_mut().ok()?;
             let t = table.get_or_insert_with(Box::default);
             match t.get_mut(&key) {
                 Some(cur) if !matches!(cur, Value::Reference(_)) => {
@@ -966,7 +966,7 @@ fn store_in(
                 }
             }
         }
-        let mut table = od.dynamic.try_borrow_mut().ok()?;
+        let mut table = od.dynamic().try_borrow_mut().ok()?;
         let cur = table.as_deref_mut()?.get_mut(&key)?;
         if matches!(cur, Value::Reference(_)) {
             return None;
@@ -2571,7 +2571,7 @@ pub(super) fn read_prop_dims_in(f: &mut Frame, pid: PlaceId) -> Option<Value> {
     let slot = hit.slot;
     let v = with_hit_obj(f, &hit, |od| {
         if let Some(name) = dyn_prop {
-            let table = od.dynamic.try_borrow().ok()?;
+            let table = od.dynamic().try_borrow().ok()?;
             let r = dims_read(f, table.as_deref()?.get_str(name)?, segs);
             drop(table);
             return r;
@@ -2607,7 +2607,7 @@ pub(super) fn read_prop_dims_is_in(f: &mut Frame, pid: PlaceId) -> Option<Value>
     let slot = hit.slot;
     let v = with_hit_obj(f, &hit, |od| {
         if let Some(name) = dyn_prop {
-            let table = od.dynamic.try_borrow().ok()?;
+            let table = od.dynamic().try_borrow().ok()?;
             let r = super::dims::is_dims_value(f, Some(table.as_deref()?.get_str(name)?), segs);
             drop(table);
             return r;
@@ -2637,7 +2637,7 @@ pub(super) fn isset_prop_dims_in(f: &mut Frame, pid: PlaceId, empty: bool) -> Op
     let slot = hit.slot;
     let r = with_hit_obj(f, &hit, |od| {
         if let Some(name) = dyn_prop {
-            let table = od.dynamic.try_borrow().ok()?;
+            let table = od.dynamic().try_borrow().ok()?;
             let r = dims_isset(f, table.as_deref()?.get_str(name)?, segs, empty);
             drop(table);
             return r;
@@ -2827,7 +2827,7 @@ fn read_chain_is_miss_in(f: &mut Frame, pid: PlaceId) -> Option<Value> {
         return None;
     }
     let absent = od
-        .dynamic
+        .dynamic()
         .try_borrow()
         .ok()?
         .as_deref()

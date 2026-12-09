@@ -484,7 +484,7 @@ fn with_value<R>(
     let Some(Value::Str(name)) = code.literals.get(key.lit as usize) else {
         return Probe::Slow;
     };
-    let table = data.dynamic.borrow();
+    let table = data.dynamic().borrow();
     let res = match table.as_deref().and_then(|t| t.get_str(name)) {
         Some(value) => access(value),
         None => Probe::Slow,
@@ -513,7 +513,7 @@ fn with_value_mut<R>(
     let Some(Value::Str(name)) = code.literals.get(key.lit as usize) else {
         return Probe::Slow;
     };
-    let mut table = data.dynamic.borrow_mut();
+    let mut table = data.dynamic().borrow_mut();
     let res = match table
         .as_deref_mut()
         .and_then(|t| t.get_mut(&ArrayKey::Str(name.clone())))
@@ -640,7 +640,7 @@ fn create_dynamic(
         return Probe::Slow;
     };
     let akey = ArrayKey::Str(name.clone());
-    let mut table = data.dynamic.borrow_mut();
+    let mut table = data.dynamic_w().borrow_mut();
     let t = table.get_or_insert_with(Box::default);
     if t.contains_key(&akey) {
         return Probe::Slow;
@@ -703,7 +703,7 @@ fn unset_value(key: &Key, data: &ObjectData, code: &OpArray) -> Probe<Option<Val
         };
         let akey = ArrayKey::Str(name.clone());
         let old = data
-            .dynamic
+            .dynamic()
             .borrow_mut()
             .as_deref_mut()
             .and_then(|t| t.remove(&akey));
@@ -719,7 +719,7 @@ fn unset_value(key: &Key, data: &ObjectData, code: &OpArray) -> Probe<Option<Val
     // `note_declared_unset` have nothing to do only without a property
     // table, present or about to be built.
     if data.flags.get() & (oflags::PROPS_TABLE | oflags::STALE_PROPS) != 0
-        || data.dynamic.borrow().is_some()
+        || data.dynamic().borrow().is_some()
     {
         return Probe::Slow;
     }
@@ -1307,7 +1307,7 @@ impl Vm {
             if Rc::as_ptr(&data.class) as usize != key.class
                 || data.lazy_is_some()
                 || data
-                    .dynamic
+                    .dynamic()
                     .borrow()
                     .as_ref()
                     .is_some_and(|t| t.get_str(&name).is_some())
@@ -2015,7 +2015,7 @@ impl Vm {
                 // A magic-free dynamic name: an absent one is simply not
                 // set (`zend_std_has_property` without a handler).
                 if let Some(Value::Str(name)) = code.literals.get(key.lit as usize) {
-                    let table = data.dynamic.borrow();
+                    let table = data.dynamic().borrow();
                     return match table.as_deref().and_then(|t| t.get_str(name)) {
                         Some(value) => Probe::Hit(isset_value(value, empty)),
                         None => Probe::Hit(Ok(empty)),

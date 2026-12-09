@@ -7480,7 +7480,7 @@ fn push_closure_user_call_in(calls: &mut Vec<PendingCall>, o: &Obj) -> bool {
     if data.class.lc_name.as_bytes() != b"closure" {
         return false;
     }
-    let Ok(internal) = data.internal.try_borrow() else {
+    let Ok(internal) = data.internal().try_borrow() else {
         return false;
     };
     let Some(d) = internal

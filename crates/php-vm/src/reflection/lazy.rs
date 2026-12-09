@@ -141,7 +141,7 @@ fn snapshot(o: &Obj) -> Snapshot {
     let d = object::data(o);
     let s = Snapshot {
         slots: d.slots.borrow().clone(),
-        dynamic: d.dynamic.borrow().clone(),
+        dynamic: d.dynamic().borrow().clone(),
     };
     s
 }
@@ -153,7 +153,7 @@ fn revert(o: &Obj, s: Snapshot) {
     for (slot, v) in d.slots.borrow_mut().iter_mut().zip(s.slots) {
         *slot = v;
     }
-    *d.dynamic.borrow_mut() = s.dynamic;
+    *d.dynamic_w().borrow_mut() = s.dynamic;
     let mut separated = false;
     with_info(o, |i| {
         i.initializing = false;
@@ -253,7 +253,7 @@ fn init_uninit(vm: &mut Vm, o: &Obj, i: &LazyInfo) -> VmResult<Obj> {
             return Err(vm.make_throw("Error", "Lazy proxy factory must return a non-lazy object"));
         }
         let d = object::data(o);
-        *d.dynamic.borrow_mut() = None;
+        *d.dynamic().borrow_mut() = None;
         for s in d.slots.borrow_mut().iter_mut() {
             *s = None;
         }
@@ -434,14 +434,14 @@ fn make_lazy(
             // plain entries (`zlo_hash_remove_dyn_props_func`): the dynamic
             // properties, and in a table holding frozen copies of the
             // declared properties, those copies too.
-            if d.dynamic.borrow().is_some() {
+            if d.dynamic().borrow().is_some() {
                 crate::lazy::mark_props_built(d);
             }
             if let Some(frozen) = crate::lazy::stale_slots(d) {
                 let prev = crate::lazy::set_stale_slots(d, Some(vec![None; frozen.len()]));
                 drop((frozen, prev));
             }
-            *d.dynamic.borrow_mut() = None;
+            *d.dynamic().borrow_mut() = None;
             object::set_prop_order(d, None);
             let mut lazy = vec![false; oc.props.len()];
             {

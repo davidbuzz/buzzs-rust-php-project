@@ -4137,7 +4137,7 @@ pub(crate) fn push_callback_from_native(
         return None;
     }
     // The closure's data, borrowed once for the test and the binding.
-    let internal = closure.map(|c| crate::object::data(c).internal.borrow());
+    let internal = closure.map(|c| crate::object::data(c).internal().borrow());
     let cdata = match &internal {
         Some(r) => match r
             .as_ref()
@@ -6520,7 +6520,7 @@ pub(super) fn prepare_closure(vm: &mut Vm, cv: u32) -> Option<Prepared> {
     if data.class.lc_name.as_bytes() != b"closure" {
         return None;
     }
-    let internal = data.internal.try_borrow().ok()?;
+    let internal = data.internal().try_borrow().ok()?;
     let d = internal
         .as_ref()
         .and_then(|x| x.downcast_ref::<crate::closure::ClosureData>())?;
@@ -8157,7 +8157,7 @@ fn bind_closure_vars(frame: &mut crate::vm::Frame) {
     let Some(c) = closure.as_ref() else {
         return;
     };
-    let internal = crate::object::data(c).internal.borrow();
+    let internal = crate::object::data(c).internal().borrow();
     let Some(d) = internal
         .as_ref()
         .and_then(|x| x.downcast_ref::<crate::closure::ClosureData>())
@@ -8796,7 +8796,7 @@ fn user_call_object(
     let data = crate::object::data(o);
     let calls_len = caller.calls().len();
     if data.class.lc_name.as_bytes() == b"closure" {
-        let internal = data.internal.try_borrow().ok()?;
+        let internal = data.internal().try_borrow().ok()?;
         let d = internal
             .as_ref()
             .and_then(|x| x.downcast_ref::<crate::closure::ClosureData>())?;

@@ -198,7 +198,7 @@ pub(crate) fn slot_typed_ref(o: &Obj, idx: usize) -> Option<PhpRef> {
 /// The typed reference held by dynamic property `key` of `o`, if any.
 pub(crate) fn dynamic_typed_ref(o: &Obj, key: &ArrayKey) -> Option<PhpRef> {
     let d = object_rc(o)?;
-    let dynp = d.dynamic.try_borrow().ok()?;
+    let dynp = d.dynamic().try_borrow().ok()?;
     match dynp.as_ref()?.get(key)? {
         Value::Reference(r) if has_type_sources(r) => Some(r.clone()),
         _ => None,
@@ -647,7 +647,7 @@ impl Vm {
             // A dynamic property may hold a typed reference.
             crate::props::PropLookup::NotFound => {
                 let held = object::data(obj)
-                    .dynamic
+                    .dynamic()
                     .borrow()
                     .as_ref()
                     .and_then(|t| t.get(&ArrayKey::Str(name.clone())).cloned());

@@ -360,7 +360,7 @@ fn find_strings(v: &Value, out: &mut Vec<ZStr>, guard: &mut Guard) -> bool {
 fn object_values(o: &php_runtime::Obj) -> Vec<Value> {
     let d = php_vm::object::data(o);
     let mut vals: Vec<Value> = d.slots.borrow().iter().flatten().cloned().collect();
-    if let Some(dynamic) = d.dynamic.borrow().as_ref() {
+    if let Some(dynamic) = d.dynamic().borrow().as_ref() {
         vals.extend(dynamic.values().cloned());
     }
     vals
@@ -518,14 +518,14 @@ impl VarConverter {
                     }
                 }
                 let keys: Vec<ArrayKey> = d
-                    .dynamic
+                    .dynamic()
                     .borrow()
                     .as_ref()
                     .map(|t| t.keys().cloned().collect())
                     .unwrap_or_default();
                 for k in keys {
                     let Some(mut e) = d
-                        .dynamic
+                        .dynamic()
                         .borrow_mut()
                         .as_mut()
                         .and_then(|t| t.get_mut(&k).map(std::mem::take))
@@ -533,7 +533,7 @@ impl VarConverter {
                         continue;
                     };
                     let res = self.slot(vm, arg_num, &mut e);
-                    if let Some(t) = d.dynamic.borrow_mut().as_mut() {
+                    if let Some(t) = d.dynamic().borrow_mut().as_mut() {
                         if let Some(s) = t.get_mut(&k) {
                             *s = e;
                         }

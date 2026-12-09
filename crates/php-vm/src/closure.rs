@@ -479,7 +479,7 @@ impl Vm {
         let Some(f) = self.frames.get_mut(frame) else {
             return;
         };
-        let internal = object::data(c).internal.borrow();
+        let internal = object::data(c).internal().borrow();
         let Some(d) = internal
             .as_ref()
             .and_then(|x| x.downcast_ref::<ClosureData>())

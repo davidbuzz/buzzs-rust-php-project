@@ -1401,7 +1401,7 @@ pub(crate) fn class_string(
         let mut dynp = Vec::new();
         let mut n = 0;
         let names: Vec<ZStr> = object::data(o)
-            .dynamic
+            .dynamic()
             .borrow()
             .as_ref()
             .map(|t| {

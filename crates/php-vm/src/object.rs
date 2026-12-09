@@ -33,7 +33,7 @@
 use crate::class::Class;
 use php_runtime::{ArrayKey, HashTable, Obj, ObjWeak, PhpObject, Value, ZStr};
 use std::any::{Any, TypeId};
-use std::cell::{Cell, RefCell, UnsafeCell};
+use std::cell::{Cell, OnceCell, RefCell, UnsafeCell};
 use std::collections::HashMap;
 use std::fmt;
 use std::marker::PhantomData;
@@ -107,13 +107,43 @@ pub struct ObjectData {
     /// Declared property slots (`None` = undefined/uninitialized), stored
     /// inline after this struct (`zend_object.properties_table`).
     pub slots: Slots,
-    /// Dynamic properties (`zend_object.properties`). Boxed: most objects
-    /// have none, and an inline table added ~90 bytes to every object.
+    /// Dynamic properties and native state ([`ObjExtra`]), boxed on the
+    /// first write: most objects have neither, and the two cells inline
+    /// took 40 bytes of every object (an empty object took the 112-byte
+    /// size class instead of 80, one of nine slots 256 instead of 224).
+    /// Read with [`ObjectData::dynamic`] / [`ObjectData::internal`], write
+    /// through [`ObjectData::dynamic_w`] / [`ObjectData::internal_w`].
+    pub extra: OnceCell<Box<ObjExtra>>,
+    /// `oflags`.
+    pub flags: Cell<u32>,
+}
+
+/// What few objects have, out of line ([`ObjectData::extra`]).
+#[derive(Default)]
+pub struct ObjExtra {
+    /// Dynamic properties (`zend_object.properties`). Boxed: an inline
+    /// table added ~90 bytes to each object that has an `ObjExtra`.
     pub dynamic: RefCell<Option<Box<HashTable>>>,
     /// Internal state for builtin classes.
     pub internal: RefCell<Option<Box<dyn Any>>>,
-    /// `oflags`.
-    pub flags: Cell<u32>,
+}
+
+/// The `ObjExtra` the readers of an object without one see: both cells
+/// empty. Nothing writes `Some` into it (the writers go through
+/// [`ObjectData::dynamic_w`] / [`ObjectData::internal_w`]); clearing it,
+/// as the release paths do, leaves it as it was. Per thread: a cell's
+/// borrow count is not atomic.
+fn empty_extra() -> &'static ObjExtra {
+    thread_local! {
+        static EMPTY: &'static ObjExtra = Box::leak(Box::default());
+    }
+    let e = EMPTY.with(|e| *e);
+    debug_assert!(
+        e.dynamic.try_borrow().map_or(true, |t| t.is_none())
+            && e.internal.try_borrow().map_or(true, |t| t.is_none()),
+        "something was stored in the shared empty ObjExtra"
+    );
+    e
 }
 
 thread_local! {
@@ -126,6 +156,72 @@ thread_local! {
 }
 
 impl ObjectData {
+    /// The dynamic properties' cell, for reading (and clearing): the shared
+    /// empty one when the object has no [`ObjExtra`].
+    #[inline]
+    #[must_use]
+    pub fn dynamic(&self) -> &RefCell<Option<Box<HashTable>>> {
+        &self.extra_ro().dynamic
+    }
+
+    /// The dynamic properties' cell, to store a table in.
+    #[inline]
+    #[must_use]
+    pub fn dynamic_w(&self) -> &RefCell<Option<Box<HashTable>>> {
+        &self.extra_w().dynamic
+    }
+
+    /// The native state's cell, for reading (and clearing).
+    #[inline]
+    #[must_use]
+    pub fn internal(&self) -> &RefCell<Option<Box<dyn Any>>> {
+        &self.extra_ro().internal
+    }
+
+    /// The native state's cell, to store state in.
+    #[inline]
+    #[must_use]
+    pub fn internal_w(&self) -> &RefCell<Option<Box<dyn Any>>> {
+        &self.extra_w().internal
+    }
+
+    /// The dynamic properties, through `&mut` (no borrow).
+    #[inline]
+    pub fn dynamic_mut(&mut self) -> Option<&mut Option<Box<HashTable>>> {
+        self.extra.get_mut().map(|e| e.dynamic.get_mut())
+    }
+
+    /// The native state, through `&mut` (no borrow).
+    #[inline]
+    pub fn internal_mut(&mut self) -> Option<&mut Option<Box<dyn Any>>> {
+        self.extra.get_mut().map(|e| e.internal.get_mut())
+    }
+
+    /// Whether the object has no dynamic table (through `&mut`).
+    #[inline]
+    pub fn no_dynamic_mut(&mut self) -> bool {
+        self.dynamic_mut().is_none_or(|t| t.is_none())
+    }
+
+    /// Whether the object has no native state (through `&mut`).
+    #[inline]
+    pub fn no_internal_mut(&mut self) -> bool {
+        self.internal_mut().is_none_or(|t| t.is_none())
+    }
+
+    #[inline]
+    fn extra_ro(&self) -> &ObjExtra {
+        match self.extra.get() {
+            Some(e) => e,
+            None => empty_extra(),
+        }
+    }
+
+    #[inline]
+    fn extra_w(&self) -> &ObjExtra {
+        self.extra.get_or_init(Box::default)
+    }
+
     /// Whether the object is not lazy (`zend_object_is_lazy` false) and its
     /// lazy state is not being changed: the property cache's hits apply.
     #[inline(always)]
@@ -353,6 +449,12 @@ fn forget_unset_slots(handle: u32) {
             m.remove(&handle);
         }
     });
+}
+
+impl fmt::Debug for ObjExtra {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ObjExtra").finish_non_exhaustive()
+    }
 }
 
 impl fmt::Debug for ObjectData {
@@ -784,8 +886,8 @@ impl<T: 'static> Drop for NativeBlock<T> {
         // Fast path: no GC roots, no WeakRefs, no dynamic/stale/extra state,
         // and state cannot hold PHP objects (`NATIVE_NO_GC`).
         if flags == (oflags::INLINE_NATIVE | oflags::NATIVE_NO_GC)
-            && self.data.dynamic.get_mut().is_none()
-            && self.data.internal.get_mut().is_none()
+            && self.data.no_dynamic_mut()
+            && self.data.no_internal_mut()
         {
             drop(state);
             release_store_slot(self.data.handle.get(), None);
@@ -969,8 +1071,12 @@ pub(crate) fn free_object_storage() {
             .try_borrow_mut()
             .map(|mut s| s.iter_mut().map(Option::take).collect())
             .unwrap_or_default();
-        let dynamic = d.dynamic.try_borrow_mut().ok().and_then(|mut t| t.take());
-        let internal = d.internal.try_borrow_mut().ok().and_then(|mut t| t.take());
+        let dynamic = d.dynamic().try_borrow_mut().ok().and_then(|mut t| t.take());
+        let internal = d
+            .internal()
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut t| t.take());
         let lazy = if d.flags.get() & oflags::LAZY != 0 {
             take_lazy(d.handle.get(), std::ptr::from_ref(d) as usize)
         } else {
@@ -1092,8 +1198,8 @@ fn free_object(d: &mut ObjectData, slots: &mut [Option<Value>], cell: usize) {
     // nothing); anything else is [`free_contents`]'s.
     let plain = flags & oflags::STALE_PROPS == 0
         && flags & oflags::UNSET == 0
-        && d.dynamic.get_mut().is_none()
-        && d.internal.get_mut().is_none()
+        && d.no_dynamic_mut()
+        && d.no_internal_mut()
         && flags & oflags::LAZY == 0
         && slots.iter().all(owns_nothing);
     if flags & oflags::GC_BUFFERED != 0 {
@@ -1113,11 +1219,11 @@ fn free_object(d: &mut ObjectData, slots: &mut [Option<Value>], cell: usize) {
     if !plain {
         if flags & oflags::STALE_PROPS == 0
             && flags & oflags::UNSET == 0
-            && d.dynamic.get_mut().is_none()
+            && d.no_dynamic_mut()
             && slots.iter().all(owns_nothing)
         {
             // Only native state (a `DateTimeZone`, an `IntlTimeZone`, ...).
-            if let Some(state) = d.internal.get_mut().take() {
+            if let Some(state) = d.internal_mut().and_then(Option::take) {
                 crate::gc::root_native_state(&*state);
             }
         } else {
@@ -1148,8 +1254,8 @@ fn free_object(d: &mut ObjectData, slots: &mut [Option<Value>], cell: usize) {
 /// object's slots, everything taken out before anything is released.
 #[inline(never)]
 fn free_contents(d: &mut ObjectData, slots: &mut [Option<Value>], flags: u32) {
-    let dynamic = d.dynamic.get_mut().take();
-    let internal = d.internal.get_mut().take();
+    let dynamic = d.dynamic_mut().and_then(Option::take);
+    let internal = d.internal_mut().and_then(Option::take);
     let stale = if flags & oflags::STALE_PROPS == 0 {
         None
     } else {
@@ -1319,8 +1425,8 @@ pub(crate) fn reuse_for_new(
         || o.refcount() != 1
         || (o.weak_count() as usize) != 1 + usize::from(buffered)
         || cls.has_destructor()
-        || d.dynamic.try_borrow().map_or(true, |t| t.is_some())
-        || d.internal.try_borrow().map_or(true, |t| t.is_some())
+        || d.dynamic().try_borrow().map_or(true, |t| t.is_some())
+        || d.internal().try_borrow().map_or(true, |t| t.is_some())
         || d.lazy_is_some()
     {
         return None;
@@ -1454,8 +1560,7 @@ fn new_defaults<const N: usize>(class: Rc<Class>, defaults: &[Option<Value>; N])
                     handle: Cell::new(handle),
                     class,
                     slots: Slots::new(NonNull::new_unchecked(inline), N),
-                    dynamic: RefCell::new(None),
-                    internal: RefCell::new(None),
+                    extra: OnceCell::new(),
                     flags: Cell::new(0),
                 });
             })
@@ -1538,7 +1643,8 @@ impl Fill<'_> {
 /// slot = [`LARGE_BLOCK_BINS`], checked when compiling), as the allocator rounds
 /// a block up to its class anyway. Rounded to other counts, a block wasted
 /// the slot rounding and the class rounding both (9 slots took 320 bytes).
-const LARGE_BLOCKS: [usize; 9] = [9, 13, 17, 21, 25, 33, 41, 49, 57];
+/// Nine slots fill the 224-byte class exactly on their own.
+const LARGE_BLOCKS: [usize; 9] = [11, 15, 19, 23, 27, 35, 43, 51, 59];
 
 /// `ZEND_MM_BINS_INFO` (`Zend/zend_alloc.h`) from 256 bytes, the size
 /// classes of php-memlimit's heap that [`LARGE_BLOCKS`] fill.
@@ -1549,6 +1655,7 @@ const LARGE_BLOCK_BINS: [usize; 9] = [256, 320, 384, 448, 512, 640, 768, 896, 10
 const _: () = {
     let slot = std::mem::size_of::<Option<Value>>();
     assert!(BLOCK_BASE + 8 * slot <= 256 - 16);
+    assert!(BLOCK_BASE + 9 * slot == 224);
     assert!(LARGE_BLOCKS[LARGE_BLOCKS.len() - 1] < MAX_INLINE);
     let mut i = 0;
     while i < LARGE_BLOCKS.len() {
@@ -1558,7 +1665,7 @@ const _: () = {
 };
 
 /// Creates the object in the smallest block that holds its slots: exact up
-/// to eight slots, then the next of [`LARGE_BLOCKS`].
+/// to nine slots, then the next of [`LARGE_BLOCKS`].
 #[inline]
 fn create(class: Rc<Class>, fill: Fill<'_>) -> Obj {
     match fill.len() {
@@ -1571,15 +1678,16 @@ fn create(class: Rc<Class>, fill: Fill<'_>) -> Obj {
         7 => new_block::<7>(class, fill),
         8 => new_block::<8>(class, fill),
         9 => new_block::<9>(class, fill),
-        10..=13 => new_block::<13>(class, fill),
-        14..=17 => new_block::<17>(class, fill),
-        18..=21 => new_block::<21>(class, fill),
-        22..=25 => new_block::<25>(class, fill),
-        26..=33 => new_block::<33>(class, fill),
-        34..=41 => new_block::<41>(class, fill),
-        42..=49 => new_block::<49>(class, fill),
-        50..=57 => new_block::<57>(class, fill),
-        58..=MAX_INLINE => new_block::<MAX_INLINE>(class, fill),
+        10..=11 => new_block::<11>(class, fill),
+        12..=15 => new_block::<15>(class, fill),
+        16..=19 => new_block::<19>(class, fill),
+        20..=23 => new_block::<23>(class, fill),
+        24..=27 => new_block::<27>(class, fill),
+        28..=35 => new_block::<35>(class, fill),
+        36..=43 => new_block::<43>(class, fill),
+        44..=51 => new_block::<51>(class, fill),
+        52..=59 => new_block::<59>(class, fill),
+        60..=MAX_INLINE => new_block::<MAX_INLINE>(class, fill),
         // No slots, or more than fit inline (a buffer of their own).
         _ => new_block::<0>(class, fill),
     }
@@ -1630,8 +1738,7 @@ fn new_block<const N: usize>(class: Rc<Class>, fill: Fill<'_>) -> Obj {
                     handle: Cell::new(handle),
                     class,
                     slots: Slots::new(first, len),
-                    dynamic: RefCell::new(None),
-                    internal: RefCell::new(None),
+                    extra: OnceCell::new(),
                     flags: Cell::new(0),
                 });
             })
@@ -1897,7 +2004,8 @@ pub fn note_property_table(d: &ObjectData) {
 /// `rebuild_object_properties`). The slots' state at the creation is not
 /// recorded; the current one stands in for it.
 pub fn note_dynamic_property_table(d: &ObjectData) {
-    if d.flags.get() & oflags::PROPS_TABLE == 0 && d.dynamic.try_borrow().is_ok_and(|t| t.is_some())
+    if d.flags.get() & oflags::PROPS_TABLE == 0
+        && d.dynamic().try_borrow().is_ok_and(|t| t.is_some())
     {
         build_property_table(d);
     }
@@ -2012,8 +2120,7 @@ pub fn new_native_object<T: 'static>(class: Rc<Class>, state: T, has_gc: bool) -
                     handle: Cell::new(handle),
                     class,
                     slots: Slots::new(NonNull::new_unchecked(ops_ptr), 0),
-                    dynamic: RefCell::new(None),
-                    internal: RefCell::new(None),
+                    extra: OnceCell::new(),
                     flags: Cell::new(flags),
                 });
                 ptr::addr_of_mut!((*block).state).write(RefCell::new(Some(state)));
@@ -2038,7 +2145,7 @@ pub fn internal<T: 'static, R>(o: &Obj, f: impl FnOnce(&mut T) -> R) -> Option<R
         }
         return None;
     }
-    let mut b = d.internal.borrow_mut();
+    let mut b = d.internal().borrow_mut();
     b.as_mut().and_then(|x| x.downcast_mut::<T>()).map(f)
 }
 
@@ -2054,7 +2161,7 @@ pub fn set_internal<T: 'static>(o: &Obj, v: T) {
             return;
         }
     }
-    *d.internal.borrow_mut() = Some(Box::new(v));
+    *d.internal_w().borrow_mut() = Some(Box::new(v));
 }
 
 /// Whether the object has internal state of type `T`.
@@ -2065,7 +2172,7 @@ pub fn has_internal<T: 'static>(o: &Obj) -> bool {
         let ops = unsafe { &*d.slots.first.get().as_ptr().cast::<InlineNativeOps>() };
         return ops.type_id == TypeId::of::<T>() && unsafe { (ops.has_state)(d) };
     }
-    d.internal.borrow().as_ref().is_some_and(|x| x.is::<T>())
+    d.internal().borrow().as_ref().is_some_and(|x| x.is::<T>())
 }
 
 /// A class name as PHP prints it with `%s` (anonymous class names are cut
@@ -2371,9 +2478,10 @@ mod tests {
     #[test]
     fn object_data_is_a_compact_cell_payload() {
         use std::mem::{align_of, offset_of, size_of};
-        // 80: with the 32 B header and 16 B slots, an object of 9 slots
-        // (Symfony's `Route`) fits the 256-byte size class.
-        assert!(size_of::<ObjectData>() <= 80);
+        // 48: with the 32 B header and 16 B slots, an object without
+        // properties takes the 80-byte size class and one of 9 slots
+        // (Symfony's `Route`) the 224-byte one (C: 208).
+        assert_eq!(size_of::<ObjectData>(), 48);
         assert_eq!(align_of::<ObjectData>(), 8);
         assert_eq!(size_of::<Option<Value>>(), 16);
         assert_eq!(size_of::<Slots>(), 24);

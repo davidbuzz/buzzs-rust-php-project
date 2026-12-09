@@ -495,7 +495,7 @@ impl Vm {
             || cls.magic.isset.is_some()
             || cls.magic.unset.is_some()
             || data.lazy_is_some()
-            || data.dynamic.borrow().is_some()
+            || data.dynamic().borrow().is_some()
         {
             return None;
         }
@@ -676,7 +676,7 @@ impl Vm {
         if object::data(o).lazy_is_some()
             && !object::class_of(o).prop_map.contains_key(name)
             && !object::data(o)
-                .dynamic
+                .dynamic()
                 .borrow()
                 .as_ref()
                 .is_some_and(|table| table.contains_key(&ArrayKey::Str(name.clone())))
@@ -776,7 +776,7 @@ impl Vm {
                     return Ok(Value::Null);
                 }
                 let v = object::data(o)
-                    .dynamic
+                    .dynamic()
                     .borrow()
                     .as_ref()
                     .and_then(|t| t.get(&ArrayKey::Str(name.clone())).cloned());
@@ -824,7 +824,7 @@ impl Vm {
             }
         }
         if data
-            .dynamic
+            .dynamic()
             .borrow()
             .as_ref()
             .is_some_and(|table| table.contains_key(&ArrayKey::Str(name.clone())))
@@ -938,7 +938,7 @@ impl Vm {
                 .as_ref()
                 .map(Value::deref),
             PropLookup::NotFound => object::data(o)
-                .dynamic
+                .dynamic()
                 .borrow()
                 .as_ref()
                 .and_then(|t| t.get(&ArrayKey::Str(name.clone())).map(Value::deref)),
@@ -1494,7 +1494,7 @@ impl Vm {
                 }
                 let key = ArrayKey::Str(name.clone());
                 let exists = object::data(o)
-                    .dynamic
+                    .dynamic()
                     .borrow()
                     .as_ref()
                     .is_some_and(|t| t.contains_key(&key));
@@ -1511,7 +1511,7 @@ impl Vm {
                 }
                 let old = {
                     let d = object::data(o);
-                    let mut dynp = d.dynamic.borrow_mut();
+                    let mut dynp = d.dynamic_w().borrow_mut();
                     let t = dynp.get_or_insert_with(Box::default);
                     match t.get_mut(&key) {
                         Some(Value::Reference(r)) => Some(r.replace(v.clone())),
@@ -1613,7 +1613,7 @@ impl Vm {
         }
         let key = ArrayKey::Str(name.clone());
         let exists = object::data(o)
-            .dynamic
+            .dynamic()
             .borrow()
             .as_ref()
             .is_some_and(|t| t.contains_key(&key));
@@ -1623,7 +1623,7 @@ impl Vm {
         self.check_dynamic_creation(o, name, temps)?;
         self.undefined_property_warning(o, name)?;
         let d = object::data(o);
-        let mut dynp = d.dynamic.borrow_mut();
+        let mut dynp = d.dynamic_w().borrow_mut();
         let t = dynp.get_or_insert_with(Box::default);
         Ok(Some(t.lookup(key).deref()))
     }
@@ -1639,7 +1639,7 @@ impl Vm {
     /// Writes a dynamic property without checks (casts, internal use).
     pub(crate) fn write_dynamic_prop(&mut self, o: &Obj, name: ZStr, v: Value) {
         let d = object::data(o);
-        let mut dynp = d.dynamic.borrow_mut();
+        let mut dynp = d.dynamic_w().borrow_mut();
         dynp.get_or_insert_with(Box::default)
             .insert(ArrayKey::Str(name), v);
     }
@@ -1661,7 +1661,7 @@ impl Vm {
             && self.guard_active(&lazy_target, name, G_GET)
             && !object::class_of(&lazy_target).prop_map.contains_key(name)
             && !object::data(&lazy_target)
-                .dynamic
+                .dynamic()
                 .borrow()
                 .as_ref()
                 .is_some_and(|table| table.contains_key(&ArrayKey::Str(name.clone())))
@@ -1689,7 +1689,7 @@ impl Vm {
             }
             PropContainer::Dynamic(key) => {
                 let d = object::data(o);
-                let mut dynp = d.dynamic.borrow_mut();
+                let mut dynp = d.dynamic_w().borrow_mut();
                 let t = dynp.get_or_insert_with(Box::default);
                 Ok(t.lookup(key).make_ref())
             }
@@ -1789,7 +1789,7 @@ impl Vm {
                 }
                 let key = ArrayKey::Str(name.clone());
                 let exists = object::data(o)
-                    .dynamic
+                    .dynamic()
                     .borrow()
                     .as_ref()
                     .is_some_and(|t| t.contains_key(&key));
@@ -1987,7 +1987,7 @@ impl Vm {
             PropContainer::Dynamic(key) => {
                 let d = object::data(o);
                 let old = d
-                    .dynamic
+                    .dynamic_w()
                     .borrow_mut()
                     .get_or_insert_with(Box::default)
                     .insert(key, r.clone());
@@ -2037,7 +2037,7 @@ impl Vm {
         // (and its creation deprecation raised) by the fetch.
         let new_dynamic = new_dynamic.filter(|key| {
             !object::data(o)
-                .dynamic
+                .dynamic()
                 .borrow()
                 .as_ref()
                 .is_some_and(|t| t.contains_key(key))
@@ -2046,7 +2046,7 @@ impl Vm {
             return self.write_property(o, name, v);
         };
         let old = object::data(o)
-            .dynamic
+            .dynamic_w()
             .borrow_mut()
             .get_or_insert_with(Box::default)
             .insert(key, v.clone());
@@ -2160,7 +2160,7 @@ impl Vm {
                 let key = ArrayKey::Str(name.clone());
                 let old = {
                     let d = object::data(o);
-                    let mut dynp = d.dynamic.borrow_mut();
+                    let mut dynp = d.dynamic().borrow_mut();
                     dynp.as_mut().and_then(|t| t.remove(&key))
                 };
                 if old.is_some() {
@@ -2261,7 +2261,7 @@ impl Vm {
             PropLookup::NotFound => {
                 let key = ArrayKey::Str(name.clone());
                 let d = object::data(o);
-                let mut dynp = d.dynamic.borrow_mut();
+                let mut dynp = d.dynamic().borrow_mut();
                 match dynp.as_mut().and_then(|t| t.get_mut(&key)) {
                     Some(v @ Value::Array(_)) => Ok(Some(Value::Reference(v.make_ref()))),
                     Some(v) => Ok(Some(v.clone())),
@@ -2359,7 +2359,7 @@ impl Vm {
             }
             PropLookup::Inaccessible(_) => None,
             PropLookup::NotFound => object::data(o)
-                .dynamic
+                .dynamic()
                 .borrow()
                 .as_ref()
                 .and_then(|t| t.get(&ArrayKey::Str(name.clone())).map(|v| Some(v.deref()))),
@@ -2571,7 +2571,7 @@ impl Vm {
         let o = self.create_std_object_vm()?;
         if let Value::Object(obj) = &o {
             let t = a.to_proptable();
-            *object::data(obj).dynamic.borrow_mut() = Some(Box::new(t));
+            *object::data(obj).dynamic_w().borrow_mut() = Some(Box::new(t));
         }
         Ok(o)
     }
@@ -2645,7 +2645,7 @@ impl Vm {
             out.push((key, v, Some(pi.clone())));
         }
         drop(slots);
-        if let Some(t) = d.dynamic.borrow().as_ref() {
+        if let Some(t) = d.dynamic().borrow().as_ref() {
             for (k, v) in t.iter() {
                 out.push((k.clone(), Some(v.clone()), None));
             }
@@ -2668,7 +2668,7 @@ impl Vm {
         {
             return None;
         }
-        let arr = match d.dynamic.borrow().as_ref() {
+        let arr = match d.dynamic().borrow().as_ref() {
             None => ZArray::new(),
             Some(t)
                 if t.iter().all(|(k, v)| {
@@ -2713,7 +2713,7 @@ impl Vm {
         // conversion of `zend_proptable_to_symtable`), except when a plain
         // dynamic property table is shared as is (GH-8655).
         let has_dynamic = object::data(o)
-            .dynamic
+            .dynamic()
             .borrow()
             .as_ref()
             .is_some_and(|t| !t.is_empty());
@@ -2835,7 +2835,9 @@ impl Vm {
         }
         let nd = object::data(&n);
         nd.copy_unset_flags(d);
-        nd.dynamic.borrow_mut().clone_from(&d.dynamic.borrow());
+        nd.dynamic_w()
+            .borrow_mut()
+            .clone_from(&d.dynamic().borrow());
         object::copy_prop_order(d, nd);
         crate::lazy::copy_stale_slots(d, nd);
         self.clone_internal(&o, &n)?;
@@ -2909,7 +2911,7 @@ pub(crate) fn clone_plain_raw(o: &Obj) -> Option<Obj> {
                 | oflags::INLINE_NATIVE)
             != 0
         || d.lazy_is_some()
-        || d.internal.borrow().is_some()
+        || d.internal().borrow().is_some()
     {
         return None;
     }
@@ -2923,9 +2925,9 @@ pub(crate) fn clone_plain_raw(o: &Obj) -> Option<Obj> {
     let nd = object::data(&n);
     nd.copy_unset_flags(d);
     // The dynamic properties are copied as the general path does.
-    let src = d.dynamic.borrow();
+    let src = d.dynamic().borrow();
     if src.is_some() {
-        nd.dynamic.borrow_mut().clone_from(&src);
+        nd.dynamic_w().borrow_mut().clone_from(&src);
     }
     drop(src);
     Some(n)

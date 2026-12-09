@@ -62,7 +62,7 @@ pub(crate) fn reset() {
 /// by the first listing that goes through it (`rebuild_object_properties`)
 /// and by the first dynamic property, and then kept.
 pub(crate) fn props_built(d: &ObjectData) -> bool {
-    d.flags.get() & oflags::PROPS_TABLE != 0 || d.dynamic.borrow().is_some()
+    d.flags.get() & oflags::PROPS_TABLE != 0 || d.dynamic().borrow().is_some()
 }
 
 /// Records that `zobj->properties` of `d` was built.
@@ -129,13 +129,13 @@ pub(crate) fn property_table(o: &Obj, make_refs: bool) -> Vec<(ArrayKey, Option<
         }
     }
     if make_refs {
-        if let Some(table) = d.dynamic.borrow_mut().as_mut() {
+        if let Some(table) = d.dynamic().borrow_mut().as_mut() {
             for (key, value) in table.iter_mut() {
                 let value = Value::Reference(value.make_ref());
                 out.push((key.clone(), Some(value), None));
             }
         }
-    } else if let Some(table) = d.dynamic.borrow().as_ref() {
+    } else if let Some(table) = d.dynamic().borrow().as_ref() {
         for (key, value) in table.iter() {
             out.push((key.clone(), Some(value.clone()), None));
         }
