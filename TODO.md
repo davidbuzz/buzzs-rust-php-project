@@ -348,6 +348,14 @@ optimization log these came from, with its landed-change tables, is git history:
     directory") on a host where it connects under C. The WordPress step ended there
     before its first test and passed; the job now sets both sockets, as upstream's install
     action does, so that suite runs for the first time in the next nightly.
+  - Laravel, all 13 settled 9 Dec (laravel/framework e044a6d, run under C and ours with the
+    job's ini): `FileFailedJobProviderTest`, `ProviderMakeCommandTest`, `RouteCachingTest`
+    and `CompiledRouteCollectionTest` pass as under C (fixed). `ConfigCacheCommandTest`'s 3
+    are the job's `opcache.file_update_protection=0` (C with it fails the same 3).
+    `testSortByMany` (2) takes its `>= 8.6` branch under us (`usort` with
+    `[collator_create(setlocale(LC_ALL, 0)), 'compare']`); with the composite locale string
+    `LC_CTYPE=C.UTF-8;LC_NUMERIC=C;...` `collator_create()` returns null under C 8.5 too,
+    so it is the test on any 8.6+ in that environment, not ours. Was:
   - Laravel, 13 of 16,853: `usort()` refusing the callback of `Collection::sortBy()` with
     several keys (2), cached routes not found (3), `config:cache` not failing on a value
     that cannot be serialized (3), `FileFailedJobProviderTest` counting and flushing (4),
