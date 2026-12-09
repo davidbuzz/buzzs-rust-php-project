@@ -4932,3 +4932,31 @@ identical to C on ten edge cases, all tests green, WordPress `CEst`
 declines after its checks. A place path needs the write-fetch semantics
 of properties (readonly, hooks, `__get`, `ArrayAccess`) for ~0.15%: not
 done, reverted.
+
+### MediaWiki: the request clear is the largest item left (9 Dec 2026)
+
+MediaWiki, four requests (`/index.php?title=Article`, RecentChanges, the
+parse API, history), `perf/bench/cycles.sh`, plain release build with the
+flat clear list:
+
+| | ours | C |
+|---|---|---|
+| `CEst` | 4,343M | 1,065M (ours 4.1x; WordPress 3.5x) |
+| instructions | 2,097M | 627M |
+| last-level data-read misses | 3.19M | 0.32M (10x) |
+| first-level instruction misses | 101.2M | 10.9M |
+
+Of the last-level misses, the request clear has ~1.14M:
+`CompiledUnit::clear_runtime_caches` (inclusive) 890k on 18,733 codes
+that ran (~30 a code, in `Code::clear_caches`: the cache entries' count
+decrements on cold functions and classes, `PropCacheEntry` and
+`MemberSlot` drops, `RuntimeCache::clear`), `Vm::request_reset` 251k.
+With their first-level misses and instructions that is ~3.7% of
+MediaWiki's `CEst`, against the 0.65% bounded on WordPress above. So the
+non-owning caches weighed above (raw pointers whose validity follows
+from the request's tables, cleared without touching their targets) are
+worth more than WordPress showed: the largest single item measured on
+either application. The soundness questions are those listed above
+(what owns a function or class while a cache names it, units cleared
+twice in a request, the file cache's replaced tables); they need a
+design before code.
