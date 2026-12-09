@@ -5120,3 +5120,28 @@ warm WordPress rounds, perf/cycles 31e519c7:
   with native rows for FeReset/FeFetch, class-constant reads,
   nested `unset` and keyed element writes at once, guarded by the same
   measurement; less than that is measured to lose.
+
+### `foreach` traces measured again, and what the loop route can earn (9 Dec 2026)
+
+`BUZZS_JIT_FOREACH=1` at 31e519c7, WordPress, one warm round under
+`perf/bench/cycles.sh`: Ir 2,134.5M -> 2,152.6M (+0.85%), CEst 3,770M ->
+3,814M (+1.2%). Function by function the +17.8M is the watching, not
+the traces: `run_tape` +9.5M (the hooked interpreter), `back_edge` +2.2M,
+`back_edge_slow` +1.6M, trace code +2.0M; the `foreach` step called
+from traces is 0.11M, i.e. almost no hot iteration runs compiled. Of
+191 regions planned, 145 are refused, each on its first of several
+blockers (place sends, class constants, element rows, `TypeCheck`,
+`KeyExists`, `FeFreeOnReturn`, `IssetObjPropDim`, ...), 37 compile.
+
+The ceiling, for the hottest case: `WP_Theme_JSON::sanitize` is 7.5% of
+dispatches, about 650k a round (the census's 21M dispatches are ~2.4
+rounds of ~8.7M). A trace of handler rows saves the dispatch, ~12
+instructions an op: ~8M, 0.4% of a round; native rows for every op,
+perhaps ~25-30 an op: ~1%. Its ops are mostly array copies and
+`unset` separations whose cost is in the runtime, which no trace
+removes. The hook alone costs ~0.6% (the +13M above, before any trace
+pays). So compiling all of WordPress's `foreach` loops natively, weeks
+of rows, nets on the order of 1-2% — far below the "~10%" bound written
+above, which assumed half of every op's cost goes. The loop route is
+not worth its cost on WordPress; what remains is (b) a new executor
+built C's way, or (c) stopping WordPress work here.
