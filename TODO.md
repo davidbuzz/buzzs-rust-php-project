@@ -399,6 +399,14 @@ optimization log these came from, with its landed-change tables, is git history:
     (out of scope: its data provider grows with FFI loaded). To compare C with ours, pass C
     the job's settings as `-d` options: `PHP_INI_SCAN_DIR` replaces Ubuntu's conf.d and
     drops C's extensions.
+  - 9 Dec, the other 60 Symfony components (C with `-d zend.assertions=1`, ours without an
+    ini): 55 give C's counts exactly. The 5 others are master or the host, not ours:
+    HttpFoundation skips one test more (master's `session.use_strict_mode` default is 1,
+    8.5's 0), HttpClient runs 3 more (`CURLOPT_SEEKFUNCTION` is new in master), Validator
+    runs 13 more (Ubuntu's C has no GD here and reads the system tzdata without the
+    `backward` links), Process's 1 C failure is the child PHP reading Ubuntu's
+    `memory_limit=-1`. DomCrawler (4), Finder (1), Translation (1) and HttpClient (5) fail the
+    same tests under C.
 - [ ] **Memory per object and per array element** (8 Dec). Symfony Routing's
   `CompiledUrlGeneratorDumperTest::testDumpWithTooManyRoutes` (32,770 routes) exhausts
   the default 128M under us; C peaks at 119 MB, we at 142 MB. Fixed so far: the AST's
