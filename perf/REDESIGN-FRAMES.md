@@ -5097,3 +5097,26 @@ is about to run, and the code is about to call the functions its entries
 name: the decrements now land on lines the run loads anyway. So the
 other caches' non-owning variants are not expected to pay either, and
 step 1 is not pursued.
+
+### Loop route, first step looked at again (9 Dec 2026)
+
+Coverage audit (`BUZZS_JIT_COVER=1`) and `BUZZS_JIT_DEBUG=1` on three
+warm WordPress rounds, perf/cycles 31e519c7:
+* The largest refused region, 651 rows (`WP_HTML_Tag_Processor::parse_next_tag`,
+  refused as "too big", limit 128), is not hot: the function is outside
+  the dispatch census's top 25. Its 171 audit blockers are 8 kinds
+  (`$this->p` writes 77, reads 42, class constants 32, `!`/`(bool)`,
+  `&&`/`||` jumps), most of them cold branches whose caches were still
+  empty at the audit's 50th entry.
+* The hottest loop function, `WP_Theme_JSON::sanitize` (7.5% of
+  dispatches), never reaches the loop JIT: all its loops are by-value
+  `foreach`, which get no hot-loop tables (`iterates`) unless
+  `BUZZS_JIT_FOREACH=1`, and that measured WP +0.59% on 7 Dec (handler
+  rows save less than the hook and counting cost). Its audit lists 39
+  blockers of 7 kinds: class constants (`static::VALID_*`) 21, `unset`
+  of a nested element 5, element writes 5, `TypeCheck` 3, `KeyExists` 2,
+  place sends 3.
+* So the smallest piece of route (a) that can pay is `foreach` loops
+  with native rows for FeReset/FeFetch, class-constant reads,
+  nested `unset` and keyed element writes at once, guarded by the same
+  measurement; less than that is measured to lose.
