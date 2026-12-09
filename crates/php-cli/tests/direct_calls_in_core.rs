@@ -77,3 +77,35 @@ d1000 d1001 d1002 load Gone1000 E(array_sum(): Addition is not supported on type
 9033 1f2fabefd62cec650ff3bea1ded91efc
 a-b-1497|**a,b,1497|z,b,14972|213:2:1497|5|n|a-b-1498|**a,b,1498x|z,b,14982|214:0.5:1498|5|n|a-b-1499|**a,b,1499xx|z,b,14992|214:1.5:1499|5|n
 "#;
+
+/// A variable holding a reference (a by-reference parameter, `$a = &$z`)
+/// sent to a builtin with a direct function is the value it refers to,
+/// at a warm site too: `$a = array_fill(0, 1, $a)` once made an array
+/// holding itself from the sixth call on. Expected output: PHP 8.5.
+#[test]
+fn references_sent_to_direct_builtins_are_their_values() {
+    for jit in ["1", "0"] {
+        assert_eq!(
+            run(REF_SOURCE, jit),
+            "[\"v19\"] [\"p19\",\"p19\"] {\"k\":\"k19\"} r19r19 [\"z\"]\n9564f34682de4af0b89b95e1fffd5549\n",
+            "BUZZS_JIT={jit}"
+        );
+    }
+}
+
+const REF_SOURCE: &str = r#"<?php
+function fill(&$a) { $a = array_fill(0, 1, $a); }
+function pad(&$a) { $a = array_pad([], 2, $a); }
+function keys(&$a) { $a = array_fill_keys(['k'], $a); }
+function rep(&$s) { $s = str_repeat($s, 2); }
+function local() { $z = 'z'; $a = &$z; $a = array_fill(0, 1, $a); return $z; }
+$out = [];
+for ($i = 0; $i < 20; $i++) {
+    $x = "v$i"; fill($x); $out[] = json_encode($x);
+    $x = "p$i"; pad($x); $out[] = json_encode($x);
+    $x = "k$i"; keys($x); $out[] = json_encode($x);
+    $x = "r$i"; rep($x); $out[] = $x;
+    $out[] = json_encode(local());
+}
+echo implode(' ', array_slice($out, -5)), "\n", md5(implode('|', $out)), "\n";
+"#;

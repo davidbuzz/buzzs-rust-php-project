@@ -4887,6 +4887,14 @@ pub(super) fn direct_now(
                 }
                 _ => return None,
             };
+            // A variable holding a reference (a by-reference parameter,
+            // `$a = &$b`) is sent as the value it refers to: the framed
+            // call dereferences it. Passed as it is, `array_fill(0, 1, $a)`
+            // stored the reference itself, and `$a = array_fill(0, 1, $a)`
+            // made an array holding itself.
+            if matches!(sent[n], Value::Reference(_)) {
+                return None;
+            }
             n += 1;
         };
         crate::callstats::note_native(b.name.as_bytes());
@@ -5176,8 +5184,14 @@ pub(super) fn leaf_now(
         };
         n += 1;
     };
-    // A direct function is evaluated here, from the sent values.
+    // A direct function is evaluated here, from the sent values. A
+    // variable holding a reference is the value it refers to (the framed
+    // call dereferences it): passed as it is, `$a = array_fill(0, 1, $a)`
+    // on a by-reference `$a` made an array holding itself.
     if id >= crate::direct::BASE {
+        if sent[..n].iter().any(|v| matches!(v, Value::Reference(_))) {
+            return None;
+        }
         crate::callstats::note_native(b.name.as_bytes());
         let v = crate::direct::eval(vm, id, &sent[..n])?;
         let done = at + 1 + n;
