@@ -1671,6 +1671,11 @@ pub struct Code {
     /// master (the warmed opcache). Set only when clear, so a frame of code
     /// already marked writes nothing.
     used: Cell<bool>,
+    /// The request ([`request_epoch`]) the run-time caches belong to: a
+    /// frame taking the code in a later one empties them first
+    /// ([`Code::ensure_epoch`]), so they are cleared lazily, when the code
+    /// runs, instead of at the next include of its unit.
+    epoch: Cell<u32>,
 }
 
 impl Code {
@@ -1694,6 +1699,7 @@ impl Code {
             method_cache: RefCell::default(),
             tape: crate::exec::tape::Tape::default(),
             used: Cell::new(false),
+            epoch: Cell::new(request_epoch()),
         })
     }
 
@@ -1705,6 +1711,39 @@ impl Code {
         if !self.used.get() {
             self.used.set(true);
         }
+    }
+
+    /// Empties the run-time caches when they are an earlier request's
+    /// ([`Code::epoch`]): before a frame runs the code, or anything else
+    /// reads its caches.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a load and a compare on every frame start
+    pub(crate) fn ensure_epoch(&self) {
+        let e = request_epoch();
+        if self.epoch.get() != e {
+            self.clear_stale(e);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clear_stale(&self, e: u32) {
+        self.epoch.set(e);
+        self.clear_cache_boxes();
+    }
+
+    /// The run-time caches emptied, this thread's and those the compiled
+    /// code still holds.
+    fn clear_cache_boxes(&self) {
+        self.data.clear_runtime_caches();
+        clear_if_used(&self.fcall_cache);
+        clear_if_used(&self.class_cache);
+        self.rt_cache.clear();
+        clear_if_used(&self.prop_cache);
+        clear_if_used(&self.method_cache);
+        // The call plans name classes and functions by address, as the
+        // method cache does.
+        self.tape.clear_plans();
     }
 
     /// Whether the code ran since its caches were last cleared: when not,
@@ -1719,28 +1758,21 @@ impl Code {
     /// did not run since the last clear is left alone (only read).
     pub fn clear_runtime_caches(&self) {
         self.clear_caches(false);
+        self.clear_cache_boxes();
     }
 
     /// [`Code::clear_runtime_caches`]; `keep_marked`: the code may still
     /// run without a frame taking it again (a unit cleared a second time
     /// in one request, see `CompiledUnit::clear_runtime_caches`), so it
     /// stays marked and the next clear empties the caches again.
+    ///
+    /// The run-time caches themselves are emptied lazily, by the first
+    /// frame of a later request ([`Code::ensure_epoch`]): here only the
+    /// mark that says the function's static variables may be set.
     pub(crate) fn clear_caches(&self, keep_marked: bool) {
-        self.data.clear_runtime_caches();
-        if !self.used.get() {
-            return;
-        }
-        if !keep_marked {
+        if self.used.get() && !keep_marked {
             self.used.set(false);
         }
-        clear_if_used(&self.fcall_cache);
-        clear_if_used(&self.class_cache);
-        self.rt_cache.clear();
-        clear_if_used(&self.prop_cache);
-        clear_if_used(&self.method_cache);
-        // The call plans name classes and functions by address, as the
-        // method cache does.
-        self.tape.clear_plans();
     }
 
     /// The compiled code to change, while nothing else holds it (the
@@ -1749,6 +1781,29 @@ impl Code {
         Rc::get_mut(&mut self.data)?;
         Some(CodeMut(self))
     }
+}
+
+thread_local! {
+    /// The request the run-time caches of a [`Code`] are filled for.
+    static REQUEST_EPOCH: Cell<u32> = const { Cell::new(0) };
+}
+
+/// This thread's request epoch (see [`Code::ensure_epoch`]).
+#[inline(always)]
+#[allow(clippy::inline_always)] // one thread-local load on every frame start
+#[must_use]
+pub fn request_epoch() -> u32 {
+    REQUEST_EPOCH.with(Cell::get)
+}
+
+/// Starts a new epoch: every code's run-time caches are then an earlier
+/// request's, emptied before they are used again. At the end of each
+/// request (`Vm::request_reset`) and when a `Vm` is made or discarded.
+pub fn bump_request_epoch() {
+    REQUEST_EPOCH.with(|e| e.set(e.get().wrapping_add(1)));
+    // JIT traces check this version for what they resolved through the
+    // caches (`OpArray::clear_runtime_caches`).
+    crate::func::bump_func_table_version();
 }
 
 /// A slice of the shared op array's vectors held by its [`Code`]: the

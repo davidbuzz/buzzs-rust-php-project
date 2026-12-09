@@ -43,6 +43,9 @@ impl Vm {
     /// same thread (`--repeat`, the built-in web server, mod_php) must drop
     /// the `Vm` instead.
     pub fn discard(self) {
+        // The tables go: the codes' run-time caches are emptied before
+        // their next use (`Code::ensure_epoch`).
+        crate::opcode::bump_request_epoch();
         let Vm {
             mut functions,
             classes,

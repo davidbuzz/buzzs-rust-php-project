@@ -5051,3 +5051,29 @@ name lookups from `declare_class`, `callable_check_func`,
 `static_method_call_ex`, `request_reset`, ~100 instructions each),
 SHA-256 9.3M (C's SSE2 transform 7.2M). No library function is far
 behind C's. Nothing here is worth a change on its own.
+
+#### Built: lazy clearing of the run-time caches (9 Dec 2026)
+
+Step 3 of the design above, without step 1 (the caches still own what
+they hold, so nothing here depends on the invariant for soundness).
+`Code::epoch` is the request its caches belong to; `CodeHandle::new`
+(every frame taking a code) and the two frameless accessor reads of a
+callee's property cache (`calls.rs`) call `Code::ensure_epoch`, which
+empties the caches on a mismatch. `bump_request_epoch` (with the JIT's
+`func_table_version`) runs in `request_reset` before the tables let go,
+at `Vm` creation and in `Vm::discard`. `request_reset` empties the frame
+pool, so the first run of a code in a request always passes a frame
+start. The include-time walk keeps only functions with static variables
+(their statics; a closure's or hook's are reached only there). As in
+C's opcache, a unit included again in the same request keeps its caches.
+
+| | before | after |
+|---|---|---|
+| MediaWiki `CEst` | 4,351M (LL 3.24M) | 4,300M (-1.2%; LL 2.80M) |
+| WordPress `CEst` | 3,751M (LL 1.53M) | 3,750M (LL 1.44M; instructions +5.9M, the epoch test on each frame start) |
+
+Tests: php-vm 753, the suite 2,582 (incl. the request-reset tests with
+cached units across requests), PHPT 8,508 passed / 0 failed (Zend,
+opcache, reflection, general functions, tests/). Next, step 1
+(non-owning entries, now read only after an epoch check at frame start)
+is bounded at -1.5% of MediaWiki by the forget experiment.

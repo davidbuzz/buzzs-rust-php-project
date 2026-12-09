@@ -1908,47 +1908,34 @@ impl CompiledUnit {
     pub fn clear_runtime_caches(&self) {
         let keep = !self.note_seen();
         let list = self.clear_list.get(self);
-        // `OpArray::clear_runtime_caches`, once for all the codes.
-        crate::func::bump_func_table_version();
         for &(code, func) in &list.codes {
             // SAFETY: `list` holds the unit's main function and every
-            // element of its declaration table (`ClearListData::_main` and the rest), which own
-            // every code and function the walk reached (all behind `Rc`s that
-            // are never replaced: `UserFunction`, `ClassDecl`, `ParamInfo`
-            // and attribute lists are not changed once shared), so the
+            // element of its declaration table (`ClearListData::_main` and
+            // the rest), which own every function the walk reached and its
+            // code (behind `Rc`s that are never replaced: `UserFunction`s
+            // and `ClassDecl`s are not changed once shared), so the
             // pointers are live while `list` is.
             let code = unsafe { &*code };
             if !code.was_used() {
                 continue;
             }
-            if !func.is_null() {
-                // SAFETY: as for `code`.
-                unsafe { &*func }.statics.borrow_mut().clear();
-            }
+            // SAFETY: as for `code`.
+            unsafe { &*func }.statics.borrow_mut().clear();
             code.clear_caches(keep);
         }
     }
 
-    /// Every code [`CompiledUnit::clear_runtime_caches`] clears, in the
-    /// order it clears them, each with the function whose static variables
-    /// go with it: the main code, the functions and methods, and the code
-    /// of every constant expression and property hook.
+    /// Every function [`CompiledUnit::clear_runtime_caches`] clears the
+    /// static variables of, with its code: the main code, the functions,
+    /// methods and property hooks that have any (the run-time caches of
+    /// every code are emptied when it next runs, `Code::ensure_epoch`).
     fn walk_codes(&self, out: &mut Vec<CodeEntry>) {
         walk_function(&self.main, out);
         for f in self.decls.functions.borrow().iter() {
             walk_function(f, out);
         }
         for c in self.decls.classes.borrow().iter() {
-            walk_attributes(&c.attributes, out);
-            for k in &c.consts {
-                walk_expr(&k.value, out);
-                walk_attributes(&k.attributes, out);
-            }
             for p in &c.props {
-                if let Some(e) = &p.default {
-                    walk_expr(e, out);
-                }
-                walk_attributes(&p.attributes, out);
                 if let Some(h) = &p.hooks {
                     for f in [&h.get, &h.set].into_iter().flatten() {
                         walk_function(f, out);
@@ -1958,27 +1945,18 @@ impl CompiledUnit {
             for m in &c.methods {
                 walk_function(&m.func, out);
             }
-            for (_, e, _) in &c.cases {
-                if let Some(e) = e {
-                    walk_expr(e, out);
-                }
-            }
-            for a in &c.case_attributes {
-                walk_attributes(a, out);
-            }
-        }
-        for a in self.decls.const_attributes.borrow().iter() {
-            walk_attributes(a, out);
         }
     }
 }
 
-/// The codes of a unit, flat (see [`CompiledUnit::walk_codes`]): a
-/// request's clear of a large unit (thousands of functions, a few of which
-/// ran) reads one line of each code to find its `used` mark, instead of a
-/// walk through each function, its parameters and attributes (~9 cold lines
-/// a function, 40% of the last-level data misses of a warm request of a large
-/// application).
+/// The functions of a unit that have static variables, flat (see
+/// [`CompiledUnit::walk_codes`]): a request's clear of a large unit
+/// (thousands of functions, a few of which ran) reads one line of each to
+/// find its `used` mark, instead of a walk through every function, its
+/// parameters and attributes (~9 cold lines a function, 40% of the
+/// last-level data misses of a warm request of a large application). The
+/// run-time caches are not cleared here: each code empties its own when it
+/// next runs (`Code::ensure_epoch`).
 #[derive(Default)]
 pub struct ClearList(std::cell::RefCell<Option<Rc<ClearListData>>>);
 
@@ -1988,8 +1966,7 @@ impl std::fmt::Debug for ClearList {
     }
 }
 
-/// A code of a unit, with the function whose static variables go with it
-/// (null for a constant expression's code).
+/// A function of a unit with static variables, and its code.
 type CodeEntry = (*const crate::opcode::Code, *const crate::func::UserFunction);
 
 /// What a [`ClearList`] holds.
@@ -2004,7 +1981,7 @@ struct ClearListData {
     _functions: Vec<Rc<crate::func::UserFunction>>,
     _classes: Vec<Rc<crate::class::ClassDecl>>,
     _const_attributes: Vec<Rc<Vec<crate::class::AttributeInfo>>>,
-    /// Each code, with its function (null for a constant expression's).
+    /// Each function with static variables, with its code.
     codes: Box<[CodeEntry]>,
 }
 
@@ -2044,32 +2021,11 @@ impl ClearList {
     }
 }
 
-/// [`CompiledUnit::walk_codes`] of a function: its code, its parameters'
-/// defaults and attributes and its own.
+/// [`CompiledUnit::walk_codes`] of a function: listed when it has static
+/// variables.
 fn walk_function(f: &crate::func::UserFunction, out: &mut Vec<CodeEntry>) {
-    out.push((Rc::as_ptr(&f.code), std::ptr::from_ref(f)));
-    for p in f.params.iter() {
-        if let Some(e) = &p.default_expr {
-            walk_expr(e, out);
-        }
-        walk_attributes(&p.attributes, out);
-    }
-    walk_attributes(f.attributes(), out);
-}
-
-/// [`CompiledUnit::walk_codes`] of a constant expression.
-fn walk_expr(e: &crate::class::ConstExpr, out: &mut Vec<CodeEntry>) {
-    if let crate::class::ConstExpr::Code(code) = e {
-        out.push((Rc::as_ptr(code), std::ptr::null()));
-    }
-}
-
-/// [`walk_expr`] of attribute arguments.
-fn walk_attributes(attrs: &[crate::class::AttributeInfo], out: &mut Vec<CodeEntry>) {
-    for a in attrs {
-        for (_, e) in &a.args {
-            walk_expr(e, out);
-        }
+    if f.code.num_statics > 0 {
+        out.push((Rc::as_ptr(&f.code), std::ptr::from_ref(f)));
     }
 }
 

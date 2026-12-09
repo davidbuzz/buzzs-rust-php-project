@@ -204,6 +204,9 @@ impl Vm {
     /// The symbol tables start with `room` for what start-up registers, so
     /// registration never rehashes them.
     pub(crate) fn new_core(opts: &VmOptions, stdout: Box<dyn Write>, room: SymbolRoom) -> Vm {
+        // A new VM: the codes' run-time caches name no class or function of
+        // its tables (`Code::ensure_epoch`).
+        crate::opcode::bump_request_epoch();
         // The units another VM of this thread kept are not this one's.
         crate::include::clear_reused_units();
         let mut config: Vec<(String, Vec<u8>)> = php_support::ini::CLI_OVERRIDES

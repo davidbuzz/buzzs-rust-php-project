@@ -2672,6 +2672,7 @@ impl CodeHandle {
         // Every frame takes its code here: what runs is marked, so that
         // clearing the caches skips the rest (`Code::clear_runtime_caches`).
         code.mark_used();
+        code.ensure_epoch();
         CodeHandle(ManuallyDrop::new(code))
     }
 }

@@ -300,6 +300,9 @@ impl Vm {
         // or together with their own registration (the destructor
         // fiber's), so a request that declared a function grows it, and
         // one that registered an internal function too gets the pass.
+        // Every code's run-time caches are this request's from here on
+        // (`Code::ensure_epoch`), before the tables let go of what they name.
+        crate::opcode::bump_request_epoch();
         if !self.functions_clean() {
             self.functions.retain(|_, f| match f {
                 Func::User(u) => {

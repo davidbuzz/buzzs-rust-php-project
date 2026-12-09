@@ -2892,6 +2892,8 @@ fn new_checked(
     // accepted last: the entry would not answer for it.
     let mut by_class = false;
     {
+        // The callee's caches, read without a frame of it: this request's.
+        uf.code.ensure_epoch();
         let cache = uf.code.prop_cache.try_borrow().ok()?;
         for (step, at) in fold.iter().zip(&mut site.steps) {
             let entry = cache.get(step.place as usize)?;
@@ -4547,6 +4549,8 @@ fn accessor_slot(
     method_scope: usize,
     want: u16,
 ) -> Option<(usize, u32)> {
+    // The callee's caches, read without a frame of it: this request's.
+    uf.code.ensure_epoch();
     let cache = uf.code.prop_cache.try_borrow().ok()?;
     let e = cache.get(place as usize)?;
     if e.class_addr != cls_addr
