@@ -4922,3 +4922,13 @@ of `CEst`; each other name is less. The plans rebuilt in every request
 are the cost of clearing plans at the request end; keeping them needs
 the epoch-checked caches weighed above. No single item here is worth
 more than ~0.3%.
+
+`next`/`prev`/`end`/`reset` of a variable done in place (as `array_pop`
+is: `in_place_site` + `arr_mut_plain`) was built and measured: output
+identical to C on ten edge cases, all tests green, WordPress `CEst`
+3,751M -> 3,756M, instructions +2M. WordPress's hot `next()` is
+`next($this->iterations[$nesting_level])` (`WP_Hook::apply_filters` and
+`do_action`), a property-and-dim place, which a variable-only path
+declines after its checks. A place path needs the write-fetch semantics
+of properties (readonly, hooks, `__get`, `ArrayAccess`) for ~0.15%: not
+done, reverted.
