@@ -399,6 +399,12 @@ optimization log these came from, with its landed-change tables, is git history:
     (out of scope: its data provider grows with FFI loaded). To compare C with ours, pass C
     the job's settings as `-d` options: `PHP_INI_SCAN_DIR` replaces Ubuntu's conf.d and
     drops C's extensions.
+  - 9 Dec, Carbon (briannesbitt/Carbon fca5640, 6,402 tests): ours failed 20 more than C,
+    all a trace-JIT fault (`1c1e8b40`: a body compiled whole was called from a shared
+    `static::` site without the plan's class test); now C's 2 errors exactly. While
+    reducing it: `(new A)->p = 1` and other writes to temporaries compiled (`ccbf161f`,
+    master's rules, settled with `/home/agora/php-master`). Carbon's suite needs more than
+    the default 128M under us (C: also run it with 1G to compare).
   - 9 Dec, the other 60 Symfony components (C with `-d zend.assertions=1`, ours without an
     ini): 55 give C's counts exactly. The 5 others are master or the host, not ours:
     HttpFoundation skips one test more (master's `session.use_strict_mode` default is 1,
