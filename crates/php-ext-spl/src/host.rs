@@ -817,9 +817,7 @@ impl SplHost for VmHost<'_> {
     fn std_has_property(&mut self, obj: &Obj, name: &ZStr) -> bool {
         let scope = self
             .vm
-            .frames
-            .iter()
-            .rev()
+            .walk_frames()
             .find(|f| f.kind() != FrameKind::Builtin)
             .and_then(|f| f.scope().cloned());
         has_accessible_property(obj, name, scope.as_ref())

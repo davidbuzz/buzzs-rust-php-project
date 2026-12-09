@@ -234,19 +234,21 @@ fn finish(e: &Entry, res: &lower::Resolver<'_>) -> Done {
             .func
             .params
             .iter()
-            .map(|p| passes::decl_type(p.ty.as_ref()))
+            .map(|p| passes::decl_type(p.ty.as_deref()))
             .collect(),
         by_ref: e.func.params.iter().map(|p| p.by_ref).collect(),
-        bound: e.func.uses.iter().map(|u| (u.cv, u.by_ref)).collect(),
+        bound: e.func.uses().iter().map(|u| (u.cv, u.by_ref)).collect(),
         ret: e
             .func
             .return_type
-            .as_ref()
+            .as_deref()
             .filter(|_| e.func.flags & flags::RETURN_REF == 0)
             .map(passes::pure_type),
-        ret_classes: passes::ret_classes(e.func.return_type.as_ref(), e.scope.as_deref(), &|lc| {
-            res.class_decl(lc).is_some()
-        }),
+        ret_classes: passes::ret_classes(
+            e.func.return_type.as_deref(),
+            e.scope.as_deref(),
+            &|lc| res.class_decl(lc).is_some(),
+        ),
         scope: e.scope.clone(),
     };
     let level = res.level;
@@ -269,7 +271,7 @@ fn finish(e: &Entry, res: &lower::Resolver<'_>) -> Done {
             .unwrap_or(0)
     };
     let mut exc: Vec<[Option<u32>; 4]> = oa
-        .try_table
+        .try_table()
         .iter()
         .rev()
         .map(|t| {

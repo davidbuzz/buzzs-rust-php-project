@@ -143,7 +143,7 @@ impl Resolver<'_> {
 
     /// The result type of a call of user function `f`.
     fn user_ret(f: &UserFunction) -> u32 {
-        let t = super::passes::decl_type(f.return_type.as_ref());
+        let t = super::passes::decl_type(f.return_type.as_deref());
         if f.flags & crate::func::flags::RETURN_REF != 0 || f.is_generator() {
             super::passes::ty::ANY | super::passes::ty::REF
         } else {
@@ -360,7 +360,7 @@ pub(crate) fn literal_return_value(
         || f.params
             .iter()
             .any(|p| p.by_ref || p.variadic || p.ty.is_some())
-        || !f.code.static_vars.is_empty()
+        || !f.code.static_vars().is_empty()
         || f.code.num_statics != 0
         || super::reduced_to_literal(&f.code)
     {
@@ -396,7 +396,7 @@ pub(crate) fn literal_return_value(
             val: Operand::Unused,
         } if f
             .return_type
-            .as_ref()
+            .as_deref()
             .is_none_or(crate::types::TypeDecl::is_void) =>
         {
             Value::Null
@@ -704,13 +704,13 @@ impl<'a> Lower<'a> {
     /// (`zend_compile_try` allocates it before the body).
     fn note_allocations(&mut self, i: usize) {
         let at = u32::try_from(i).unwrap_or(u32::MAX);
-        if self.oa.dropped_tmps.contains(&at) {
+        if self.oa.dropped_tmps().contains(&at) {
             let t = self.tmp();
             self.pre.push(t);
         }
         let fins: Vec<u32> = self
             .oa
-            .try_table
+            .try_table()
             .iter()
             .filter(|e| e.try_start == at)
             .filter_map(|e| e.finally.map(|(fin, _, _)| fin))
@@ -814,7 +814,7 @@ impl<'a> Lower<'a> {
     pub(crate) fn run(mut self) -> Lowered {
         let n = self.ops.len();
         let mut first_z = Vec::with_capacity(n + 1);
-        let mut bound = self.func.uses.is_empty();
+        let mut bound = self.func.uses().is_empty();
         for i in 0..n {
             first_z.push(u32::try_from(self.lines.len()).unwrap_or(u32::MAX));
             self.note_allocations(i);
@@ -1595,7 +1595,7 @@ impl<'a> Lower<'a> {
                         .b(Z::Num(n)),
                 );
                 if let Some(f) = f {
-                    for u in &f.uses {
+                    for u in f.uses() {
                         let l = ZLine::new("BIND_LEXICAL")
                             .x(if u.by_ref { " (ref)" } else { "" })
                             .a(Z::Tmp(*dst))
@@ -1961,7 +1961,7 @@ impl<'a> Lower<'a> {
         if self.func.is_generator() {
             return None;
         }
-        let rt = self.func.return_type.as_ref()?;
+        let rt = self.func.return_type.as_deref()?;
         if rt.mask & m::VOID != 0 {
             return None;
         }
@@ -2029,7 +2029,7 @@ impl<'a> Lower<'a> {
     /// `use` variables (`BIND_STATIC`), after the parameters.
     fn bind_uses(&mut self) {
         let f = self.func;
-        for u in &f.uses {
+        for u in f.uses() {
             let x = if u.by_ref { " (ref)" } else { "" };
             self.push(ZLine::new("BIND_STATIC").x(x).a(Z::Cv(u.cv)));
         }

@@ -34,7 +34,7 @@ fn function_code(unit: &CompiledUnit, name: &[u8]) -> Rc<Code> {
 
 /// (name, constant initial value) of each declared static, in slot order.
 fn table(code: &OpArray) -> Vec<(String, Option<Value>)> {
-    code.static_vars
+    code.static_vars()
         .iter()
         .map(|d| {
             (
@@ -114,7 +114,7 @@ fn used_or_computed_statics_keep_their_binds() {
             String::from_utf8_lossy(name),
             code.ops
         );
-        assert_eq!(code.static_vars.len(), 1);
+        assert_eq!(code.static_vars().len(), 1);
     }
 }
 
@@ -129,5 +129,5 @@ fn without_optimizer_every_bind_stays() {
 fn top_level_statics_are_never_removed() {
     let unit = compile_src("<?php static $a = 42;", DEFAULT_OPTIMIZATION_LEVEL);
     assert_eq!(binds(&unit.main.code), 2);
-    assert_eq!(unit.main.code.static_vars.len(), 1);
+    assert_eq!(unit.main.code.static_vars().len(), 1);
 }

@@ -94,7 +94,8 @@ fn compiled_tables_give_back_their_spare_capacity() {
         ..CompileOptions::default()
     };
     let unit = compile(&program, Rc::from(&src[..]), opts).expect("source compiles");
-    let code = &unit.main.code;
+    // The op array itself (its vectors), not the code's views of them.
+    let code: &php_vm::opcode::OpArray = &unit.main.code;
     let spare = |cap: usize, len: usize, size: usize| (cap - len) * size;
     assert!(
         spare(

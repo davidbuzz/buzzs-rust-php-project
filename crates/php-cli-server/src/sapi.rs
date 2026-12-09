@@ -470,6 +470,12 @@ fn php_header(vm: &mut Vm) -> bool {
 }
 
 fn call_header_callback(vm: &mut Vm, ctx: &RequestCtx) {
+    // `sapi_send_headers()` adds the default Content-Type before it runs
+    // the callable.
+    {
+        let facts = ctx.facts.borrow();
+        ctx.headers.borrow_mut().add_default_content_type(&facts);
+    }
     if ctx.headers_sent() {
         return;
     }
@@ -560,11 +566,18 @@ fn headers_sent(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
         let h = c.headers.borrow();
         vm.set_response_mime_state(h.mimetype.clone(), h.send_default_content_type);
     });
+    // `php_get_output_start_filename()` / `_lineno()`: where output
+    // started once the headers went with it, else "" and 0.
+    let (file, line) = if sent {
+        vm.output_started().unwrap_or_else(|| (ZStr::empty(), 0))
+    } else {
+        (ZStr::empty(), 0)
+    };
     if a.has(0) {
-        a.set_ref(0, str_value(""));
+        a.set_ref(0, Value::Str(file));
     }
     if a.has(1) {
-        a.set_ref(1, Value::Int(0));
+        a.set_ref(1, Value::Int(i64::from(line)));
     }
     Ok(Value::Bool(sent))
 }
@@ -1315,8 +1328,90 @@ pub fn prepare_vm(cfg: &ServerConfig) -> PreparedVm {
     exts.push(Box::new(CliServerModule::default()));
     let refs: Vec<&dyn Extension> = exts.iter().map(AsRef::as_ref).collect();
     let slot = Rc::new(RefCell::new(None));
-    let vm = Vm::with_extensions(&opts, Box::new(ServerOutput(slot.clone())), &refs);
+    let mut vm = Vm::with_extensions(&opts, Box::new(ServerOutput(slot.clone())), &refs);
+    install_preload(&mut vm);
     PreparedVm { vm, slot }
+}
+
+/// Gives `vm` what `opcache.preload` declared at startup: the preloaded
+/// classes and functions are every request's (`preload_load()` in
+/// `accel_activate()`).
+pub fn install_preload(vm: &mut Vm) {
+    if let Some(preloaded) = PRELOADED.with(|p| p.borrow().clone()) {
+        let _ = vm.install_persistent_declarations(&preloaded);
+    }
+}
+
+/// An error of module startup as `php_error_cb()` displays it ("in
+/// Unknown on line 0"): on standard output while `display_errors` is on,
+/// HTML under `html_errors` (the server's default), else logged.
+fn startup_error(vm: &Vm, kind: &str, message: &str) {
+    if crate::vars::display_errors(vm) {
+        let text = if vm.ini_bool("html_errors") {
+            format!("<br />\n<b>{kind}</b>:  {message} in <b>Unknown</b> on line <b>0</b><br />\n")
+        } else {
+            format!("\n{kind}: {message} in Unknown on line 0\n")
+        };
+        let mut out = std::io::stdout();
+        let _ = out.write_all(text.as_bytes());
+        let _ = out.flush();
+    } else {
+        crate::log::raw(format!("PHP {kind}:  {message} in Unknown on line 0\n").as_bytes());
+    }
+}
+
+thread_local! {
+    /// What `opcache.preload` declared at server startup.
+    static PRELOADED: RefCell<Option<Rc<php_vm::PersistentDeclarations>>> =
+        const { RefCell::new(None) };
+}
+
+/// `accel_preload()` at module startup, on the thread that runs the
+/// requests, before the banner (with `PHP_CLI_SERVER_WORKERS` each worker
+/// preloads for itself; php-src preloads once before it forks): opcache optimizes the `cli-server` SAPI whatever
+/// `opcache.enable_cli` says, so `opcache.preload` runs under
+/// `opcache.enable` alone. Not done: opcache's own log lines (a
+/// `file_cache_only` server preloads nothing, `opcache.preload_user`
+/// as root). The exit status when the preload script fails.
+pub fn preload_startup(cfg: &ServerConfig) -> Result<(), i32> {
+    let mut vm = prepare_vm(cfg).vm;
+    let path = vm.ini_string("opcache.preload").unwrap_or_default();
+    if path.is_empty() || !vm.ini_bool("opcache.enable") || vm.ini_bool("opcache.file_cache_only") {
+        return Ok(());
+    }
+    let path_str = String::from_utf8_lossy(&path).into_owned();
+    let source = match std::fs::read(std::ffi::OsStr::from_bytes(&path)) {
+        Ok(source) => source,
+        Err(error) => {
+            let reason = match error.kind() {
+                std::io::ErrorKind::NotFound => "No such file or directory".to_string(),
+                std::io::ErrorKind::PermissionDenied => "Permission denied".to_string(),
+                _ => error.to_string(),
+            };
+            let include_path = vm.ini_string("include_path").unwrap_or_default();
+            startup_error(
+                &vm,
+                "Warning",
+                &format!("PHP Startup: Failed to open stream: {reason}"),
+            );
+            startup_error(
+                &vm,
+                "Fatal error",
+                &format!(
+                    "Failed opening required '{path_str}' (include_path='{}')",
+                    String::from_utf8_lossy(&include_path)
+                ),
+            );
+            return Err(1);
+        }
+    };
+    let real = std::fs::canonicalize(&path_str)
+        .map_or_else(|_| path.clone(), |p| p.as_os_str().as_bytes().to_vec());
+    vm.request_startup();
+    let result = vm.run_preload(&source, &ZStr::from(real));
+    let persistent = vm.finish_preload(result).map_err(|_| 1)?;
+    PRELOADED.with(|p| *p.borrow_mut() = Some(Rc::new(persistent)));
+    Ok(())
 }
 
 /// Runs the PHP part of a request (`php_cli_server_dispatch` from request
@@ -1574,6 +1669,9 @@ fn run_request_inner(
     if !is_static {
         let path = ctx.request.path_translated.clone().unwrap_or_default();
         let p = std::path::Path::new(std::ffi::OsStr::from_bytes(&path));
+        // `php_execute_script()` goes back to the directory it left once
+        // the script is done: shutdown functions and destructors run there.
+        let old_cwd = php_support::vcwd::current_dir().ok();
         if let Some(dir) = p.parent() {
             let _ = php_support::vcwd::set_current_dir(dir);
         }
@@ -1590,6 +1688,9 @@ fn run_request_inner(
             let _ = vm.raise(64, &msg);
             Err(Throw::Fatal)
         };
+        if let Some(dir) = old_cwd {
+            let _ = php_support::vcwd::set_current_dir(&dir);
+        }
         apply_fatal_status(vm, ctx);
         let status = ctx.headers.borrow().response_code;
         log_response(&ctx.client_addr, &ctx.request, status, None, Some(vm));
@@ -1629,6 +1730,10 @@ fn run_cgi_script(vm: &mut Vm, ctx: &RequestCtx, cgi: &CgiInfo) {
         return;
     }
     let path = ctx.request.path_translated.clone().unwrap_or_default();
+    // `php_execute_script()` goes back to the directory it left once the
+    // script is done: shutdown functions and destructors run there, and
+    // `-T`'s next run finds a relative script again.
+    let old_cwd = php_support::vcwd::current_dir().ok();
     let (src, shown): (std::borrow::Cow<'_, [u8]>, Vec<u8>) = if let Some(src) = &cgi.source {
         (
             std::borrow::Cow::Borrowed(src.as_slice()),
@@ -1696,6 +1801,9 @@ fn run_cgi_script(vm: &mut Vm, ctx: &RequestCtx, cgi: &CgiInfo) {
     // php_execute_script(): max_execution_time after max_input_time.
     vm.script_timer();
     let r = execute_script(vm, &src, &shown);
+    if let Some(dir) = old_cwd {
+        let _ = php_support::vcwd::set_current_dir(&dir);
+    }
     // FPM: "if (EG(exit_status) == 255)" the `fastcgi.error_header` line
     // replaces the status while the headers are not sent.
     if cgi.fpm_log.is_some() && vm.exit_status == 255 && !ctx.headers_sent() {

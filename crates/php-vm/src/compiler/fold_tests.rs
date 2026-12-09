@@ -29,7 +29,7 @@ fn compile_src(src: &str, user_opcodes: Vec<&'static str>) -> CompiledUnit {
 
 /// The ops of the unit's first declared function.
 fn first_function_ops(unit: &CompiledUnit) -> Vec<Op> {
-    unit.decls.functions.borrow()[0].code.ops.clone()
+    unit.decls.functions.borrow()[0].code.ops.to_vec()
 }
 
 #[test]

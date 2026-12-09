@@ -44,13 +44,13 @@ pub(crate) fn validate_limited(
         }
     }
     program.warnings.append(&mut v.warnings);
-    r.map_err(|e| (e, v.stack_exhausted))
+    r.map_err(|e| (*e, v.stack_exhausted))
 }
 
-type VResult = Result<(), ParseError>;
+type VResult = Result<(), Box<ParseError>>;
 
 fn err(msg: impl Into<String>, line: u32) -> VResult {
-    Err(ParseError::compile(msg, line))
+    Err(Box::new(ParseError::compile(msg, line)))
 }
 
 /// Fetch context of `zend_compile_var` (`BP_VAR_*`).
@@ -125,10 +125,19 @@ struct FnCtx {
     /// Loop stack: `true` for `switch`.
     loops: Vec<bool>,
     statics: HashSet<Vec<u8>>,
-    /// Lower-cased method name (methods only).
-    method: Option<Vec<u8>>,
+    /// Whether this is a constructor or destructor (the returns they
+    /// deprecate).
+    method: Structor,
     /// Nesting depth of `finally` blocks being compiled.
     in_finally: u32,
+}
+
+/// A method's special role, for the deprecations of `return $v;`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Structor {
+    None,
+    Constructor,
+    Destructor,
 }
 
 struct ClassCtx {
@@ -300,7 +309,7 @@ impl Validator {
                 by_ref: false,
                 loops: Vec::new(),
                 statics: HashSet::default(),
-                method: None,
+                method: Structor::None,
                 in_finally: 0,
             });
         }
@@ -335,7 +344,7 @@ impl Validator {
     fn check_stack(&mut self, line: u32) -> VResult {
         if crate::stack::exhausted(self.stack_limit) {
             self.stack_exhausted = true;
-            return Err(ParseError::parse("memory exhausted", line));
+            return Err(Box::new(ParseError::parse("memory exhausted", line)));
         }
         Ok(())
     }
@@ -348,7 +357,7 @@ impl Validator {
             by_ref: false,
             loops: Vec::new(),
             statics: HashSet::default(),
-            method: None,
+            method: Structor::None,
             in_finally: 0,
         });
         for (i, s) in stmts.iter().enumerate() {
@@ -619,18 +628,18 @@ impl Validator {
                 }
                 let line = if e.is_some() { self.cur_line } else { line };
                 if e.is_some() && !self.classes.is_empty() {
-                    match self.func().method.as_deref() {
-                        Some(b"__construct") => self.warn(
+                    match self.func().method {
+                        Structor::Constructor => self.warn(
                             DiagnosticLevel::Deprecated,
                             "Returning a value from a constructor is deprecated",
                             line,
                         ),
-                        Some(b"__destruct") => self.warn(
+                        Structor::Destructor => self.warn(
                             DiagnosticLevel::Deprecated,
                             "Returning a value from a destructor is deprecated",
                             line,
                         ),
-                        _ => {}
+                        Structor::None => {}
                     }
                 }
                 if self.func().in_finally > 0 {
@@ -718,7 +727,7 @@ impl Validator {
                     by_ref: f.by_ref,
                     loops: Vec::new(),
                     statics: HashSet::default(),
-                    method: None,
+                    method: Structor::None,
                     in_finally: 0,
                 });
                 let r = (|| {
@@ -966,7 +975,7 @@ impl Validator {
             by_ref,
             loops: Vec::new(),
             statics: HashSet::default(),
-            method: None,
+            method: Structor::None,
             in_finally: 0,
         });
         let r = self.params(params, None).and_then(|()| f(self));
@@ -1028,7 +1037,7 @@ impl Validator {
             by_ref: false,
             loops: Vec::new(),
             statics: HashSet::default(),
-            method: None,
+            method: Structor::None,
             in_finally: 0,
         });
         let r = self.class_members(c, &class_name);
@@ -1182,7 +1191,13 @@ impl Validator {
                         by_ref: md.by_ref,
                         loops: Vec::new(),
                         statics: HashSet::default(),
-                        method: Some(md.name.name.to_ascii_lowercase()),
+                        method: if is_ctor {
+                            Structor::Constructor
+                        } else if md.name.eq_ignore_case("__destruct") {
+                            Structor::Destructor
+                        } else {
+                            Structor::None
+                        },
                         in_finally: 0,
                     });
                     let r = (|| {
@@ -1335,7 +1350,7 @@ impl Validator {
                 by_ref: h.by_ref,
                 loops: Vec::new(),
                 statics: HashSet::default(),
-                method: None,
+                method: Structor::None,
                 in_finally: 0,
             });
             let r = (|| {
@@ -1668,8 +1683,29 @@ impl Validator {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
+    /// Checks expression `e`. Literals, the most common leaves, are
+    /// answered here, without the prologue of [`Self::expr_full`] (a large
+    /// frame: one in seven of the validator's instructions went into its
+    /// entry and exit).
+    #[inline]
     fn expr(&mut self, e: &Expr) -> VResult {
+        if matches!(
+            e.kind,
+            ExprKind::Int(_)
+                | ExprKind::Float(_)
+                | ExprKind::String(_)
+                | ExprKind::Const(_)
+                | ExprKind::MagicConst(_)
+        ) {
+            self.cur_line = e.span.line;
+            return Ok(());
+        }
+        self.expr_full(e)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[inline(never)]
+    fn expr_full(&mut self, e: &Expr) -> VResult {
         self.check_stack(e.span.line)?;
         let line = e.span.line;
         self.cur_line = line;

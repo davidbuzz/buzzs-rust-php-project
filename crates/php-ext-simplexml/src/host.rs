@@ -85,7 +85,7 @@ pub fn wrap_object(vm: &mut Vm, class: &ZStr, sxe: SxeRef) -> Result<Value, Thro
 /// only knows native functions; object handlers run from user code need
 /// the user-function form.
 pub fn docref(vm: &mut Vm, level: i64, msg: &[u8]) -> VmResult<()> {
-    let mut frames = vm.frames.iter().rev();
+    let mut frames = vm.walk_frames();
     let prefix = match frames.next() {
         Some(f) if f.kind() == FrameKind::Builtin => {
             let name = f.builtin_name().cloned().unwrap_or_default();

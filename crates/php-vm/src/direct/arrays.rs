@@ -64,6 +64,20 @@ fn opt_int(v: &Value) -> Option<Option<i64>> {
 // keys, values, slices
 // ---------------------------------------------------------------------
 
+/// `current()` of an array (`php_array_iter_return_current`): the element
+/// at the internal pointer, dereferenced (`ZVAL_COPY_DEREF`), or `false`
+/// past the end. An object (deprecated) is the handler's.
+fn current(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let [Value::Array(a)] = args else {
+        return None;
+    };
+    Some(match a.current() {
+        None => Value::Bool(false),
+        Some(Value::Reference(r)) => r.get(),
+        Some(v) => v.clone(),
+    })
+}
+
 fn array_values(_vm: &Vm, args: &[&Value]) -> Option<Value> {
     let [Value::Array(a)] = args else {
         return None;
@@ -646,4 +660,5 @@ pub(super) const ENTRIES: &[Entry] = &[
     (b"array_product", array_product),
     (b"array_unique", array_unique),
     (b"array_replace_recursive", array_replace_recursive),
+    (b"current", current),
 ];

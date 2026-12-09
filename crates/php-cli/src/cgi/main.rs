@@ -61,8 +61,8 @@ use getopt::{GetOpt, Opt, INVALID};
 use php_cli_server::sapi::{CgiInfo, RequestCtx};
 use php_runtime::ZStr;
 use request::{
-    activate_config, build_request, cfg_bool, fastcgi_request, new_prepared_vm, new_vm,
-    request_settings, sapi_ini, VM_STACK,
+    activate_config, build_request, cfg_bool, fastcgi_request, new_vm, request_settings, sapi_ini,
+    VM_STACK,
 };
 use std::io::{Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -298,6 +298,7 @@ fn main() {
             .as_deref()
             .map(std::os::unix::ffi::OsStrExt::as_bytes),
     ));
+    startup::set_cgi_display();
     let on_main_thread = main_stack::ensure(&argv);
     // The request heap: `memory_limit` accounting and the address-space
     // cap, as in the `php` binary.
@@ -339,6 +340,8 @@ fn main() {
 
 /// Flushes the standard streams and ends the process with `status`.
 fn finish(status: i32) -> ! {
+    // Startup errors php_printf() put into C's stdout buffer.
+    startup::flush_deferred_display();
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
     std::process::exit(status)
@@ -392,6 +395,20 @@ fn run(argv: &[Vec<u8>]) -> i32 {
     }
     php_ext_streams::sapi_is_not_cli();
     if let Err(status) = startup::module_startup(&cfg) {
+        return status;
+    }
+
+    // `opcache.preload` runs at module startup, before any request (and
+    // before FastCGI forks its children).
+    let preload_cfg = php_cli_server::sapi::ServerConfig {
+        document_root: Vec::new(),
+        host: String::new(),
+        port: 0,
+        router: None,
+        ini: sapi_ini(&cfg),
+        extensions: extensions::all,
+    };
+    if let Err(status) = php_cli_server::sapi::preload_startup(&preload_cfg) {
         return status;
     }
 
@@ -563,27 +580,26 @@ fn run(argv: &[Vec<u8>]) -> i32 {
     let mut start = std::time::Instant::now();
     let (mut warmup, mut repeats) = cl.timing.unwrap_or((0, 1));
     let status = loop {
-        let vm = run_once(&cfg, &settings, &cl, &info, &environment, source.clone());
-        let status = vm.exit_status;
+        let prepared = run_once(&cfg, &settings, &cl, &info, &environment, source.clone());
+        let status = prepared.vm.exit_status;
         if cl.timing.is_some() {
+            // Each `-T` run is a request of its own on the same VM, reset
+            // to its start-of-request state (`php_request_shutdown()`).
             if warmup > 0 {
                 warmup -= 1;
                 if warmup == 0 {
                     start = std::time::Instant::now();
                 }
-                drop(vm);
-                // Each `-T` run is a request of its own, with a fresh
-                // objects store and collector.
-                php_vm::reset::release_dropped_vm_objects();
+                request::keep_worker_vm(sapi_ini(&cfg), prepared);
                 continue;
             }
             repeats -= 1;
             if repeats > 0 {
-                drop(vm);
-                php_vm::reset::release_dropped_vm_objects();
+                request::keep_worker_vm(sapi_ini(&cfg), prepared);
                 continue;
             }
         }
+        let vm = prepared.vm;
         // The process exits next: skip the VM's destruction.
         std::mem::forget(vm);
         break status;
@@ -611,7 +627,7 @@ fn run_once(
     info: &env::RequestInfo,
     environment: &env::Env,
     source: Option<Vec<u8>>,
-) -> php_vm::Vm {
+) -> php_cli_server::sapi::PreparedVm {
     // The request body: CONTENT_LENGTH bytes of standard input
     // (`sapi_cgi_read_post`).
     let content = if info.content_length > 0 {
@@ -652,7 +668,10 @@ fn run_once(
         ini: ini.clone(),
         extensions: extensions::all,
     };
-    let mut prepared = new_prepared_vm(cfg, ini);
+    // `-T` runs its requests on one VM, as php-src runs module startup
+    // once: the VM the previous run left ([`request::keep_worker_vm`]).
+    let mut prepared = request::worker_vm(cfg, &ini, None);
+    let slot = prepared.slot.clone();
     if let Some(pt) = &info.path_translated {
         activate_config(
             &mut prepared.vm,
@@ -666,7 +685,7 @@ fn run_once(
     vm.ini_deactivate();
     let _ = std::io::stdout().flush();
     vm.exit_status = ctx.exit_status.get();
-    vm
+    php_cli_server::sapi::PreparedVm { vm, slot }
 }
 
 /// Standard input copied to a file of its own for `-s`/`-w` without a

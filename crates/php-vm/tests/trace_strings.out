@@ -1,0 +1,13 @@
+#0 t.php(4): K->m('a very long str...', '\xFF\xFE\x01\t\n\\\xC3\xA9', 1.5, 2.0, -0.0, INF, 1.0E+30)
+#1 t.php(5): f('a very long str...', 42, 3.25, true, NULL, Array, Object(stdClass), E::A, -77)
+#2 {main}
+#0 t.php(8): g(x: 1, y: 'two')
+#0 t.php(10): K->m('abc...')
+#1 {main}
+Exception: x in t.php:3
+Stack trace:
+#0 t.php(4): K->m('a v...', '\xFF\xFE\x01...', 1.5, 2.0, -0.0, INF, 1.0E+30)
+#1 t.php(5): f('a v...', 42, 3.25, true, NULL, Array, Object(stdClass), E::A, -77)
+#2 {main}
+#0 t.php(13): fé('\xE9')
+#1 {main}

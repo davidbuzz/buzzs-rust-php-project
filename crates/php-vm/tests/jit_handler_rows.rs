@@ -54,3 +54,14 @@ fn exit_rows_and_division_results() {
     assert_eq!(status, 0, "{output}");
     assert_eq!(output, include_str!("jit_handler_rows/exits.out"));
 }
+
+#[test]
+fn string_offset_rows() {
+    let sink = Sink::default();
+    let mut vm = common::vm_with_stdlib(&VmOptions::default(), Box::new(sink.clone()));
+    let status = vm.run_script(include_bytes!("jit_handler_rows/string_offsets.php"), "t.php");
+    drop(vm);
+    let output = String::from_utf8(sink.0.borrow().clone()).expect("UTF-8 output");
+    assert_eq!(status, 0, "{output}");
+    assert_eq!(output, include_str!("jit_handler_rows/string_offsets.out"));
+}

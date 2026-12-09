@@ -45,9 +45,14 @@ fn is_url(p: &[u8]) -> bool {
 }
 
 fn opener(vm: &mut Vm, name: &[u8], kind: &str) -> VmResult<IncludeOpen> {
+    // Whether an entry of the include path is a wrapper's (a colon
+    // followed by `//`). Read in place with a vectorized search: a Composer
+    // autoloader puts a path of several hundred bytes there, read on every
+    // include (a byte-by-byte scan cost ~3,700 instructions an include).
     let wrapped_path = vm
-        .ini_string("include_path")
-        .is_some_and(|ip| php_streams::util::find_bytes(&ip, b"://").is_some());
+        .ini
+        .get("include_path")
+        .is_some_and(|ip| memchr::memmem::find(ip, b"://").is_some());
     // A plain path is the `file` wrapper's, and a script can put a class of
     // its own in that wrapper's place (`stream_wrapper_unregister('file')`,
     // `stream_wrapper_register('file', ...)`) or leave it removed: the

@@ -90,6 +90,9 @@ pub mod oflags {
     /// `handlers.get_gc == NULL`), so GC traversal and `root_native_state`
     /// on drop are skipped.
     pub const NATIVE_NO_GC: u32 = 1 << 12;
+    /// Some declared slot was explicitly unset: its flag is in
+    /// [`super::UNSET_SLOTS`] (php-src keeps it in the property zval's `u2`).
+    pub const UNSET: u32 = 1 << 13;
 }
 
 /// The state of a PHP object: the fixed part of its allocation (the
@@ -111,29 +114,15 @@ pub struct ObjectData {
     pub internal: RefCell<Option<Box<dyn Any>>>,
     /// `oflags`.
     pub flags: Cell<u32>,
-    /// Per declared slot: explicitly unset (`IS_PROP_UNINIT` cleared, so
-    /// `__get()` & co. apply). Bit `i` for slot `i < 63`; bit 63 means the
-    /// flags of slots 63 and up live in [`UNSET_OVERFLOW`]. Read and written
-    /// through [`ObjectData::slot_unset`] / [`ObjectData::set_slot_unset`].
-    /// php-src keeps this flag in the property zval's `u2`; a bit set here
-    /// costs 8 bytes per object instead of a `RefCell<Vec<bool>>` (32 bytes
-    /// plus an allocation).
-    unset_bits: Cell<u64>,
-    /// Lazy-object state (`ReflectionClass::newLazyGhost()` & co). Boxed:
-    /// few objects are lazy, and inline it added ~70 bytes to every object.
-    pub lazy: RefCell<Option<Box<crate::lazy::LazyInfo>>>,
 }
 
-/// Slots whose "explicitly unset" flag fits in [`ObjectData::unset_bits`].
-const UNSET_INLINE_SLOTS: usize = 63;
-/// [`ObjectData::unset_bits`] flag: the object has [`UNSET_OVERFLOW`] flags.
-const UNSET_OVERFLOW_BIT: u64 = 1 << 63;
-
 thread_local! {
-    /// "Explicitly unset" flags of slots `>= UNSET_INLINE_SLOTS`, by object
-    /// handle (index = slot - `UNSET_INLINE_SLOTS`). Only objects of classes
-    /// with more than 63 declared properties ever get an entry.
-    static UNSET_OVERFLOW: RefCell<HashMap<u32, Vec<bool>>> = RefCell::new(HashMap::new());
+    /// "Explicitly unset" flags of declared slots (`IS_PROP_UNINIT`
+    /// cleared, so `__get()` & co. apply), by object handle and slot, for
+    /// the objects with [`oflags::UNSET`] set. A side table: few objects
+    /// ever have one, and a per-object bit set cost every object 8 bytes
+    /// (an empty object then took the 160-byte size class, not 128).
+    static UNSET_SLOTS: RefCell<HashMap<u32, Vec<bool>>> = RefCell::new(HashMap::new());
 }
 
 impl ObjectData {
@@ -146,7 +135,12 @@ impl ObjectData {
         // The flag says what the state's cell would: `Some` or being
         // changed (borrowed) only while it is set.
         let not_lazy = self.flags.get() & oflags::LAZY == 0;
-        debug_assert!(!not_lazy || self.lazy.try_borrow().is_ok_and(|l| l.is_none()));
+        debug_assert!(
+            !not_lazy
+                || !LAZY_INFO.with(|m| m
+                    .try_borrow()
+                    .is_ok_and(|m| m.contains_key(&self.handle.get())))
+        );
         not_lazy
     }
 
@@ -156,13 +150,7 @@ impl ObjectData {
     #[inline]
     #[must_use]
     pub fn slot_unset(&self, idx: usize) -> bool {
-        let bits = self.unset_bits.get();
-        let unset = if idx < UNSET_INLINE_SLOTS {
-            bits & (1 << idx) != 0
-        } else {
-            bits & UNSET_OVERFLOW_BIT != 0 && self.overflow_unset(idx)
-        };
-        unset || self.starts_unset(idx)
+        (self.flags.get() & oflags::UNSET != 0 && self.table_unset(idx)) || self.starts_unset(idx)
     }
 
     /// Whether declared slot `idx` starts undefined but not uninitialized
@@ -177,12 +165,12 @@ impl ObjectData {
 
     #[cold]
     #[inline(never)]
-    fn overflow_unset(&self, idx: usize) -> bool {
-        UNSET_OVERFLOW
+    fn table_unset(&self, idx: usize) -> bool {
+        UNSET_SLOTS
             .try_with(|m| {
                 m.borrow()
                     .get(&self.handle.get())
-                    .and_then(|v| v.get(idx - UNSET_INLINE_SLOTS).copied())
+                    .and_then(|v| v.get(idx).copied())
                     .unwrap_or(false)
             })
             .unwrap_or(false)
@@ -191,55 +179,176 @@ impl ObjectData {
     /// Sets or clears the "explicitly unset" flag of declared slot `idx`.
     #[inline]
     pub fn set_slot_unset(&self, idx: usize, unset: bool) {
-        if idx < UNSET_INLINE_SLOTS {
-            let bit = 1u64 << idx;
-            let bits = self.unset_bits.get();
-            self.unset_bits
-                .set(if unset { bits | bit } else { bits & !bit });
-        } else if unset || self.unset_bits.get() & UNSET_OVERFLOW_BIT != 0 {
-            self.set_overflow_unset(idx, unset);
+        if unset || self.flags.get() & oflags::UNSET != 0 {
+            self.set_table_unset(idx, unset);
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn set_overflow_unset(&self, idx: usize, unset: bool) {
-        let i = idx - UNSET_INLINE_SLOTS;
-        let _ = UNSET_OVERFLOW.try_with(|m| {
-            let mut m = m.borrow_mut();
-            let v = m.entry(self.handle.get()).or_default();
-            if v.len() <= i {
-                v.resize(i + 1, false);
-            }
-            v[i] = unset;
+    fn set_table_unset(&self, idx: usize, unset: bool) {
+        let handle = self.handle.get();
+        let any = UNSET_SLOTS
+            .try_with(|m| {
+                let mut m = m.borrow_mut();
+                let v = m.entry(handle).or_default();
+                if v.len() <= idx {
+                    v.resize(idx + 1, false);
+                }
+                v[idx] = unset;
+                let any = v.contains(&true);
+                if !any {
+                    m.remove(&handle);
+                }
+                any
+            })
+            .unwrap_or(false);
+        let f = self.flags.get();
+        self.flags.set(if any {
+            f | oflags::UNSET
+        } else {
+            f & !oflags::UNSET
         });
-        self.unset_bits
-            .set(self.unset_bits.get() | UNSET_OVERFLOW_BIT);
     }
 
     /// Copies all "explicitly unset" flags from `from` (object clone).
     pub fn copy_unset_flags(&self, from: &ObjectData) {
-        let had_overflow = self.unset_bits.get() & UNSET_OVERFLOW_BIT != 0;
-        let bits = from.unset_bits.get();
-        self.unset_bits.set(bits);
-        if had_overflow || bits & UNSET_OVERFLOW_BIT != 0 {
-            let _ = UNSET_OVERFLOW.try_with(|m| {
+        let had = self.flags.get() & oflags::UNSET != 0;
+        let has = from.flags.get() & oflags::UNSET != 0;
+        if had || has {
+            let _ = UNSET_SLOTS.try_with(|m| {
                 let mut m = m.borrow_mut();
-                let src = m.get(&from.handle.get()).cloned();
-                match src {
-                    Some(v) if bits & UNSET_OVERFLOW_BIT != 0 => m.insert(self.handle.get(), v),
+                match m.get(&from.handle.get()).cloned() {
+                    Some(v) if has => m.insert(self.handle.get(), v),
                     _ => m.remove(&self.handle.get()),
                 }
+            });
+            let f = self.flags.get();
+            self.flags.set(if has {
+                f | oflags::UNSET
+            } else {
+                f & !oflags::UNSET
             });
         }
     }
 }
 
-/// Drops the [`UNSET_OVERFLOW`] flags of a freed object.
+/// A lazy object's state ([`ObjectData::lazy`]).
+pub type LazyCell = Rc<RefCell<Option<Box<crate::lazy::LazyInfo>>>>;
+
+thread_local! {
+    /// The lazy-object state (`ReflectionClass::newLazyGhost()` & co) of
+    /// the objects flagged [`oflags::LAZY`], by handle: few objects are
+    /// lazy, and inline the cell took 16 bytes of every object.
+    /// Each entry also holds the address of its object's data, so that a
+    /// late drop never removes the entry of a reused handle.
+    static LAZY_INFO: RefCell<HashMap<u32, (usize, LazyCell)>> = RefCell::new(HashMap::new());
+    /// The empty state every other object reads.
+    static NO_LAZY: LazyCell = Rc::new(RefCell::new(None));
+}
+
+/// Takes a freed object's [`LAZY_INFO`] entry out.
 #[cold]
 #[inline(never)]
-fn forget_unset_overflow(handle: u32) {
-    let _ = UNSET_OVERFLOW.try_with(|m| {
+fn take_lazy(handle: u32, addr: usize) -> Option<LazyCell> {
+    LAZY_INFO
+        .try_with(|m| {
+            let mut m = m.try_borrow_mut().ok()?;
+            if m.get(&handle).is_some_and(|(a, _)| *a == addr) {
+                m.remove(&handle).map(|(_, c)| c)
+            } else {
+                None
+            }
+        })
+        .ok()
+        .flatten()
+}
+
+impl Drop for ObjectData {
+    /// Every way an object's data goes drops its lazy-object state with
+    /// it, as the inline cell did.
+    fn drop(&mut self) {
+        if self.flags.get() & oflags::LAZY != 0 {
+            let addr = std::ptr::from_ref(self) as usize;
+            drop(take_lazy(self.handle.get(), addr));
+        }
+    }
+}
+
+impl ObjectData {
+    /// The object's lazy-object state: its own cell while it is flagged
+    /// [`oflags::LAZY`] and has one, else a shared empty cell (never
+    /// written: [`ObjectData::set_lazy`] stores state).
+    #[must_use]
+    pub fn lazy(&self) -> LazyCell {
+        if self.flags.get() & oflags::LAZY != 0 {
+            if let Some(c) = LAZY_INFO.with(|m| {
+                m.borrow()
+                    .get(&self.handle.get())
+                    .map(|(_, c)| Rc::clone(c))
+            }) {
+                return c;
+            }
+        }
+        NO_LAZY.with(Rc::clone)
+    }
+
+    /// Whether the object has lazy-object state (or its cell is borrowed).
+    #[inline]
+    #[must_use]
+    pub fn lazy_is_some(&self) -> bool {
+        self.flags.get() & oflags::LAZY != 0
+            && self.lazy().try_borrow().map_or(true, |l| l.is_some())
+    }
+
+    /// Whether the object has no lazy-object state (its cell borrowed
+    /// counts as having one only for [`ObjectData::lazy_unborrowed_none`]).
+    #[inline]
+    #[must_use]
+    pub fn lazy_is_none(&self) -> bool {
+        self.flags.get() & oflags::LAZY == 0 || self.lazy().borrow().is_none()
+    }
+
+    /// Whether the object has no lazy-object state and its cell is not
+    /// borrowed.
+    #[inline]
+    #[must_use]
+    pub fn lazy_unborrowed_none(&self) -> bool {
+        self.flags.get() & oflags::LAZY == 0 || self.lazy().try_borrow().is_ok_and(|l| l.is_none())
+    }
+
+    /// Stores the object's lazy-object state, the caller having set
+    /// [`oflags::LAZY`] (the old state is dropped after the store, outside
+    /// any borrow); `None` removes its cell.
+    pub fn set_lazy(&self, v: Option<Box<crate::lazy::LazyInfo>>) {
+        let handle = self.handle.get();
+        let addr = std::ptr::from_ref(self) as usize;
+        let cell = LAZY_INFO.with(|m| {
+            let mut m = m.borrow_mut();
+            match (m.get(&handle), &v) {
+                (Some((_, c)), _) => Some(Rc::clone(c)),
+                (None, Some(_)) => Some(Rc::clone(
+                    &m.entry(handle)
+                        .or_insert_with(|| (addr, LazyCell::default()))
+                        .1,
+                )),
+                (None, None) => None,
+            }
+        });
+        let Some(cell) = cell else { return };
+        let old = std::mem::replace(&mut *cell.borrow_mut(), v);
+        if cell.borrow().is_none() {
+            LAZY_INFO.with(|m| m.borrow_mut().remove(&handle));
+        }
+        drop(old);
+    }
+}
+
+/// Drops the [`UNSET_SLOTS`] flags of a freed object.
+#[cold]
+#[inline(never)]
+fn forget_unset_slots(handle: u32) {
+    let _ = UNSET_SLOTS.try_with(|m| {
         if let Ok(mut m) = m.try_borrow_mut() {
             m.remove(&handle);
         }
@@ -862,7 +971,11 @@ pub(crate) fn free_object_storage() {
             .unwrap_or_default();
         let dynamic = d.dynamic.try_borrow_mut().ok().and_then(|mut t| t.take());
         let internal = d.internal.try_borrow_mut().ok().and_then(|mut t| t.take());
-        let lazy = d.lazy.try_borrow_mut().ok().and_then(|mut t| t.take());
+        let lazy = if d.flags.get() & oflags::LAZY != 0 {
+            take_lazy(d.handle.get(), std::ptr::from_ref(d) as usize)
+        } else {
+            None
+        };
         if d.flags.get() & oflags::INLINE_NATIVE != 0 {
             // SAFETY: `oflags::INLINE_NATIVE` guarantees `slots.first` holds `InlineNativeOps`.
             unsafe {
@@ -893,7 +1006,7 @@ pub fn reset_store() {
     PROP_ORDERS.with(|p| p.borrow_mut().clear());
     PROP_ORDERS_PRUNE_AT.with(|p| p.set(PROP_ORDERS_MIN_PRUNE));
     STALE_COUNTS.with(|s| s.borrow_mut().clear());
-    UNSET_OVERFLOW.with(|m| m.borrow_mut().clear());
+    UNSET_SLOTS.with(|m| m.borrow_mut().clear());
 }
 
 impl ObjectData {
@@ -978,17 +1091,18 @@ fn free_object(d: &mut ObjectData, slots: &mut [Option<Value>], cell: usize) {
     // again, `MaybeUninit`, and a separate buffer's drop releases
     // nothing); anything else is [`free_contents`]'s.
     let plain = flags & oflags::STALE_PROPS == 0
-        && d.unset_bits.get() & UNSET_OVERFLOW_BIT == 0
+        && flags & oflags::UNSET == 0
         && d.dynamic.get_mut().is_none()
         && d.internal.get_mut().is_none()
+        && flags & oflags::LAZY == 0
         && slots.iter().all(owns_nothing);
     if flags & oflags::GC_BUFFERED != 0 {
         // `GC_REMOVE_FROM_BUFFER`: an object that was `$this` of a
         // constructor or of a method called on a temporary has an entry.
         crate::gc::forget_root(cell, handle);
     }
-    if !plain && d.unset_bits.get() & UNSET_OVERFLOW_BIT != 0 {
-        forget_unset_overflow(handle);
+    if !plain && flags & oflags::UNSET != 0 {
+        forget_unset_slots(handle);
     }
     let seq = PENDING_SEQ.try_with(Cell::get).unwrap_or(0);
     // `zend_weakrefs_notify`: purge WeakMap entries before the handle can
@@ -998,7 +1112,7 @@ fn free_object(d: &mut ObjectData, slots: &mut [Option<Value>], cell: usize) {
     }
     if !plain {
         if flags & oflags::STALE_PROPS == 0
-            && d.unset_bits.get() & UNSET_OVERFLOW_BIT == 0
+            && flags & oflags::UNSET == 0
             && d.dynamic.get_mut().is_none()
             && slots.iter().all(owns_nothing)
         {
@@ -1010,15 +1124,19 @@ fn free_object(d: &mut ObjectData, slots: &mut [Option<Value>], cell: usize) {
             free_contents(d, slots, flags);
         }
     }
-    // A destructor queued meanwhile runs (and frees its object) before
-    // this handle is reusable, as it would have inside php-src's
-    // `zend_object_std_dtor`; otherwise the handle goes straight back on
-    // the free list (`zend_objects_store_del`).
-    let anchor = if PENDING_SEQ.try_with(Cell::get).unwrap_or(0) == seq {
-        None
-    } else {
-        last_pending_handle()
-    };
+    // A destructor queued meanwhile, or still waiting for the next safe
+    // point, runs (and frees its object) before this handle is reusable:
+    // php-src runs it inside the release (`zend_object_std_dtor`, or
+    // `zend_objects_store_del` of an earlier element of the same array),
+    // so that object's handle reaches the free list first and this one is
+    // the next reused. Otherwise the handle goes straight back on the
+    // free list (`zend_objects_store_del`).
+    let anchor =
+        if PENDING_SEQ.try_with(Cell::get).unwrap_or(0) == seq && !has_pending_destructors() {
+            None
+        } else {
+            last_pending_handle()
+        };
     release_store_slot(handle, anchor);
 }
 
@@ -1197,14 +1315,13 @@ pub(crate) fn reuse_for_new(
     let buffered = flags & oflags::GC_BUFFERED != 0;
     let n = d.slots.len();
     if flags & !(oflags::GC_BUFFERED | oflags::GC_ROOTED) != 0
-        || d.unset_bits.get() != 0
         || n != defaults.len()
         || o.refcount() != 1
         || (o.weak_count() as usize) != 1 + usize::from(buffered)
         || cls.has_destructor()
         || d.dynamic.try_borrow().map_or(true, |t| t.is_some())
         || d.internal.try_borrow().map_or(true, |t| t.is_some())
-        || d.lazy.try_borrow().map_or(true, |t| t.is_some())
+        || d.lazy_is_some()
     {
         return None;
     }
@@ -1340,8 +1457,6 @@ fn new_defaults<const N: usize>(class: Rc<Class>, defaults: &[Option<Value>; N])
                     dynamic: RefCell::new(None),
                     internal: RefCell::new(None),
                     flags: Cell::new(0),
-                    unset_bits: Cell::new(0),
-                    lazy: RefCell::new(None),
                 });
             })
         };
@@ -1418,8 +1533,32 @@ impl Fill<'_> {
     }
 }
 
-/// Creates the object in the smallest block that holds its slots (the size
-/// classes waste at most a fifth of the room above eight slots).
+/// The slot counts of the blocks [`create`] makes above eight slots: each
+/// fills one of the allocator's size classes exactly (`BLOCK_BASE` + 16 B a
+/// slot = [`LARGE_BLOCK_BINS`], checked when compiling), as the allocator rounds
+/// a block up to its class anyway. Rounded to other counts, a block wasted
+/// the slot rounding and the class rounding both (9 slots took 320 bytes).
+const LARGE_BLOCKS: [usize; 9] = [9, 13, 17, 21, 25, 33, 41, 49, 57];
+
+/// `ZEND_MM_BINS_INFO` (`Zend/zend_alloc.h`) from 256 bytes, the size
+/// classes of php-memlimit's heap that [`LARGE_BLOCKS`] fill.
+const LARGE_BLOCK_BINS: [usize; 9] = [256, 320, 384, 448, 512, 640, 768, 896, 1024];
+
+// Checked when compiling: a change to the block's fixed part must pick
+// the slot counts again.
+const _: () = {
+    let slot = std::mem::size_of::<Option<Value>>();
+    assert!(BLOCK_BASE + 8 * slot <= 256 - 16);
+    assert!(LARGE_BLOCKS[LARGE_BLOCKS.len() - 1] < MAX_INLINE);
+    let mut i = 0;
+    while i < LARGE_BLOCKS.len() {
+        assert!(BLOCK_BASE + LARGE_BLOCKS[i] * slot == LARGE_BLOCK_BINS[i]);
+        i += 1;
+    }
+};
+
+/// Creates the object in the smallest block that holds its slots: exact up
+/// to eight slots, then the next of [`LARGE_BLOCKS`].
 #[inline]
 fn create(class: Rc<Class>, fill: Fill<'_>) -> Obj {
     match fill.len() {
@@ -1431,15 +1570,16 @@ fn create(class: Rc<Class>, fill: Fill<'_>) -> Obj {
         6 => new_block::<6>(class, fill),
         7 => new_block::<7>(class, fill),
         8 => new_block::<8>(class, fill),
-        9..=10 => new_block::<10>(class, fill),
-        11..=12 => new_block::<12>(class, fill),
-        13..=16 => new_block::<16>(class, fill),
-        17..=20 => new_block::<20>(class, fill),
-        21..=24 => new_block::<24>(class, fill),
-        25..=32 => new_block::<32>(class, fill),
-        33..=40 => new_block::<40>(class, fill),
-        41..=48 => new_block::<48>(class, fill),
-        49..=MAX_INLINE => new_block::<MAX_INLINE>(class, fill),
+        9 => new_block::<9>(class, fill),
+        10..=13 => new_block::<13>(class, fill),
+        14..=17 => new_block::<17>(class, fill),
+        18..=21 => new_block::<21>(class, fill),
+        22..=25 => new_block::<25>(class, fill),
+        26..=33 => new_block::<33>(class, fill),
+        34..=41 => new_block::<41>(class, fill),
+        42..=49 => new_block::<49>(class, fill),
+        50..=57 => new_block::<57>(class, fill),
+        58..=MAX_INLINE => new_block::<MAX_INLINE>(class, fill),
         // No slots, or more than fit inline (a buffer of their own).
         _ => new_block::<0>(class, fill),
     }
@@ -1493,8 +1633,6 @@ fn new_block<const N: usize>(class: Rc<Class>, fill: Fill<'_>) -> Obj {
                     dynamic: RefCell::new(None),
                     internal: RefCell::new(None),
                     flags: Cell::new(0),
-                    unset_bits: Cell::new(0),
-                    lazy: RefCell::new(None),
                 });
             })
         };
@@ -1877,8 +2015,6 @@ pub fn new_native_object<T: 'static>(class: Rc<Class>, state: T, has_gc: bool) -
                     dynamic: RefCell::new(None),
                     internal: RefCell::new(None),
                     flags: Cell::new(flags),
-                    unset_bits: Cell::new(0),
-                    lazy: RefCell::new(None),
                 });
                 ptr::addr_of_mut!((*block).state).write(RefCell::new(Some(state)));
             })
@@ -2235,7 +2371,9 @@ mod tests {
     #[test]
     fn object_data_is_a_compact_cell_payload() {
         use std::mem::{align_of, offset_of, size_of};
-        assert!(size_of::<ObjectData>() <= 104);
+        // 80: with the 32 B header and 16 B slots, an object of 9 slots
+        // (Symfony's `Route`) fits the 256-byte size class.
+        assert!(size_of::<ObjectData>() <= 80);
         assert_eq!(align_of::<ObjectData>(), 8);
         assert_eq!(size_of::<Option<Value>>(), 16);
         assert_eq!(size_of::<Slots>(), 24);

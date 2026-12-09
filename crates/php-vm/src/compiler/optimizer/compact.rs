@@ -13,7 +13,6 @@ use super::{
 };
 use crate::opcode::{ArgSrc, ClassSpec, Op, OpArray, Operand, Place, PlaceBase, Seg};
 use php_runtime::Value;
-use std::collections::HashMap;
 
 /// Pass 10: Removes NOP instructions and updates all jump targets, try regions, and live ranges.
 pub(crate) fn remove_nops(op_array: &mut OpArray) -> bool {
@@ -44,12 +43,20 @@ pub(crate) fn remove_nops(op_array: &mut OpArray) -> bool {
     }
 
     // 2. Remap try table regions
-    for at in &mut op_array.dropped_tmps {
+    for at in op_array
+        .rare
+        .iter_mut()
+        .flat_map(|r| r.dropped_tmps.iter_mut())
+    {
         if (*at as usize) < remap.len() {
             *at = remap[*at as usize];
         }
     }
-    for entry in &mut op_array.try_table {
+    for entry in op_array
+        .rare
+        .iter_mut()
+        .flat_map(|r| r.try_table.iter_mut())
+    {
         if (entry.try_start as usize) < remap.len() {
             entry.try_start = remap[entry.try_start as usize];
         }
@@ -75,7 +82,11 @@ pub(crate) fn remove_nops(op_array: &mut OpArray) -> bool {
     }
 
     // 3. Remap live temporaries
-    for live in &mut op_array.live_tmps {
+    for live in op_array
+        .rare
+        .iter_mut()
+        .flat_map(|r| r.live_tmps.iter_mut())
+    {
         if (live.start as usize) < remap.len() {
             live.start = remap[live.start as usize];
         }
@@ -83,7 +94,9 @@ pub(crate) fn remove_nops(op_array: &mut OpArray) -> bool {
             live.end = remap[live.end as usize];
         }
     }
-    op_array.live_tmps.retain(|live| live.start < live.end);
+    if let Some(r) = op_array.rare.as_deref_mut() {
+        r.live_tmps.retain(|live| live.start < live.end);
+    }
 
     // 4. Compact ops and lines
     let mut new_ops = Vec::with_capacity(new_idx as usize);
@@ -140,15 +153,15 @@ pub(crate) fn compact_tmps(op_array: &mut OpArray) -> bool {
         });
     }
 
-    for live in &op_array.live_tmps {
+    for live in op_array.live_tmps() {
         mark_tmp(live.tmp);
     }
 
-    let mut remap = HashMap::new();
+    let mut remap = vec![u32::MAX; used.len()];
     let mut next_id = 0u32;
     for (old_id, is_used) in used.iter().enumerate() {
         if *is_used {
-            remap.insert(old_id as u32, next_id);
+            remap[old_id] = next_id;
             next_id += 1;
         }
     }
@@ -157,9 +170,230 @@ pub(crate) fn compact_tmps(op_array: &mut OpArray) -> bool {
         return false;
     }
 
+    apply_tmp_map(op_array, &remap);
+    op_array.num_tmps = next_id;
+    true
+}
+
+/// The second half of `zend_optimize_temporary_variables`: temporaries
+/// whose lifetimes do not overlap share a slot, so a frame has as many as
+/// are live at once (php-src's two a function in WordPress against the
+/// fourteen numbered by the compiler), and a return releases that many.
+///
+/// A temporary's lifetime is the span from its first to its last
+/// occurrence in op order, extended to the end of every loop it is live
+/// into (a back edge from after its last use to before it). Two share a
+/// slot only when their spans are disjoint, an op's operands never with
+/// its result. Temporaries a place names, read before they are first
+/// written (carried around a loop) keep slots of their own; a function
+/// with a `try` keeps all of them (see below).
+pub(crate) fn share_tmps(op_array: &mut OpArray) -> bool {
+    const NONE: usize = usize::MAX;
+    let n = op_array.num_tmps as usize;
+    // A function that catches: an exception leaves a value in the
+    // temporary that was to consume it (php-src frees it while unwinding,
+    // `cleanup_live_vars`; ours keeps it until the frame is released), and
+    // a later temporary sharing the slot would free it at another point
+    // (a destructor, the order of freed object handles). Without a `try`,
+    // an exception leaves the function, releasing every temporary as now.
+    if n < 2 || !op_array.try_table().is_empty() {
+        return false;
+    }
+    let mut first = vec![NONE; n];
+    let mut last = vec![0usize; n];
+    let mut defined = vec![false; n];
+    let mut own = vec![false; n];
+    let mut back_edges: Vec<(usize, usize)> = Vec::new();
+    // The calls open at each op, paired as `calls::call_start_at` pairs
+    // them, the op that ends each, and the temporaries sent to each.
+    let mut open: Vec<usize> = Vec::new();
+    let mut call_end: Vec<usize> = Vec::new();
+    let mut sent: Vec<(usize, usize)> = Vec::new();
+    let mut bad = false;
+    for (i, op) in op_array.ops.iter_mut().enumerate() {
+        let send = matches!(
+            op,
+            Op::Send { .. }
+                | Op::SendArray { .. }
+                | Op::SendNamed { .. }
+                | Op::SendPlaceholder { .. }
+                | Op::SendUnpack { .. }
+                | Op::SendUser { .. }
+        );
+        let call = open.last().copied();
+        let mut read = |t: u32| {
+            let t = t as usize;
+            if t >= n {
+                bad = true;
+                return;
+            }
+            if first[t] == NONE {
+                first[t] = i;
+            }
+            last[t] = i;
+            if !defined[t] {
+                // Read before any write in op order: carried around a loop.
+                own[t] = true;
+            }
+            if send {
+                // A sent temporary is read when the call is made (prepared
+                // and direct calls take their arguments from the slots at
+                // the `DoCall`): it lives to the op that ends the call.
+                match call {
+                    Some(c) => sent.push((t, c)),
+                    None => own[t] = true,
+                }
+            }
+        };
+        for_each_operand(op, |operand| {
+            if let Operand::Tmp(t) | Operand::TmpKeep(t) = operand {
+                read(*t);
+            }
+        });
+        let build = super::array_build_tmp(op);
+        if let Some(t) = build {
+            // The array being built: read, then written.
+            read(t);
+        }
+        let mut write = |t: u32| {
+            let t = t as usize;
+            if t >= n {
+                bad = true;
+                return;
+            }
+            if first[t] == NONE {
+                first[t] = i;
+            }
+            last[t] = i;
+            defined[t] = true;
+        };
+        if let Some(t) = def_tmp(op) {
+            write(t);
+        }
+        if let Some(t) = build {
+            write(t);
+        }
+        if let Op::FeFetch { val, key, .. } = op {
+            write(*val);
+            if let Some(k) = key {
+                write(*k);
+            }
+        }
+        match op {
+            Op::InitFCall { .. }
+            | Op::InitDynCall { .. }
+            | Op::InitUserCall { .. }
+            | Op::InitMethodCall { .. }
+            | Op::InitStaticCall { .. }
+            | Op::InitParentHook { .. }
+            | Op::New { .. } => {
+                open.push(call_end.len());
+                call_end.push(NONE);
+            }
+            Op::DoCall { .. } | Op::CallableConvert { .. } | Op::CallablePartial { .. } => {
+                if let Some(c) = open.pop() {
+                    call_end[c] = i;
+                }
+            }
+            _ => {}
+        }
+        for_each_label_mut(op, |lbl| {
+            let to = *lbl as usize;
+            if to <= i {
+                back_edges.push((i, to));
+            }
+        });
+    }
+    if bad {
+        return false;
+    }
+    for (t, c) in sent {
+        match call_end[c] {
+            NONE => own[t] = true,
+            end => last[t] = last[t].max(end),
+        }
+    }
+    for place in &op_array.places {
+        for_each_place_operand(place, |operand| {
+            if let Operand::Tmp(t) | Operand::TmpKeep(t) = operand {
+                if let Some(o) = own.get_mut(*t as usize) {
+                    *o = true;
+                }
+            }
+        });
+    }
+    for live in op_array.live_tmps() {
+        let t = live.tmp as usize;
+        if t >= n {
+            return false;
+        }
+        for at in [live.start as usize, live.end as usize] {
+            if first[t] == NONE || at < first[t] {
+                first[t] = at;
+            }
+            last[t] = last[t].max(at);
+        }
+    }
+    // A value live into a loop (written before its start, read inside)
+    // lives to the loop's back edge.
+    let mut changed = !back_edges.is_empty();
+    while changed {
+        changed = false;
+        for &(from, to) in &back_edges {
+            for t in 0..n {
+                if first[t] != NONE && first[t] < to && last[t] >= to && last[t] < from {
+                    last[t] = from;
+                    changed = true;
+                }
+            }
+        }
+    }
+    // Greedy by start: each temporary takes the lowest slot whose last
+    // span ended before it starts.
+    let mut order: Vec<usize> = (0..n).filter(|&t| first[t] != NONE).collect();
+    if order.len() != n {
+        return false;
+    }
+    order.sort_unstable_by_key(|&t| first[t]);
+    let mut slot_end: Vec<usize> = Vec::new();
+    let mut remap = vec![u32::MAX; n];
+    for t in order {
+        let free = if own[t] {
+            None
+        } else {
+            slot_end.iter().position(|&e| e < first[t])
+        };
+        let end = if own[t] { NONE } else { last[t] };
+        let slot = match free {
+            Some(s) => {
+                slot_end[s] = end;
+                s
+            }
+            None => {
+                slot_end.push(end);
+                slot_end.len() - 1
+            }
+        };
+        remap[t] = u32::try_from(slot).unwrap_or(u32::MAX);
+    }
+    let slots = u32::try_from(slot_end.len()).unwrap_or(u32::MAX);
+    if slots >= op_array.num_tmps {
+        return false;
+    }
+    apply_tmp_map(op_array, &remap);
+    op_array.num_tmps = slots;
+    true
+}
+
+/// Renames temporary `t` to `remap[t]` everywhere `op_array` names it:
+/// operands, results, array builds, `FE_FETCH`'s raw fields, places and
+/// live ranges ([`compact_tmps`], [`share_tmps`]).
+fn apply_tmp_map(op_array: &mut OpArray, remap: &[u32]) {
     let remap_tmp = |t: &mut u32| {
-        if let Some(&new_t) = remap.get(t) {
-            *t = new_t;
+        if let Some(&new_t) = remap.get(*t as usize) {
+            if new_t != u32::MAX {
+                *t = new_t;
+            }
         }
     };
 
@@ -274,12 +508,13 @@ pub(crate) fn compact_tmps(op_array: &mut OpArray) -> bool {
     }
 
     // Remap live temporaries
-    for live in &mut op_array.live_tmps {
+    for live in op_array
+        .rare
+        .iter_mut()
+        .flat_map(|r| r.live_tmps.iter_mut())
+    {
         remap_tmp(&mut live.tmp);
     }
-
-    op_array.num_tmps = next_id;
-    true
 }
 
 /// Pass 11: Deduplicates identical literals in `op_array.literals`.
@@ -291,8 +526,9 @@ pub(crate) fn compact_literals(op_array: &mut OpArray) -> bool {
     // kind and bits; anything else is equal to nothing), found by its key:
     // comparing each literal with every one kept before it cost a file of
     // a few thousand literals more than the rest of its compilation.
-    let mut first: std::collections::HashMap<LitKey<'_>, u32> =
-        std::collections::HashMap::with_capacity(old_literals.len());
+    // (Fx: the default SipHash was ~4% of the optimizer's time.)
+    let mut first: rustc_hash::FxHashMap<LitKey<'_>, u32> =
+        rustc_hash::FxHashMap::with_capacity_and_hasher(old_literals.len(), Default::default());
 
     for old_val in old_literals {
         let key = LitKey::of(old_val);
@@ -1038,7 +1274,7 @@ fn scalar_array_vars(
         rule_out(cv);
     }
     for f in op_array.decls.functions.borrow().iter() {
-        for u in &f.uses {
+        for u in f.uses() {
             rule_out(u.parent_cv);
         }
     }
@@ -1128,7 +1364,7 @@ pub(crate) fn remove_unused_variables(op_array: &mut OpArray, ctx: &OptContext<'
 
     // Mark closure captures as read
     for f in op_array.decls.functions.borrow().iter() {
-        for u in &f.uses {
+        for u in f.uses() {
             if (u.parent_cv as usize) < num_cvs {
                 read_counts[u.parent_cv as usize] += 1;
             }
@@ -1153,12 +1389,18 @@ pub(crate) fn remove_unused_variables(op_array: &mut OpArray, ctx: &OptContext<'
     // definition).
     let mut tmp_defs = vec![0u32; op_array.num_tmps as usize];
     super::dce::count_defs(op_array, &mut tmp_defs);
+    // (Each worked out in one walk over the ops, not one per assignment:
+    // a walk per assignment made this pass quadratic in the body's size.)
+    let mut init_array = vec![false; tmp_defs.len()];
+    for op in &op_array.ops {
+        if let Op::InitArray { dst } = op {
+            if let Some(slot) = init_array.get_mut(*dst as usize) {
+                *slot = true;
+            }
+        }
+    }
     let array_tmp = |t: u32| {
-        tmp_defs.get(t as usize) == Some(&1)
-            && op_array
-                .ops
-                .iter()
-                .any(|op| matches!(op, Op::InitArray { dst } if *dst == t))
+        tmp_defs.get(t as usize) == Some(&1) && init_array.get(t as usize).copied().unwrap_or(false)
     };
     // A key that is, or may be, the largest int: an append after it
     // throws ("the next element is already occupied").
@@ -1174,15 +1416,28 @@ pub(crate) fn remove_unused_variables(op_array: &mut OpArray, ctx: &OptContext<'
         _ => true,
     };
     // Whether the array built in `t` has every key appended or fixed
-    // below the largest int.
-    let build_keeps_room = |t: u32| {
-        op_array.ops.iter().all(|op| match op {
-            Op::ArrayAdd { arr, key, .. } if *arr == t => {
-                key.as_ref().is_none_or(|k| !may_be_last_key(k))
+    // below the largest int: no `ArrayAdd` into it with a key that may be
+    // the largest int, and no other op building it.
+    let mut no_room = vec![false; tmp_defs.len()];
+    for op in &op_array.ops {
+        let mark = match op {
+            Op::ArrayAdd { arr, key, .. } => {
+                if key.as_ref().is_some_and(|k| may_be_last_key(k)) {
+                    if let Some(slot) = no_room.get_mut(*arr as usize) {
+                        *slot = true;
+                    }
+                }
+                // (For another array, the op is one that builds the
+                // array it names.)
+                super::array_build_tmp(op).filter(|a| a != arr)
             }
-            other => super::array_build_tmp(other).is_none_or(|a| a != t),
-        })
-    };
+            other => super::array_build_tmp(other),
+        };
+        if let Some(slot) = mark.and_then(|a| no_room.get_mut(a as usize)) {
+            *slot = true;
+        }
+    }
+    let build_keeps_room = |t: u32| !no_room.get(t as usize).copied().unwrap_or(false);
     // The variables whose array always has room for an append: every
     // assignment is a literal array without the largest int key or an
     // array built in place with such keys, and every store names such a
@@ -1357,7 +1612,7 @@ pub(crate) fn remove_unused_variables(op_array: &mut OpArray, ctx: &OptContext<'
     // is used some other way (passed to a call, returned, echoed, iterated...)
     // and counts as a read: only writes are listed, so an opcode missing from
     // the list below can never make a live variable look unused.
-    let plain_assign_places: std::collections::HashSet<u32> = op_array
+    let plain_assign_places: rustc_hash::FxHashSet<u32> = op_array
         .ops
         .iter()
         .filter_map(|op| match op {
@@ -1383,6 +1638,61 @@ pub(crate) fn remove_unused_variables(op_array: &mut OpArray, ctx: &OptContext<'
         });
     }
 
+    // The places an op other than a plain assignment reads or writes as a
+    // whole (one walk over the ops, not one per place).
+    let mut read_place = vec![false; op_array.places.len()];
+    for op in &op_array.ops {
+        if let Some(p) = match op {
+            Op::AssignOp { place: p, .. }
+            | Op::IncDec { place: p, .. }
+            | Op::AssignRef { place: p, .. }
+            | Op::MakeRef { place: p, .. }
+            | Op::ListFetchRef { place: p, .. }
+            | Op::Fetch { place: p, .. }
+            | Op::Isset { place: p, .. }
+            | Op::Empty { place: p, .. }
+            | Op::Unset { place: p, .. }
+            | Op::ReturnRef { place: p }
+            | Op::YieldRef { place: p, .. }
+            | Op::ArrayAddRef { place: p, .. }
+            | Op::FeReset { place: Some(p), .. }
+            | Op::IncDecCv { place: p, .. }
+            | Op::AssignOpCv { place: p, .. }
+            | Op::AssignOpDimCv { place: p, .. }
+            | Op::IncDecDimCv { place: p, .. }
+            | Op::FetchDimCv { place: p, .. }
+            | Op::FetchDimsCv { place: p, .. }
+            | Op::IssetDimCv { place: p, .. }
+            | Op::AssignDimCv { place: p, .. }
+            | Op::FetchStaticProp { place: p, .. }
+            | Op::FetchGlobal { place: p, .. }
+            | Op::AssignStaticProp { place: p, .. }
+            | Op::AssignOpStaticProp { place: p, .. }
+            | Op::IssetStaticProp { place: p, .. }
+            | Op::ConcatCv { place: p, .. }
+            | Op::AssignDimsCv { place: p, .. }
+            | Op::AssignOpDimsCv { place: p, .. }
+            | Op::IncDecCvCmpJmp { place: p, .. }
+            | Op::AssignOpCvCmpJmp { place: p, .. }
+            | Op::AssignOpCvJmp { place: p, .. }
+            | Op::FetchObjProp { place: p, .. }
+            | Op::FetchObjPropDim { place: p, .. }
+            | Op::AssignObjProp { place: p, .. }
+            | Op::AssignObjPropDim { place: p, .. }
+            | Op::AssignOpObjProp { place: p, .. }
+            | Op::AssignOpObjPropDim { place: p, .. }
+            | Op::IncDecObjProp { place: p, .. }
+            | Op::IncDecObjPropDim { place: p, .. }
+            | Op::IssetObjProp { place: p, .. }
+            | Op::IssetObjPropDim { place: p, .. } => Some(*p),
+            _ => None,
+        } {
+            if let Some(slot) = read_place.get_mut(p as usize) {
+                *slot = true;
+            }
+        }
+    }
+
     // Count reads from places
     for (pid, place) in op_array.places.iter().enumerate() {
         let pid_u32 = pid as u32;
@@ -1398,61 +1708,7 @@ pub(crate) fn remove_unused_variables(op_array: &mut OpArray, ctx: &OptContext<'
                     *c += 1;
                 }
             } else {
-                for op in &op_array.ops {
-                    match op {
-                        Op::Assign { place: p, .. } if *p == pid_u32 => {
-                            // Plain write
-                        }
-                        Op::AssignOp { place: p, .. }
-                        | Op::IncDec { place: p, .. }
-                        | Op::AssignRef { place: p, .. }
-                        | Op::MakeRef { place: p, .. }
-                        | Op::ListFetchRef { place: p, .. }
-                        | Op::Fetch { place: p, .. }
-                        | Op::Isset { place: p, .. }
-                        | Op::Empty { place: p, .. }
-                        | Op::Unset { place: p, .. }
-                        | Op::ReturnRef { place: p }
-                        | Op::YieldRef { place: p, .. }
-                        | Op::ArrayAddRef { place: p, .. }
-                        | Op::FeReset { place: Some(p), .. }
-                        | Op::IncDecCv { place: p, .. }
-                        | Op::AssignOpCv { place: p, .. }
-                        | Op::AssignOpDimCv { place: p, .. }
-                        | Op::IncDecDimCv { place: p, .. }
-                        | Op::FetchDimCv { place: p, .. }
-                        | Op::FetchDimsCv { place: p, .. }
-                        | Op::IssetDimCv { place: p, .. }
-                        | Op::AssignDimCv { place: p, .. }
-                        | Op::FetchStaticProp { place: p, .. }
-                        | Op::FetchGlobal { place: p, .. }
-                        | Op::AssignStaticProp { place: p, .. }
-                        | Op::AssignOpStaticProp { place: p, .. }
-                        | Op::IssetStaticProp { place: p, .. }
-                        | Op::ConcatCv { place: p, .. }
-                        | Op::AssignDimsCv { place: p, .. }
-                        | Op::AssignOpDimsCv { place: p, .. }
-                        | Op::IncDecCvCmpJmp { place: p, .. }
-                        | Op::AssignOpCvCmpJmp { place: p, .. }
-                        | Op::AssignOpCvJmp { place: p, .. }
-                        | Op::FetchObjProp { place: p, .. }
-                        | Op::FetchObjPropDim { place: p, .. }
-                        | Op::AssignObjProp { place: p, .. }
-                        | Op::AssignObjPropDim { place: p, .. }
-                        | Op::AssignOpObjProp { place: p, .. }
-                        | Op::AssignOpObjPropDim { place: p, .. }
-                        | Op::IncDecObjProp { place: p, .. }
-                        | Op::IncDecObjPropDim { place: p, .. }
-                        | Op::IssetObjProp { place: p, .. }
-                        | Op::IssetObjPropDim { place: p, .. }
-                            if *p == pid_u32 =>
-                        {
-                            used_in_non_plain_assign = true;
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
+                used_in_non_plain_assign |= read_place.get(pid).copied().unwrap_or(false);
                 if used_in_non_plain_assign {
                     if let Some(c) = read_counts.get_mut(cv as usize) {
                         *c += 1;
@@ -1685,7 +1941,7 @@ pub(crate) fn compact_cvs(op_array: &mut OpArray, ctx: &OptContext<'_>) -> bool 
 
     // Closures
     for f in op_array.decls.functions.borrow().iter() {
-        for u in &f.uses {
+        for u in f.uses() {
             if (u.parent_cv as usize) < num_cvs {
                 is_referenced[u.parent_cv as usize] = true;
             }
@@ -1756,4 +2012,123 @@ pub(crate) fn compact_cvs(op_array: &mut OpArray, ctx: &OptContext<'_>) -> bool 
 
     op_array.cv_names = new_cv_names;
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::share_tmps;
+    use crate::opcode::{ArgSrc, Op, OpArray, Operand, TryEntry};
+
+    fn code(ops: Vec<Op>, num_tmps: u32) -> OpArray {
+        OpArray {
+            ops,
+            num_tmps,
+            ..OpArray::default()
+        }
+    }
+
+    fn mv(dst: u32) -> Op {
+        Op::Move {
+            src: Operand::Lit(0),
+            dst,
+        }
+    }
+
+    #[test]
+    fn disjoint_temporaries_share_a_slot() {
+        let mut oa = code(
+            vec![
+                mv(0),
+                Op::Echo(Operand::Tmp(0)),
+                mv(1),
+                Op::Echo(Operand::Tmp(1)),
+            ],
+            2,
+        );
+        assert!(share_tmps(&mut oa));
+        assert_eq!(oa.num_tmps, 1);
+        assert!(matches!(oa.ops[3], Op::Echo(Operand::Tmp(0))));
+        assert!(matches!(oa.ops[2], Op::Move { dst: 0, .. }));
+    }
+
+    #[test]
+    fn overlapping_temporaries_keep_their_slots() {
+        let mut oa = code(
+            vec![
+                mv(0),
+                mv(1),
+                Op::Echo(Operand::Tmp(0)),
+                Op::Echo(Operand::Tmp(1)),
+            ],
+            2,
+        );
+        assert!(!share_tmps(&mut oa));
+        assert_eq!(oa.num_tmps, 2);
+    }
+
+    /// A sent temporary is read at the `DoCall`: the next argument's
+    /// temporary must not take its slot.
+    #[test]
+    fn a_sent_temporary_lives_to_its_call() {
+        let mut oa = code(
+            vec![
+                Op::InitFCall {
+                    name: 0,
+                    fallback: None,
+                    display: 0,
+                },
+                mv(0),
+                Op::Send {
+                    src: ArgSrc::Val(Operand::Tmp(0)),
+                },
+                mv(1),
+                Op::Send {
+                    src: ArgSrc::Val(Operand::Tmp(1)),
+                },
+                Op::DoCall { dst: Some(2) },
+                Op::Echo(Operand::Tmp(2)),
+            ],
+            3,
+        );
+        share_tmps(&mut oa);
+        let (Op::Move { dst: a, .. }, Op::Move { dst: b, .. }) = (&oa.ops[1], &oa.ops[3]) else {
+            panic!("moves");
+        };
+        assert_ne!(a, b);
+    }
+
+    /// A value written before a loop and read inside it lives to the back
+    /// edge: a temporary of the loop body must not take its slot.
+    #[test]
+    fn a_value_live_into_a_loop_lives_to_its_back_edge() {
+        let mut oa = code(
+            vec![
+                mv(0),
+                Op::Echo(Operand::TmpKeep(0)),
+                mv(1),
+                Op::Echo(Operand::Tmp(1)),
+                Op::Jmp(1),
+            ],
+            2,
+        );
+        assert!(!share_tmps(&mut oa));
+        assert_eq!(oa.num_tmps, 2);
+    }
+
+    /// A function that catches keeps every temporary in its own slot.
+    #[test]
+    fn a_function_with_a_try_is_left_alone() {
+        let mut oa = code(
+            vec![
+                mv(0),
+                Op::Echo(Operand::Tmp(0)),
+                mv(1),
+                Op::Echo(Operand::Tmp(1)),
+            ],
+            2,
+        );
+        oa.rare_mut().try_table.push(TryEntry::default());
+        assert!(!share_tmps(&mut oa));
+        assert_eq!(oa.num_tmps, 2);
+    }
 }

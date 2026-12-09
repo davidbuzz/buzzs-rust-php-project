@@ -1,0 +1,24 @@
+a, b0|1--2.5-1-P|x#||
+Warning: Array to string conversion in t.php on line 10
+0, Array|
+a, b1|1--2.5-1-P|x*|ab|TypeError: implode(): Argument #2 ($array) must be of type ?array, string given|
+a, b2|1--2.5-1-P|x#|abab|
+Warning: Array to string conversion in t.php on line 10
+2, Array|
+a, b3|1--2.5-1-P|x*|ababab|TypeError: implode(): Argument #2 ($array) must be of type ?array, string given|
+a, b0|1--2.5-1-P|x#||
+Warning: Array to string conversion in t.php on line 10
+0, Array|
+a, b1|1--2.5-1-P|x*|ab|TypeError: implode(): Argument #2 ($array) must be of type ?array, string given|
+a, b2|1--2.5-1-P|x#|abab|
+Warning: Array to string conversion in t.php on line 10
+2, Array|
+a, b3|1--2.5-1-P|x*|ababab|TypeError: implode(): Argument #2 ($array) must be of type ?array, string given|
+a, b0|1--2.5-1-P|x#||
+Warning: Array to string conversion in t.php on line 10
+0, Array|
+a, b1|1--2.5-1-P|x*|ab|TypeError: implode(): Argument #2 ($array) must be of type ?array, string given|
+a, b2|1--2.5-1-P|x#|abab|
+Warning: Array to string conversion in t.php on line 10
+2, Array|
+a, b3|1--2.5-1-P|x*|ababab|TypeError: implode(): Argument #2 ($array) must be of type ?array, string given|

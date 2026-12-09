@@ -82,9 +82,11 @@ fn only_call_shapes_without_an_error_path_skip_the_frame() {
     // strpos: offsets outside the haystack throw, "1" is coerced; trim: a
     // `..` range can warn; dirname: levels below 1 throw; in_array: loose
     // comparisons with objects (or over long haystacks) and non-scalar
-    // needles; str_replace: growing replacements reserve memory first
-    // (an array of search strings no shorter than the replacement is
-    // frameless), and an array subject is the framed call's;
+    // needles; str_replace: string arguments (a growing replacement too,
+    // when it fits the memory limit) and an array of search strings no
+    // shorter than the replacement run the handler frameless (the direct
+    // leaf answers only for the built-in handler, not this probe's); an
+    // array subject is the framed call's;
     // strtr: a null `$to` is coerced (an array of scalar replacements
     // without an empty key is frameless);
     // dynamic calls and named arguments always push the frame. Calls the VM
@@ -93,15 +95,29 @@ fn only_call_shapes_without_an_error_path_skip_the_frame() {
     // with a character list holding no `..` range, and `strtolower()` of
     // one string (`frameless_inline`, `quick_eval`, `quick_eval_2`),
     // `in_array()` of the shapes it accepts (`Vm::frameless_two`: `1` or
-    // nothing where it had no frame), `strpos()` once its name is in the
-    // run-time cache (`1`, and nothing for `false`: the first call, which
-    // fills the cache, has its handler run frameless), and
+    // nothing where it had no frame), `strpos()` and `trim()` once the
+    // name is in the call site's run-time cache (`1`, and nothing for
+    // `false`; each site has its own, as each literal is its own: a
+    // site's first call, which fills it, has its handler run frameless),
+    // and
     // `is_numeric()` of an array, which is not a frameless shape but takes
     // the one-argument builtin fast path (`fast_builtin_eval`: `false`,
     // echoed as ""). Neither pushes a frame.
     assert_eq!(
         output(vm, &sink, status),
-        "F1B1BB\naaaaBB\nFFFBB\n1BB1B1B\nFBFB\nFFB\nFFBB\naBF\nAB65B\nFB\nB\nB\n"
+        "FFFBFBB
+aFFFBB
+FFFBB
+1BB1B1B
+FFFB
+FFB
+FFBB
+aBF
+AB65B
+FB
+B
+B
+"
     );
 }
 

@@ -25,7 +25,7 @@ pub(crate) const SKIP_INITIALIZATION_ON_SERIALIZE: i64 = 8;
 pub(crate) const SKIP_DESTRUCTOR: i64 = 16;
 
 fn info(o: &Obj) -> Option<LazyInfo> {
-    object::data(o).lazy.borrow().as_deref().cloned()
+    object::data(o).lazy().borrow().as_deref().cloned()
 }
 
 /// `zend_object_is_lazy() && !zend_lazy_object_initialized()`.
@@ -36,7 +36,7 @@ pub(crate) fn is_uninit(o: &Obj) -> bool {
 /// Whether slot `slot` of `o` is lazy.
 fn slot_is_lazy(o: &Obj, slot: usize) -> bool {
     object::data(o)
-        .lazy
+        .lazy()
         .borrow()
         .as_ref()
         .is_some_and(|i| !i.initialized && i.lazy_slots.get(slot).copied().unwrap_or(false))
@@ -114,14 +114,14 @@ fn set_info(o: &Obj, i: Option<LazyInfo>) {
     // stored, cleared only once the old state has been dropped (its drop
     // may run code that reads the object's properties).
     d.flags.set(d.flags.get() | oflags::LAZY);
-    *d.lazy.borrow_mut() = i.map(Box::new);
-    if d.lazy.borrow().is_none() {
+    d.set_lazy(i.map(Box::new));
+    if d.lazy_is_none() {
         d.flags.set(d.flags.get() & !oflags::LAZY);
     }
 }
 
 fn with_info(o: &Obj, f: impl FnOnce(&mut LazyInfo)) {
-    if let Some(i) = object::data(o).lazy.borrow_mut().as_deref_mut() {
+    if let Some(i) = object::data(o).lazy().borrow_mut().as_deref_mut() {
         f(i);
     }
 }
@@ -501,7 +501,7 @@ fn make_lazy(
 /// left (`zend_lazy_object_decr_lazy_props` + `zend_lazy_object_realize`).
 fn after_slot_unmarked(o: &Obj) {
     let done = object::data(o)
-        .lazy
+        .lazy()
         .borrow()
         .as_ref()
         .is_some_and(|i| !i.initialized && !i.lazy_slots.iter().any(|x| *x));

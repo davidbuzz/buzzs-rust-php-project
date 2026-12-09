@@ -241,7 +241,13 @@ fn with_snapshot<R>(t: TypeId, f: impl FnOnce(Option<&TraverseFn>) -> R) -> Opti
                 let mut snap = cell.try_borrow_mut().ok()?;
                 // (Read under the lock: a registration is not missed.)
                 snap.0 = GENERATION.load(Ordering::Acquire);
-                snap.1.clone_from(&reg);
+                // The copy of a table registered at MINIT, kept for the
+                // thread's life: persistent, as php-src's handler tables
+                // are, so the first object with native state a request
+                // frees does not leave it in `memory_get_usage()`
+                // (ext/openssl/tests/bug79881.phpt). Only the table's own
+                // block moves here; the clones are `Arc` count bumps.
+                php_memlimit::persistent(|| snap.1.clone_from(&reg));
             }
             let snap = cell.try_borrow().ok()?;
             Some(f(snap.1.get(&t)))
@@ -434,7 +440,7 @@ impl GcTraverse for FiberData {
     fn gc_traverse(&self, v: &mut GcVisitor<'_>) {
         v.value(&self.callable);
         v.value(&self.ret);
-        for f in &self.frames {
+        for f in self.stacks.iter().flat_map(crate::vm::FrameStack::iter) {
             frame(v, f);
         }
     }

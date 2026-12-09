@@ -144,7 +144,7 @@ impl FnRef {
                         name: ZStr::from("arguments"),
                         by_ref: false,
                         variadic: true,
-                        ty: Some(TypeDecl::mixed()),
+                        ty: Some(Box::new(TypeDecl::mixed())),
                         has_default: false,
                         default_text: None,
                         promote: 0,

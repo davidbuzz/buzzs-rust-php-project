@@ -16,7 +16,6 @@ use crate::object;
 use crate::opcode::FetchMode;
 use crate::vm::{FrameKind, Throw, Vm, VmResult};
 use php_runtime::{ArrayKey, HashTable, Obj, Value, ZArray, ZStr};
-use std::fmt::Write as _;
 use std::rc::Rc;
 
 const PUB: u32 = flags::PUBLIC;
@@ -141,7 +140,7 @@ impl Vm {
     /// expression of a class scope is evaluated (and anything it calls),
     /// the executed location is the expression's declaration.
     pub(crate) fn filename_override(&self) -> Option<(ZStr, u32)> {
-        for f in self.frames.iter().rev() {
+        for f in self.walk_frames() {
             // `zend_lookup_class` clears the override while autoloading.
             if !self.autoloading.is_empty() && self.is_autoloader_frame(f) {
                 return None;
@@ -213,9 +212,7 @@ impl Vm {
 
     /// The executing user-code location ignoring the override.
     fn executed_location_raw(&self) -> Option<(ZStr, u32)> {
-        self.frames
-            .iter()
-            .rev()
+        self.walk_frames()
             .find(|f| !matches!(f.kind(), FrameKind::Builtin | FrameKind::ConstExpr))
             .map(|f| (f.code().filename.clone(), f.line()))
     }
@@ -227,7 +224,7 @@ impl Vm {
         // code is running (e.g. `__toString()` of an uncaught exception).
         let (file, line) = if let Some(o) = self.filename_override() {
             o
-        } else if self.frames.iter().any(|f| f.kind() != FrameKind::Builtin) {
+        } else if self.walk_frames().any(|f| f.kind() != FrameKind::Builtin) {
             self.current_location()
         } else {
             (ZStr::from("[no active file]"), 0)
@@ -250,7 +247,7 @@ impl Vm {
         limit: usize,
     ) -> ZArray {
         let mut out = HashTable::new();
-        let n = self.frames.len();
+        let n = self.chain_len();
         if n == 0 {
             return ZArray::new();
         }
@@ -284,7 +281,7 @@ impl Vm {
             if limit != 0 && count >= limit {
                 break;
             }
-            let f = &self.frames[idx];
+            let f = self.chain_frame(idx);
             if f.kind() == FrameKind::Main
                 || (idx == 0 && !matches!(f.kind(), FrameKind::Function | FrameKind::Builtin))
                 || crate::fiber::ends_backtrace(f)
@@ -307,13 +304,13 @@ impl Vm {
             let prev = (idx > 0).then(|| {
                 let mut pidx = idx - 1;
                 while pidx > 0
-                    && (self.frames[pidx].kind() == FrameKind::ConstExpr
-                        || (self.frames[pidx].kind() == FrameKind::Builtin
-                            && self.frames[pidx].builtin_name().is_none()))
+                    && (self.chain_frame(pidx).kind() == FrameKind::ConstExpr
+                        || (self.chain_frame(pidx).kind() == FrameKind::Builtin
+                            && self.chain_frame(pidx).builtin_name().is_none()))
                 {
                     pidx -= 1;
                 }
-                &self.frames[pidx]
+                self.chain_frame(pidx)
             });
             // `zend_fetch_debug_backtrace`: code an internal function runs
             // directly (`zend_execute`, e.g. zend_test_compile_string()) is a
@@ -557,7 +554,7 @@ impl Vm {
 
     /// `debug_backtrace_get_args`: (named key, value, sensitive) triples.
     fn frame_arg_list(&self, idx: usize) -> Vec<(Option<ZStr>, Value, bool)> {
-        let f = &self.frames[idx];
+        let f = self.chain_frame(idx);
         let mut out = Vec::new();
         if f.kind() == FrameKind::Builtin {
             // `#[\SensitiveParameter]` of native signatures.
@@ -635,7 +632,15 @@ impl Vm {
 
     /// `zend_trace_to_string`.
     pub(crate) fn trace_to_string(&mut self, trace: &ZArray, include_main: bool) -> String {
-        let mut s = String::new();
+        utf8_or_lossy(self.trace_to_bytes(trace, include_main))
+    }
+
+    /// [`Vm::trace_to_string`] as PHP's bytes (file, class and function
+    /// names as they are), built into one buffer as `zend_trace_to_string`
+    /// builds its `smart_str`, with the parameter length limit read once.
+    pub(crate) fn trace_to_bytes(&mut self, trace: &ZArray, include_main: bool) -> Vec<u8> {
+        let maxlen = self.trace_param_max_len();
+        let mut s = Vec::new();
         let mut num = 0;
         for (k, frame) in trace.iter() {
             let Value::Array(fr) = frame.deref() else {
@@ -646,22 +651,31 @@ impl Vm {
                 let _ = self.warning(&format!("Expected array for frame {idx}"));
                 continue;
             };
-            self.build_trace_string(&mut s, &fr, num);
+            self.build_trace_string(&mut s, &fr, num, maxlen);
             num += 1;
         }
         if include_main {
-            let _ = write!(s, "#{num} {{main}}");
+            s.push(b'#');
+            push_int(&mut s, i64::try_from(num).unwrap_or(i64::MAX));
+            s.extend_from_slice(b" {main}");
         }
         s
     }
 
+    /// `EG(exception_string_param_max_len)`.
+    fn trace_param_max_len(&self) -> usize {
+        usize::try_from(self.ini.get_long("zend.exception_string_param_max_len")).unwrap_or(15)
+    }
+
     /// `build_trace_string`.
-    fn build_trace_string(&mut self, s: &mut String, fr: &ZArray, num: usize) {
-        let get = |k: &str| fr.get(&ArrayKey::Str(ZStr::from(k))).map(Value::deref);
-        let _ = write!(s, "#{num} ");
-        match get("file") {
+    fn build_trace_string(&mut self, s: &mut Vec<u8>, fr: &ZArray, num: usize, maxlen: usize) {
+        let get = |k: &[u8]| fr.get_str(k).map(Value::deref);
+        s.push(b'#');
+        push_int(s, i64::try_from(num).unwrap_or(i64::MAX));
+        s.push(b' ');
+        match get(b"file") {
             Some(Value::Str(file)) => {
-                let line = match get("line") {
+                let line = match get(b"line") {
                     Some(Value::Int(l)) => l,
                     Some(_) => {
                         let _ = self.warning("Line is not an int");
@@ -669,109 +683,126 @@ impl Vm {
                     }
                     None => 0,
                 };
-                let _ = write!(s, "{}({line}): ", file.to_string_lossy());
+                s.extend_from_slice(file.as_bytes());
+                s.push(b'(');
+                push_int(s, line);
+                s.extend_from_slice(b"): ");
             }
             Some(_) => {
                 let _ = self.warning("File name is not a string");
-                s.push_str("[unknown file]: ");
+                s.extend_from_slice(b"[unknown file]: ");
             }
-            None => s.push_str("[internal function]: "),
+            None => s.extend_from_slice(b"[internal function]: "),
         }
-        match get("class") {
-            Some(Value::Str(c)) => s.push_str(&object::display_name(&c).to_string_lossy()),
+        match get(b"class") {
+            Some(Value::Str(c)) => s.extend_from_slice(object::display_name(&c).as_bytes()),
             Some(_) => {
                 let _ = self.warning("Value for class is not a string");
-                s.push_str("[unknown]");
+                s.extend_from_slice(b"[unknown]");
             }
             None => {}
         }
         for key in ["type", "function"] {
-            match get(key) {
-                Some(Value::Str(t)) => s.push_str(&t.to_string_lossy()),
+            match get(key.as_bytes()) {
+                Some(Value::Str(t)) => s.extend_from_slice(t.as_bytes()),
                 Some(_) => {
                     let _ = self.warning(&format!("Value for {key} is not a string"));
-                    s.push_str("[unknown]");
+                    s.extend_from_slice(b"[unknown]");
                 }
                 None => {}
             }
         }
-        s.push('(');
-        match get("args") {
-            Some(Value::Array(args)) => {
-                let rendered = self.trace_args_list(&args);
-                s.push_str(&rendered);
-            }
+        s.push(b'(');
+        match get(b"args") {
+            Some(Value::Array(args)) => self.trace_args_into(s, &args, maxlen),
             Some(_) => {
                 let _ = self.warning("args element is not an array");
             }
             None => {}
         }
-        s.push_str(")\n");
+        s.extend_from_slice(b")\n");
     }
 
     /// `build_trace_args_list`: a frame's `args` as `a, b, name: c`.
     pub(crate) fn trace_args_list(&mut self, args: &ZArray) -> String {
-        let mut s = String::new();
-        for (k, a) in args.iter() {
-            if !s.is_empty() {
-                s.push_str(", ");
-            }
-            if let ArrayKey::Str(name) = k {
-                s.push_str(&name.to_string_lossy());
-                s.push_str(": ");
-            }
-            let rendered = self.trace_arg(&a.deref());
-            s.push_str(&rendered);
-        }
-        s
+        let maxlen = self.trace_param_max_len();
+        let mut s = Vec::new();
+        self.trace_args_into(&mut s, args, maxlen);
+        utf8_or_lossy(s)
     }
 
-    #[allow(clippy::many_single_char_names)]
+    /// [`Vm::trace_args_list`] appended to `s`.
+    fn trace_args_into(&mut self, s: &mut Vec<u8>, args: &ZArray, maxlen: usize) {
+        let start = s.len();
+        for (k, a) in args.iter() {
+            if s.len() > start {
+                s.extend_from_slice(b", ");
+            }
+            if let ArrayKey::Str(name) = k {
+                s.extend_from_slice(name.as_bytes());
+                s.extend_from_slice(b": ");
+            }
+            self.trace_arg_into(s, &a.deref(), maxlen);
+        }
+    }
+
     pub(crate) fn trace_arg(&mut self, v: &Value) -> String {
-        let maxlen =
-            usize::try_from(self.ini.get_long("zend.exception_string_param_max_len")).unwrap_or(15);
+        let maxlen = self.trace_param_max_len();
+        let mut s = Vec::new();
+        self.trace_arg_into(&mut s, v, maxlen);
+        utf8_or_lossy(s)
+    }
+
+    /// `smart_str_append_scalar` / the object and resource forms of
+    /// `_build_trace_args`, appended to `s`.
+    fn trace_arg_into(&mut self, s: &mut Vec<u8>, v: &Value, maxlen: usize) {
         match v {
-            Value::Null => "NULL".into(),
-            Value::Bool(true) => "true".into(),
-            Value::Bool(false) => "false".into(),
-            Value::Int(i) => i.to_string(),
+            Value::Null => s.extend_from_slice(b"NULL"),
+            Value::Bool(true) => s.extend_from_slice(b"true"),
+            Value::Bool(false) => s.extend_from_slice(b"false"),
+            Value::Int(i) => push_int(s, *i),
             Value::Float(f) => {
-                let mut s = php_runtime::float::zend_gcvt(
+                let g = php_runtime::float::zend_gcvt(
                     *f,
                     i32::try_from(self.precision).unwrap_or(14).max(1),
                     b'.',
                     b'E',
                 );
-                if f.is_finite() && !s.contains('.') {
-                    s.push_str(".0");
+                s.extend_from_slice(g.as_bytes());
+                if f.is_finite() && !g.contains('.') {
+                    s.extend_from_slice(b".0");
                 }
-                s
             }
             Value::Str(st) => {
                 let b = st.as_bytes();
                 let n = b.len().min(maxlen);
-                let mut s = String::from("'");
-                s.push_str(&escape_bytes(&b[..n]));
+                s.push(b'\'');
+                escape_bytes_into(s, &b[..n]);
                 if b.len() > maxlen {
-                    s.push_str("...");
+                    s.extend_from_slice(b"...");
                 }
-                s.push('\'');
-                s
+                s.push(b'\'');
             }
-            Value::Array(_) => "Array".into(),
+            Value::Array(_) => s.extend_from_slice(b"Array"),
             Value::Object(o) => {
                 let cls = object::class_of(o);
                 if cls.is_enum() {
-                    let case = self
-                        .enum_case_name(o)
-                        .map(|c| c.to_string_lossy())
-                        .unwrap_or_default();
-                    return format!("{}::{case}", cls.name);
+                    s.extend_from_slice(cls.name.as_bytes());
+                    s.extend_from_slice(b"::");
+                    if let Some(c) = self.enum_case_name(o) {
+                        s.extend_from_slice(c.as_bytes());
+                    }
+                    return;
                 }
-                format!("Object({})", object::display_name(&cls.name))
+                s.extend_from_slice(b"Object(");
+                s.extend_from_slice(object::display_name(&cls.name).as_bytes());
+                s.push(b')');
             }
-            Value::Resource(r) => format!("Resource id #{}", r.handle()),
-            Value::Reference(r) => self.trace_arg(&r.get()),
+            Value::Resource(r) => {
+                s.extend_from_slice(b"Resource id #");
+                push_int(s, i64::from(r.handle()));
+            }
+            Value::Reference(r) => self.trace_arg_into(s, &r.get(), maxlen),
         }
     }
 
@@ -820,29 +851,53 @@ fn is_bare_constant(code: &crate::opcode::OpArray) -> bool {
     )
 }
 
-/// `smart_str_append_escaped`.
-pub(crate) fn escape_bytes(b: &[u8]) -> String {
-    let mut s = String::new();
+/// `smart_str_append_escaped`: `b` appended to `s`, control bytes,
+/// `\\` and bytes past 126 escaped.
+fn escape_bytes_into(s: &mut Vec<u8>, b: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     for &c in b {
         if c < 32 || c == b'\\' || c > 126 {
-            s.push('\\');
+            s.push(b'\\');
             match c {
-                b'\n' => s.push('n'),
-                b'\r' => s.push('r'),
-                b'\t' => s.push('t'),
-                0x0c => s.push('f'),
-                0x0b => s.push('v'),
-                b'\\' => s.push('\\'),
-                0x1b => s.push('e'),
+                b'\n' => s.push(b'n'),
+                b'\r' => s.push(b'r'),
+                b'\t' => s.push(b't'),
+                0x0c => s.push(b'f'),
+                0x0b => s.push(b'v'),
+                b'\\' => s.push(b'\\'),
+                0x1b => s.push(b'e'),
                 _ => {
-                    let _ = write!(s, "x{c:02X}");
+                    s.extend_from_slice(&[b'x', HEX[usize::from(c >> 4)], HEX[usize::from(c & 15)]])
                 }
             }
         } else {
-            s.push(c as char);
+            s.push(c);
         }
     }
-    s
+}
+
+/// `n` in decimal, appended to `s`.
+fn push_int(s: &mut Vec<u8>, n: i64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    let mut m = n.unsigned_abs();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + u8::try_from(m % 10).unwrap_or(0);
+        m /= 10;
+        if m == 0 {
+            break;
+        }
+    }
+    if n < 0 {
+        s.push(b'-');
+    }
+    s.extend_from_slice(&buf[i..]);
+}
+
+/// The bytes as a `String`, without a copy when they are UTF-8.
+fn utf8_or_lossy(b: Vec<u8>) -> String {
+    String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 // ----------------------------------------------------------------------
@@ -1023,8 +1078,11 @@ fn observed_trace_as_string(vm: &mut Vm, o: &Obj) -> VmResult<String> {
 }
 
 fn get_trace_as_string(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
-    let s = trace_as_string(vm, &a.this_obj())?;
-    Ok(Value::Str(ZStr::from(s)))
+    let o = a.this_obj();
+    Ok(Value::Str(match read_prop(vm, &o, "trace")? {
+        Value::Array(t) => ZStr::from(vm.trace_to_bytes(&t, true)),
+        _ => ZStr::from("#0 {main}"),
+    }))
 }
 
 /// `Exception::__toString`: the exception and its `previous` chain,

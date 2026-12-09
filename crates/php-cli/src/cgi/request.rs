@@ -276,7 +276,11 @@ thread_local! {
 /// The VM for a `FastCGI` request: the worker's from its earlier requests
 /// when it was made from the same INI settings (module startup runs once
 /// per process, as in php-src), else a new one, set up by `setup`.
-fn worker_vm(cfg: &Config, ini: &[(String, String)], setup: Option<fn(&mut Vm)>) -> PreparedVm {
+pub(crate) fn worker_vm(
+    cfg: &Config,
+    ini: &[(String, String)],
+    setup: Option<fn(&mut Vm)>,
+) -> PreparedVm {
     match WORKER_VM.with(|w| w.borrow_mut().take()) {
         Some((made_from, p)) if made_from.as_slice() == ini => return p,
         Some(old) => {
@@ -321,9 +325,11 @@ pub(crate) fn adopt_worker_vm(kept: KeptVm) {
 /// `php_request_shutdown()` for the worker: its VM goes back to its
 /// start-of-request state for the next request (`Vm::request_reset`, as
 /// `mod_php` and `php -S` do), without the connection's log hook.
-fn keep_worker_vm(ini: Vec<(String, String)>, mut prepared: PreparedVm) {
+pub(crate) fn keep_worker_vm(ini: Vec<(String, String)>, mut prepared: PreparedVm) {
     prepared.vm.log_hook = None;
     prepared.vm.request_reset();
+    // The reset discards every user declaration, the preloaded ones too.
+    php_cli_server::sapi::install_preload(&mut prepared.vm);
     WORKER_VM.with(|w| *w.borrow_mut() = Some((ini, prepared)));
 }
 
@@ -661,6 +667,8 @@ pub(crate) fn new_prepared_vm(cfg: &Config, ini: Vec<(String, String)>) -> Prepa
     let slot = Rc::new(RefCell::new(None));
     let mut vm = Vm::with_extensions(&opts, Box::new(ServerOutput(slot.clone())), &refs);
     configure(&mut vm, cfg);
+    // What `opcache.preload` declared at startup is every request's.
+    php_cli_server::sapi::install_preload(&mut vm);
     vm.register_interrupt_handler(peer_interrupt);
     // After `Vm::activate()`, which resets the connection status: an abort
     // seen before it would be lost.

@@ -188,16 +188,19 @@ pub(crate) fn unnamed_subpats_table(
     out
 }
 
-/// `populate_subpat_array()` (no flags) for a pattern with named groups,
-/// built straight from the recorded offsets of `m`: the table
-/// [`to_zarray`] builds from `php-pcre`'s intermediate [`MatchArray`]. A
-/// named group has its name key just before its numeric key; an unmatched
-/// one never replaces an entry of its name that exists (`add_named`: with
-/// `(?J)` the group that matched wins). `names` is
-/// [`php_pcre::Regex::group_names`]; `utf`: see [`to_zarray`].
+/// `populate_subpat_array()` (no flags, or `PREG_OFFSET_CAPTURE` alone:
+/// `offset_capture`) for a pattern with named groups, built straight from
+/// the recorded offsets of `m`: the table [`to_zarray`] builds from
+/// `php-pcre`'s intermediate [`MatchArray`]. A named group has its name key
+/// just before its numeric key, both holding the same value (with
+/// `offset_capture`, the same `[match, offset]` pair, as `add_offset_pair`
+/// adds a reference to it); an unmatched one never replaces an entry of its
+/// name that exists (`add_named`: with `(?J)` the group that matched wins).
+/// `names` is [`php_pcre::Regex::group_names`]; `utf`: see [`to_zarray`].
 pub(crate) fn named_subpats_table(
     m: MatchRef<'_>,
     names: &[Option<Arc<[u8]>>],
+    offset_capture: bool,
     utf: bool,
 ) -> HashTable {
     let count = m.count();
@@ -205,10 +208,15 @@ pub(crate) fn named_subpats_table(
     let named = names.iter().take(count).filter(|n| n.is_some()).count();
     let mut out = HashTable::with_capacity(count + named + usize::from(mark.is_some()));
     for i in 0..count {
-        let val = Value::Str(match m.group(i) {
+        let s = Value::Str(match m.group(i) {
             Some(bytes) => str_utf(bytes, utf),
             None => ZStr::empty(),
         });
+        let val = if offset_capture {
+            offset_pair(s, m.span(i).map_or(-1, |(start, _)| php_offset(start)))
+        } else {
+            s
+        };
         if let Some(Some(name)) = names.get(i) {
             let key = ArrayKey::Str(str_utf(name, utf));
             if m.span(i).is_some() || !out.contains_key(&key) {
@@ -430,6 +438,47 @@ mod tests {
                         "flags {flags}"
                     );
                 }
+            }
+        }
+    }
+
+    /// The named-group builders must agree with the general `MatchArray`
+    /// path: unmatched middle and trailing groups, duplicate names (`(?J)`,
+    /// where the group that matched wins) and a `(*MARK)` on single matches.
+    #[test]
+    fn named_tables_match_general_path() {
+        let cfg = php_pcre::MatchConfig::default();
+        for pat in [
+            &b"/(?<a>a)(?<x>x)?(b)(?<y>y)?/"[..],
+            &b"/(?J)(?:(?<n>a)|(?<n>b))c/"[..],
+            &b"/(?<w>\\w+)(*MARK:M)/"[..],
+        ] {
+            let re = php_pcre::Regex::compile(pat).unwrap();
+            let num = re.capture_count() + 1;
+            for subject in [&b"zzab abyb bc ac"[..], &b"zzq"[..]] {
+                for flags in [0, PREG_OFFSET_CAPTURE] {
+                    let spans = php_pcre::match_one_spans(&re, &cfg, subject, true, flags, 0);
+                    let oc = flags != 0;
+                    let direct = spans.matches().next().map_or_else(
+                        || ZArray::from(HashTable::new()),
+                        |m| ZArray::from(named_subpats_table(m, re.group_names(), oc, false)),
+                    );
+                    let general = to_zarray(spans.into_outcome().matches.unwrap(), false);
+                    assert_eq!(format!("{direct:?}"), format!("{general:?}"), "one {pat:?}");
+                }
+                let spans = php_pcre::match_all_spans(&re, &cfg, subject, true, 0, 0);
+                if spans.has_marks() {
+                    continue;
+                }
+                let direct = ZArray::from(match_all_named_table(
+                    &spans,
+                    subject,
+                    re.group_names(),
+                    num,
+                    false,
+                ));
+                let general = to_zarray(spans.into_outcome().matches.unwrap(), false);
+                assert_eq!(format!("{direct:?}"), format!("{general:?}"), "all {pat:?}");
             }
         }
     }

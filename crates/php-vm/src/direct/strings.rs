@@ -35,6 +35,27 @@ pub(super) const fn zstr_size(len: usize) -> usize {
 /// The size of a packed array element holding an empty string.
 pub(super) const ELEM_EMPTY: usize = 16 + zstr_size(0);
 
+/// Whether the charset of a call without `$encoding` resolves without
+/// `determine_charset`'s "not supported" warning, worked out once per INI
+/// generation (the fast paths that do not look at the charset need it).
+pub(super) fn default_charset_clean(vm: &Vm) -> bool {
+    thread_local! {
+        static CLEAN: std::cell::Cell<(u64, bool)> = const { std::cell::Cell::new((u64::MAX, false)) };
+    }
+    let generation = vm.ini.generation();
+    let (g, clean) = CLEAN.get();
+    if g == generation {
+        return clean;
+    }
+    let clean = with_default_charset(vm, |hint| {
+        let mut notices = Notices::new();
+        html::determine_charset(hint, false, "htmlspecialchars", &mut notices);
+        notices.is_empty()
+    });
+    CLEAN.set((generation, clean));
+    clean
+}
+
 /// Runs `f` with the charset hint of the INI settings (`get_default_charset()`).
 pub(super) fn with_default_charset<R>(vm: &Vm, f: impl FnOnce(Option<&[u8]>) -> R) -> R {
     let generation = vm.ini.generation();
@@ -617,7 +638,16 @@ fn substr_replace_array(
 
 /// `implode()` and `join()` of an array of strings and integers (ref:
 /// `ext/standard/string.c` `php_implode`).
-fn implode(_vm: &Vm, args: &[&Value]) -> Option<Value> {
+fn implode(vm: &Vm, args: &[&Value]) -> Option<Value> {
+    let r = implode_join(vm, args)?;
+    if let Some(Value::Array(p)) = args.last() {
+        crate::gc::implode_released(p);
+    }
+    Some(r)
+}
+
+/// [`implode`]'s join.
+fn implode_join(_vm: &Vm, args: &[&Value]) -> Option<Value> {
     let empty = ZStr::empty();
     let (glue, pieces) = match args {
         [Value::Array(p)] => (&empty, p),
@@ -720,6 +750,37 @@ fn explode(_vm: &Vm, args: &[&Value]) -> Option<Value> {
         return Some(Value::Array(ZArray::from_list_sized(
             pieces,
             search::split_all(sb, hay).map(|p| Value::Str(ZStr::init_fast(p))),
+        )));
+    }
+    // No separator in the string (a limit of 0 counts as 1): the string
+    // itself, its handle shared, as `php_explode`'s `ZVAL_STR_COPY`.
+    if pieces == 1 && limit >= 0 {
+        return Some(Value::Array(ZArray::from_list_sized(
+            1,
+            std::iter::once(Value::Str(s.clone())),
+        )));
+    }
+    // A positive limit below the number of pieces: `limit - 1` pieces and
+    // the unsplit rest, built to size.
+    if limit > 1 {
+        let count = usize::try_from(limit).ok()?;
+        let (mut pos, mut taken) = (0, 0);
+        let parts = std::iter::from_fn(move || {
+            taken += 1;
+            if taken > count {
+                return None;
+            }
+            if taken == count {
+                return Some(&hay[pos..]);
+            }
+            let at = search::memnstr(&hay[pos..], sb)?;
+            let piece = &hay[pos..pos + at];
+            pos += at + sb.len();
+            Some(piece)
+        });
+        return Some(Value::Array(ZArray::from_list_sized(
+            count,
+            parts.map(|p| Value::Str(ZStr::init_fast(p))),
         )));
     }
     let parts = search::explode_slices(sb, hay, limit).ok()?;

@@ -108,12 +108,36 @@ impl ThreadSignals {
     }
 }
 
+/// The thread's [`ThreadSignals`], which clears [`SAFE_POINT_FLAG`] when
+/// the thread drops it.
+#[cfg(feature = "zts")]
+struct Signals(std::sync::Arc<ThreadSignals>);
+
+#[cfg(feature = "zts")]
+impl std::ops::Deref for Signals {
+    type Target = std::sync::Arc<ThreadSignals>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[cfg(feature = "zts")]
+impl Drop for Signals {
+    fn drop(&mut self) {
+        let _ = SAFE_POINT_FLAG.try_with(|p| p.set(std::ptr::null()));
+    }
+}
+
 #[cfg(feature = "zts")]
 thread_local! {
     /// Per-thread `EG(vm_interrupt)`, `EG(timed_out)`, safe-point flag and
     /// execution timer under ZTS.
-    static THREAD_SIGNALS: std::sync::Arc<ThreadSignals> =
-        std::sync::Arc::new(ThreadSignals::new());
+    static THREAD_SIGNALS: Signals = Signals(std::sync::Arc::new(ThreadSignals::new()));
+    /// The address of this thread's `THREAD_SIGNALS.safe_point` once looked
+    /// up (null before, and again once `THREAD_SIGNALS` is dropped): the
+    /// per-instruction poll ([`safe_point_due`]) reads it without the lazy
+    /// thread-local's state check and the `Arc`'s indirection.
+    static SAFE_POINT_FLAG: Cell<*const AtomicBool> = const { Cell::new(std::ptr::null()) };
 }
 
 #[cfg(feature = "zts")]
@@ -247,8 +271,61 @@ pub(crate) fn safe_point_due() -> bool {
     }
     #[cfg(feature = "zts")]
     {
-        THREAD_SIGNALS.with(|s| s.safe_point.load(Ordering::Relaxed))
+        let p = SAFE_POINT_FLAG.with(Cell::get);
+        if p.is_null() {
+            return safe_point_due_slow();
+        }
+        // SAFETY: `p` is the address of this thread's
+        // `THREAD_SIGNALS.safe_point`, inside the `Arc` that thread-local
+        // holds; `Signals::drop` nulls it before that `Arc` is released.
+        unsafe { (*p).load(Ordering::Relaxed) }
     }
+}
+
+/// The address of the flag [`safe_point_due`] reads, for an executor loop
+/// that polls it after many instructions: looked up once, each poll is
+/// then one load ([`safe_point_due_at`]), where a threaded build's
+/// [`safe_point_due`] looks the thread's flag up again every time. Valid
+/// while the calling thread executes PHP code.
+#[inline]
+pub(crate) fn safe_point_flag() -> *const AtomicBool {
+    #[cfg(not(feature = "zts"))]
+    {
+        &raw const SAFE_POINT.due
+    }
+    #[cfg(feature = "zts")]
+    {
+        let p = SAFE_POINT_FLAG.with(Cell::get);
+        if !p.is_null() {
+            return p;
+        }
+        let _ = safe_point_due_slow();
+        SAFE_POINT_FLAG.with(Cell::get)
+    }
+}
+
+/// [`safe_point_due`] through the flag's address ([`safe_point_flag`]).
+///
+/// # Safety
+/// `flag` is what [`safe_point_flag`] gave on this thread, which is still
+/// executing PHP code.
+#[inline(always)]
+#[allow(clippy::inline_always)] // the executor's per-instruction poll
+pub(crate) unsafe fn safe_point_due_at(flag: *const AtomicBool) -> bool {
+    // SAFETY: the caller's contract.
+    unsafe { (*flag).load(Ordering::Relaxed) }
+}
+
+/// [`safe_point_due`] on a thread that has not looked its flag up yet:
+/// looks it up and records its address.
+#[cfg(feature = "zts")]
+#[cold]
+#[inline(never)]
+fn safe_point_due_slow() -> bool {
+    THREAD_SIGNALS.with(|s| {
+        SAFE_POINT_FLAG.with(|p| p.set(&raw const s.safe_point));
+        s.safe_point.load(Ordering::Relaxed)
+    })
 }
 
 /// Asks for a safe point after the current instruction: called by whoever
@@ -508,7 +585,7 @@ pub(crate) fn arm_timer(seconds: i64, hard: i64) {
     }
     #[cfg(feature = "zts")]
     {
-        let signals = THREAD_SIGNALS.with(std::sync::Arc::clone);
+        let signals = THREAD_SIGNALS.with(|s| std::sync::Arc::clone(s));
         signals.timed_out.store(false, Ordering::Release);
         if seconds <= 0 || seconds > 999_999_999 {
             signals.timer.deadline.store(0, Ordering::Release);
@@ -874,6 +951,65 @@ pub fn sapi_timer_expired() -> bool {
     }
 }
 
+/// The interrupt and timeout flags of the thread that took the handle
+/// ([`interrupt_handle`]), for a helper thread (a connection watch, a
+/// watchdog) to raise. Under `zts` the flags are per thread: the
+/// module-level [`request_interrupt`] and [`sapi_timer_expired`] called
+/// on the helper would flag the helper itself, where no executor looks.
+/// Without `zts` the handle uses the process's flags.
+#[derive(Clone, Debug)]
+pub struct InterruptHandle {
+    #[cfg(feature = "zts")]
+    thread: ThreadSignalHandle,
+}
+
+/// The calling (executing) thread's [`InterruptHandle`].
+#[must_use]
+pub fn interrupt_handle() -> InterruptHandle {
+    InterruptHandle {
+        #[cfg(feature = "zts")]
+        thread: current_signal_handle(),
+    }
+}
+
+impl InterruptHandle {
+    /// [`request_interrupt`] for the handle's thread.
+    pub fn request_interrupt(&self) {
+        #[cfg(feature = "zts")]
+        self.thread.request_interrupt();
+        #[cfg(not(feature = "zts"))]
+        request_interrupt();
+    }
+
+    /// [`sapi_timer_expired`] for the handle's thread.
+    pub fn sapi_timer_expired(&self) -> bool {
+        #[cfg(feature = "zts")]
+        {
+            self.thread.sapi_timer_expired()
+        }
+        #[cfg(not(feature = "zts"))]
+        {
+            sapi_timer_expired()
+        }
+    }
+
+    /// [`timeout_pending`] for the handle's thread.
+    #[must_use]
+    pub fn timeout_pending(&self) -> bool {
+        #[cfg(feature = "zts")]
+        {
+            self.thread
+                .0
+                .upgrade()
+                .is_some_and(|s| s.timed_out.load(Ordering::Acquire))
+        }
+        #[cfg(not(feature = "zts"))]
+        {
+            timeout_pending()
+        }
+    }
+}
+
 /// Whether a flagged timeout still waits for the executor (`EG(timed_out)`).
 #[inline(never)]
 pub fn timeout_pending() -> bool {
@@ -1022,6 +1158,25 @@ pub(crate) fn set_time_limit(vm: &mut Vm, a: &mut crate::func::Args) -> VmResult
 
 #[cfg(test)]
 mod tests {
+    /// A handle taken on one thread raises that thread's flags when used
+    /// from another (under `zts` the module functions would flag the caller).
+    #[test]
+    fn interrupt_handle_flags_its_own_thread() {
+        super::clear_interrupt();
+        let h = super::interrupt_handle();
+        std::thread::spawn(move || {
+            h.request_interrupt();
+            assert!(h.sapi_timer_expired());
+            assert!(h.timeout_pending());
+            assert!(!h.sapi_timer_expired(), "still unhandled");
+        })
+        .join()
+        .unwrap();
+        assert!(super::timeout_pending());
+        super::clear_interrupt();
+        assert!(!super::timeout_pending());
+    }
+
     #[cfg(not(feature = "zts"))]
     use super::INTERRUPT;
     use super::{

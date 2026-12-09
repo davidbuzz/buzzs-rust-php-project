@@ -145,29 +145,17 @@ fn with_hit_obj<R>(
         }
     };
     let od = object::data(obj);
-    if Rc::as_ptr(&od.class) as usize != hit.class
-        || !od.lazy.try_borrow().is_ok_and(|l| l.is_none())
-    {
+    if Rc::as_ptr(&od.class) as usize != hit.class || !od.lazy_unborrowed_none() {
         return None;
     }
     access(od)
 }
 
-/// `ZVAL_COPY` of a property or operand value: scalars are copied, and
-/// strings, arrays and objects get their handle's count incremented,
-/// inline, without the out-of-line `Value::clone` call.
+/// `ZVAL_COPY` of a property or operand value: `Value::clone`, the 16
+/// bytes and one test for a count to raise (no dispatch on the tag).
 #[inline(always)]
 fn copy_value(v: &Value) -> Value {
-    match v {
-        Value::Null => Value::Null,
-        Value::Bool(b) => Value::Bool(*b),
-        Value::Int(i) => Value::Int(*i),
-        Value::Float(x) => Value::Float(*x),
-        Value::Str(s) => Value::Str(s.clone()),
-        Value::Array(a) => Value::Array(a.clone()),
-        Value::Object(o) => Value::Object(o.clone()),
-        other => other.clone(),
-    }
+    v.clone()
 }
 
 /// Whether `v` may be stored as-is in the property `hit` describes: an
@@ -217,9 +205,7 @@ fn hit_data<'a>(f: &'a Frame, hit: &Hit) -> Option<&'a ObjectData> {
         }
     };
     let od = object::data(obj);
-    if Rc::as_ptr(&od.class) as usize != hit.class
-        || !od.lazy.try_borrow().is_ok_and(|l| l.is_none())
-    {
+    if Rc::as_ptr(&od.class) as usize != hit.class || !od.lazy_unborrowed_none() {
         return None;
     }
     Some(od)
@@ -388,15 +374,33 @@ fn read_dim_hit(f: &Frame, pid: PlaceId, dim: Operand) -> Option<Value> {
     let v = match slots.get(slot)? {
         Some(Value::Array(a)) => elem_copy(a, key),
         Some(Value::Reference(r)) => elem_copy_ref(r, key),
+        // `$this->str[$i]` (`zend_fetch_dimension_str`): an int offset
+        // inside the string, counted from its end when negative, is the
+        // one-byte string there. A string offset and one out of range
+        // (which warn) are the general path's.
+        Some(Value::Str(st)) => match key {
+            super::DimRef::Int(i) => str_offset(st, i),
+            super::DimRef::Str(_) => None,
+        },
         _ => None,
     };
     drop(slots);
     v
 }
 
-/// Writes a copy of `v` (not a reference) over `dest`, variant by variant:
-/// a scalar is two stores, where moving a `Value` of unknown variant
-/// through an `Option` copied it byte-wise across the stack three times.
+/// The byte of `s` at offset `i` as a one-byte string, `i < 0` counted
+/// from the end; `None` outside the string.
+#[inline]
+fn str_offset(s: &ZStr, i: i64) -> Option<Value> {
+    let b = s.as_bytes();
+    let len = i64::try_from(b.len()).ok()?;
+    let at = if i < 0 { i + len } else { i };
+    let at = usize::try_from(at).ok()?;
+    b.get(at).map(|&c| Value::Str(ZStr::from_byte(c)))
+}
+
+/// Writes a copy of `v` (not a reference) over `dest` (`ZVAL_COPY`: the
+/// 16 bytes and one test for a count to raise).
 ///
 /// # Safety
 /// `dest` is valid for writes and holds nothing that needs dropping.
@@ -404,13 +408,7 @@ fn read_dim_hit(f: &Frame, pid: PlaceId, dim: Operand) -> Option<Value> {
 unsafe fn write_copy(dest: *mut Value, v: &Value) {
     // SAFETY: the caller's contract.
     unsafe {
-        match v {
-            Value::Null => dest.write(Value::Null),
-            Value::Bool(b) => dest.write(Value::Bool(*b)),
-            Value::Int(i) => dest.write(Value::Int(*i)),
-            Value::Float(x) => dest.write(Value::Float(*x)),
-            other => dest.write(other.clone()),
-        }
+        dest.write(v.clone());
     }
 }
 
@@ -422,13 +420,7 @@ unsafe fn write_copy(dest: *mut Value, v: &Value) {
 unsafe fn write_copy_some(dest: *mut Option<Value>, v: &Value) {
     // SAFETY: the caller's contract.
     unsafe {
-        match v {
-            Value::Null => dest.write(Some(Value::Null)),
-            Value::Bool(b) => dest.write(Some(Value::Bool(*b))),
-            Value::Int(i) => dest.write(Some(Value::Int(*i))),
-            Value::Float(x) => dest.write(Some(Value::Float(*x))),
-            other => dest.write(Some(other.clone())),
-        }
+        dest.write(Some(v.clone()));
     }
 }
 
@@ -2241,7 +2233,7 @@ impl Vm {
         if self.assign_op_obj_prop_fast(place, op, val, dst) {
             return Ok(Flow::Next);
         }
-        let v = self.read(val)?;
+        let v = self.read_assign_op_value(place, op, val)?;
         let r = if op == BinaryOp::Concat {
             match self.prop_cache_concat(place, &v) {
                 Some(r) => r,
@@ -2270,7 +2262,7 @@ impl Vm {
             return Ok(Flow::Next);
         }
         let key = self.peek_dim_key(dim);
-        let v = self.read(val)?;
+        let v = self.read_assign_op_value(place, op, val)?;
         let r = if let Some(key) = key {
             match self.prop_cache_assign_op_elem(place, &key, op, &v) {
                 Some(r) => {
@@ -2750,7 +2742,7 @@ fn read_tail_hit(f: &Frame, idx: usize, lit: u32, obj: &Obj) -> Option<Value> {
         }
         (e.slot as usize, e.flags)
     };
-    if !od.lazy.try_borrow().is_ok_and(|l| l.is_none()) {
+    if !od.lazy_unborrowed_none() {
         return None;
     }
     let dyn_prop = if flags & PC_DYN == 0 {
@@ -2875,7 +2867,7 @@ fn tail_hit(f: &Frame, idx: usize, lit: u32, obj: &Obj, want: u16) -> Option<Hit
             flags: e.flags,
         }
     };
-    if !od.lazy.try_borrow().is_ok_and(|l| l.is_none()) {
+    if !od.lazy_unborrowed_none() {
         return None;
     }
     Some(hit)

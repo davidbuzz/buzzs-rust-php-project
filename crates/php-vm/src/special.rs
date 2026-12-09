@@ -1173,7 +1173,7 @@ impl Vm {
 /// ([`crate::call::fast_eval`]). `arg` already has the shape
 /// [`frameless_args`] accepts for `class`; `None` for every other call.
 #[inline]
-fn frameless_inline(name: &[u8], class: u32, arg: Option<&Value>) -> Option<Value> {
+pub(crate) fn frameless_inline(name: &[u8], class: u32, arg: Option<&Value>) -> Option<Value> {
     match (class, arg?) {
         (fl::ABS, Value::Int(i)) if *i != i64::MIN => Some(Value::Int(i.abs())),
         (fl::ABS, Value::Float(x)) => Some(Value::Float(x.abs())),
@@ -2423,7 +2423,7 @@ impl Vm {
         let size = (code.literals.len() + code.ops.len()).max(slot + 1);
         let mut cache = code.fcall_cache.borrow_mut();
         if cache.len() <= slot {
-            crate::rtcache::grow_slots(&mut cache, size, || None);
+            crate::rtcache::grow_box(&mut cache, size, || None);
         }
         cache[slot] = Some(crate::opcode::CachedFunc::new(&func));
         Some(func)
@@ -2458,7 +2458,26 @@ impl Vm {
             return None;
         }
         let frame = self.frames.last_mut()?;
-        if frame.symtab_attached() {
+        // A frame with a symbol table (file-level code, `compact()`,
+        // `$$name`) keeps its variables there too, but a variable's own
+        // slot is what ordinary reads take (`Vm::read_cv`) and what the
+        // table is brought up to date from (`Frame::sync_cvs_to_symtab`).
+        // Only an empty slot may stand for a value held in the table
+        // alone (`clear_cv_for_symtab_slot`): with every variable argument
+        // defined in its slot, the in-place call reads what the generic
+        // `SEND`s would, and its result goes to a temporary.
+        if frame.symtab_attached()
+            && !fc.vals[..usize::from(fc.argc).min(3)]
+                .iter()
+                .all(|v| match *v {
+                    Operand::Cv(cv) => frame
+                        .slots
+                        .cvs()
+                        .get(cv as usize)
+                        .is_some_and(|s| s.get().is_some()),
+                    _ => true,
+                })
+        {
             return None;
         }
         // The builtin's handle straight from its cache entry, tested

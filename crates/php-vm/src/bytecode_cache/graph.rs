@@ -212,13 +212,10 @@ impl<'w> Encoder<'w> {
             num_iters,
             num_finally,
             num_statics,
-            static_vars,
-            try_table,
-            live_tmps,
+            rare,
             filename,
             strict_types,
             decls,
-            dropped_tmps,
             lowered: _,
             cv_index: _,
         } = data;
@@ -231,13 +228,14 @@ impl<'w> Encoder<'w> {
         self.w.u32(*num_iters);
         self.w.u32(*num_finally);
         self.w.u32(*num_statics);
-        static_vars.encode(self.w)?;
-        try_table.encode(self.w)?;
-        live_tmps.encode(self.w)?;
+        let rare = rare.as_deref().cloned().unwrap_or_default();
+        rare.static_vars.encode(self.w)?;
+        rare.try_table.encode(self.w)?;
+        rare.live_tmps.encode(self.w)?;
         self.w.zstr(filename);
         self.w.bool(*strict_types);
         self.table(decls);
-        dropped_tmps.encode(self.w)?;
+        rare.dropped_tmps.encode(self.w)?;
         Ok(())
     }
 
@@ -255,11 +253,11 @@ impl<'w> Encoder<'w> {
         self.code(&f.code)?;
         self.w.u32(f.line_start);
         self.w.u32(f.line_end);
-        f.doc_comment.encode(self.w)?;
-        f.uses.encode(self.w)?;
+        f.doc_comment().cloned().encode(self.w)?;
+        f.uses().to_vec().encode(self.w)?;
         f.class_name.encode(self.w)?;
-        self.attributes(&f.attributes)?;
-        f.hook_prop.encode(self.w)
+        self.attributes(f.attributes())?;
+        f.hook_prop().cloned().encode(self.w)
     }
 
     fn opt_function(&mut self, f: Option<&Rc<UserFunction>>) -> EResult {
@@ -499,7 +497,7 @@ impl<'r, 'a> Decoder<'r, 'a> {
             units.push(Rc::new(self.unit()?));
         }
         let n = self.r.count()?;
-        let mut halt_offsets = HashMap::new();
+        let mut halt_offsets = HashMap::default();
         for _ in 0..n {
             let file = self.r.zstr()?;
             halt_offsets.insert(file, self.r.i64()?);
@@ -517,7 +515,7 @@ impl<'r, 'a> Decoder<'r, 'a> {
             aliases,
             units,
             halt_offsets,
-            parsed_sources: HashMap::new(),
+            parsed_sources: HashMap::default(),
             info: Rc::new(info),
         })
     }
@@ -620,16 +618,28 @@ impl<'r, 'a> Decoder<'r, 'a> {
             num_iters: self.r.u32()?,
             num_finally: self.r.u32()?,
             num_statics: self.r.u32()?,
-            static_vars: Vec::decode(self.r)?,
-            try_table: Vec::decode(self.r)?,
-            live_tmps: Vec::decode(self.r)?,
+            rare: Some(Box::new(crate::opcode::OpArrayRare {
+                static_vars: Vec::decode(self.r)?,
+                try_table: Vec::decode(self.r)?,
+                live_tmps: Vec::decode(self.r)?,
+                dropped_tmps: Vec::new(),
+            })),
             filename: self.r.zstr()?,
             strict_types: self.r.bool()?,
             decls: self.table()?,
-            dropped_tmps: Vec::decode(self.r)?,
             lowered: crate::exec::tape::Lowered::default(),
             cv_index: std::cell::OnceCell::new(),
         };
+        // `dropped_tmps` follows the declarations in the stream.
+        let dropped_tmps: Vec<u32> = Vec::decode(self.r)?;
+        if let Some(r) = code.rare.take() {
+            code.rare = crate::opcode::OpArrayRare::boxed(
+                r.static_vars,
+                r.try_table,
+                r.live_tmps,
+                dropped_tmps,
+            );
+        }
         if code.lines.len() != code.ops.len() {
             return Err(DecodeError("line table does not match ops"));
         }
@@ -644,21 +654,31 @@ impl<'r, 'a> Decoder<'r, 'a> {
         if let Some(f) = self.functions.lookup(id)? {
             return Ok(f);
         }
+        let class_name;
         let f = Rc::new(UserFunction {
             name: self.r.zstr()?,
-            params: self.params()?,
+            params: Rc::from(self.params()?),
             required: self.r.u32()?,
             return_type: Option::decode(self.r)?,
             flags: self.r.u32()?,
             code: self.code()?,
             line_start: self.r.u32()?,
             line_end: self.r.u32()?,
-            doc_comment: Option::decode(self.r)?,
             statics: RefCell::new(Vec::new()),
-            uses: Vec::decode(self.r)?,
-            class_name: Option::decode(self.r)?,
-            attributes: self.attributes()?,
-            hook_prop: Option::decode(self.r)?,
+            // (Read in the stream's order: `class_name` between the uses
+            // and the attributes.)
+            doc_comment: Option::decode(self.r)?,
+            extra: {
+                let uses = Vec::decode(self.r)?.into_boxed_slice();
+                class_name = Option::decode(self.r)?;
+                crate::func::FnExtra {
+                    uses,
+                    attributes: self.attributes()?.into_boxed_slice(),
+                    hook_prop: Option::decode(self.r)?,
+                }
+                .boxed()
+            },
+            class_name,
             call_shape: crate::func::CallShape::default(),
         });
         Ok(self.functions.fill(id, f))
@@ -736,8 +756,10 @@ impl<'r, 'a> Decoder<'r, 'a> {
         let n = self.r.count()?;
         let mut methods = prealloc(n);
         for _ in 0..n {
+            let name = self.r.zstr()?;
             methods.push(MethodDecl {
-                name: self.r.zstr()?,
+                lc_name: name.to_ascii_lowercase(),
+                name,
                 func: self.function()?,
                 flags: self.r.u32()?,
             });

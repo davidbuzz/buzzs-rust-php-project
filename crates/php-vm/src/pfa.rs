@@ -209,7 +209,7 @@ impl Vm {
                 name: ZStr::from("arguments"),
                 by_ref: false,
                 variadic: true,
-                ty: Some(crate::types::TypeDecl::mixed()),
+                ty: Some(Box::new(crate::types::TypeDecl::mixed())),
                 has_default: false,
                 default_text: None,
                 promote: 0,
@@ -560,7 +560,7 @@ impl Vm {
         if func.is_user() {
             if let Func::User(uf) = &func {
                 if uf
-                    .attributes
+                    .attributes()
                     .iter()
                     .any(|a| a.name.eq_ignore_ascii_case(b"NoDiscard"))
                 {
@@ -789,14 +789,14 @@ impl Vm {
                 if let Func::User(function) = &data.func {
                     if let Some(inner_name) = &names.inner {
                         data.partial_inner = function
-                            .uses
+                            .uses()
                             .iter()
                             .find(|capture| capture.name.as_bytes() == inner_name.as_bytes())
                             .map(|capture| capture.cv);
                     }
                     if let Func::User(original) = &func {
                         let attributes: Vec<_> = original
-                            .attributes
+                            .attributes()
                             .iter()
                             .filter(|attribute| attribute.name.eq_ignore_ascii_case(b"NoDiscard"))
                             .cloned()
@@ -812,13 +812,16 @@ impl Vm {
                                 code: function.code.clone(),
                                 line_start: function.line_start,
                                 line_end: function.line_end,
-                                doc_comment: function.doc_comment.clone(),
                                 statics: std::cell::RefCell::new(statics),
-                                uses: function.uses.clone(),
                                 class_name: function.class_name.clone(),
-                                attributes,
-                                hook_prop: function.hook_prop.clone(),
                                 call_shape: crate::func::CallShape::default(),
+                                doc_comment: function.doc_comment().cloned(),
+                                extra: crate::func::FnExtra {
+                                    uses: function.uses().into(),
+                                    attributes: attributes.into(),
+                                    hook_prop: function.hook_prop().cloned(),
+                                }
+                                .boxed(),
                             }));
                         }
                     }
@@ -928,6 +931,7 @@ impl Vm {
             ct_constants: Some(self.ct_constants()),
             stack_limit: None,
             user_opcodes: Vec::new(),
+            dumped: dump_level.is_some(),
             optimization_level: dump_level.unwrap_or(0),
         };
         let compiled = crate::compiler::compile(&program, Rc::from(src), opts);

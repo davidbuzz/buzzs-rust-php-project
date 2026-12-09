@@ -1,0 +1,53 @@
+int(1)
+int(1)
+int(2)
+array(3) {
+  [0]=>
+  int(1)
+  [1]=>
+  int(2)
+  [2]=>
+  int(3)
+}
+int(1)
+string(1) "1"
+string(2) "a!"
+string(2) "a!"
+NULL
+int(1)
+int(2)
+int(2)
+array(3) {
+  [0]=>
+  int(1)
+  [1]=>
+  int(2)
+  [2]=>
+  int(3)
+}
+int(1)
+string(1) "1"
+string(2) "a!"
+string(2) "a!"
+NULL
+int(1)
+int(3)
+int(2)
+array(3) {
+  [0]=>
+  int(1)
+  [1]=>
+  int(2)
+  [2]=>
+  int(3)
+}
+int(1)
+string(1) "1"
+string(2) "a!"
+string(2) "a!"
+NULL
+object(stdClass)#1 (1) {
+  ["p"]=>
+  string(4) "xyyy"
+}
+gbad(): Return value must be of type int, array returned

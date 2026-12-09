@@ -6,14 +6,13 @@
 //! fiber can suspend from anywhere: nested user calls, internal callbacks
 //! (`array_map`), generators, destructors, `__get`, ...
 //!
-//! The VM frame stack (`vm.frames`) is shared. While a fiber runs, its
-//! frames sit on top of the resumer's frames starting at a fixed index
-//! `base` (indices held by the interpreter loops on the fiber's native stack
-//! must stay valid across suspensions). When the resumer's stack is
-//! shallower than `base`, invisible filler frames pad it; when it is deeper,
-//! the frames just above `{main}` are set aside for the duration of the run
-//! (they only matter for backtraces). On suspension the fiber's frames are
-//! moved into the fiber object and the resumer's frames are restored.
+//! Each fiber also has a VM frame stack of its own (php-src's fiber VM
+//! stack). Resuming it swaps it in as `vm.frames` and keeps the resumer's
+//! stack in `vm.resumers` (php-src links the fiber's bottom frame to the
+//! resumer's frame, `stack_bottom->prev_execute_data`); suspending swaps
+//! back and keeps the fiber's stack in the fiber object. Frames never move
+//! within a stack, so the indices the interpreter loops on the fiber's
+//! native stack hold stay valid across suspensions.
 //!
 //! Destroying a suspended fiber (`zend_fiber_object_destroy`) resumes it
 //! with an uncatchable "graceful exit" exception that runs `finally` blocks
@@ -26,7 +25,7 @@ use crate::class::{cflags, Class};
 use crate::func::{flags, Args};
 use crate::object;
 use crate::observer::FiberContext;
-use crate::vm::{Frame, FrameKind, PendingCall, Throw, Vm, VmResult};
+use crate::vm::{Frame, FrameKind, FrameStack, PendingCall, Throw, Vm, VmResult};
 use php_runtime::{Obj, Value, ZStr};
 use stack::{Coroutine, StackError, Suspender};
 use std::cell::RefCell;
@@ -84,12 +83,9 @@ pub struct FiberData {
     co: Option<Rc<Coroutine>>,
     /// Switches back to the resumer (valid while `co` lives).
     suspender: Option<Suspender>,
-    /// The fiber's frames while it is suspended, in their boxes
-    /// (`FrameStack`): a switch moves pointers.
-    #[allow(clippy::vec_box)] // as `FrameStack`'s own
-    pub frames: Vec<Box<Frame>>,
-    /// Index of the fiber's first frame in `vm.frames`.
-    pub base: usize,
+    /// The fiber's frame stack while it is suspended, followed by those of
+    /// the fibers suspended with it (`nested`), in the order they run.
+    pub stacks: Vec<FrameStack>,
     /// `vm.depth` of the fiber's native stack while suspended.
     depth: u32,
     /// `EG(error_reporting)` of the fiber while suspended (part of the VM
@@ -127,8 +123,7 @@ impl FiberData {
             destroyed: false,
             co: None,
             suspender: None,
-            frames: Vec::new(),
-            base: 0,
+            stacks: Vec::new(),
             depth: 0,
             error_reporting: 0,
             transfer: None,
@@ -144,10 +139,6 @@ impl FiberData {
 fn with<R>(o: &Obj, f: impl FnOnce(&mut FiberData) -> R) -> Option<R> {
     object::internal::<FiberData, R>(o, f)
 }
-
-/// Extra room left below a fiber's frames so that it can later be resumed
-/// from a deeper call stack without hiding frames from backtraces.
-const SLACK: usize = 32;
 
 /// `ZEND_FIBER_DEFAULT_C_STACK_SIZE`.
 const DEFAULT_STACK: usize = 4096 * 512;
@@ -209,18 +200,6 @@ pub(crate) fn create_graceful_exit() -> Option<Obj> {
     Some(object::new_object(cls, Vec::new()))
 }
 
-/// How the resumer's frames were adjusted to put the fiber's frames at
-/// their base index.
-enum Prefix {
-    /// Nothing to do.
-    Exact,
-    /// `n` filler frames were inserted at `pos`.
-    Fillers { pos: usize, n: usize },
-    /// These frames were removed from index 1.
-    #[allow(clippy::vec_box)] // as `FrameStack`'s own
-    Stash(Vec<Box<Frame>>),
-}
-
 /// The observer view of `fiber`'s context, with `caller` as `fiber->caller`.
 fn context_of(fiber: &Obj, caller: Option<usize>) -> FiberContext {
     let (status, destroyed, threw, kind) = with(fiber, |d| (d.state, d.destroyed, d.threw, d.kind))
@@ -261,93 +240,8 @@ impl Vm {
         }
     }
 
-    /// Indices in `vm.frames` of the first frame of each running fiber,
-    /// outermost first (where php-src's fiber stacks start with their
-    /// `{main}`-like bottom frame, `zend_fiber_execute`).
-    #[must_use]
-    pub fn running_fiber_bases(&self) -> Vec<usize> {
-        self.fibers
-            .iter()
-            .filter_map(|f| with(f, |d| d.base))
-            .collect()
-    }
-
     fn fiber_error(&mut self, msg: &str) -> Throw {
         self.make_throw("FiberError", msg)
-    }
-
-    /// A frame that backtraces skip but whose location is that of `model`.
-    fn filler_frame(&self, model: &Frame) -> Frame {
-        let kind = if model.kind() == FrameKind::Builtin {
-            FrameKind::Builtin
-        } else {
-            FrameKind::ConstExpr
-        };
-        let mut f = Frame::with_vars(self.empty_code.clone(), kind, self.empty_vars.clone(), None);
-        f.set_code(Rc::clone(model.code()));
-        f.set_ip(model.ip());
-        f
-    }
-
-    /// Makes `self.frames.len() == base`, keeping the topmost frame (the
-    /// `Fiber->start()`/`resume()` call) on top.
-    fn fiber_install_prefix(&mut self, base: usize) -> Prefix {
-        let d = self.frames.len();
-        if d == 0 || base < 2 {
-            // Nothing to keep in place: pad (or leave as is).
-            if d < base {
-                let model = self.frames.last().map(|m| self.filler_frame(m));
-                let n = base - d;
-                for _ in 0..n {
-                    let f = match &model {
-                        Some(m) => self.filler_frame(m),
-                        None => Frame::with_vars(
-                            self.empty_code.clone(),
-                            FrameKind::ConstExpr,
-                            self.empty_vars.clone(),
-                            None,
-                        ),
-                    };
-                    self.frames.insert(d.saturating_sub(1), f);
-                }
-                return Prefix::Fillers {
-                    pos: d.saturating_sub(1),
-                    n,
-                };
-            }
-            return Prefix::Exact;
-        }
-        match d.cmp(&base) {
-            std::cmp::Ordering::Equal => Prefix::Exact,
-            std::cmp::Ordering::Less => {
-                let n = base - d;
-                let pos = d - 1;
-                let model_idx = d.saturating_sub(2);
-                let fillers: Vec<Box<Frame>> = (0..n)
-                    .map(|_| Box::new(self.filler_frame(&self.frames[model_idx])))
-                    .collect();
-                self.frames.splice(pos..pos, fillers);
-                Prefix::Fillers { pos, n }
-            }
-            std::cmp::Ordering::Greater => {
-                let n = d - base;
-                Prefix::Stash(self.frames.drain(1..=n).collect())
-            }
-        }
-    }
-
-    fn fiber_restore_prefix(&mut self, p: Prefix) {
-        match p {
-            Prefix::Exact => {}
-            Prefix::Fillers { pos, n } => {
-                let end = (pos + n).min(self.frames.len());
-                self.frames.drain(pos.min(end)..end);
-            }
-            Prefix::Stash(v) => {
-                let at = 1.min(self.frames.len());
-                self.frames.splice(at..at, v);
-            }
-        }
     }
 
     /// `zend_fiber_resume_internal`: switches into `fiber`, passing `input`
@@ -360,13 +254,12 @@ impl Vm {
             let to = context_of(fiber, Some(from.id));
             self.observer_fiber_switch(&from, &to);
         }
-        let Some((co, base, frames, depth, er, nested)) = with(fiber, |d| {
+        let Some((co, stacks, depth, er, nested)) = with(fiber, |d| {
             d.state = FiberState::Running;
             d.transfer = Some(input);
             (
                 d.co.clone(),
-                d.base,
-                std::mem::take(&mut d.frames),
+                std::mem::take(&mut d.stacks),
                 d.depth,
                 d.error_reporting,
                 std::mem::take(&mut d.nested),
@@ -377,8 +270,15 @@ impl Vm {
         let Some(co) = co else {
             return Ok(Value::Null);
         };
-        let prefix = self.fiber_install_prefix(base);
-        self.frames.extend(frames);
+        // The fiber's stack (a new one at the start) becomes the current
+        // one, the resumer's goes on the chain, with the stacks of fibers
+        // suspended together with it between them.
+        let mark = self.resumers.len();
+        let mut stacks = stacks;
+        let top = stacks.pop().unwrap_or_default();
+        let resumer = std::mem::replace(&mut self.frames, top);
+        self.resumers.push(resumer);
+        self.resumers.extend(stacks);
         let saved_depth = std::mem::replace(&mut self.depth, depth);
         let saved_er = std::mem::replace(&mut self.error_reporting, er);
         let active = self.fibers.len();
@@ -397,7 +297,12 @@ impl Vm {
             std::mem::replace(&mut self.native_stack_base, fiber_base),
             std::mem::replace(&mut self.native_stack_size, fiber_stack),
         );
+        // Another stack runs (and, after the switch back, the resumer's
+        // frames may have run without returning to below the global
+        // scope's frame): the `global` bind's proofs lapse.
+        crate::vm::bump_global_scope_epoch();
         let finished = co.resume();
+        crate::vm::bump_global_scope_epoch();
         let updated_base = std::mem::replace(&mut self.native_stack_base, saved_stack.0);
         with(fiber, |d| d.native_stack_base = updated_base);
         self.native_stack_size = saved_stack.1;
@@ -411,19 +316,21 @@ impl Vm {
         };
         let fiber_depth = std::mem::replace(&mut self.depth, saved_depth);
         let fiber_er = std::mem::replace(&mut self.error_reporting, saved_er);
-        let frames = if self.frames.len() > base {
-            self.frames.split_off(base)
-        } else {
-            Vec::new()
-        };
-        self.fiber_restore_prefix(prefix);
+        // Back on the resumer's stack; the fiber's (and those suspended
+        // with it) go into the fiber, without their spare frames.
+        let mut stacks = self.resumers.split_off((mark + 1).min(self.resumers.len()));
+        let resumer = self.resumers.pop().unwrap_or_default();
+        stacks.push(std::mem::replace(&mut self.frames, resumer));
+        for s in &mut stacks {
+            s.drop_spare();
+        }
         let out = with(fiber, |d| {
             if finished {
                 d.state = FiberState::Dead;
                 d.co = None;
                 d.suspender = None;
             } else {
-                d.frames = frames;
+                d.stacks = stacks;
                 d.depth = fiber_depth;
                 d.error_reporting = fiber_er;
                 d.nested = nested;
@@ -560,7 +467,6 @@ impl Vm {
                 let budget = u32::try_from(size / BYTES_PER_LEVEL)
                     .unwrap_or(MAX_DEPTH)
                     .min(MAX_DEPTH);
-                let base = self.frames.len() + SLACK;
                 // Fibers start with the INI error_reporting, not a value
                 // lowered by a `@` around `start()`.
                 let er = match self.ini.get("error_reporting") {
@@ -572,7 +478,6 @@ impl Vm {
                 };
                 with(fiber, |d| {
                     d.co = Some(Rc::new(co));
-                    d.base = base;
                     d.depth = MAX_DEPTH - budget;
                     d.error_reporting = er;
                 });
@@ -614,19 +519,23 @@ fn fiber_body(vm: &mut Vm, s: Suspender, call: PendingCall) {
     };
     // `zend_test_fiber_execute` starts its VM stack with a zeroed frame
     // without `prev_execute_data`: backtraces end inside the fiber.
-    let bottom = (kind == FiberKind::Test).then(|| {
-        vm.frames.push(Frame::with_vars(
-            vm.empty_code.clone(),
-            FrameKind::Main,
-            vm.empty_vars.clone(),
-            None,
-        ));
-        vm.frames.len()
-    });
+    // Any other fiber's stack starts with `zend_fiber_function`'s frame: an
+    // internal frame without a name, which backtraces pass over and which
+    // is the caller of the fiber's callable (its strict types, its scope:
+    // none). It is the first frame of the fiber's own stack.
+    vm.frames.push(Frame::with_vars(
+        vm.empty_code.clone(),
+        if kind == FiberKind::Test {
+            FrameKind::Main
+        } else {
+            FrameKind::Builtin
+        },
+        vm.empty_vars.clone(),
+        None,
+    ));
+    let bottom = vm.frames.len();
     let r = vm.call_pending(call);
-    if let Some(n) = bottom {
-        vm.frames.truncate(n - 1);
-    }
+    vm.frames.truncate(bottom - 1);
     let Some(fiber) = vm.fibers.last().cloned() else {
         return;
     };
@@ -875,7 +784,7 @@ fn gc_traverse(d: &FiberData, v: &mut crate::gc::GcVisitor<'_>) {
         v.pending_call(c);
     }
     v.value(&d.callable);
-    for f in &d.frames {
+    for f in d.stacks.iter().flat_map(FrameStack::iter) {
         v.frame(f);
     }
     if let Some(Ok(x)) = &d.transfer {

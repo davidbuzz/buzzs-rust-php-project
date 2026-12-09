@@ -4,6 +4,18 @@
 //! `zend_do_bind_traits`, interface implementation), class lookup with
 //! autoloading, class constants and static properties.
 
+/// A class name shown whole (`%pS`: an anonymous class's NUL and the
+/// suffix after it included), formatted only into the message that needs
+/// it rather than converted on every link.
+#[derive(Clone, Copy)]
+pub(crate) struct FullName<'a>(pub(crate) &'a ZStr);
+
+impl std::fmt::Display for FullName<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0.to_string_lossy())
+    }
+}
+
 use crate::class::{
     cflags, name_map_with_capacity, Class, ClassConst, ClassDecl, ClassKind, ConstExpr,
     InternalKind, Magic, NameMap, PropInfo, StaticProp, TraitRule,
@@ -193,7 +205,7 @@ impl Vm {
                 let c = self.lookup_class_or_error(&n)?;
                 let mut cache = self.frame().code().class_cache.borrow_mut();
                 if cache.len() <= slot {
-                    crate::rtcache::grow_slots(&mut cache, slot + 1, Weak::new);
+                    crate::rtcache::grow_box(&mut cache, slot + 1, Weak::new);
                 }
                 cache[slot] = Rc::downgrade(&c);
                 Ok(c)
@@ -220,9 +232,7 @@ impl Vm {
             },
             ClassSpec::Static => {
                 let c = self
-                    .frames
-                    .iter()
-                    .rev()
+                    .walk_frames()
                     .find(|f| f.kind() != FrameKind::Builtin)
                     .and_then(|f| f.called().cloned());
                 match c {
@@ -338,9 +348,7 @@ impl Vm {
                     }
                 },
                 ClassSpec::Static => self
-                    .frames
-                    .iter()
-                    .rev()
+                    .walk_frames()
                     .find(|f| f.kind() != FrameKind::Builtin)
                     .and_then(|f| f.called().cloned())
                     .unwrap_or(scope),
@@ -1039,10 +1047,12 @@ impl Vm {
             self.report_compile_error(&msg, &file, decl.line_start, false);
             return Err(Throw::Fatal);
         }
+        let prefetched = self.fetch_link_dependencies(decl, is_anon)?;
         let (cls, recorded) = match self.reuse_linked_class(decl, is_anon)? {
             Some(cls) => (cls, Vec::new()),
             None => self.link_class_cached(decl, is_anon)?,
         };
+        drop(prefetched);
         self.bound_decls.insert(key, cls.clone());
         // (Already declared if it waited for variance dependencies.)
         if !self.classes.get(&lc).is_some_and(|c| Rc::ptr_eq(c, &cls)) {
@@ -1180,14 +1190,14 @@ impl Vm {
     /// statement runs, where the check can report the error.
     fn has_unresolved_variance(&self, decl: &ClassDecl) -> bool {
         fn names(f: &UserFunction, out: &mut Vec<Vec<u8>>) {
-            sig_names(&f.params, f.return_type.as_ref(), out);
+            sig_names(&f.params, f.return_type.as_deref(), out);
         }
         fn sig_names(
             params: &[crate::opcode::ParamInfo],
             ret: Option<&crate::types::TypeDecl>,
             out: &mut Vec<Vec<u8>>,
         ) {
-            let types = params.iter().filter_map(|p| p.ty.as_ref()).chain(ret);
+            let types = params.iter().filter_map(|p| p.ty.as_deref()).chain(ret);
             for t in types {
                 for n in t.classes.iter().chain(t.intersections.iter().flatten()) {
                     out.push(n.as_bytes().to_ascii_lowercase());
@@ -1443,10 +1453,10 @@ impl Vm {
         }
         Ok(crate::variance::Obligation {
             child: child.clone(),
-            child_name,
+            child_name: Some(child_name),
             child_scope,
             proto: proto.clone(),
-            proto_name,
+            proto_name: Some(proto_name),
             proto_scope: cls.clone(),
         })
     }
@@ -1573,6 +1583,69 @@ impl Vm {
         }
     }
 
+    /// `zend_do_link_class`'s fetches of the parent, the traits and the
+    /// interfaces, autoloading them, before it consults the inheritance
+    /// cache: a kept link ([`Vm::reuse_linked_class`]) is found by the
+    /// classes behind those names, and a link that ran an autoloader is
+    /// not kept. Fetched here (in php-src's order), the link finds them
+    /// declared: a class whose parent an autoloader declares in every
+    /// request (each MediaWiki class) was linked afresh in each, and so
+    /// was the parent. Nothing is fetched without an autoloader (the link
+    /// reports a missing class), nor inside another class's link.
+    ///
+    /// While they load, the class is being linked, as in php-src (not
+    /// found by name, not autoloaded, and a variance check may wait for
+    /// it): the returned guard keeps the linking state, and the links
+    /// that run inside it (an autoloaded parent's) count as top-level ones
+    /// ([`top_level_link`]); the class leaves the list of classes being
+    /// linked once its dependencies are there, and the guard is dropped
+    /// once it is linked.
+    fn fetch_link_dependencies(
+        &mut self,
+        decl: &Rc<ClassDecl>,
+        is_anon: bool,
+    ) -> VmResult<Option<PrefetchGuard>> {
+        if is_anon
+            || self.autoloaders.is_empty()
+            || (decl.parent.is_none() && decl.traits.is_empty() && decl.interfaces.is_empty())
+            || !top_level_link()
+        {
+            return Ok(None);
+        }
+        let guard = PrefetchGuard::enter(decl);
+        if let Some(p) = &decl.parent {
+            if self.lookup_class_for_inheritance(p, decl)?.is_none() {
+                let kind = if decl.kind == ClassKind::Interface {
+                    "Interface"
+                } else {
+                    "Class"
+                };
+                return Err(self.make_throw(
+                    "Error",
+                    &format!("{kind} \"{}\" not found", p.to_string_lossy()),
+                ));
+            }
+        }
+        for tn in &decl.traits {
+            if self.lookup_class(tn)?.is_none() {
+                return Err(self.make_throw(
+                    "Error",
+                    &format!("Trait \"{}\" not found", tn.to_string_lossy()),
+                ));
+            }
+        }
+        for iname in &decl.interfaces {
+            if self.lookup_class_for_inheritance(iname, decl)?.is_none() {
+                return Err(self.make_throw(
+                    "Error",
+                    &format!("Interface \"{}\" not found", iname.to_string_lossy()),
+                ));
+            }
+        }
+        guard.0.declared();
+        Ok(Some(guard))
+    }
+
     #[allow(clippy::too_many_lines)]
     /// Links a class; also returns the warnings recorded while linking
     /// (level, message, line), to be emitted after the class is declared.
@@ -1590,7 +1663,7 @@ impl Vm {
         let display = object::display_name(&name);
         // Messages formatted with `%pS` print the whole name, including the
         // NUL-separated suffix of an anonymous class.
-        let full = name.to_string_lossy();
+        let full = FullName(&name);
         let line = decl.line_start;
         // Parent.
         let parent = match &decl.parent {
@@ -1714,7 +1787,13 @@ impl Vm {
             if direct_ifaces.iter().any(|x| Rc::ptr_eq(x, &ic)) {
                 // `zend_do_implement_interfaces`: the same interface named
                 // twice (e.g. through a `class_alias()`).
-                return Err(dup_interface_error(self, decl.kind, &full, &ic.name, line));
+                return Err(dup_interface_error(
+                    self,
+                    decl.kind,
+                    &full.to_string(),
+                    &ic.name,
+                    line,
+                ));
             }
             if is_pending(&ic) {
                 deps.push(ic.clone());
@@ -1944,8 +2023,10 @@ impl Vm {
                 }
             }
         }
+        // (One walk over the method table for the checks below.)
+        let scan = crate::variance::scan_methods(&cls);
         if cc.error.is_none() {
-            crate::variance::check_class(self, &cls, &mut cc);
+            crate::variance::check_class(self, &cls, &mut cc, &scan);
         }
         // Deprecations of the checks before a failing one are emitted
         // ahead of its fatal error.
@@ -1997,15 +2078,23 @@ impl Vm {
         let explicit_abstract = cls.flags & cflags::EXPLICIT_ABSTRACT != 0;
         if !cls.is_interface() && !cls.is_trait() {
             let mut missing: Vec<String> = Vec::new();
-            for lcname in &cls.method_order {
+            // Most classes have no abstract method left: found by the walk
+            // of `scan_methods`, without the name lookup per method of the
+            // ordered walk (which gives the message's order).
+            let is_missing = |m: &Rc<Method>| {
+                m.is_abstract() && (!explicit_abstract || m.visibility() == flags::PRIVATE)
+            };
+            let any_missing = scan.abstract_missing;
+            for lcname in cls.method_order.iter().filter(|_| any_missing) {
                 if let Some(m) = cls.methods.get(lcname) {
-                    if m.is_abstract() && (!explicit_abstract || m.visibility() == flags::PRIVATE) {
+                    if is_missing(m) {
                         missing.push(format!("{}::{}", m.scope().name.to_string_lossy(), m.name));
                     }
                 }
             }
             for pi in &cls.props {
                 if explicit_abstract
+                    || pi.hooks.is_none()
                     || !cls
                         .prop_map
                         .get(&pi.name)
@@ -2145,8 +2234,12 @@ impl Vm {
 /// top-level declarations.)
 #[derive(Default)]
 struct LinkState {
-    /// Number of `link_class` calls in progress.
+    /// Number of `link_class` calls in progress (and of
+    /// [`PrefetchGuard`]s).
     depth: usize,
+    /// Number of [`PrefetchGuard`]s: links inside nothing else are
+    /// top-level ([`top_level_link`]).
+    prefetch: usize,
     linking: Vec<Rc<ClassDecl>>,
     unlinked_uses: Vec<Rc<ClassDecl>>,
     delayed: Vec<ZStr>,
@@ -2330,6 +2423,7 @@ impl LinkingGuard {
                 st.unlinked_uses.clear();
                 st.delayed.clear();
                 st.pending.clear();
+                st.prefetch = 0;
             }
             st.depth += 1;
             st.linking.push(decl.clone());
@@ -2344,6 +2438,37 @@ impl LinkingGuard {
             if let Some(i) = st.linking.iter().rposition(|d| Rc::ptr_eq(d, &self.0)) {
                 st.linking.remove(i);
             }
+        });
+    }
+}
+
+/// Whether no class is being linked but those whose dependencies are
+/// being fetched ([`Vm::fetch_link_dependencies`]): a link here may be
+/// kept and a kept one reused.
+fn top_level_link() -> bool {
+    LINK_STATE.with(|st| {
+        let st = st.borrow();
+        st.depth == st.prefetch
+    })
+}
+
+/// A [`LinkingGuard`] held while a class's dependencies are fetched and
+/// until it is linked ([`Vm::fetch_link_dependencies`]).
+struct PrefetchGuard(LinkingGuard);
+
+impl PrefetchGuard {
+    fn enter(decl: &Rc<ClassDecl>) -> Self {
+        let g = LinkingGuard::enter(decl);
+        LINK_STATE.with(|st| st.borrow_mut().prefetch += 1);
+        PrefetchGuard(g)
+    }
+}
+
+impl Drop for PrefetchGuard {
+    fn drop(&mut self) {
+        LINK_STATE.with(|st| {
+            let mut st = st.borrow_mut();
+            st.prefetch = st.prefetch.saturating_sub(1);
         });
     }
 }
@@ -2399,13 +2524,11 @@ fn trait_method_copy(f: &Func, name: &ZStr) -> Func {
             code: u.code.clone(),
             line_start: u.line_start,
             line_end: u.line_end,
-            doc_comment: u.doc_comment.clone(),
             statics: RefCell::new(Vec::new()),
-            uses: u.uses.clone(),
             class_name: u.class_name.clone(),
-            attributes: u.attributes.clone(),
-            hook_prop: u.hook_prop.clone(),
             call_shape: crate::func::CallShape::default(),
+            doc_comment: u.doc_comment.clone(),
+            extra: u.extra.clone(),
         })),
         Func::Builtin(_) => f.clone(),
     }
@@ -2442,6 +2565,11 @@ struct TraitMethodBinder<'a> {
     /// Methods copied from a trait whose scope has not been fixed up to
     /// the class yet: lowercase name -> trait index.
     unfixed: NameMap<usize>,
+    /// Whether the parent's methods count as present yet. The table starts
+    /// as a copy of the parent's (see `build_class`), but php-src binds the
+    /// non-abstract trait methods before inheriting: until then an entry
+    /// whose scope is not the class is treated as absent.
+    see_inherited: bool,
     checks: &'a mut Vec<TraitAbstractCheck>,
     warnings: &'a mut Vec<String>,
     err: &'a mut Option<String>,
@@ -2527,7 +2655,13 @@ impl TraitMethodBinder<'_> {
 
     /// `zend_add_trait_method`.
     fn add(&mut self, name: &ZStr, key: ZStr, tm: &Rc<Method>, fl: u32, ti: usize) {
-        if let Some(existing) = self.methods.get(&key) {
+        let see_inherited = self.see_inherited;
+        let weak = self.weak;
+        if let Some(existing) = self
+            .methods
+            .get(&key)
+            .filter(|e| see_inherited || Weak::ptr_eq(&e.scope, weak))
+        {
             let ex_trait = self.unfixed.get(&key).copied();
             if ex_trait.is_some()
                 && same_code(&existing.func, &tm.func)
@@ -2571,7 +2705,8 @@ impl TraitMethodBinder<'_> {
             scope: self.weak.clone(),
             proto_scope: proto,
         });
-        if self.methods.insert(key.clone(), m).is_none() {
+        let prev = self.methods.insert(key.clone(), m);
+        if prev.is_none_or(|p| !self.see_inherited && !Weak::ptr_eq(&p.scope, self.weak)) {
             self.order.push(key.clone());
         }
         self.unfixed.insert(key, ti);
@@ -2951,6 +3086,9 @@ fn check_interface_methods(cls: &Rc<Class>) -> Option<(String, u32)> {
             if Rc::ptr_eq(im, m) {
                 continue;
             }
+            if im.is_static() == m.is_static() && m.visibility() == flags::PUBLIC {
+                continue;
+            }
             let line = crate::variance::func_location(&m.func).1;
             let iname = object::display_name(&iface.name);
             let cname = object::display_name(&m.scope().name);
@@ -3132,9 +3270,19 @@ fn build_class(
             }
         };
     if let Some(p) = &parent {
-        for c in &p.consts {
-            if c.flags & flags::PRIVATE == 0 {
-                add_const(c.clone(), &mut consts, &mut const_map);
+        if p.consts.iter().all(|c| c.flags & flags::PRIVATE == 0)
+            && p.const_map.len() == p.consts.len()
+        {
+            // Every constant is inherited, at the parent's index: its list
+            // and map copied whole rather than re-inserted one by one.
+            consts.extend(p.consts.iter().cloned());
+            const_map.clone_from(&p.const_map);
+            const_map.reserve(nconsts.saturating_sub(const_map.len()));
+        } else {
+            for c in &p.consts {
+                if c.flags & flags::PRIVATE == 0 {
+                    add_const(c.clone(), &mut consts, &mut const_map);
+                }
             }
         }
     }
@@ -3292,7 +3440,12 @@ fn build_class(
     }
 
     // Properties: (declaration, owner, index of the trait it comes from).
-    let mut all_props: Vec<(crate::class::PropDecl, ZStr, Option<usize>)> = Vec::new();
+    // Own declarations are borrowed; enum and trait ones are made here.
+    let mut all_props: Vec<(
+        std::borrow::Cow<'_, crate::class::PropDecl>,
+        ZStr,
+        Option<usize>,
+    )> = Vec::new();
     if decl.kind == ClassKind::Enum {
         let mk = |n: &str, ty: crate::types::TypeDecl| crate::class::PropDecl {
             name: ZStr::from(n),
@@ -3305,16 +3458,16 @@ fn build_class(
             hooks: None,
         };
         all_props.push((
-            mk(
+            std::borrow::Cow::Owned(mk(
                 "name",
                 crate::types::TypeDecl::simple(crate::types::mask::STRING),
-            ),
+            )),
             name.clone(),
             None,
         ));
         if let Some(b) = decl.backing {
             all_props.push((
-                mk("value", crate::types::TypeDecl::simple(b)),
+                std::borrow::Cow::Owned(mk("value", crate::types::TypeDecl::simple(b))),
                 name.clone(),
                 None,
             ));
@@ -3323,11 +3476,11 @@ fn build_class(
     // Own properties first; trait properties are bound after them
     // (`zend_do_traits_property_binding`).
     for p in &decl.props {
-        all_props.push((p.clone(), name.clone(), None));
+        all_props.push((std::borrow::Cow::Borrowed(p), name.clone(), None));
     }
     for (ti, t) in traits.iter().enumerate() {
         for p in trait_prop_decls(t) {
-            all_props.push((p, name.clone(), Some(ti)));
+            all_props.push((std::borrow::Cow::Owned(p), name.clone(), Some(ti)));
         }
     }
     let nstatic_decls = all_props
@@ -3343,9 +3496,18 @@ fn build_class(
     let mut static_props: Vec<StaticProp> = Vec::with_capacity(nstatics);
     let mut static_map: NameMap<usize> = name_map_with_capacity(nstatics);
     if let Some(p) = &parent {
-        for (k, pi) in &p.prop_map {
-            if pi.visibility() != flags::PRIVATE {
-                prop_map.insert(k.clone(), pi.clone());
+        if p.prop_map
+            .values()
+            .all(|pi| pi.visibility() != flags::PRIVATE)
+        {
+            // Every entry is inherited: the map copied whole.
+            prop_map.clone_from(&p.prop_map);
+            prop_map.reserve(ninstance_decls);
+        } else {
+            for (k, pi) in &p.prop_map {
+                if pi.visibility() != flags::PRIVATE {
+                    prop_map.insert(k.clone(), pi.clone());
+                }
             }
         }
         for sp in &p.static_props {
@@ -3388,15 +3550,18 @@ fn build_class(
                 ));
             }
         }
+        // The maps do not change until this declaration is added: looked
+        // up once.
+        let existing = prop_map.get(&pd.name).cloned();
+        let existing_static = static_map.get(&pd.name).copied();
         // `do_inherit_property`: a final parent property cannot be redeclared.
-        let inherited_final = prop_map
-            .get(&pd.name)
+        let inherited_final = existing
+            .as_ref()
             .filter(|e| e.class != name)
             .map(|e| (e.flags, e.class.clone()))
             .or_else(|| {
-                static_map
-                    .get(&pd.name)
-                    .map(|&i| &static_props[i])
+                existing_static
+                    .map(|i| &static_props[i])
                     .filter(|sp| sp.class != name)
                     .map(|sp| (sp.flags, sp.class.clone()))
             });
@@ -3409,8 +3574,8 @@ fn build_class(
             }
         }
         if let (Some(ph), Some(ch)) = (
-            prop_map
-                .get(&pd.name)
+            existing
+                .as_ref()
                 .filter(|e| e.class != name)
                 .and_then(|e| e.hooks.as_ref()),
             pd.hooks.as_ref(),
@@ -3446,7 +3611,7 @@ fn build_class(
                 initialized: Rc::new(Cell::new(false)),
                 doc_comment: pd.doc_comment.clone(),
             };
-            if let Some(&i) = static_map.get(&pd.name) {
+            if let Some(i) = existing_static {
                 static_props[i] = sp;
             } else {
                 static_map.insert(pd.name.clone(), static_props.len());
@@ -3454,7 +3619,6 @@ fn build_class(
             }
             continue;
         }
-        let existing = prop_map.get(&pd.name).cloned();
         let slot = match &existing {
             Some(e) => {
                 if e.visibility() == flags::PRIVATE {
@@ -3546,8 +3710,8 @@ fn build_class(
             }
             None => u32::try_from(props.len()).unwrap_or(0),
         };
-        if let Some(sp) = static_map.get(&pd.name) {
-            let sp = &static_props[*sp];
+        if let Some(sp) = existing_static {
+            let sp = &static_props[sp];
             if err.is_none() {
                 *err = Some(format!(
                     "Cannot redeclare static {}::${} as non static {}::${}",
@@ -3679,12 +3843,28 @@ fn build_class(
         + decl.trait_rules.len()
         + parent.as_ref().map_or(0, |p| p.method_order.len())
         + niface_methods;
-    let mut methods: NameMap<Rc<Method>> = name_map_with_capacity(nmethods);
+    // The parent's table copied whole (its entries refcounted, nothing
+    // rehashed), where each inherited method was inserted one by one;
+    // until inheritance proper, an entry whose scope is not this class
+    // stands for "not there yet" (`TraitMethodBinder::see_inherited`).
+    let mut methods: NameMap<Rc<Method>> = match &parent {
+        Some(p) => {
+            let mut m = p.methods.clone();
+            debug_assert_eq!(
+                m.len(),
+                p.method_order.len(),
+                "a table entry outside the order"
+            );
+            m.reserve(nmethods.saturating_sub(m.len()));
+            m
+        }
+        None => name_map_with_capacity(nmethods),
+    };
     let mut method_order: Vec<ZStr> = Vec::with_capacity(nmethods);
     // Own methods first (for get_class_methods order), then trait methods,
     // then inherited ones.
     for md in &decl.methods {
-        let lc = md.name.to_ascii_lowercase();
+        let lc = md.lc_name.clone();
         let proto = inherited_proto_scope(parent.as_ref(), &lc, weak);
         let m = Rc::new(Method {
             name: md.name.clone(),
@@ -3693,7 +3873,10 @@ fn build_class(
             scope: weak.clone(),
             proto_scope: proto,
         });
-        if methods.insert(lc.clone(), m).is_none() {
+        if methods
+            .insert(lc.clone(), m)
+            .is_none_or(|p| !Weak::ptr_eq(&p.scope, weak))
+        {
             method_order.push(lc);
         }
     }
@@ -3738,6 +3921,7 @@ fn build_class(
         methods: &mut methods,
         order: &mut method_order,
         unfixed: name_map_with_capacity(ntrait_methods),
+        see_inherited: false,
         checks: &mut link_out.trait_checks,
         warnings: &mut link_out.warnings,
         err,
@@ -3746,19 +3930,19 @@ fn build_class(
     // `zend_fixup_trait_method`: the copies now belong to the class.
     binder.unfixed.clear();
     if let Some(p) = &parent {
-        // (One probe of the class's table per name: `entry`, where
-        // `contains_key` and then `insert` hashed the name twice.)
+        // Already in the table (copied): only the order is extended, by
+        // the inherited methods nothing of the class's own replaced.
         for lc in &p.method_order {
-            if let std::collections::hash_map::Entry::Vacant(slot) =
-                binder.methods.entry(lc.clone())
+            if binder
+                .methods
+                .get(lc)
+                .is_some_and(|m| !Weak::ptr_eq(&m.scope, weak))
             {
-                if let Some(m) = p.methods.get(lc) {
-                    binder.order.push(lc.clone());
-                    slot.insert(m.clone());
-                }
+                binder.order.push(lc.clone());
             }
         }
     }
+    binder.see_inherited = true;
     binder.bind(decl, true);
     // `zend_do_implement_interfaces`: the interfaces the declaration names
     // come before the ones they extend, so a method an interface overrides
@@ -3830,8 +4014,7 @@ fn build_class(
 pub(crate) fn with_lc<R>(name: &[u8], f: impl FnOnce(&[u8]) -> R) -> R {
     let mut buf = [0u8; 128];
     if let Some(lc) = buf.get_mut(..name.len()) {
-        lc.copy_from_slice(name);
-        lc.make_ascii_lowercase();
+        crate::compiler::lower_into(lc, name);
         f(lc)
     } else {
         f(&name.to_ascii_lowercase())
@@ -4078,6 +4261,17 @@ pub(crate) fn end_request() {
     });
 }
 
+/// Leaks this thread's kept links: [`Vm::discard`], for a process that
+/// exits next (their classes are emptied there; dropping the table at
+/// thread exit only freed memory).
+pub(crate) fn forget_links() {
+    let _ = LINKED.try_with(|l| {
+        if let Ok(mut l) = l.try_borrow_mut() {
+            std::mem::forget(std::mem::take(&mut *l));
+        }
+    });
+}
+
 /// The last field of a [`Vm`]: when the VM is dropped, the kept links of
 /// the declarations no script holds any more go with it, as
 /// [`end_request`] drops them between requests. (Without it a VM dropped
@@ -4119,7 +4313,7 @@ impl Vm {
         decl: &Rc<ClassDecl>,
         is_anon: bool,
     ) -> VmResult<Option<Rc<Class>>> {
-        if is_anon || LINK_STATE.with(|st| st.borrow().depth) != 0 {
+        if is_anon || !top_level_link() {
             return Ok(None);
         }
         let key = Rc::as_ptr(decl) as usize;
@@ -4178,7 +4372,7 @@ impl Vm {
     ) -> VmResult<(Rc<Class>, Recorded)> {
         let eligible = !is_anon
             && decl.kind != ClassKind::Enum
-            && LINK_STATE.with(|st| st.borrow().depth) == 0
+            && top_level_link()
             && !LOGGING.with(Cell::get);
         if !eligible {
             return self.link_class(decl, is_anon);

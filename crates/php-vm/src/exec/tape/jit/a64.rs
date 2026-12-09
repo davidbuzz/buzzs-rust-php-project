@@ -1583,14 +1583,14 @@ impl A64 {
     /// The receiver in `x10`: its `lazy` cell unborrowed and empty, its
     /// `slots` cell unborrowed and at least `len` long.
     fn obj_state_checks(&mut self, _slots: &[u32], len: u32, jo: Target) {
-        for off in [
-            OBJ_LAZY.wrapping_add(REFCELL_BORROW),
-            OBJ_LAZY.wrapping_add(REFCELL_VALUE),
-            SLOTS_BORROW,
-        ] {
-            self.mem(true, Width::X, T0, RB, off);
-            self.cbnz_x(T0, jo);
-        }
+        // Not a lazy object: `tst w, #LAZY` (one set bit at `k`: the
+        // logical immediate with `imms` 0 and `immr` (32 - k) % 32).
+        self.mem(true, Width::W, T0, RB, OBJ_FLAGS);
+        let k = crate::object::oflags::LAZY.trailing_zeros();
+        self.put(0x7200_001F | (((32 - k) % 32) << 16) | (T0 << 5));
+        self.bcond(NE, jo);
+        self.mem(true, Width::X, T0, RB, SLOTS_BORROW);
+        self.cbnz_x(T0, jo);
         self.mem(true, Width::X, RA, RB, SLOTS_LEN);
         self.mov_imm(T0, i64::from(len));
         self.cmp_x(RA, T0);
@@ -2206,6 +2206,9 @@ pub(super) fn emit_native(plan: &NPlan) -> Option<(Vec<u8>, usize)> {
         meta: Vec::new(),
         guards: Vec::new(),
         entries: Vec::new(),
+        resume: Vec::new(),
+        tag_stores: Vec::new(),
+        prop_any: Vec::new(),
         span: Vec::new(),
         calls: Vec::new(),
         has_calls: false,
@@ -2398,6 +2401,9 @@ mod tests {
             meta: vec![JitMeta::default()],
             guards: Vec::new(),
             entries: Vec::new(),
+            resume: Vec::new(),
+            tag_stores: Vec::new(),
+            prop_any: Vec::new(),
             span: vec![1],
             calls: vec![None],
             has_calls: false,

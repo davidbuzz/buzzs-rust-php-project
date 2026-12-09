@@ -369,7 +369,7 @@ fn dump_entry(out: &mut Vec<u8>, e: &Entry, res: &Resolver<'_>, debug: i64, main
         Lower::new(&e.func, e.scope.clone(), &e.dyn_defs, res).run();
     passes::resolve_labels(&mut lines, &first_z);
     // No SSA for code with try/catch or indirect variable access.
-    if !e.func.code.try_table.is_empty() || !passes::dfa_allowed(&lines) {
+    if !e.func.code.try_table().is_empty() || !passes::dfa_allowed(&lines) {
         return;
     }
     let shape = shape_of(e);
@@ -454,19 +454,21 @@ fn shape_of(e: &Entry) -> passes::FuncShape {
             .func
             .params
             .iter()
-            .map(|p| passes::decl_type(p.ty.as_ref()))
+            .map(|p| passes::decl_type(p.ty.as_deref()))
             .collect(),
         by_ref: e.func.params.iter().map(|p| p.by_ref).collect(),
-        bound: e.func.uses.iter().map(|u| (u.cv, u.by_ref)).collect(),
+        bound: e.func.uses().iter().map(|u| (u.cv, u.by_ref)).collect(),
         ret: e
             .func
             .return_type
-            .as_ref()
+            .as_deref()
             .filter(|_| e.func.flags & flags::RETURN_REF == 0)
             .map(passes::pure_type),
-        ret_classes: passes::ret_classes(e.func.return_type.as_ref(), e.scope.as_deref(), &|_| {
-            false
-        }),
+        ret_classes: passes::ret_classes(
+            e.func.return_type.as_deref(),
+            e.scope.as_deref(),
+            &|_| false,
+        ),
         scope: e.scope.clone(),
     }
 }
@@ -2475,7 +2477,7 @@ fn op_type(
             else {
                 return (t::UNKNOWN, None);
             };
-            let (mut ty, mut ce) = convert_type(f.res, p.ty.as_ref());
+            let (mut ty, mut ce) = convert_type(f.res, p.ty.as_deref());
             if p.by_ref {
                 ty |= t::REF;
                 ce = None;

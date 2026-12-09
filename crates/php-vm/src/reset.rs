@@ -285,6 +285,8 @@ impl Vm {
         for m in self.global_main_cv.iter_mut() {
             *m = (0, std::rc::Weak::new(), 0);
         }
+        *self.global_proof = [(0, 0, 0, 0); crate::place::GLOBAL_SLOT_CACHE];
+        crate::vm::bump_global_scope_epoch();
 
         // 1. User functions: their static variables are cleared and they
         // leave the table, internal functions stay; one pass over the
@@ -356,12 +358,14 @@ impl Vm {
             });
         }
 
-        // Clear bound class declarations, units, parsed sources, anonymous counter.
+        // Clear bound class declarations, units, parsed sources. (Not the
+        // anonymous class counter: php-src's `CG(rtd_key_counter)` counts
+        // the process's compiles, and a cached script keeps the names it
+        // was compiled with, so a fresh compile must not take them again.)
         self.bound_decls.clear();
         self.units.clear();
         crate::include::clear_reused_units();
         self.parsed_sources.borrow_mut().clear();
-        self.anon_counter = 0;
         // The linked classes kept for the next requests may be handed out
         // again; those of declarations no cached script holds are dropped.
         crate::classlink::end_request();

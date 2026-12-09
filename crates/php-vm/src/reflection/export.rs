@@ -363,13 +363,342 @@ pub(crate) fn export_attr_arg_text(text: &str, ns: &[u8], closures: &[ZStr]) -> 
 /// `zend_ast_export` of a not yet evaluated constant expression, given its
 /// source text, the namespace it was compiled in and the class `self`
 /// refers to.
-pub(crate) fn export_const_expr_in(text: &str, ns: &[u8], self_name: Option<&[u8]>) -> Vec<u8> {
+///
+/// The parts the compiler would have folded (`zend_eval_const_expr`: an
+/// operation on literals, a cast, `??`, `?:` and `&&`/`||` decided by a
+/// literal, an element of a literal array, a spread literal array) are
+/// shown as their values (`zend_ast_export_zval`), with the float
+/// `precision` given; constants stay as written.
+pub(crate) fn export_const_expr_in(
+    text: &str,
+    ns: &[u8],
+    self_name: Option<&[u8]>,
+    precision: i64,
+) -> Vec<u8> {
     match parse_const_expr(text) {
         Some(mut e) => {
             resolve_expr_in(&mut e, ns, self_name);
+            fold_tree(&mut e, precision);
             php_parser::export::export_expr(&e)
         }
         None => text.as_bytes().to_vec(),
+    }
+}
+
+/// The value of `e` when `zend_eval_const_expr` folds the whole of it:
+/// literals, `true`/`false`/`null` and the operations on them that report
+/// nothing. `None` for anything that names a constant, a class or a call,
+/// and for an operation that would warn or throw (left to run time, as in
+/// C, which folds only what evaluates cleanly).
+fn fold_value(e: &Expr) -> Option<Value> {
+    use php_runtime::CollectingContext;
+    let clean = |ctx: &CollectingContext| ctx.diagnostics.is_empty();
+    match &e.kind {
+        ExprKind::Int(i) => Some(Value::Int(*i)),
+        ExprKind::Float(f) => Some(Value::Float(*f)),
+        ExprKind::String(s) => Some(Value::Str(ZStr::from(s.as_slice()))),
+        ExprKind::Const(n) if n.kind == NameKind::Unqualified => {
+            match n.name.to_ascii_lowercase().as_slice() {
+                b"true" => Some(Value::Bool(true)),
+                b"false" => Some(Value::Bool(false)),
+                b"null" => Some(Value::Null),
+                _ => None,
+            }
+        }
+        ExprKind::Unary { op, expr } => {
+            let v = fold_value(expr)?;
+            let mut ctx = CollectingContext::new();
+            let r = match op {
+                ast::UnaryOp::Minus => php_runtime::ops::mul(&v, &Value::Int(-1), &mut ctx).ok()?,
+                ast::UnaryOp::Plus => php_runtime::ops::mul(&v, &Value::Int(1), &mut ctx).ok()?,
+                ast::UnaryOp::Not => php_runtime::ops::bool_not(&v, &mut ctx).ok()?,
+                ast::UnaryOp::BitNot => php_runtime::ops::bit_not(&v, &mut ctx).ok()?,
+            };
+            clean(&ctx).then_some(r)
+        }
+        ExprKind::Cast { kind, expr } => {
+            let v = fold_value(expr)?;
+            let mut ctx = CollectingContext::new();
+            let r = match kind {
+                ast::CastKind::Array => Value::Array(v.to_array(&mut ctx).ok()?),
+                _ if matches!(v, Value::Array(_)) => return None,
+                ast::CastKind::Int => Value::Int(v.to_long(&mut ctx).ok()?),
+                ast::CastKind::Float => Value::Float(v.to_double(&mut ctx).ok()?),
+                // (A float's text depends on `precision`: left to run
+                // time, as `zend_try_ct_eval_cast` leaves it.)
+                ast::CastKind::String if matches!(v, Value::Float(_)) => return None,
+                ast::CastKind::String => Value::Str(v.to_zstr(&mut ctx).ok()?),
+                ast::CastKind::Bool => Value::Bool(v.to_bool(&mut ctx).ok()?),
+                _ => return None,
+            };
+            clean(&ctx).then_some(r)
+        }
+        ExprKind::Binary { op, left, right } => fold_binary(*op, left, right),
+        ExprKind::Conditional {
+            cond, then, else_, ..
+        } => {
+            let c = fold_value(cond)?;
+            let mut ctx = CollectingContext::new();
+            let truthy = c.to_bool(&mut ctx).ok()?;
+            match (truthy, then) {
+                (true, Some(t)) => fold_value(t),
+                (true, None) => Some(c),
+                (false, _) => fold_value(else_),
+            }
+        }
+        ExprKind::Array { items, syntax } if *syntax != ast::ArraySyntax::List => {
+            let mut arr = php_runtime::ZArray::new();
+            for it in items {
+                let it = it.as_ref()?;
+                if it.by_ref {
+                    return None;
+                }
+                let v = fold_value(&it.value)?;
+                let t = arr.make_mut();
+                if it.unpack {
+                    // `...[...]`: string keys kept, integer keys renumbered.
+                    let Value::Array(inner) = v else { return None };
+                    for (k, x) in &inner {
+                        match k {
+                            ArrayKey::Int(_) => {
+                                t.push(x.clone()).ok()?;
+                            }
+                            ArrayKey::Str(s) => {
+                                t.insert(ArrayKey::Str(s.clone()), x.clone());
+                            }
+                        }
+                    }
+                    continue;
+                }
+                match &it.key {
+                    None => {
+                        t.push(v).ok()?;
+                    }
+                    Some(k) => match fold_value(k)? {
+                        Value::Int(i) => {
+                            t.insert(i, v);
+                        }
+                        Value::Str(s) => {
+                            t.insert(ArrayKey::from_zstr(&s), v);
+                        }
+                        _ => return None,
+                    },
+                }
+            }
+            Some(Value::Array(arr))
+        }
+        ExprKind::Dim {
+            base,
+            index: Some(index),
+        } => {
+            let Value::Array(a) = fold_value(base)? else {
+                return None;
+            };
+            let key = match fold_value(index)? {
+                Value::Int(i) => ArrayKey::Int(i),
+                Value::Str(s) => ArrayKey::from_zstr(&s),
+                _ => return None,
+            };
+            a.get(&key).cloned()
+        }
+        _ => None,
+    }
+}
+
+/// [`fold_value`] of a binary operation; `&&`/`||` decided by their left
+/// operand alone, `??` by a left operand that is not `null`.
+fn fold_binary(op: ast::BinaryOp, left: &Expr, right: &Expr) -> Option<Value> {
+    use ast::BinaryOp as B;
+    use php_runtime::{ops, BinaryOp as R, CollectingContext};
+    let l = fold_value(left)?;
+    let mut ctx = CollectingContext::new();
+    let v = match op {
+        B::BoolAnd | B::BoolOr => {
+            let lb = l.to_bool(&mut ctx).ok()?;
+            if lb == (op == B::BoolOr) {
+                Value::Bool(lb)
+            } else {
+                Value::Bool(fold_value(right)?.to_bool(&mut ctx).ok()?)
+            }
+        }
+        B::Coalesce => {
+            return if matches!(l, Value::Null) {
+                fold_value(right)
+            } else {
+                Some(l)
+            };
+        }
+        _ => {
+            let r = fold_value(right)?;
+            match op {
+                B::Identical => Value::Bool(ops::is_identical(&l, &r).ok()?),
+                B::NotIdentical => Value::Bool(!ops::is_identical(&l, &r).ok()?),
+                B::Equal => Value::Bool(ops::is_equal(&l, &r, &mut ctx).ok()?),
+                B::NotEqual => Value::Bool(!ops::is_equal(&l, &r, &mut ctx).ok()?),
+                B::Less => Value::Bool(ops::compare(&l, &r, &mut ctx).ok()? < 0),
+                B::LessEqual => Value::Bool(ops::compare(&l, &r, &mut ctx).ok()? <= 0),
+                B::Greater => Value::Bool(ops::compare(&r, &l, &mut ctx).ok()? < 0),
+                B::GreaterEqual => Value::Bool(ops::compare(&r, &l, &mut ctx).ok()? <= 0),
+                B::Spaceship => ops::spaceship(&l, &r, &mut ctx).ok()?,
+                _ => {
+                    // Of arrays only the union folds.
+                    if (matches!(l, Value::Array(_)) || matches!(r, Value::Array(_)))
+                        && !(op == B::Add
+                            && matches!(l, Value::Array(_))
+                            && matches!(r, Value::Array(_)))
+                    {
+                        return None;
+                    }
+                    let rop = match op {
+                        B::Add => R::Add,
+                        B::Sub => R::Sub,
+                        B::Mul => R::Mul,
+                        B::Div => R::Div,
+                        B::Mod => R::Mod,
+                        B::Pow => R::Pow,
+                        B::Concat => R::Concat,
+                        B::ShiftLeft => R::ShiftLeft,
+                        B::ShiftRight => R::ShiftRight,
+                        B::BitOr => R::BitOr,
+                        B::BitAnd => R::BitAnd,
+                        B::BitXor => R::BitXor,
+                        B::BoolXor => R::BoolXor,
+                        _ => return None,
+                    };
+                    ops::binary_op(rop, &l, &r, &mut ctx).ok()?
+                }
+            }
+        }
+    };
+    ctx.diagnostics.is_empty().then_some(v)
+}
+
+/// Folds what `zend_eval_const_expr` folds in `e`, in place: each
+/// constant subtree becomes its value's text (`zend_ast_export_zval`),
+/// and a `??`, ternary or `?:` decided by a literal becomes the operand it
+/// picks.
+fn fold_tree(e: &mut Expr, precision: i64) {
+    if let Some(v) = fold_value(e) {
+        let mut text = Vec::new();
+        ast_zval(&mut text, &v, precision);
+        e.kind = ExprKind::Const(ast::Name {
+            kind: NameKind::Unqualified,
+            name: text,
+            span: e.span,
+        });
+        return;
+    }
+    match &mut e.kind {
+        ExprKind::Array { items, .. } => {
+            for it in items.iter_mut().flatten() {
+                if let Some(k) = &mut it.key {
+                    fold_tree(k, precision);
+                }
+                fold_tree(&mut it.value, precision);
+            }
+        }
+        ExprKind::Binary { op, left, right } => {
+            if *op == ast::BinaryOp::Coalesce && matches!(fold_value(left), Some(Value::Null)) {
+                let mut r = std::mem::replace(&mut **right, placeholder(e.span));
+                fold_tree(&mut r, precision);
+                *e = r;
+                return;
+            }
+            fold_tree(left, precision);
+            fold_tree(right, precision);
+        }
+        ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } => fold_tree(expr, precision),
+        ExprKind::Conditional {
+            cond, then, else_, ..
+        } => {
+            let picked = fold_value(cond).and_then(|c| {
+                let mut ctx = php_runtime::CollectingContext::new();
+                c.to_bool(&mut ctx).ok()
+            });
+            match picked {
+                Some(true) => {
+                    if let Some(t) = then {
+                        let mut t = std::mem::replace(&mut **t, placeholder(e.span));
+                        fold_tree(&mut t, precision);
+                        *e = t;
+                        return;
+                    }
+                }
+                Some(false) => {
+                    let mut x = std::mem::replace(&mut **else_, placeholder(e.span));
+                    fold_tree(&mut x, precision);
+                    *e = x;
+                    return;
+                }
+                None => {}
+            }
+            fold_tree(cond, precision);
+            if let Some(t) = then {
+                fold_tree(t, precision);
+            }
+            fold_tree(else_, precision);
+        }
+        ExprKind::Dim { base, index } => {
+            fold_tree(base, precision);
+            if let Some(i) = index {
+                fold_tree(i, precision);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A node to leave in place of an operand moved out.
+fn placeholder(span: ast::Span) -> Expr {
+    Expr {
+        kind: ExprKind::Int(0),
+        span,
+    }
+}
+
+/// `zend_ast_export_str` in single quotes: `'` and `\` escaped, every
+/// other byte as it is.
+fn ast_str(out: &mut Vec<u8>, s: &[u8]) {
+    out.push(b'\'');
+    for &c in s {
+        if c == b'\'' || c == b'\\' {
+            out.push(b'\\');
+        }
+        out.push(c);
+    }
+    out.push(b'\'');
+}
+
+/// `zend_ast_export_zval`: a folded value as it shows inside an
+/// expression (`null` in lower case, an array with every key).
+fn ast_zval(out: &mut Vec<u8>, v: &Value, precision: i64) {
+    match v {
+        Value::Null => out.extend_from_slice(b"null"),
+        Value::Bool(true) => out.extend_from_slice(b"true"),
+        Value::Bool(false) => out.extend_from_slice(b"false"),
+        Value::Int(i) => out.extend_from_slice(i.to_string().as_bytes()),
+        Value::Float(d) => {
+            out.extend_from_slice(
+                php_runtime::float::format_double(*d, precision, true).as_bytes(),
+            );
+        }
+        Value::Str(s) => ast_str(out, s.as_bytes()),
+        Value::Array(a) => {
+            out.push(b'[');
+            for (i, (k, x)) in a.iter().enumerate() {
+                if i > 0 {
+                    out.extend_from_slice(b", ");
+                }
+                match k {
+                    ArrayKey::Int(n) => out.extend_from_slice(n.to_string().as_bytes()),
+                    ArrayKey::Str(s) => ast_str(out, s.as_bytes()),
+                }
+                out.extend_from_slice(b" => ");
+                ast_zval(out, x, precision);
+            }
+            out.push(b']');
+        }
+        _ => {}
     }
 }
 
@@ -427,10 +756,19 @@ pub(crate) fn param_default_repr(vm: &Vm, f: &FnRef, p: &ParamInfo) -> Option<Ve
                 .scope(vm)
                 .filter(|c| !c.is_trait() && f.closure.is_none() && !declared_in_trait);
             let sn = scope.as_ref().map(|c| c.name.as_bytes().to_vec());
+            // Folded whole by `zend_eval_const_expr`, C keeps the value
+            // (`ConstExpr::Value` above, as the compiler here folds less).
+            if let Some(v) = parse_const_expr(&text).and_then(|mut e| {
+                resolve_expr_in(&mut e, b"", None);
+                fold_value(&e)
+            }) {
+                return Some(format_default_value(vm, &v));
+            }
             Some(export_const_expr_in(
                 &text,
                 &fn_namespace(vm, f),
                 sn.as_deref(),
+                vm.precision,
             ))
         }
         None => None,
@@ -504,7 +842,7 @@ pub(crate) fn function_string(
     let fl = f.flags();
     let fscope = f.scope(vm);
     if let (Func::User(u), true) = (&f.func, f.is_user()) {
-        if let Some(d) = &u.doc_comment {
+        if let Some(d) = &u.doc_comment() {
             b.s(indent).z(d).c(b'\n');
         }
     } else if let Some(d) = super::function::builtin_doc_comment(vm, f) {
@@ -602,7 +940,7 @@ pub(crate) fn function_string(
         }
     }
     let params = f.func.params();
-    let required = f.func.required() as usize;
+    let required = f.func.reflected_required() as usize;
     // `_function_parameter_string()` prints nothing without arginfo: user
     // code (including the `Closure::__invoke` trampoline, which borrows the
     // closure's arginfo) has none when it declares no parameters and no
@@ -1133,31 +1471,31 @@ mod tests {
     #[test]
     fn exports_namespaced_constant_expressions() {
         assert_eq!(
-            export_const_expr_in("new Bar()", b"App", None),
+            export_const_expr_in("new Bar()", b"App", None, 14),
             b"new \\App\\Bar()".to_vec()
         );
         assert_eq!(
-            export_const_expr_in("self::BAR", b"App", None),
+            export_const_expr_in("self::BAR", b"App", None, 14),
             b"self::BAR".to_vec()
         );
         assert_eq!(
-            export_const_expr_in("Bar::BAZ", b"App", None),
+            export_const_expr_in("Bar::BAZ", b"App", None, 14),
             b"\\App\\Bar::BAZ".to_vec()
         );
         assert_eq!(
-            export_const_expr_in("foo::BAR", b"", None),
+            export_const_expr_in("foo::BAR", b"", None, 14),
             b"foo::BAR".to_vec()
         );
         assert_eq!(
-            export_const_expr_in("PHP_SELF + 1", b"", None),
+            export_const_expr_in("PHP_SELF + 1", b"", None, 14),
             b"PHP_SELF + 1".to_vec()
         );
         assert_eq!(
-            export_const_expr_in("self::class", b"", Some(b"F")),
+            export_const_expr_in("self::class", b"", Some(b"F"), 14),
             b"'F'".to_vec()
         );
         assert_eq!(
-            export_const_expr_in("new self()", b"App", None),
+            export_const_expr_in("new self()", b"App", None, 14),
             b"new self()".to_vec()
         );
     }

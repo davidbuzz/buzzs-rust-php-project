@@ -148,6 +148,10 @@ pub struct OptContext<'a> {
     /// made, written or freed ([`fold_local_objects`]). `None`: only
     /// `stdClass` is known to.
     pub plain_class: Option<ClassCheck<'a>>,
+    /// Temporaries whose lifetimes do not overlap share slots after the
+    /// passes ([`compact::share_tmps`]): off where opcache dumps the ops,
+    /// which renumbers the compiler's temporaries as php-src does.
+    pub share_tmps: bool,
 }
 
 /// [`OptContext::plain_class`].
@@ -274,10 +278,7 @@ fn trial_copy(op_array: &OpArray) -> OpArray {
         num_iters: op_array.num_iters,
         num_finally: op_array.num_finally,
         num_statics: op_array.num_statics,
-        static_vars: op_array.static_vars.clone(),
-        try_table: op_array.try_table.clone(),
-        live_tmps: op_array.live_tmps.clone(),
-        dropped_tmps: op_array.dropped_tmps.clone(),
+        rare: op_array.rare.clone(),
         filename: op_array.filename.clone(),
         strict_types: op_array.strict_types,
         decls: op_array.decls.clone(),
@@ -292,7 +293,7 @@ fn trial_copy(op_array: &OpArray) -> OpArray {
 fn fold_local_objects(op_array: &mut OpArray, level: u32, ctx: &OptContext<'_>) {
     if ctx.is_main
         || ctx.has_ref_binding()
-        || !op_array.try_table.is_empty()
+        || !op_array.try_table().is_empty()
         || compact::has_dynamic_var_access(op_array)
     {
         return;
@@ -349,10 +350,7 @@ fn fold_local_objects(op_array: &mut OpArray, level: u32, ctx: &OptContext<'_>) 
     op_array.num_iters = trial.num_iters;
     op_array.num_finally = trial.num_finally;
     op_array.num_statics = trial.num_statics;
-    op_array.static_vars = trial.static_vars;
-    op_array.try_table = trial.try_table;
-    op_array.live_tmps = trial.live_tmps;
-    op_array.dropped_tmps = trial.dropped_tmps;
+    op_array.rare = trial.rare;
 }
 
 /// [`OptContext::inline`]: (name, arguments sent, result used) to the
@@ -509,6 +507,11 @@ pub fn optimize_op_array_with(op_array: &mut OpArray, level: u32, ctx: &OptConte
     if (level & (PASS_6 | PASS_8)) != 0 && (level & PASS_14) != 0 {
         fold_local_objects(op_array, level, ctx);
     }
+    // After every pass (they read a temporary as defined once), before
+    // specialisation (whose ops `compact::apply_tmp_map` does not know).
+    if ctx.share_tmps && (level & PASS_9) != 0 {
+        compact::share_tmps(op_array);
+    }
     // (The tail of the rounds' function: specialisation.)
     finish_optimized(op_array);
 }
@@ -530,6 +533,9 @@ fn optimize_rounds(op_array: &mut OpArray, level: u32, ctx: &OptContext<'_>) {
     if (level & PASS_5) != 0 {
         dce::drop_unreachable(op_array);
     }
+    // Whether the rounds stopped on a round that changed nothing: its
+    // `remove_unused_variables` then already ran on the final code.
+    let mut settled = false;
     for round in 0..8 {
         let mut changed = false;
 
@@ -570,12 +576,14 @@ fn optimize_rounds(op_array: &mut OpArray, level: u32, ctx: &OptContext<'_>) {
         }
 
         if !changed {
+            settled = true;
             break;
         }
     }
 
-    // Pass 13: Remove unused variables
-    if (level & PASS_13) != 0 {
+    // Pass 13: Remove unused variables (a no-op after a settled round, which
+    // ran it last on this same code; skipping it halved the pass's cost).
+    if (level & PASS_13) != 0 && !settled {
         compact::remove_unused_variables(op_array, ctx);
     }
 
@@ -618,7 +626,7 @@ pub fn optimize_unit(unit: &mut CompiledUnit, level: u32) {
         // so `get_mut` succeeding proves nothing about frames. This runs
         // before any frame can borrow the unit's code.
         debug_assert!(!crate::vm::code_is_borrowed(Rc::as_ptr(&user_fn.code)));
-        if let Some(code) = Rc::get_mut(&mut user_fn.code).and_then(Code::data_mut) {
+        if let Some(mut code) = Rc::get_mut(&mut user_fn.code).and_then(Code::data_mut) {
             let ctx = OptContext {
                 is_main: true,
                 bound_cvs: &[],
@@ -629,8 +637,9 @@ pub fn optimize_unit(unit: &mut CompiledUnit, level: u32) {
                 known: None,
                 inline: None,
                 plain_class: None,
+                share_tmps: false,
             };
-            optimize_op_array_with(code, level & !PASS_13, &ctx);
+            optimize_op_array_with(&mut code, level & !PASS_13, &ctx);
         }
     }
 }
@@ -1168,7 +1177,7 @@ pub(crate) fn count_tmp_uses(op_array: &OpArray, counts: &mut [u32]) {
         });
     }
 
-    for live in &op_array.live_tmps {
+    for live in op_array.live_tmps() {
         if let Some(c) = counts.get_mut(live.tmp as usize) {
             *c += 1;
         }
@@ -1508,7 +1517,7 @@ mod tests {
         );
         let code = find_code(&unit, named(b"foo"));
         let mut fetches = 0;
-        for op in &code.ops {
+        for op in code.ops.iter() {
             if let Op::FeFetch { val, key, .. } = op {
                 fetches += 1;
                 assert!(*val < code.num_tmps, "value tmp {val} out of range");
@@ -1528,7 +1537,7 @@ mod tests {
             "<?php $v = null; $f = function () use (&$v) { $v = 0; };",
             DEFAULT_OPTIMIZATION_LEVEL,
         );
-        let code = find_code(&unit, |f| f.uses.iter().any(|u| u.by_ref));
+        let code = find_code(&unit, |f| f.uses().iter().any(|u| u.by_ref));
         let v = cv_index(&code, b"v");
         assert_eq!(writes_of(&code, v), 1, "write removed: {:?}", code.ops);
     }
@@ -1542,8 +1551,8 @@ mod tests {
             DEFAULT_OPTIMIZATION_LEVEL,
         );
         let funcs = unit.decls.functions.borrow();
-        let closure = funcs.iter().find(|f| f.uses.len() == 2).expect("closure");
-        for u in &closure.uses {
+        let closure = funcs.iter().find(|f| f.uses().len() == 2).expect("closure");
+        for u in closure.uses() {
             let slot = closure.code.cv_names.get(u.cv as usize).expect("slot");
             assert_eq!(slot.as_bytes(), u.name.as_bytes());
         }

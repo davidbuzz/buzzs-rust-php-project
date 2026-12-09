@@ -606,7 +606,7 @@ fn class_handles(vm: &Vm) -> ClassHandles {
             }
         }
     }
-    for f in vm.frames.iter() {
+    for f in vm.walk_frames() {
         if !f.symtab_attached() {
             continue;
         }
@@ -919,7 +919,7 @@ fn var_dump_object(
     let _held = zv.map(|_| HeldMark::new());
     if zv.is_some()
         && !crate::object::data(o)
-            .lazy
+            .lazy()
             .borrow()
             .as_ref()
             .is_some_and(|info| info.proxy && info.initialized)

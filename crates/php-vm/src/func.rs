@@ -173,12 +173,15 @@ pub struct ClosureUse {
 pub struct UserFunction {
     /// Name as declared (namespaced for functions; `{closure}` for closures).
     pub name: ZStr,
-    /// Parameters.
-    pub params: Vec<ParamInfo>,
+    /// Parameters; shared by the copies a trait's method gets in each
+    /// class using it.
+    pub params: Rc<[ParamInfo]>,
     /// Number of required parameters.
     pub required: u32,
     /// Return type.
-    pub return_type: Option<TypeDecl>,
+    /// Boxed: a `TypeDecl` is 104 bytes, and inline it put every
+    /// function in the 384-byte size class instead of 256.
+    pub return_type: Option<Box<TypeDecl>>,
     /// `ZEND_ACC_*` flags (visibility etc. for methods).
     pub flags: u32,
     /// The code.
@@ -187,23 +190,73 @@ pub struct UserFunction {
     pub line_start: u32,
     /// Last line.
     pub line_end: u32,
-    /// Doc comment.
-    pub doc_comment: Option<ZStr>,
     /// Static variables (`static $x`), shared by all calls.
     pub statics: RefCell<Vec<Option<PhpRef>>>,
-    /// Closure `use` variables.
-    pub uses: Vec<ClosureUse>,
     /// Name of the class the function was declared in (methods, closures in
     /// methods), as written.
     pub class_name: Option<ZStr>,
-    /// Attributes (name, args) for reflection.
-    pub attributes: Vec<crate::class::AttributeInfo>,
-    /// For property hooks: the property name.
-    pub hook_prop: Option<ZStr>,
+    /// Doc comment (most methods of a code base have one: inline).
+    pub doc_comment: Option<ZStr>,
+    /// What few functions have ([`FnExtra`]), `None` when all of it is
+    /// empty.
+    pub extra: Option<Box<FnExtra>>,
     /// What the plain-call test of `Vm::push_simple_ucall` needs to know
     /// about the declaration, worked out on the first call
     /// ([`UserFunction::call_shape`]).
     pub call_shape: CallShape,
+}
+
+/// The parts of a [`UserFunction`] few functions have, boxed together:
+/// inline, their 40 bytes put every function a size class higher (224 to
+/// 256 bytes with its `Rc` header).
+#[derive(Clone, Debug, Default)]
+pub struct FnExtra {
+    /// Closure `use` variables.
+    pub uses: Box<[ClosureUse]>,
+    /// Attributes (name, args) for reflection.
+    pub attributes: Box<[crate::class::AttributeInfo]>,
+    /// For property hooks: the property name.
+    pub hook_prop: Option<ZStr>,
+}
+
+impl FnExtra {
+    /// `self` boxed, or `None` when all of it is empty.
+    #[must_use]
+    pub fn boxed(self) -> Option<Box<Self>> {
+        (!self.uses.is_empty() || !self.attributes.is_empty() || self.hook_prop.is_some())
+            .then(|| Box::new(self))
+    }
+}
+
+impl UserFunction {
+    /// Doc comment.
+    #[must_use]
+    pub fn doc_comment(&self) -> Option<&ZStr> {
+        self.doc_comment.as_ref()
+    }
+
+    /// Closure `use` variables.
+    #[must_use]
+    pub fn uses(&self) -> &[ClosureUse] {
+        self.extra.as_ref().map_or(&[], |e| &e.uses)
+    }
+
+    /// Attributes (name, args) for reflection.
+    #[must_use]
+    pub fn attributes(&self) -> &[crate::class::AttributeInfo] {
+        self.extra.as_ref().map_or(&[], |e| &e.attributes)
+    }
+
+    /// For property hooks: the property name.
+    #[must_use]
+    pub fn hook_prop(&self) -> Option<&ZStr> {
+        self.extra.as_ref()?.hook_prop.as_ref()
+    }
+
+    /// The [`FnExtra`] to change, made when there is none.
+    pub fn extra_mut(&mut self) -> &mut FnExtra {
+        self.extra.get_or_insert_default()
+    }
 }
 
 /// What a user method does when its whole body is one statement that
@@ -405,7 +458,7 @@ pub struct CallShape {
     kind: Cell<u8>,
     /// [`first_op_after_recv`] of the code for `n` arguments, at index `n`
     /// (`0..=6`, the pending call's inline buffer); filled with `kind`.
-    first_ops: [Cell<u32>; FIRST_OPS],
+    first_ops: [Cell<u16>; FIRST_OPS],
     /// The machine code of a function compiled whole (`exec/tape/jit.rs`,
     /// "whole functions": a pure int function, its recursion included): 0
     /// while its plain calls are being counted, 1 once it was refused,
@@ -667,7 +720,7 @@ impl UserFunction {
     fn compute_fold(&self) -> Option<Box<[FoldStep]>> {
         use crate::opcode::{Op, Operand, PlaceBase, Seg};
         if self.call_shape() == CallShape::NOT_PLAIN
-            || !self.uses.is_empty()
+            || !self.uses().is_empty()
             || self.return_type.is_some()
         {
             return None;
@@ -724,8 +777,25 @@ impl UserFunction {
         if u32::try_from(self.params.len()).is_err() {
             return CallShape::NOT_PLAIN;
         }
+        // `first_op_after_recv` for each count, in one walk: slot `n` holds
+        // where the walk stood after the first `n` receives.
+        let mut first_op: u32 = 0;
+        let mut walking = true;
         for (n, slot) in self.call_shape.first_ops.iter().enumerate() {
-            slot.set(first_op_after_recv(&self.code, n));
+            // (An index past `u16` makes the declaration not plain.)
+            let Ok(at) = u16::try_from(first_op) else {
+                return CallShape::NOT_PLAIN;
+            };
+            slot.set(at);
+            if walking {
+                match self.code.ops.get(first_op as usize) {
+                    Some(crate::opcode::Op::Recv { n: k, .. }) if *k as usize == n => first_op += 1,
+                    Some(crate::opcode::Op::RecvInit { n: k, skip, .. }) if *k as usize == n => {
+                        first_op = *skip;
+                    }
+                    _ => walking = false,
+                }
+            }
         }
         if self
             .params
@@ -1528,10 +1598,24 @@ impl Func {
         }
     }
 
+    /// Number of required parameters as Reflection shows them: with a
+    /// native's `@self-counted` parameters, which the VM does not count.
+    pub fn reflected_required(&self) -> u32 {
+        match self {
+            Func::User(u) => u.required,
+            Func::Builtin(b) => b
+                .params
+                .iter()
+                .rposition(|p| p.promote & crate::opcode::SELF_COUNTED != 0)
+                .and_then(|i| u32::try_from(i + 1).ok())
+                .map_or(b.required, |n| n.max(b.required)),
+        }
+    }
+
     /// Return type.
     pub fn return_type(&self) -> Option<&TypeDecl> {
         match self {
-            Func::User(u) => u.return_type.as_ref(),
+            Func::User(u) => u.return_type.as_deref(),
             Func::Builtin(b) => b.return_type.as_ref(),
         }
     }
@@ -2021,5 +2105,16 @@ mod plain_call_tests {
         let b = builtin("f(array &$a): void", flags::DEPRECATED);
         assert_eq!(b.plain_call_upto(), (PlainCall::No, usize::MAX));
         assert_eq!(b.plain_call(), PlainCall::No);
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    /// Every compiled function is one `Rc<UserFunction>`: with the 16-byte
+    /// `Rc` header it must stay in the allocator's 224-byte size class
+    /// (the next one is 256).
+    #[test]
+    fn user_function_stays_in_224_class() {
+        assert!(std::mem::size_of::<super::UserFunction>() + 16 <= 224);
     }
 }

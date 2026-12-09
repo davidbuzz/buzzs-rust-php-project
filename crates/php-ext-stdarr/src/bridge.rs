@@ -52,8 +52,20 @@ enum CallbackState {
 }
 
 impl VmCallback {
-    /// Resolves the callable at the first call.
+    /// Resolves the callable at the first call. A template of a plain user
+    /// function is kept as a [`PlainClosure`], called like a closure of it.
     fn resolve(&mut self, vm: &mut Vm) -> RtResult<()> {
+        self.resolve_call(vm)?;
+        if let CallbackState::Prepared(call) = &self.state {
+            if let Some(plain) = Vm::plain_of_prepared(call) {
+                self.state = CallbackState::Plain(plain);
+            }
+        }
+        Ok(())
+    }
+
+    /// [`VmCallback::resolve`]'s resolution.
+    fn resolve_call(&mut self, vm: &mut Vm) -> RtResult<()> {
         self.state = CallbackState::Dynamic;
         if needs_resolution(&self.cb) {
             match vm.resolve_callable(&self.cb) {

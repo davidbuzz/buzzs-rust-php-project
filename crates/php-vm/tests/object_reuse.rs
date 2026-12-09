@@ -34,6 +34,9 @@ fn run(source: &str) -> (String, u64) {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // The reuse is the tape's: its loops, a few iterations long, are
+    // taped at once.
+    php_vm::set_loops_at_once(true);
     let before = php_vm::object::reuse_count();
     let sink = Sink::default();
     let mut vm = Vm::new(&VmOptions::default(), Box::new(sink.clone()));

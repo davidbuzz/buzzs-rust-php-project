@@ -95,6 +95,30 @@ impl Cat {
     }
 }
 
+/// The keywords that start an argument which may also be a named
+/// argument's name (see `Parser::parse_argument`).
+fn sets_colon_hint(k: T) -> bool {
+    matches!(
+        k,
+        T::New
+            | T::Clone
+            | T::Print
+            | T::Include
+            | T::IncludeOnce
+            | T::Require
+            | T::RequireOnce
+            | T::Eval
+            | T::Isset
+            | T::Empty
+            | T::Array
+            | T::List
+            | T::Throw
+            | T::Match
+            | T::Static
+            | T::Readonly
+    )
+}
+
 fn binary_info(k: T) -> Option<(u8, Assoc, BinaryOp)> {
     use prec::{
         ADDITIVE, BIT_AND, BIT_OR, BIT_XOR, BOOL_AND, BOOL_OR, COALESCE, COMPARISON, CONCAT,
@@ -276,9 +300,21 @@ impl Parser<'_> {
 
     /// Parses an expression, absorbing binary operators of precedence
     /// level `min` or higher.
+    #[allow(clippy::question_mark)] // `?` would unwrap and re-wrap the result (measured: +1.6M)
     pub(crate) fn parse_expr_bp(&mut self, min: u8) -> PResult<Expr> {
-        let lhs = self.parse_unary()?;
-        self.parse_binary_loop(lhs, min)
+        let r = self.parse_unary();
+        // Most operands end their expression (`;`, `,`, `)` follows): the
+        // loop, which would stop at once, is not called (a call that
+        // moves the expression in and out), and the result is returned as
+        // it came (not taken out of its `Ok` and put back).
+        if r.is_err() {
+            return r;
+        }
+        let k = self.peek();
+        if !matches!(k, T::Question | T::Instanceof | T::PipeOp) && binary_info(k).is_none() {
+            return r;
+        }
+        self.parse_binary_loop(r?, min)
     }
 
     /// Continues an expression whose first operand has been parsed.
@@ -549,8 +585,8 @@ impl Parser<'_> {
                         span,
                     ));
                 }
-                let (e, cat) = self.parse_postfix(arr, Cat::Callable)?;
-                self.finish_variable(e, cat)
+                let (e, cat) = self.postfix_if_any(arr, Cat::Callable)?;
+                self.finish_variable_if_any(e, cat)
             }
             T::Function | T::Fn => self.parse_closure(Vec::new(), false, start),
             T::Static if matches!(self.peek_nth(1), T::Function | T::Fn) => {
@@ -574,13 +610,47 @@ impl Parser<'_> {
             }
             _ => {
                 let (e, cat) = self.parse_primary()?;
-                let (e, cat) = self.parse_postfix(e, cat)?;
-                self.finish_variable(e, cat)
+                let (e, cat) = self.postfix_if_any(e, cat)?;
+                self.finish_variable_if_any(e, cat)
             }
         }
     }
 
     /// After a postfix chain: assignments and `++`/`--` on variables.
+    /// [`Self::parse_postfix`] when it has anything to do: a parenthesized
+    /// expression, or a token that starts a postfix. Most primaries have
+    /// none, and skip the call that moves the expression in and out.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // measured: as a call it gives back the gain (+6.6M parsing Laravel)
+    fn postfix_if_any(&mut self, e: Expr, cat: Cat) -> PResult<(Expr, Cat)> {
+        if cat == Cat::Paren
+            || matches!(
+                self.peek(),
+                T::LBracket
+                    | T::ObjectOperator
+                    | T::NullsafeObjectOperator
+                    | T::PaamayimNekudotayim
+                    | T::LParen
+            )
+        {
+            self.parse_postfix(e, cat)
+        } else {
+            Ok((e, cat))
+        }
+    }
+
+    /// [`Self::finish_variable`], whose first test is made here: a
+    /// non-variable is returned as it is, without the call.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // measured: as a call it gives back the gain (+6.6M parsing Laravel)
+    fn finish_variable_if_any(&mut self, e: Expr, cat: Cat) -> PResult<Expr> {
+        if cat.is_variable() {
+            self.finish_variable(e, cat)
+        } else {
+            Ok(e)
+        }
+    }
+
     fn finish_variable(&mut self, e: Expr, cat: Cat) -> PResult<Expr> {
         if !cat.is_variable() {
             return Ok(e);
@@ -1494,7 +1564,23 @@ impl Parser<'_> {
     /// Parses `argument (',' argument)* ','?` stopping before `)`.
     fn parse_args_into(&mut self, args: &mut Vec<Arg>) -> PResult<()> {
         loop {
-            args.push(self.parse_argument()?);
+            let k = self.peek();
+            if is_identifier_token(k)
+                || matches!(k, T::Ellipsis | T::Question)
+                || sets_colon_hint(k)
+            {
+                args.push(self.parse_argument()?);
+            } else {
+                // A positional argument (most are): built in place, not
+                // returned through `parse_argument_inner` and
+                // `parse_argument` (96 bytes moved at each).
+                let start = self.cur_span();
+                let e = self.parse_expr()?;
+                args.push(Arg {
+                    kind: ArgKind::Positional(e),
+                    span: self.span_from(start),
+                });
+            }
             if self.peek() == T::Comma {
                 self.advance();
                 if self.peek() == T::RParen {
@@ -1518,25 +1604,7 @@ impl Parser<'_> {
         // named argument: if the keyword's own rule fails on the very next
         // token, bison has reduced it to `identifier` and expects `:`.
         let saved = self.colon_hint;
-        if matches!(
-            k,
-            T::New
-                | T::Clone
-                | T::Print
-                | T::Include
-                | T::IncludeOnce
-                | T::Require
-                | T::RequireOnce
-                | T::Eval
-                | T::Isset
-                | T::Empty
-                | T::Array
-                | T::List
-                | T::Throw
-                | T::Match
-                | T::Static
-                | T::Readonly
-        ) {
+        if sets_colon_hint(k) {
             self.colon_hint = Some(self.cur_span().lo());
         }
         let r = self.parse_argument_inner();
@@ -1636,7 +1704,7 @@ impl Parser<'_> {
             {
                 return Err(self.unexpected(&[close]));
             }
-            items.push(Some(self.parse_array_pair()?));
+            self.parse_array_pair(&mut items)?;
             match self.peek() {
                 T::Comma => {
                     self.advance();
@@ -1656,53 +1724,59 @@ impl Parser<'_> {
         Ok(super::exact(&mut self.scratch_items, items))
     }
 
-    fn parse_array_pair(&mut self) -> PResult<ArrayItem> {
+    /// One `array_pair`, pushed onto `items` (built in place rather than
+    /// returned: 160 bytes moved at each step).
+    fn parse_array_pair(&mut self, items: &mut Vec<Option<ArrayItem>>) -> PResult<()> {
         let start = self.cur_span();
         match self.peek() {
             T::AmpersandFollowedByVarOrVararg | T::AmpersandNotFollowedByVarOrVararg => {
                 self.advance();
                 let value = self.parse_variable_followed_by(&[T::Comma, T::RBracket, T::RParen])?;
-                return Ok(ArrayItem {
+                items.push(Some(ArrayItem {
                     key: None,
                     value,
                     by_ref: true,
                     unpack: false,
                     span: self.span_from(start),
-                });
+                }));
+                return Ok(());
             }
             T::Ellipsis => {
                 self.advance();
                 let value = self.parse_expr()?;
-                return Ok(ArrayItem {
+                items.push(Some(ArrayItem {
                     key: None,
                     value,
                     by_ref: false,
                     unpack: true,
                     span: self.span_from(start),
-                });
+                }));
+                return Ok(());
             }
             T::List => {
                 let value = self.parse_list_pattern()?;
                 let value = self.list_maybe_assign(value)?;
-                return Ok(ArrayItem {
+                items.push(Some(ArrayItem {
                     key: None,
                     value,
                     by_ref: false,
                     unpack: false,
                     span: self.span_from(start),
-                });
+                }));
+                return Ok(());
             }
             _ => {}
         }
         let first = self.parse_expr()?;
         if !self.eat_kind(T::DoubleArrow) {
-            return Ok(ArrayItem {
+            items.push(Some(ArrayItem {
                 key: None,
                 value: first,
                 by_ref: false,
                 unpack: false,
                 span: self.span_from(start),
-            });
+            }));
+            return Ok(());
         }
         let (value, by_ref) = match self.peek() {
             T::AmpersandFollowedByVarOrVararg | T::AmpersandNotFollowedByVarOrVararg => {
@@ -1718,13 +1792,14 @@ impl Parser<'_> {
             }
             _ => (self.parse_expr()?, false),
         };
-        Ok(ArrayItem {
-            key: Some(first),
+        items.push(Some(ArrayItem {
+            key: Some(Box::new(first)),
             value,
             by_ref,
             unpack: false,
             span: self.span_from(start),
-        })
+        }));
+        Ok(())
     }
 
     /// A `list()` inside an array may also be the start of a destructuring

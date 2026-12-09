@@ -320,7 +320,11 @@ fn implode(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
             return Err(a.type_error(vm, 2, &msg));
         }
     };
-    Ok(Value::Str(implode_zstr(vm, &glue, pieces)?))
+    // Also when a piece's conversion threw: php_implode() goes on to its
+    // `GC_TRY_DTOR_NO_REF(pieces)`.
+    let joined = implode_zstr(vm, &glue, pieces);
+    php_vm::gc::implode_released(pieces);
+    Ok(Value::Str(joined?))
 }
 
 /// Whether `php_implode` flags its result `IS_STR_VALID_UTF8`: an empty
@@ -1414,7 +1418,7 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
         .function_static("ucfirst(string $string): string", ucfirst)
         .function_static("lcfirst(string $string): string", lcfirst)
         .function_static("ucwords(string $string, string $separators = \" \\t\\r\\n\\f\\v\"): string", ucwords)
-        .function_static("strtr(string $string, mixed $from, @zpp-not-null ?string $to = null): string", strtr)
+        .function_static("strtr(string $string, @unchecked string|array $from, @zpp-not-null ?string $to = null): string", strtr)
         .function_static("strrev(string $string): string", strrev)
         .function_static("similar_text(string $string1, string $string2, &$percent = null): int", similar_text)
         .function_static("addcslashes(string $string, string $characters): string", addcslashes)

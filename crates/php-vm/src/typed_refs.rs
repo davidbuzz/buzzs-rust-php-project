@@ -432,9 +432,7 @@ impl Vm {
     /// Strictness of the code performing the current assignment
     /// (`EX_USES_STRICT_TYPES` of the innermost user frame).
     pub(crate) fn uses_strict_types(&self) -> bool {
-        self.frames
-            .iter()
-            .rev()
+        self.walk_frames()
             .find(|f| f.kind() != crate::vm::FrameKind::Builtin)
             .is_some_and(|f| f.code().strict_types)
     }
@@ -955,7 +953,7 @@ impl Vm {
             .is_ok_and(|s| matches!(s.get(idx), Some(None)));
         // After unset(), `__get()` takes over.
         let reinit = d.slot_unset(idx) && cls.magic.get.is_some();
-        if !uninit || reinit || d.lazy.borrow().is_some() {
+        if !uninit || reinit || d.lazy_is_some() {
             return None;
         }
         Some(pi)
@@ -1174,7 +1172,10 @@ pub(crate) fn static_accept(cell: &Rc<RefCell<Value>>) -> (u32, Option<ZStr>) {
     } else {
         ty.mask & !mask::NULL
     };
-    (bits, crate::place::propcache::single_class_name(ty))
+    (
+        bits,
+        crate::place::propcache::single_class_name(ty).map(|n| n.to_ascii_lowercase()),
+    )
 }
 
 impl StaticInfo {
@@ -1423,7 +1424,7 @@ impl Vm {
         if !accessible
             || (uninit && (unset_since && cls.magic.get.is_some()))
             || pi.flags & (crate::func::flags::READONLY | crate::func::flags::SET_MASK) != 0
-            || d.lazy.borrow().is_some()
+            || d.lazy_is_some()
         {
             return Ok(());
         }

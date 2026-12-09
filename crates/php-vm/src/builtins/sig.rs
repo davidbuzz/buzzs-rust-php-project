@@ -12,7 +12,7 @@
 //! default texts are classified by their first bytes instead of being
 //! copied or run through the standard library's pattern machinery.
 
-use crate::opcode::{ParamInfo, PREFER_REF, UNCHECKED_TYPE, ZPP_NOT_NULL, ZPP_NUMBER};
+use crate::opcode::{ParamInfo, PREFER_REF, UNCHECKED_TYPE, ZPP_NOT_NULL, ZPP_NUMBER, ZPP_OBJECT};
 use crate::types::{mask, TypeDecl, TypeMember};
 use php_runtime::{Value, ZArray, ZStr};
 
@@ -414,6 +414,15 @@ fn parse_default(s: &str) -> Option<Value> {
             return Some(Value::Float(f));
         }
     }
+    // A product of integers, kept as the stub writes it (`2 * 1024 *
+    // 1024`, `SplTempFileObject::__construct()`); Reflection shows the text.
+    if s.contains('*') {
+        let mut product: i64 = 1;
+        for factor in s.split('*') {
+            product = product.checked_mul(parse_int_literal(trim(factor))?)?;
+        }
+        return Some(Value::Int(product));
+    }
     None
 }
 
@@ -537,8 +546,14 @@ fn split_param(p: &str) -> ParamParts<'_> {
         } else if let Some(r) = decl.strip_prefix("@zpp-number") {
             native |= ZPP_NUMBER;
             decl = r.trim_start();
+        } else if let Some(r) = decl.strip_prefix("@zpp-object") {
+            native |= ZPP_OBJECT;
+            decl = r.trim_start();
         } else if let Some(r) = decl.strip_prefix("@zpp-not-null") {
             native |= ZPP_NOT_NULL;
+            decl = r.trim_start();
+        } else if let Some(r) = decl.strip_prefix("@self-counted") {
+            native |= crate::opcode::SELF_COUNTED;
             decl = r.trim_start();
         } else {
             break;
@@ -634,7 +649,11 @@ pub fn parse_sig_borrowed(sig: &str) -> Sig<&str> {
     let mut required = 0u32;
     let mut variadic = false;
     for (i, p) in pieces[..n].iter().chain(spill.iter()).enumerate() {
-        let p = split_param(p);
+        let mut p = split_param(p);
+        // Optional for the VM, without a default for Reflection.
+        if p.native & crate::opcode::SELF_COUNTED != 0 {
+            p.default = Some("UNKNOWN");
+        }
         let ty = if p.ty.is_empty() {
             None
         } else {
@@ -650,7 +669,7 @@ pub fn parse_sig_borrowed(sig: &str) -> Sig<&str> {
             name: ZStr::from(p.name),
             by_ref: p.by_ref,
             variadic: p.variadic,
-            ty,
+            ty: ty.map(Box::new),
             has_default: p.default.is_some(),
             default_text: p.default.map(str::to_string),
             promote: p.native,
@@ -861,7 +880,7 @@ mod marker_tests {
         assert_eq!(declared.as_deref(), Some("float"));
         assert_eq!(
             num.ty
-                .as_ref()
+                .as_deref()
                 .map(crate::types::TypeDecl::to_php_string)
                 .as_deref(),
             Some("int|float")

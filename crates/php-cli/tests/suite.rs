@@ -1,5 +1,11 @@
 // Consolidated workspace integration test suite (all non-allocator integration tests in 1 binary).
-#![allow(dead_code, unused_imports, unused_macros, clippy::all, clippy::pedantic)]
+#![allow(
+    dead_code,
+    unused_imports,
+    unused_macros,
+    clippy::all,
+    clippy::pedantic
+)]
 
 #[path = "../../php-bcmath/tests"]
 mod php_bcmath_tests {
@@ -20,39 +26,58 @@ mod php_calendar_tests {
 #[path = "."]
 mod php_cli_tests {
     mod accessor_method_calls;
+    mod assign_op_failed_value;
     mod attribute_argument_text;
+    mod builtin_constant_defaults;
+    mod builtin_named_skips;
     mod call_plans;
     mod cgi_requests;
+    mod cgi_script_dir_and_preload;
+    mod cgi_startup_errors;
     mod cli_options;
     mod closure_constructor;
     mod closure_static_variables;
     mod concat_empty_literal;
     mod curl_stream_options;
     mod curl_verbose_log;
+    mod direct_calls_in_core;
     mod dom_register_node_class;
     mod fast_value_builtins;
     mod fastcgi;
+    mod fiber_callable_cycles;
+    mod filter_default_jit_globals;
     mod fork_threads;
     mod fpm_e2e;
     mod frameless_calls;
     mod gc_array_owners;
+    mod gc_run_memory;
     mod globals_key_exists;
+    mod implode_gc_roots;
     mod include_replaced_file_wrapper;
     mod ini_options;
+    mod intl_timezone_param_type;
     mod isset_globals_free_shared;
+    mod jit_builtin_diagnostics;
     mod json_memory_limit;
     mod leaf_builtins;
     mod memory_size_classes;
     mod multibyte;
+    mod object_numbers_after_destructors;
+    mod oom_builtin_trace;
+    mod opcache_echo_merge;
     mod opcache_multiprocess;
+    mod preload_declared_classes;
+    mod reflection_folded_defaults;
     mod release;
     mod server_client_abort;
     mod socket_peek;
+    mod spl_constant_defaults;
     mod static_property_writes;
     mod std_stream_descriptors;
     mod stream_read_all_stats;
     mod superglobals;
     mod typed_param_plain_calls;
+    mod user_stream_stat_warning;
     mod zts_threads;
 }
 
@@ -611,6 +636,7 @@ mod php_vm_tests {
     mod class_tables;
     mod class_vars;
     mod compiler_notices;
+    mod core_sends;
     mod corpus;
     mod ct_constants;
     mod cv_access;
@@ -619,11 +645,13 @@ mod php_vm_tests {
     mod defined_cache;
     mod destructor_unwinding;
     mod direct_extra;
+    mod dynamic_prop_creation;
     mod dynamic_prop_names;
     mod element_refs;
     mod empty_magic_guard;
     mod error_diagnostics;
     mod error_include_args;
+    mod extra_args_plain;
     mod fiber_traces;
     mod frame_reuse;
     mod frameless_calls;
@@ -631,6 +659,8 @@ mod php_vm_tests {
     mod gc_release_roots;
     mod generator_frames;
     mod generator_release;
+    mod global_binds;
+    mod include_detach;
     mod include_globals;
     mod include_paths;
     mod inheritance_semantics;
@@ -658,13 +688,13 @@ mod php_vm_tests {
     mod namespaced_constants;
     mod nan_array_key;
     mod nan_coercion;
-    mod native_call_protocol;
     mod native_callbacks;
     mod native_dim_write_after_throw;
     mod native_floatbool;
     mod native_method_calls;
     mod native_nx_rows;
     mod native_spaceship;
+    mod native_whole_calls;
     mod nested_access_paths;
     mod nested_returns;
     mod object_as_array_errors;
@@ -689,21 +719,28 @@ mod php_vm_tests {
     mod reference_op_paths;
     mod reflection_semantics;
     mod repeated_errors;
+    mod return_static_untaped;
     mod return_types;
     mod send_place_args;
     mod serialize_output;
+    mod simple_calls;
     mod special_constants;
     mod special_func_lines;
     mod special_ops;
+    mod stack_limit_trace;
     mod static_visibility;
     mod string_concat_paths;
     mod string_offset_writes;
     mod string_semantics;
     mod switch_tables;
+    mod symtab_frameless;
     mod tape_long_tail;
     mod tape_read_paths;
+    mod tape_string_assign;
     mod tape_value_rows;
     mod tentative_return_named_interfaces;
+    mod trace_strings;
+    mod type_decl_size;
     mod typed_calls;
     mod typed_prop_failed_assign_op;
     mod typed_ref_builtin_writes;
