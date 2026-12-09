@@ -77,6 +77,7 @@ mod php_cli_tests {
     mod std_stream_descriptors;
     mod stream_read_all_stats;
     mod superglobals;
+    mod svg_probe_libxml_errors;
     mod typed_param_plain_calls;
     mod user_stream_stat_warning;
     mod zts_threads;
