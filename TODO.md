@@ -361,6 +361,15 @@ optimization log these came from, with its landed-change tables, is git history:
     whose closure captures `&$fiber`, becomes a cycle; 8.5 released it when the fiber
     returned. Master's own CLI gives the same counts as ours (test
     `fiber_callable_cycles`).
+  - 9 Dec: the nightly of 9 Dec ran no suite: master (4 Dec) still reads
+    `opcache.memory_consumption=256M` as bytes times 1 MB, and `php -v` dies at the job's
+    "Enable JIT" step (fixed by `56fd42b0`, on #56's branch). Checked here instead, each
+    component's tests installed with Composer and run under C and under ours with the job's
+    ini: HtmlSanitizer 933 tests, as C, with and without the job's ini (the `UrlSanitizer`
+    item below is fixed). Routing's 11 `CompiledUrlGeneratorDumperTest` errors are the job's
+    `opcache.file_update_protection=0`: the test rewrites a file within the second and
+    requires it again, and C with that setting fails the same 11 (not ours). Routing's
+    `testDumpWithTooManyRoutes` still exceeds the default 128M (next item).
   - Symfony, other than the fault above, about 96: FrameworkBundle's secrets vault
     (sodium, about 12), Routing's compiled URL generator for route names with special
     characters (11; a dump-and-generate probe with dots, accents, quotes, backslash, `$`,
@@ -408,6 +417,15 @@ optimization log these came from, with its landed-change tables, is git history:
   tests is /home/agora/sf-src (`boot.php` puts its components ahead of the Laravel
   vendor); HtmlSanitizer's TextSanitizer tests pass (628/628, as C), and the Routing
   suite gives C's failure list except this one test.
+  9 Dec, same steps standalone (`target/tmp/mem/stages.php` of perf/cycles, memory_limit
+  1G), C / ours: boot 1.3 / 2.1 MB, 32,771 routes +11.6 / +14.4, dump +24.3 / +26.5,
+  include of the generated file: keeps +26.3 / +26.4, peak 99.1 / 109.0 MB. Per value
+  (32,768 kept in a list): arrays of 1-9 string keys and strings are equal or 8 bytes
+  below C; an object of 9 untyped properties is 280 against 208 bytes, the whole of the
+  routes' difference. Merging `ObjectData::dynamic` (16 B) and `internal` (24 B) behind
+  one pointer saves 24 bytes, short of the 32-byte size class at 9 slots (no gain for
+  `Route`); the rest is the 32-byte block header (the `TypeId`), read at fixed offsets
+  by the JITs.
 - [ ] **Lazy compilation of function bodies** (8 Dec, step 1 of 4 done: the census).
   Throwaway patch `target/tmp/census.patch` (`BUZZS_CENSUS=1`: every body `compile_body`
   makes, marked when a frame first runs it, or its accessor/constructor fold is worked out;
