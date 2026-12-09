@@ -4890,3 +4890,35 @@ WordPress, a round, `php-server` (WordPress is never trained on):
   what a site gets by passing its own pages in `PGO_TRAIN`/`BOLT_TRAIN`.
 * The rewritten `php` of the final build passes Zend/tests,
   ext/standard/tests/array and ext/json (6,635 passed, none failed).
+
+### What still reaches `run_call` on WordPress (9 Dec 2026, census, not built)
+
+After BOLT, `run_call` has the most first-level instruction-cache misses
+of any function (2.68M of 47.8M a round, ~12 an entry; 224 KB of code
+with what is inlined into it) on ~220k entries a round, ~225 instructions
+of its own each: ~2.4% of `CEst`. A throwaway counter at its entry
+(op, `k`, `e`, the site's plan state, the function's name), 14 rounds:
+
+| what | entries | per round |
+|---|---|---|
+| `Send` into a pending call | 726k | 52k |
+| `InitFCall` `CALL_PLAN`, site decided "no plan" (builtins, by-reference user functions) | 697k | 50k |
+| `InitFCall` without a plan mark | 348k | 25k |
+| `InitUserCall` | 331k | 24k |
+| `InitFCall` `CALL_PLAN`, plan missing (first call after the request clear) | 223k | 16k |
+| `InitMethodCall` `CALL_PLAN` | 163k | 12k |
+| `SendArray` | 156k | 11k |
+| `InitFCall` with a plan that `call_plain` declined | 74k | 5k |
+
+The "no plan" builtins by name: `array_all` 102k and
+`preg_replace_callback` 27k (user callbacks), `next` 90k and `end` 19k
+(by-reference pointer moves; `in_place_site` covers pops, pushes, sorts
+and `preg_match` only), `preg_match` without `$matches` 62k, then a long
+tail (`array_filter`, `function_exists`, `realpath`, `sprintf`,
+`strip_tags`, `get_object_vars`, `file_exists`, `strtr`, each <15k).
+`next`/`end` in place would take ~8k calls a round off this path, ~0.15%
+of `CEst`; each other name is less. The plans rebuilt in every request
+(`plan_build_fcall`, 16k calls a round, 0.28% of `CEst` with its misses)
+are the cost of clearing plans at the request end; keeping them needs
+the epoch-checked caches weighed above. No single item here is worth
+more than ~0.3%.
