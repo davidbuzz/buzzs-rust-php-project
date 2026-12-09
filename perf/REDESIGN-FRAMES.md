@@ -5077,3 +5077,23 @@ cached units across requests), PHPT 8,508 passed / 0 failed (Zend,
 opcache, reflection, general functions, tests/). Next, step 1
 (non-owning entries, now read only after an epoch check at frame start)
 is bounded at -1.5% of MediaWiki by the forget experiment.
+
+#### Step 1 after lazy clearing: no gain (9 Dec 2026, reverted)
+
+Non-owning function-cache entries (`UserRef::Named`, the address only,
+read without a per-read check since the frame start's `ensure_epoch`
+emptied older entries; a debug assertion on every read found no stale
+read in php-vm's tests, the suite and 12,674 PHPT tests) on top of the
+lazy clear:
+
+| | lazy clear | + by-address function entries |
+|---|---|---|
+| MediaWiki `CEst` | 4,300M | 4,310M |
+| WordPress `CEst` | 3,750M | 3,750M |
+
+The forget experiment's bound was measured with the eager clear, when
+every entry's target was cold. A lazy clear drops an entry when its code
+is about to run, and the code is about to call the functions its entries
+name: the decrements now land on lines the run loads anyway. So the
+other caches' non-owning variants are not expected to pay either, and
+step 1 is not pursued.
