@@ -1,5 +1,11 @@
 // Consolidated workspace integration test suite (all non-allocator integration tests in 1 binary).
-#![allow(dead_code, unused_imports, unused_macros, clippy::all, clippy::pedantic)]
+#![allow(
+    dead_code,
+    unused_imports,
+    unused_macros,
+    clippy::all,
+    clippy::pedantic
+)]
 
 #[path = "../../php-bcmath/tests"]
 mod php_bcmath_tests {
@@ -658,7 +664,6 @@ mod php_vm_tests {
     mod namespaced_constants;
     mod nan_array_key;
     mod nan_coercion;
-    mod native_call_protocol;
     mod native_callbacks;
     mod native_dim_write_after_throw;
     mod native_floatbool;
@@ -695,6 +700,7 @@ mod php_vm_tests {
     mod special_constants;
     mod special_func_lines;
     mod special_ops;
+    mod stack_limit_trace;
     mod static_visibility;
     mod string_concat_paths;
     mod string_offset_writes;

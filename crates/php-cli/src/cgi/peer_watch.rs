@@ -82,9 +82,12 @@ pub fn start(socket: RawFd) -> Option<Watch> {
         }
     };
     let control = File::from(read);
+    // The VM thread's interrupt flags (per thread under `zts`), raised
+    // from the watch thread.
+    let wake = php_vm::interrupt::interrupt_handle();
     let spawned = std::thread::Builder::new()
         .name("fcgi-peer".into())
-        .spawn(move || watch(&control, socket));
+        .spawn(move || watch(&control, socket, &wake));
     match spawned {
         Ok(thread) => {
             CONTROL.with(|c| *c.borrow_mut() = Some(File::from(write)));
@@ -135,7 +138,7 @@ pub fn rearm() {
 }
 
 /// The thread: waits for the socket while armed, and for control bytes.
-fn watch(control: &File, socket: RawFd) {
+fn watch(control: &File, socket: RawFd, wake: &php_vm::interrupt::InterruptHandle) {
     let mut armed = true;
     let mut reader = control;
     loop {
@@ -143,7 +146,7 @@ fn watch(control: &File, socket: RawFd) {
             sys::Woke::Socket => {
                 armed = false;
                 READY.store(true, Ordering::Release);
-                php_vm::interrupt::request_interrupt();
+                wake.request_interrupt();
             }
             sys::Woke::Control => {
                 let mut byte = [0u8; 1];

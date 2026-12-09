@@ -135,6 +135,13 @@ const F_CONTENT: u32 = F_VALID_UTF8 | F_LOWER;
 /// The size class of a block allocated with room to grow; 0 = exact.
 const CAP_SHIFT: u32 = 24;
 
+/// `ZEND_MM_MAX_LARGE_SIZE`: blocks above it are php-src's huge blocks.
+const HUGE_BLOCK: usize = 2 << 20;
+
+/// From this size on, [`ZStrBuilder::reserve_exact`] gets a page-rounded
+/// block rather than a size class.
+const EXACT_RESERVE_MIN: usize = 256 << 10;
+
 /// `ZSTR_MAX_LEN`, kept below `isize::MAX` for `Layout`.
 const MAX_LEN: usize = isize::MAX as usize - 4096;
 
@@ -1927,7 +1934,18 @@ unsafe fn grow_block(p: *mut u8, size: usize, new_len: usize) -> *mut u8 {
         too_long();
     }
     let need = HDR + new_len + 1;
-    let k = class_for(need.max(size + size / 2));
+    // Past php-src's huge-block threshold (`ZEND_MM_MAX_LARGE_SIZE`, 2 MiB)
+    // `zend_string_extend()` gets a page-rounded block of the exact size
+    // (grown in place by `zend_mm_realloc_huge`), which `memory_get_usage()`
+    // and `memory_limit` count: the class that fits, without the room for
+    // further appends that a smaller string gets. The classes are
+    // geometric (four per doubling), so repeated appends still grow the
+    // block by about a fifth at a time.
+    let k = if need > HUGE_BLOCK {
+        class_for(need)
+    } else {
+        class_for(need.max(size + size / 2))
+    };
     let new_size = class_size(k);
     // SAFETY: `p` was allocated with `size`; the new block is `new_size`.
     unsafe {
@@ -3324,6 +3342,13 @@ impl ZStrBuilder {
 
     #[inline(never)]
     fn grow(&mut self, extra: usize) {
+        self.grow_by(extra, true);
+    }
+
+    /// Moves the bytes to a block with room for `extra` more: half as large
+    /// again as the current one when `amortised`, else the smallest that
+    /// fits.
+    fn grow_by(&mut self, extra: usize, amortised: bool) {
         let Some(need) = self.len.checked_add(extra) else {
             too_long()
         };
@@ -3335,8 +3360,22 @@ impl ZStrBuilder {
         } else {
             HDR + self.cap + 1
         };
-        let k = class_for((HDR + need + 1).max(old + old / 2).max(64));
-        let size = class_size(k);
+        let want = if amortised {
+            (HDR + need + 1).max(old + old / 2)
+        } else {
+            HDR + need + 1
+        };
+        // A large exact reservation gets the page-rounded size php-src's
+        // large and huge blocks have (`zend_mm_alloc_pages`/`_huge`), not
+        // the next size class: the room for later appends would show in
+        // `memory_get_usage()` and the peak. `finish` trims such a block,
+        // which is no size class, to exact (from 256 KiB on, where that
+        // shrink is cheap beside the bytes written).
+        let size = if !amortised && want > EXACT_RESERVE_MIN {
+            want.next_multiple_of(4096)
+        } else {
+            class_size(class_for(want.max(64)))
+        };
         // SAFETY: a first block is allocated, a later one moved; the header
         // is written when the string is finished.
         unsafe {
@@ -3351,6 +3390,44 @@ impl ZStrBuilder {
             };
         }
         self.cap = size - HDR - 1;
+    }
+
+    /// The bytes the current block holds without growing.
+    #[inline(always)]
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.cap
+    }
+
+    /// Room for `additional` more bytes, grown as appending grows it.
+    pub fn reserve(&mut self, additional: usize) {
+        if additional > self.cap - self.len {
+            self.grow_by(additional, true);
+        }
+    }
+
+    /// Room for `additional` more bytes in the smallest block that has it
+    /// (`smart_str_alloc` with a caller-chosen size).
+    pub fn reserve_exact(&mut self, additional: usize) {
+        if additional > self.cap - self.len {
+            self.grow_by(additional, false);
+        }
+    }
+
+    /// Drops the bytes from `len` on (`ZSTR_LEN(buf->s) = len`).
+    #[inline]
+    pub fn truncate(&mut self, len: usize) {
+        if len < self.len {
+            self.len = len;
+        }
+    }
+
+    /// Removes and returns the last byte.
+    #[inline]
+    pub fn pop(&mut self) -> Option<u8> {
+        let last = self.as_bytes().last().copied()?;
+        self.len -= 1;
+        Some(last)
     }
 
     /// `smart_str_appendl`.
@@ -3386,6 +3463,18 @@ impl ZStrBuilder {
     /// more than half of it is unused.
     #[must_use]
     pub fn finish(self) -> ZStr {
+        self.finish_with(false)
+    }
+
+    /// `smart_str_extract` after `smart_str_trim_to_size`: the block is cut
+    /// to the string's exact size, so the room it grew into is neither
+    /// kept nor counted by `memory_get_usage()`.
+    #[must_use]
+    pub fn finish_trimmed(self) -> ZStr {
+        self.finish_with(true)
+    }
+
+    fn finish_with(self, trim: bool) -> ZStr {
         let me = ManuallyDrop::new(self);
         let (p, len) = (me.block, me.len);
         if p.is_null() {
@@ -3404,7 +3493,10 @@ impl ZStrBuilder {
                 return ZStr::from_bits(bits);
             }
             let exact = exact_size(len);
-            let (p, size) = if exact * 2 < size {
+            // A block that is no size class (an exact huge reservation)
+            // cannot record its capacity: it is trimmed to the exact size.
+            let classless = size > EXACT_RESERVE_MIN && class_size(class_for(size)) != size;
+            let (p, size) = if exact * 2 < size || ((trim || classless) && exact < size) {
                 let q = alloc::realloc(p, Layout::from_size_align_unchecked(size, 8), exact);
                 if q.is_null() {
                     out_of_memory(exact);
@@ -4115,6 +4207,36 @@ mod tests {
         let i = counted.clone().into_interned();
         assert!(i.is_interned());
         assert_eq!(i, counted);
+    }
+
+    #[test]
+    fn builder_reserve_truncate_and_trimmed_finish() {
+        for n in [100, 5000, 3 << 20] {
+            let mut b = ZStrBuilder::new();
+            b.reserve(10);
+            b.push_bytes(b"xy");
+            assert_eq!(b.pop(), Some(b'y'));
+            b.reserve_exact(n);
+            assert!(b.capacity() >= n + 1);
+            b.push_bytes(&vec![b'a'; n]);
+            b.push_bytes(b",,");
+            b.truncate(n + 1);
+            let s = b.finish_trimmed();
+            assert_eq!(s.len(), n + 1);
+            assert_eq!(&s.as_bytes()[..2], b"xa");
+            // SAFETY: a counted string's block.
+            let size = unsafe { block_size(s.0.as_ptr()) };
+            assert_eq!(size, exact_size(n + 1), "{n}");
+        }
+    }
+
+    #[test]
+    fn large_appends_keep_no_spare_half() {
+        let mut s = ZStr::from(&vec![b'a'; 3 << 20][..]);
+        s.append_str(&ZStr::from("b"));
+        // SAFETY: a counted string's block.
+        let size = unsafe { block_size(s.0.as_ptr()) };
+        assert!(size < (3 << 20) + (3 << 20) / 4, "{size}");
     }
 
     #[test]
