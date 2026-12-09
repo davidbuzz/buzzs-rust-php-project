@@ -1532,15 +1532,28 @@ fn plain_copy(v: &Value) -> Option<Value> {
     }
 }
 
+/// A copy of a scalar, a string, an array or an object (a reference count
+/// up); `None` for a reference or a resource.
+#[inline(always)]
+#[allow(clippy::inline_always)] // part of `assign_packed`'s head
+fn element_copy(v: &Value) -> Option<Value> {
+    if v.is_plain() || matches!(v, Value::Array(_) | Value::Object(_)) {
+        Some(v.clone())
+    } else {
+        None
+    }
+}
+
 /// The commonest `$cv[$i] = $v` and `$cv[] = $v` ([`TOp::AssignDimIC`]), as
 /// `assign_dim_cv_in` makes them, without its general steps: an array the
 /// variable holds directly and alone (no separation; no symbol table), an
 /// int offset (as [`fetch_packed_into_cv`]) of an existing element of a
 /// packed table that is a scalar or a string, or the next one
 /// (`HashTable::assign_packed_int`), or an append to any table
-/// (`HashTable::push`), and a value that is a scalar or a string
-/// (`ZEND_ASSIGN_DIM` + `OP_DATA` on these operands: copied from a
-/// variable or a literal, moved out of a consumed temporary). An old
+/// (`HashTable::push`), and a value that is a scalar or a string, or an
+/// array or an object not from a literal (`ZEND_ASSIGN_DIM` + `OP_DATA`
+/// on these operands: copied from a variable or a literal, moved out of a
+/// consumed temporary). An old
 /// string element is released; no possible garbage collection root is.
 /// `None`, nothing changed (a moved value is put back), for anything else:
 /// the general path runs.
@@ -1559,13 +1572,15 @@ fn assign_packed(f: &mut Frame, inst: &Inst, i: Option<i64>) -> Option<()> {
         return None;
     }
     let vk = val_kind(inst);
+    // An array or an object is written as the general path's
+    // `dim_value_in` takes it: nothing is released but a plain element.
     let v = match vk {
-        KIND_CV => plain_copy(f.slots.cvs().get(inst.p)?.get()?)?,
+        KIND_CV => element_copy(f.slots.cvs().get(inst.p)?.get()?)?,
         KIND_LIT => plain_copy(f.code().literals.get(inst.p)?)?,
-        KIND_TMPKEEP => plain_copy(f.slots.tmps().get(inst.p)?)?,
+        KIND_TMPKEEP => element_copy(f.slots.tmps().get(inst.p)?)?,
         KIND_TMP => {
             let t = f.slots.tmps_mut().get_mut(inst.p)?;
-            if !t.is_plain() {
+            if !(t.is_plain() || matches!(t, Value::Array(_) | Value::Object(_))) {
                 return None;
             }
             std::mem::take(t)

@@ -2185,7 +2185,9 @@ unsafe extern "C" fn jit_row_dim_keyed(
             }
         }
         // SAFETY: the caller's contract, as for the fetch rows above.
-        TOp::AssignDimIC | TOp::AssignDimC => unsafe { super::dims::assign_dim_key(frame, inst) },
+        TOp::AssignDimIC => unsafe { super::dims::assign_dim_int(frame, inst) },
+        // SAFETY: as above.
+        TOp::AssignDimC => unsafe { super::dims::assign_dim_key(frame, inst) },
         // SAFETY: the caller's contract, as for the fetch rows above.
         TOp::AssignOpDimC => unsafe { super::dims::assign_op_dim(frame, inst) },
         _ => false,
@@ -2213,7 +2215,23 @@ unsafe extern "C" fn jit_row_fetch_key(
     unsafe { jit_row_dim_keyed(frame, inst, std::ptr::null(), at) }
 }
 
-/// [`jit_row_dim_keyed`] for a write (`AssignDimIC`, `AssignDimC`).
+/// [`jit_row_dim_keyed`] for a write with an int offset or an append
+/// (`AssignDimIC`): the tape's handler, whose list fast path takes what
+/// the inline row left (an array or an object appended).
+///
+/// # Safety
+/// As [`jit_row_dim_keyed`].
+unsafe extern "C" fn jit_row_assign_int(
+    frame: *mut crate::vm::Frame,
+    inst: *const Inst,
+    _unused: *const u8,
+    _at: u32,
+) -> u32 {
+    // SAFETY: the caller's contract.
+    u32::from(!unsafe { super::dims::assign_dim_int(frame, &*inst) })
+}
+
+/// [`jit_row_dim_keyed`] for a write with another offset (`AssignDimC`).
 ///
 /// # Safety
 /// As [`jit_row_dim_keyed`].
@@ -2295,7 +2313,8 @@ fn keyed_row_helper(op: TOp) -> usize {
         TOp::FetchDimIC | TOp::FetchDimIT | TOp::FetchDimSC | TOp::FetchDimC => {
             jit_row_fetch_key as *const () as usize
         }
-        TOp::AssignDimIC | TOp::AssignDimC => jit_row_assign_key as *const () as usize,
+        TOp::AssignDimIC => jit_row_assign_int as *const () as usize,
+        TOp::AssignDimC => jit_row_assign_key as *const () as usize,
         TOp::AssignOpDimC => jit_row_assign_op_key as *const () as usize,
         _ => jit_row_dim_keyed as *const () as usize,
     }

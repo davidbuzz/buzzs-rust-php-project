@@ -1189,12 +1189,14 @@ impl HashTable {
     #[inline(always)]
     pub fn push(&mut self, value: Value) -> Result<(), NextIndexOccupied> {
         let used = self.used;
-        if self.flags & PACKED != 0 && self.next_free == i64::from(used) && used < self.cap {
+        // A list nothing was ever put in has the `ZEND_LONG_MIN` next index
+        // of `zend_hash_init`: its first element goes at 0 all the same.
+        if self.flags & PACKED != 0 && self.next_index() == i64::from(used) && used < self.cap {
             // SAFETY: slot `used` is inside the block and holds nothing.
             unsafe { self.slots().add(used as usize).write(Some(value)) };
             self.used = used + 1;
             self.count += 1;
-            self.next_free += 1;
+            self.next_free = i64::from(used) + 1;
             Ok(())
         } else {
             self.push_slow(value)
@@ -4507,6 +4509,29 @@ impl WeakZArray {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A list made with room and nothing in it yet (an array literal's)
+    /// takes its first element at 0 on the fast path and goes on from
+    /// there; a negative first key still sets the next index, as
+    /// `/usr/bin/php8.5` prints for `$a = [-5 => 1]; $a[] = 2;`
+    /// (`-5 => 1, -4 => 2`).
+    #[test]
+    fn first_push_into_a_sized_list() {
+        let mut a = ZArray::packed_sized(3);
+        let t = a.make_mut();
+        t.push(Value::Int(10)).unwrap();
+        t.push(Value::Int(11)).unwrap();
+        assert!(t.is_packed());
+        assert_eq!(t.next_index(), 2);
+        assert_eq!(t.get_int(0), Some(&Value::Int(10)));
+        assert_eq!(t.get_int(1), Some(&Value::Int(11)));
+        let mut b = ZArray::packed_sized(2);
+        let t = b.make_mut();
+        t.insert(ArrayKey::Int(-5), Value::Int(1));
+        t.push(Value::Int(2)).unwrap();
+        assert_eq!(t.get_int(-4), Some(&Value::Int(2)));
+        assert_eq!(t.next_index(), -3);
+    }
 
     /// `lookup_ex` finds an element in one search and adds a missing one
     /// as null at the end, saying which: packed tables (next index, past

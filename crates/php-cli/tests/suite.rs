@@ -678,6 +678,7 @@ mod php_vm_tests {
     mod lazy_object_iteration;
     mod lazy_object_properties;
     mod linked_class_reuse;
+    mod list_append_values;
     mod list_assign_lines;
     mod magic_guards;
     mod method_names;
