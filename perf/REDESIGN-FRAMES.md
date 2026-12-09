@@ -4743,6 +4743,29 @@ for ~1% of estimated cycles that CPU time on this box (resolution ~1%)
 cannot confirm; none was built. (Clearing cannot be skipped: WordPress
 answers 500 without it.)
 
+#### Built: a flat list of a unit's codes (9 Dec 2026)
+
+Of the variants above, the per-unit list was built after all, with the
+soundness question answered by ownership instead of by invalidation:
+`include::ClearList` is made by the old walk on a unit's first clear and
+holds, besides the `(code, function)` pointers, its own `Rc`s of the
+unit's main function and of every element of the declaration table, so
+no pointer outlives what it points at; it is rebuilt when one of the
+table's vectors has another buffer or length (the file cache's
+replacement). Statics of hooks and closures are reached as before (the
+list is the walk's own output). Clearing runs from a clone of the `Rc`,
+so a destructor that includes the unit again finds a list intact.
+
+WordPress, a round (`perf/bench/cycles.sh`, plain release build):
+
+| | `CEst` | LL misses | of them in `CompiledUnit::clear_runtime_caches` |
+|---|---|---|---|
+| walk | 3,771M | 1.66M | 447k |
+| list | 3,751M (-0.53%) | 1.53M | 337k |
+
+What is left under the clear (304k) is `Code::clear_caches` of the codes
+that ran: the entry drops bounded at 0.65% above.
+
 ### The return path's branches: line level (not built)
 
 Under callgrind's predictor the release of a frame's variables is where
