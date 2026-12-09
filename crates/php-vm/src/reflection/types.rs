@@ -300,7 +300,7 @@ fn zt_value(vm: &mut Vm, z: &ZType, scope: Option<&Rc<Class>>, legacy: bool) -> 
         vm,
         cls,
         Refl::Type {
-            ty: to_decl(z),
+            ty: Rc::new(to_decl(z)),
             scope: scope.cloned(),
             legacy,
         },

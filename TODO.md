@@ -407,7 +407,19 @@ optimization log these came from, with its landed-change tables, is git history:
     `backward` links), Process's 1 C failure is the child PHP reading Ubuntu's
     `memory_limit=-1`. DomCrawler (4), Finder (1), Translation (1) and HttpClient (5) fail the
     same tests under C.
-- [ ] **Memory per object and per array element** (8 Dec). Symfony Routing's
+- [ ] **Memory per object and per array element** (8 Dec).
+  9 Dec, PHPUnit's own suite (11,246 tests, 1 failure): the end-to-end test
+  `coverage-no-tests-when-missing-coverage-driver.phpt` loads the whole suite (2,554 files,
+  11.3 MB of source, 2,402 classes, 15,424 own methods) in a child under 128M: C peaks at
+  118 MB (81 MB live at the end), ours at 159.5 MB (156 MB live). Split: loading the files
+  alone takes C 55.9 MB and ours 76.3 MB (statements +15-50%, e.g. `foreach` 323 vs 218 B,
+  own methods 1,287 vs 350 B; inheriting a method costs the same, ~60 B); the objects
+  built at run time take C ~21 MB and ours ~75 MB. Arrays built at run time cost C's or
+  less; every object is ~78 B more (empty object 140 vs 62 B, `TestCase` 3,137 vs 2,209),
+  so the object header (`ObjectData` 80 B + Rc header) is the lever, with the compiled
+  function item below. Reflection objects were 299 vs 123 B (now 227: `Refl::Type`'s
+  `TypeDecl` shared, not inline).
+ Symfony Routing's
   `CompiledUrlGeneratorDumperTest::testDumpWithTooManyRoutes` (32,770 routes) exhausts
   the default 128M under us; C peaks at 119 MB, we at 142 MB. Fixed so far: the AST's
   array item (key boxed, compile peak of the generated file 91.1 -> 69.6 MB, C 64.7) and
