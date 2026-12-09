@@ -153,21 +153,11 @@ fn with_hit_obj<R>(
     access(od)
 }
 
-/// `ZVAL_COPY` of a property or operand value: scalars are copied, and
-/// strings, arrays and objects get their handle's count incremented,
-/// inline, without the out-of-line `Value::clone` call.
+/// `ZVAL_COPY` of a property or operand value: `Value::clone`, the 16
+/// bytes and one test for a count to raise (no dispatch on the tag).
 #[inline(always)]
 fn copy_value(v: &Value) -> Value {
-    match v {
-        Value::Null => Value::Null,
-        Value::Bool(b) => Value::Bool(*b),
-        Value::Int(i) => Value::Int(*i),
-        Value::Float(x) => Value::Float(*x),
-        Value::Str(s) => Value::Str(s.clone()),
-        Value::Array(a) => Value::Array(a.clone()),
-        Value::Object(o) => Value::Object(o.clone()),
-        other => other.clone(),
-    }
+    v.clone()
 }
 
 /// Whether `v` may be stored as-is in the property `hit` describes: an
@@ -388,15 +378,33 @@ fn read_dim_hit(f: &Frame, pid: PlaceId, dim: Operand) -> Option<Value> {
     let v = match slots.get(slot)? {
         Some(Value::Array(a)) => elem_copy(a, key),
         Some(Value::Reference(r)) => elem_copy_ref(r, key),
+        // `$this->str[$i]` (`zend_fetch_dimension_str`): an int offset
+        // inside the string, counted from its end when negative, is the
+        // one-byte string there. A string offset and one out of range
+        // (which warn) are the general path's.
+        Some(Value::Str(st)) => match key {
+            super::DimRef::Int(i) => str_offset(st, i),
+            super::DimRef::Str(_) => None,
+        },
         _ => None,
     };
     drop(slots);
     v
 }
 
-/// Writes a copy of `v` (not a reference) over `dest`, variant by variant:
-/// a scalar is two stores, where moving a `Value` of unknown variant
-/// through an `Option` copied it byte-wise across the stack three times.
+/// The byte of `s` at offset `i` as a one-byte string, `i < 0` counted
+/// from the end; `None` outside the string.
+#[inline]
+fn str_offset(s: &ZStr, i: i64) -> Option<Value> {
+    let b = s.as_bytes();
+    let len = i64::try_from(b.len()).ok()?;
+    let at = if i < 0 { i + len } else { i };
+    let at = usize::try_from(at).ok()?;
+    b.get(at).map(|&c| Value::Str(ZStr::from_byte(c)))
+}
+
+/// Writes a copy of `v` (not a reference) over `dest` (`ZVAL_COPY`: the
+/// 16 bytes and one test for a count to raise).
 ///
 /// # Safety
 /// `dest` is valid for writes and holds nothing that needs dropping.
@@ -404,13 +412,7 @@ fn read_dim_hit(f: &Frame, pid: PlaceId, dim: Operand) -> Option<Value> {
 unsafe fn write_copy(dest: *mut Value, v: &Value) {
     // SAFETY: the caller's contract.
     unsafe {
-        match v {
-            Value::Null => dest.write(Value::Null),
-            Value::Bool(b) => dest.write(Value::Bool(*b)),
-            Value::Int(i) => dest.write(Value::Int(*i)),
-            Value::Float(x) => dest.write(Value::Float(*x)),
-            other => dest.write(other.clone()),
-        }
+        dest.write(v.clone());
     }
 }
 
@@ -422,13 +424,7 @@ unsafe fn write_copy(dest: *mut Value, v: &Value) {
 unsafe fn write_copy_some(dest: *mut Option<Value>, v: &Value) {
     // SAFETY: the caller's contract.
     unsafe {
-        match v {
-            Value::Null => dest.write(Some(Value::Null)),
-            Value::Bool(b) => dest.write(Some(Value::Bool(*b))),
-            Value::Int(i) => dest.write(Some(Value::Int(*i))),
-            Value::Float(x) => dest.write(Some(Value::Float(*x))),
-            other => dest.write(Some(other.clone())),
-        }
+        dest.write(Some(v.clone()));
     }
 }
 

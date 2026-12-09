@@ -207,16 +207,45 @@ struct ClassIndex {
 fn subclass_matrix() -> &'static [Vec<bool>] {
     static MATRIX: std::sync::OnceLock<Vec<Vec<bool>>> = std::sync::OnceLock::new();
     MATRIX.get_or_init(|| {
-        table::CLASSES
-            .iter()
-            .map(|c| {
-                table::CLASSES
-                    .iter()
-                    .map(|b| is_subclass_uncached(c.name, b.name))
-                    .collect()
-            })
+        // Each class's row is itself plus the rows of its parent and its
+        // interfaces, made once each (a pair-by-pair walk with a linear
+        // name search per step cost ~2.2M instructions).
+        let n = table::CLASSES.len();
+        let mut rows: Vec<Option<Vec<bool>>> = vec![None; n];
+        for i in 0..n {
+            subclass_row(i, &mut rows, 0);
+        }
+        rows.into_iter()
+            .map(|r| r.unwrap_or_else(|| vec![false; n]))
             .collect()
     })
+}
+
+/// The row of class `i` in [`subclass_matrix`], made from its parent's and
+/// its interfaces' rows (made first).
+fn subclass_row(i: usize, rows: &mut Vec<Option<Vec<bool>>>, depth: u32) {
+    if rows[i].is_some() {
+        return;
+    }
+    let n = table::CLASSES.len();
+    let mut row = vec![false; n];
+    row[i] = true;
+    let c = &table::CLASSES[i];
+    // (The table has no cycles; the depth guard only bounds a bad one.)
+    if depth < 64 {
+        for base in c.parent.iter().chain(c.interfaces.iter()) {
+            let Some(b) = class_idx_slow(base) else {
+                continue;
+            };
+            subclass_row(b, rows, depth + 1);
+            if let Some(br) = &rows[b] {
+                for (have, inherited) in row.iter_mut().zip(br) {
+                    *have |= *inherited;
+                }
+            }
+        }
+    }
+    rows[i] = Some(row);
 }
 
 fn class_index() -> &'static ClassIndex {
@@ -232,6 +261,7 @@ fn class_index() -> &'static ClassIndex {
     })
 }
 
+#[cfg(test)]
 fn find_class_linear(name: &str) -> Option<&'static ClassInfo> {
     table::CLASSES
         .iter()
@@ -324,6 +354,7 @@ pub fn find_method(class: &str, method: &str) -> MethodResult {
     r
 }
 
+#[cfg(test)]
 fn is_subclass_uncached(class: &str, base: &str) -> bool {
     let Some(c) = find_class_linear(class) else {
         return false;
@@ -624,5 +655,27 @@ mod tests {
         assert_eq!(property_handlers("DOMText")[0], "wholeText");
         assert_eq!(property_handlers("DOMElement").len(), 27);
         assert_eq!(property_handlers("DOMText").len(), 23);
+    }
+}
+
+#[cfg(test)]
+mod subclass_matrix_tests {
+    use super::{is_subclass_uncached, subclass_matrix, table};
+
+    /// The matrix built row by row agrees with the pairwise walk.
+    #[test]
+    fn matrix_matches_the_pairwise_walk() {
+        let m = subclass_matrix();
+        for (ci, c) in table::CLASSES.iter().enumerate() {
+            for (bi, b) in table::CLASSES.iter().enumerate() {
+                assert_eq!(
+                    m[ci][bi],
+                    is_subclass_uncached(c.name, b.name),
+                    "{} / {}",
+                    c.name,
+                    b.name
+                );
+            }
+        }
     }
 }

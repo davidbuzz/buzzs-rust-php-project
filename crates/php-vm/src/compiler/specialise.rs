@@ -1326,7 +1326,7 @@ mod tests {
             .main
             .code
             .ops
-            .clone()
+            .to_vec()
     }
 
     fn hooked_ops(src: &str) -> Vec<Op> {
@@ -1342,7 +1342,7 @@ mod tests {
             .main
             .code
             .ops
-            .clone()
+            .to_vec()
     }
 
     /// `ZEND_FRAMELESS_ICALL_n`: a call of a builtin with a frameless

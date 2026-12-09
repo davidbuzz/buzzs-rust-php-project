@@ -950,6 +950,15 @@ pub fn write<H: OutputHost + ?Sized>(host: &mut H, data: &[u8]) -> usize {
     data.len()
 }
 
+/// [`write_quiet`]'s first step, on the output stack alone: `true` when
+/// output is activated and `data` went into the top buffer (or is empty);
+/// `false`, nothing changed, leaves it to [`write_quiet`]. For a caller
+/// that holds the data borrowed from elsewhere in the host.
+#[inline]
+pub fn append_quiet<C>(o: &mut OutputStack<C>, data: &[u8]) -> bool {
+    o.flags & status::ACTIVATED != 0 && (data.is_empty() || append_to_top(o, data))
+}
+
 /// [`write`] for a caller that must not run user code: `true` when the
 /// write was done without a handler callback, a chunk flush or the first
 /// output's header hook (the data went into the top buffer, or, with no

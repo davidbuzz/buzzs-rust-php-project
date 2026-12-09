@@ -851,3 +851,2689 @@ A block stack has no middle to splice into. So this stage comes first:
 
 Estimate: two to three days. Then 3.4: blocks on each stack, header and
 slots in one block, generators' frames in heap blocks.
+
+### Stage 3.6: the sites, classified (2 Dec 2026)
+
+A full pass over `crates/*/src` (multi-line forms included) found 428
+frame-index sites, not ~200: **233 LOCAL, 60 CALLER, 92 WALK, 43 FIBER**.
+The list, by file and line, is `perf/stage36-sites.md` (taken on
+e827f48a; recheck line numbers before use). Decisions it forces:
+
+* **Each fiber stack starts with a hidden builtin frame** (php-src's
+  `zend_fiber_function` frame; today `fiber_start_internal` pushes it on
+  the resumer's side). With it, the 60 CALLER sites (`len - 2`: strict
+  types of the caller, `func_get_args`, `get_called_class`, `compact`,
+  `extract`, `Closure::getCurrent`, ...) see what php-src sees at a
+  fiber's bottom and need no change.
+* **A root-stack handle for the global scope.** 21 sites take frame 0 as
+  `{main}` (`main_is_global_top`, `global_scope_top`, `GlobalCv`,
+  `global_slot_addr`, the cached global reads in `exec/spec.rs`,
+  `store_in_globals`, `bind_global_cached`). Inside a fiber they would
+  read the fiber's first frame as the global scope, silently. They get
+  `Vm::root_frames()` (the outermost resumer stack, or `vm.frames` when
+  no fiber runs) and must be converted in the same commit as the swap.
+* **A chain walker for the 92 WALK sites:** `Vm::walk_frames()` (the
+  current stack top-down, then each resumer's). 45 are nearest-match
+  searches (nearest user frame for `static::`, strict types, the error
+  location); they only cross when every frame of the fiber stack is a
+  builtin (`new Fiber('intdiv')`), which is observable in error
+  file/line. 26 are full walks (backtraces, the GC root scan, symbol
+  table mirrors) or keys into side tables.
+* **Index-keyed side tables become (stack, index)**: `attribute_call_sites`,
+  `trampoline_entry`, `CallerSymbols.frame`, `cv_root.frame`, and the
+  depth markers `including`, `QUIET_AT`, `PENDING_NONVAR_REF` (a fiber
+  switch inside their window is unlikely, but possible).
+* **Per stack:** the 50,000-frame limit; the frame pool (each fiber stack
+  pools its own frames); `drop_pool` before `memory_get_usage()` must
+  drop every stack's pool. The GC root scan covers `vm.resumers` too.
+
+Order: (1) add the hidden bottom frame on the fiber side, behaviour
+unchanged; (2) `walk_frames` / `root_frames` / (stack, index) keys,
+introduced while there is still one stack, so each conversion is checked
+by the gate on its own; (3) the swap itself, deleting fillers, stash,
+`base` and `running_fiber_bases`. Checks per step: Zend/tests/fibers,
+ext/reflection, ext/zend_test (observer fiber tests), the GC tests, the
+usual gate, and `new Fiber('<builtin>')` error locations against C.
+
+### Stage 3.6 progress (2 Dec 2026, branch `perf/frame-stack`)
+
+* Step 1 (a2e0029a): every fiber's frames start with a nameless internal
+  frame. It exposed `get_called_class()` (and `get_class()` /
+  `get_parent_class()` without arguments) looking only at `len - 2`; they
+  now walk past unscoped internal frames as `zend_get_called_scope` /
+  `zend_get_executed_scope` do (`new Fiber('get_called_class')` gives
+  "Fiber", as in C; a Rust test pins it).
+* Step 2a (ce42404c): the 21 ROOT sites read `Vm::root_frames()` /
+  `root_frames_mut()` / `root_is_current()`. One site needing a split
+  borrow reads the field and is marked `ROOT (stage 3.6)`.
+* Step 2b (2933a718): the 41 `frames.iter().rev()` searches call
+  `Vm::walk_frames()` (concrete `Rev<FrameIter>`: an opaque iterator
+  kept borrows alive across later `&mut vm` uses).
+* Each step: PHPT gate 0 of 12,630 changed; Laravel and the global/call
+  micros unchanged.
+
+* Step 2c (badd0deb): chain indices. `Vm::chain_len()` /
+  `chain_frame(i)` / `chain_frame_mut(i)` number every frame oldest
+  first (root stack first, then each resumed stack); `chain_base()` turns
+  a current-stack index into a chain index. The backtrace, the argument
+  lists it reads, `attribute_call_sites` and `trampoline_entry` use them;
+  `func_get_args()` passes `chain_base() + idx`. The order-free full
+  walks use `walk_frames()` / `walk_frames_mut()`.
+* Step 2d (77568878): `nearest_code_frame()` and
+  `rebuild_chain_symbol_table()` for the HTTP wrapper's and zend_test's
+  `set_local_var`. `rebuild_symbol_table(idx)` stays a current-stack
+  index (CallerSymbols: the caller is on the current stack, a fiber's
+  bottom frame included).
+
+Step 3, the swap, changes only these accessors' bodies plus fiber.rs and
+ReflectionFiber: `FiberData` holds a `FrameStack`; `fiber_switch_in`
+swaps it with `vm.frames` and pushes the resumer's stack on
+`vm.resumers`; `root_frames()` is `resumers.first()` or `frames`;
+`walk_frames()` chains `frames` then `resumers` newest first (a struct
+without drop); `chain_len()` sums, `chain_frame(i)` indexes through
+`resumers` then `frames`; `chain_base()` is the resumers' total;
+`root_is_current()` is `resumers.is_empty()`. Deleted: fillers, stash,
+`base`, `SLACK`, `running_fiber_bases` (the zend_test observer marks a
+fiber's bottom by its nameless frame instead). Still to check then: the
+GC scan of suspended fibers' stacks (`gc/traverse.rs`), `drop_pool`
+before `memory_get_usage()` for every stack, the 50,000-frame limit per
+stack, and the depth markers (`including`, `QUIET_AT`,
+`PENDING_NONVAR_REF`) across a switch.
+
+* Step 3 (the swap): `FiberData::stacks` holds a suspended fiber's
+  `FrameStack` (plus the stacks of fibers suspended with it, a
+  `_ZendTestFiber` inside a `Fiber` or the reverse: one stack per running
+  fiber, so running fiber `k` of `vm.fibers` runs on chain stack `k + 1`).
+  `fiber_switch_in` swaps it in as `vm.frames` and pushes the resumer's
+  on `vm.resumers`; on the way back it splits them off again and frees
+  their spare frames (`FrameStack::drop_spare`: a suspended fiber keeps
+  no pool). Deleted: fillers, stash, `base`, `SLACK`,
+  `running_fiber_bases` (zend_test's observer reads
+  `Vm::fiber_stack_starts()`, chain indices). `walk_frames()` is a chain
+  of the current stack and the resumers' (`FrameWalk`, a nameable
+  `Chain<Rev, FlatMap<.., fn>>`), `ReflectionFiber::getTrace()` swaps the
+  fiber's stack in alone. `memory_get_usage()` drops every resumer's
+  pool. One reader still walked the current stack only (the
+  "[no active file]" test of `init_throwable`), found by `new
+  Fiber('intdiv')`; a Rust test pins it and backtraces of a fiber resumed
+  from deeper stacks. The 50,000-frame guard is per stack now (a fiber's
+  is bounded by its native stack long before); the depth markers
+  (`including`, `QUIET_AT`, `PENDING_NONVAR_REF`) hold current-stack
+  depths and are only compared while their stack is current.
+* Measured after step 3 (release, x86 callgrind; base d1d78546, before
+  stage 3.6): Laravel route:list 739.92M → 740.08M (+0.02%), PHPUnit
+  1,318.63M → 1,318.99M (+0.03%); JIT-off micros `f2` 685 → 667 and
+  `$o->m` 812 → 793 (1cbd4226's all-variable arguments), `global $x`
+  1,156 → 1,180 (+24: choosing the root stack, `resumers.first()` or
+  `frames`, costs registers across `bind_global_cached`; a const-generic
+  split for the no-fiber case won only 2 and was dropped).
+* 742e5f50: `QUIET_AT`, `PENDING_NONVAR_REF` and `including` hold
+  `Vm::frame_key()` (the running frame's address) instead of a depth, which
+  could match a frame of another stack after a switch. Gate 0 of 12,630
+  changed.
+
+## Where Laravel's PHPUnit run goes, against C (2 Dec 2026, after 3.6)
+
+Callgrind, x86, release, `appcg.sh` setup; C 8.5 with the same INI scan
+dir plus its own conf.d (opcache off in the CLI: both compile every file).
+
+| | ours | C 8.5 |
+|---|---|---|
+| total | 1,318.9M | 982.9M (ours 1.34x) |
+| startup (`-r ''`) | 21.4M | 56.3M |
+| lexer, exclusive | 243M | 247M (`lex_scan`) |
+| parser, exclusive | 313M (+ validator ~39M incl.) | 188M (`zendparse`) |
+| compiler, exclusive | 226M | (in unnamed statics; `pass_two` 23M) |
+| allocator + memcpy | 183M | ~90M (`_emalloc`/`_efree`/memcpy) |
+| executing (`run_tape` and the call ops) | ~79M | (`execute_ex` 9.6M excl.) |
+
+`compile_source` is 74% of our run. The frame work (3.4/3.5) acts on
+the ~15% that executes; the parser (+125M against C, spread thinly: no
+source line above ~6M) and allocation (+90M) are the larger gaps. The
+lexer is at parity. First cut: indentation skipped eight bytes at a time
+(`skip_spaces`, SWAR), lexing 263.9M -> 260.6M on the 1,889 files,
+token and AST hashes unchanged.
+
+Outside compiling, the same run (callgrind `--toggle-collect` on
+`compile_source_default` / `compile_file`): ours 342M, C 136M (startup
+included: 21M vs 56M). Executing and calling is ~141M of ours; class
+linking ~29M, name hashing ~25M, allocation ~22M, tape lowering ~12M,
+path resolution ~11M, a long tail after. So the frame work (3.4/3.5)
+does have a ~100M target in the apps; the parser has a similar one.
+
+Validator trims (parse of the 1,889 files, with the lexer cut above:
+622.9M -> 615.6M, hashes unchanged, gate 0 of 12,630 changed): a
+method's context records constructor/destructor as a flag instead of a
+lower-cased copy of its name (one allocation per method), and literal
+leaves are answered before `expr_full`'s large prologue (its entry and
+exit were the validator's two costliest lines).
+
+Class-linking trims (Laravel PHPUnit, the 1,453 classes it links):
+`variance::check_class` 10.95M -> 8.68M. `interface_method_protos` walked
+every method of `method_order`, inherited ones included, with a name
+lookup each, to find methods taken from interfaces; a walk over the
+table's values now finds that most classes have none. The hook check
+skips a parent's unhooked properties before looking them up, and
+`#[\Override]` validation walks the methods by name only when one is
+marked (its constant and property checks still run: a first version
+returned early and failed 26 override tests, caught by the gate).
+Totals with the lexer and validator cuts, against 3.6's d598f9b9 base
+build: route:list 740.08M -> 733.35M (-0.91%), PHPUnit 1,318.99M ->
+1,307.76M (-0.85%). Gate 0 of 12,630 changed.
+
+Name tables hashed with the strings' own hash (`ZStrHasher`): `ZStr`
+feeds `ZSTR_HASH` (cached in a block, a multiplication in a word) to
+the hasher, and every `ZStr`-keyed map in php-vm (`NameMap`, `NameSet`,
+`cv_index`, the side tables) uses `ZStrBuildHasher`, which hashes a
+`&[u8]` probe to the same value. Laravel route:list 733.35M -> 732.81M,
+PHPUnit 1,307.76M -> 1,306.24M (-0.12%, less than the 12.6M the byte
+hashing cost: probes by bytes still hash them, and fresh strings
+compute their hash once). Gate 0 of 12,630 changed; per-call micros
+unchanged. A `ZStr`-keyed map under any other hasher must not be
+probed by `&[u8]` (the doc of `impl Hash for ZStr`).
+
+Boxed errors in the front end: `PResult<T>` (parser, validator) and
+`CResult<T>` (compiler) carry `Box<ParseError>` / `Box<CompileError>`.
+Inline, the 56-64-byte error made every result larger than two
+registers, so each `Ok(())` and `?` went through memory. Parse of the
+1,889 files 615.6M -> 610.6M (hashes unchanged); Laravel route:list
+732.81M -> 727.54M, PHPUnit 1,306.24M -> 1,297.10M (-0.70%). Gate 0 of
+12,630 changed.
+
+Tried and dropped (2 Dec 2026): the lexer's `next_kind` inlined into the
+parser's token fetch (`front_slow`), to save the call's register spills
+(~13 instructions a token at its entry and exit): parse 610.6M -> 632.3M
+(+3.5%), the scanner's register allocation is worse inside the bigger
+function. Raising the parser's scratch-list keep limit (64 -> 4096):
+no change. Runtime profile after the boxed errors: no single item above
+the interpreter's own (`run_tape` 16.6M); the ZStr->ZStr `get` that
+shows 8.4M is the method tables' lookup folded with it (identical code).
+
+## The profile-guided build, measured (2 Dec 2026, on 15432a1b)
+
+`scripts/pgo-build.sh` (training: Zend/bench.php, micro_bench, perf/bench/suite,
+and the php-src test folders; nothing of Laravel), against the plain release
+build of the same commit, x86 callgrind:
+
+| | plain | PGO | C 8.5 |
+|---|---|---|---|
+| Laravel route:list | 727.54M | 689.44M (-5.2%) | |
+| Laravel PHPUnit | 1,297.10M | 1,232.84M (-5.0%) | 982.9M |
+| acceptance, 82 workloads, geomean vs C | 0.353x | 0.348x | 1 |
+| acceptance, worst workload | | zend:ary2 0.98x | |
+
+The apps gain most (the front end and the cold paths are laid out for
+the paths taken); the benchmark workloads, mostly JIT-compiled, 1.5% on
+the geomean. A handful of per-op `ops:` rows read 1-2 instructions more
+(abs 12 -> 13, userfunc 14 -> 15). PHPT gate with the PGO binary: 0 of
+12,630 changed. Acceptance passes either way.
+
+## Runtime outside compiling, by subsystem against C (2 Dec 2026)
+
+Inclusive costs outside `compile_source_default` / `compile_file`
+(Laravel PHPUnit, plain release 521934a2). C: `execute_ex` 76.5M of
+which class binding (`do_bind_class`) 7.4M, `tsrm_realpath` 9.4M,
+startup with its `dlopen`s ~56M. Ours: `run_tape` 119.8M, class
+declaration and linking ~32M of own work for 1,453 classes
+(`build_class` 17.3M: hash-map building spread over hashbrown and the
+string code, no `classlink.rs` line above 0.15M; `check_class` 8.6M;
+override and inheritance checks 4M), path resolution 10M (C 9.4M).
+The JIT changes nothing here (`BUZZS_JIT=0`: 1,294.4M vs 1,295.5M):
+this is cold code, run a few times each. Class linking is a contained
+~20M target (one subsystem, one crate); the interpreter's cold-path
+cost (tape lowering 12.9M, plan building, first-call caches) is the
+other.
+
+Class linking, first attempt (dropped): methods' lower-cased names made
+once at compile time (`MethodDecl::lc_name`) instead of at each link:
+Laravel PHPUnit 1,295.43M -> 1,295.11M (-0.02%). In these apps every
+class is compiled once and linked once, so moving work from link to
+compile saves nothing; only removing it does. The ~32M of own linking
+work splits into trait binding 5.2M (`trait_method_copy` per used trait
+method), method/property/constant table building ~6M (hashbrown inserts
+and the parent's entries re-probed one by one), `check_class` 8.6M
+(3,068 obligations at ~1,150 each, 40k method-table probes), property
+declaration clones 1M. The structural cut is to start a child's tables
+from the parent's (a hashbrown clone: control bytes copied, entries
+refcounted) instead of re-inserting each inherited member, which needs
+the own-before-inherited override logic and the trait binder to tell
+inherited entries apart (today they rely on the table holding only own
+and trait members while they run).
+
+Class linking, inherited tables copied: a child's method table and its
+constant list/map start as a clone of the parent's (when the parent has
+no private constants); the trait binder treats an entry whose scope is
+not the class as absent until inheritance runs, and the declaration
+order gets only the names that are new. Laravel PHPUnit 1,295.43M ->
+1,293.83M (-0.12%), route:list 727.04M -> 725.18M (-0.26%); PHPT gate
+0 of 12,630 changed.
+
+Signature checks (`check_class`, 8.65M for 3,068 obligations): types
+without class-like members are compared by mask alone (no `Ty` built,
+no allocation); the child's class is looked up only when a prototype
+member needs it (a return type naming the parent's class needs none,
+as in C); display names are made only for a message; the interfaces a
+method is checked against are filtered once per class. Laravel PHPUnit
+1,293.83M -> 1,292.23M (-0.12%), route:list 725.18M -> 724.13M; PHPT
+gate 0 of 12,630 changed.
+
+Trait method copies share their parameter list: `UserFunction::params`
+is an `Rc<Vec<ParamInfo>>`, so `trait_method_copy` (once per class and
+trait method) bumps a count instead of cloning every `ParamInfo` with
+its types, defaults and attributes (1.6M in PHPUnit). `Rc<[ParamInfo]>`
+was tried first: converting each compiled function's Vec into it
+copies the elements again (+1.3M at compile time), cancelling the gain.
+Laravel PHPUnit 1,292.25M -> 1,291.46M (-0.06%), route:list 724.13M ->
+723.24M; PHPT gate 0 of 12,630 changed.
+
+Link-time checks that walked the whole method table: the abstract-method
+check probes it per name only when a walk over its values finds an
+abstract method (−1.85M); `check_override` looks for `#[\Override]` in the
+declaration's and the used traits' methods, not the inherited ones;
+`check_interface_methods` makes display names only for an error; own
+property declarations are borrowed (`Cow`), not cloned, in `build_class`
+(together −2.66M). Laravel PHPUnit 1,291.46M -> 1,286.96M (−0.35%),
+route:list 723.24M -> 720.27M; PHPT gate 0 of 12,630 changed (all but
+the `Cow` change; that one: 2,372 class/trait/property/reflection tests).
+
+Property tables: the parent's property map is cloned whole when it has
+no private entry, and each declaration looks up the property and static
+maps once (it probed them up to six times). PHPUnit 1,286.96M ->
+1,286.53M, route:list 720.27M -> 719.91M; gate 0 of 12,630 changed.
+
+Where the rest is (PHPUnit, 2 Dec 2026): C spends 847M in `compile_file`
+(zendparse 523M of it, lex_scan 292M inclusive) and 136M on everything
+else. Ours: compiling 967M (parsing 608M, +85M; lowering 346M, +22M),
+everything else 320M (+184M). Our lexer (`next_kind` 167M +
+`scan_label` 40M) is below C's `lex_scan`: the front-end gap is in the
+parser and the AST, and the largest single gap is now outside compiling.
+
+Runtime outside compiling, by area (PHPUnit; full profile minus one
+with `--toggle-collect='*compile_source_default*'`): 323M, against C's
+136M (`--toggle-collect=compile_file`; C's execute_ex itself 11M,
+malloc+emalloc ~20M, dynamic linking 21M). Ours: interpreter and calls
+120M, allocation and drops 41M, uncategorised VM helpers 66M (builtin
+call glue, `discard`, `read`, `place_fetch`, ...), class linking 18M,
+string/memory primitives 16M, builtin registration and signatures 15M
+(`sig_head`, `ClassBuilder::register`, php_dom `is_subclass_uncached`
+2.2M), include path resolution 13.6M (`vcwd::Walk::resolve` 6.4M),
+tape lowering 11.5M, hashing 9M. Startup alone is close (empty script:
+22.8M vs 20.0M). No single item dominates: the gap is spread over the
+cold-code paths of the interpreter.
+
+ext/dom's subclass matrix (built on the first `is_subclass` question,
+which Laravel's PHPUnit run asks): each class's row is now itself plus
+its parent's and interfaces' rows, instead of ~2,400 pairwise walks with
+a linear name search per step. PHPUnit 1,286.53M -> 1,284.28M; a test
+checks every pair against the old walk.
+
+Looked at and left: include path resolution (`tsrm_realpath` 10.0M,
+C 13.2M), startup (empty script 22.8M vs C 19.9M, spread over class
+registration and dynamic linking), parser token buffer (`front_slow`
+~77 instructions per token, already field-by-field; prologue/epilogue
+~12M) and compiler Vec growth (~20M over a dozen vectors, 1-3M each).
+
+Parser token handoff (`front_slow`, 77 instructions a token, 67M in
+PHPUnit): a token scanned into the empty buffer is noted as the front
+token straight away (its kind known, no doc comment possible) instead
+of being re-read from the ring; it is written to the head slot without
+the room check and ring arithmetic; the lexer's value is taken only
+when there is one (`Lexer::has_value`), not copied out on every token.
+Parsing the 1,889 Laravel files: 610.68M -> 597.33M; tokens and ASTs
+identical (`parse_files check`). Laravel PHPUnit 1,284.28M ->
+1,270.85M (-1.05%), route:list 719.92M -> 712.23M; gate 0 of 12,630
+changed. Left: function entry/exit 14 a token, lexer state tests ~9.
+
+`front_slow` saved six registers a token for its rare paths: those are
+now out of line (`push_lexed_slow`, `front_apply`, both cold), and the
+source slice is read again after the scan, so only `self` is live across
+it. Parsing the Laravel files 597.33M -> 593.43M (identical output);
+PHPUnit 1,270.85M -> 1,266.95M, route:list 712.23M -> 710.01M; gate 0
+of 12,630 changed.
+
+The lookahead ring's head index is masked where it is used (it always
+is below the ring size), so reading the current token has no bounds
+check: parsing 593.43M -> 589.51M; PHPUnit 1,266.95M -> 1,263.10M,
+route:list 710.01M -> 707.81M; gate 0 of 12,630 changed. Tried and
+dropped: one `plain_lexing` flag for the two tests before each scan
+(+0.8M); growing the parse region's last block in place on realloc
+(-0.03M: the growing vector is rarely the last block).
+Also dropped: `memchr` for phar's include-time filename probe
+(`has_marker_in_filename`, `util::find`): PHPUnit +0.05M, the paths are
+too short for it to pay.
+
+Interned-string table: first size 8,192 slots (was 1,024), skipping
+three early rehashes (the table grew 7 times compiling Laravel's
+PHPUnit run, 2.9M): PHPUnit 1,263.10M -> 1,262.78M, route:list
+707.81M -> 707.60M, empty script +3.8K. Measured and dropped: a tape
+built after twice as many untaped ops as the function has (PHPUnit
+-0.5M, route:list 0; 4x: +0.3M/+0.7M), so the threshold stays.
+
+`Compiler::lit_str` interns the bytes directly (`ZStr::intern`) instead
+of building a counted string that `lit_idx` then interns (and frees,
+when the string was interned already): PHPUnit 1,262.78M -> 1,259.89M,
+route:list 707.60M -> 705.35M; gate 0 of 12,630 changed. The same for
+string literals in expressions (`ExprKind::String`) changed nothing
+(±0.03M) and was dropped.
+
+Lexer: `next_kind` cleared the last token's value and error by
+assignment every token, running their drop glue (~9 instructions a
+token); both are tested first (almost always empty already). Parsing
+the Laravel files 589.51M -> 585.04M (identical output); PHPUnit
+1,259.89M -> 1,255.43M, route:list 705.35M -> 702.75M; gate 0 of
+12,630 changed.
+
+Compile-side line profile (release with line tables, compiling only,
+939M): no line of our own above ~5M. The largest items are library
+lines: `?` moving 72-byte `Expr` results up the recursive descent
+(result.rs, 24M, all in the parser), drop glue (19M, half of it the
+lexer's, now fixed), the counting allocator's accounting (atomics
+11M, relaxed loads/stores). The `?` cost is the case for a smaller
+`Expr` (boxed rare kinds, 72 -> 32-40 bytes).
+
+Parser: skip the calls that would do nothing. A primary is passed to
+`parse_postfix` only when it is parenthesized or a postfix token
+follows, and to `finish_variable` only when it is a variable; an
+operand goes to `parse_binary_loop` only when an operator, `?`,
+`instanceof` or `|>` follows. Each skipped call moved the 72-byte
+`Expr` in and out. Parsing the Laravel files 585.04M -> 575.42M
+(identical output); PHPUnit 1,255.43M -> 1,245.83M (-0.77%),
+route:list 702.75M -> 696.57M; gate 0 of 12,630 changed. The two
+helpers must be `inline(always)` (as plain `inline` they stay calls:
++6.6M). `#[inline]` on `parse_unary` changed nothing.
+
+`parse_expr_bp` returns the operand's result as it came when nothing
+follows (no `?` unwrapping it and `Ok` re-wrapping it, two copies of
+the 72-byte `Expr`): parsing 575.42M -> 573.78M; PHPUnit 1,245.83M ->
+1,244.13M, route:list 696.57M -> 695.53M; gate 0 of 12,630 changed.
+
+Positional arguments and array items built in place (php-parser `parse_args_into` skips `parse_argument` for an argument that cannot be named, spread or `?`; `parse_array_pair` pushes its `ArrayItem` into the list instead of returning it): parsing the 1,889 Laravel files 573.78M → 571.93M; Laravel route:list 695.53M → 694.35M, PHPUnit 1,244.13M → 1,242.31M. Token/AST hash unchanged, PHPT gate unchanged.
+
+### Runtime profile after c703ebab (2 Dec 2026, profiling build, Laravel PHPUnit)
+
+Full run 1,376.0M, inside `compile_source_default` 1,025.1M, outside 351.3M (C: 136M).
+Self costs outside compiling: no function above 9.3M (`run_tape`), `memcpy` 9.0M from
+hundreds of callers (none above 0.9M), then a long tail of 1–4M items. Inclusive:
+interpreter + calls ~120M, class declare/link ~50M, builtin calls ~43M, includes 39M
+(path resolution 10M, at or below C's), tape building 12.9M (`lower_op` 32,802 ops at
+~245 each; hottest line 1.4M), SPL iterator method calls ~15M, DOM methods ~6M, dynamic
+linking at startup ~6M. PHP's `realpath()` is 1,248 calls at ~3,800 each through
+`tsrm_realpath`, the same path C takes. Nothing here is a single fix; the gap is the
+per-op and per-call cost of code that runs a few times.
+
+### Where the gap to C is, profile-guided build at 9a354500 (3 Dec 2026, Laravel PHPUnit)
+
+Total 1,165.2M vs C 982.9M. **Compiling is at C's level**: inside
+`compile_source_default` 861.0M vs C's `compile_file` 846.5M (+1.7%). The gap is
+running the code: 304.2M vs C's 136.3M.
+
+C's runtime is mostly fixed costs we do not pay (dynamic linking of its shared
+extensions ~25M, allocation ~20M); its whole interpreter, `execute_ex`, costs
+~11M of its own. Ours, runtime only: `run_tape` 17.6M, `Vm::run` 16.5M (code
+without a tape), `return_plain` 7.4M, `step_ext` 7.2M, `run_call` 6.6M,
+`call_plain` 5.7M, `push_simple_ucall` 4.6M, `op_send` 3.8M, `run_steps` 3.7M:
+about 75M. About 45,000 user calls (34,108 `return_plain` + 10,661
+`return_simple`) at ~690 instructions of call-path code each. Then class
+linking ~30M (C ~7M), tape building ~12M, include paths ~14M.
+
+Line profiles of these are flat (no line above ~1M): the cost is the layering
+(`Vm::run` -> `hot::run_steps` -> `step_ext`, entries into `run_tape`, call
+plans, frame set-up and release) rather than any one step. Closing it needs
+the interpreter loop and call path restructured (one dispatch loop over one
+instruction form, frames in one stack block), not further trims; the
+`target/perfwork/buckets.py` and `rtdiff.py` scripts reproduce the split.
+
+#### Op counts (temporary counters, not committed; Laravel PHPUnit, 3 Dec 2026)
+
+About 380,000 dispatches: 98,000 iterations of `Vm::run`'s op loop and 281,000
+tape instructions (the same with the JIT off). At ~75M of interpreter and call
+path self cost that is ~200 instructions per dispatch; C's `execute_ex` runs
+the same code in ~11M.
+
+The tape hands control back ~79,000 times: `TOp::Exit` 51,800 (an op it has no
+instruction for), `Ext` 19,600, `VmOp` 7,900, each a round trip through
+`run_tape`'s exit, `Vm::run`'s checks and a later re-entry. Ops in the general
+loop: `FramelessICall` 13,977, `Nop` 13,833, `Send` 8,549, `ArrayAdd` 8,318,
+`Bin` 7,622, `DoCall` 6,644, `Return` 5,199, `InitStaticCall` 3,179, `AssignCv`
+2,683, `InitMethodCall` 2,663, `FetchObjProp` 2,553, `AssignObjProp` 2,349,
+`InitFCall` 2,204, `Free` 2,024, `Include` 1,998, `DeclareClass` 1,809. Tape:
+`CallInit` 36,548, `JmpZT` 22,153, `Jmp` 14,621, `FeFetchV` 13,696, `FramelessQ`
+13,293, `AssignT` 8,767, `FetchObjProp` 8,557, `StaticProp` 7,747.
+
+Plan, in measurable steps: (1) tape rows for the general-loop ops above
+(builtin calls not yet taken, `ArrayAdd`, `Send`, `Bin`, `AssignCv`), so a
+function's ops stay on the tape instead of exiting; (2) `Nop`s skipped when the
+tape is built (and by the general loop's jump targets); (3) then the call path
+on the tape (`DoCall`/`Return` rows that make the frame switch in place), and
+only after that the frame layout.
+
+#### The remaining builtin-call exits (73b70322, 3 Dec 2026)
+
+After 73b70322 the frameless calls no longer decline, but 13,254 still leave
+the tape: 13,138 of them are the two `str_starts_with()` of one loop,
+PHPUnit's `TextUI\Application::preload()`, which walks Composer's class map
+(about 7,000 entries) and does `require_once` inside the loop. A `require`
+in a function attaches a symbol table to its frame (the included file runs
+in that scope), and a frame with a symbol table is not `usable()` by the
+tape: the whole loop runs in `hot::run_steps`, which hands every op it has
+no step for back to `Vm::run`. So one such loop costs ~10M.
+
+C keeps one copy of each variable (the symbol table holds `INDIRECT`
+pointers to the CV slots), so attaching a table changes nothing for its
+handlers. Ours keeps the value in both places and syncs on every write,
+which is why the tape refuses such frames. Letting the tape run in them
+means making its CV-writing rows sync (or making the table point at the
+slots, as C does): the next structural step on this path.
+
+#### After the symbol-table fixes (29c2e824, 5c0952bb, 3 Dec 2026)
+
+Laravel PHPUnit, profile-guided build: 1,154.5M -> **1,143.6M** (C 982.9M,
+1.16x); route:list 649.1M. A function that includes a file now gets its
+variables back into its slots when the include returns, so PHPUnit's
+preload loop stays on the tape.
+
+Runtime only (profiling build, compile excluded): 326M. Call counts from
+callgrind: `run_tape` entered 19,004 times (the ~79,000 tape exits above
+are gone but for these), `step_ext` 27,476, `run_steps` 1,992;
+`return_plain` 33,751 (~200 instructions of its own each), tape
+`call_plain` 22,199, general-loop `push_simple_ucall` 16,230, `op_do_call`
+5,725, `op_init_method_call_op` 3,698, `op_send` 3,402.
+
+Measured and set aside (small or already at C's shape):
+- class linking: 1,453 classes, ~28M (`build_class` 13.8M inclusive, mostly
+  method/property table inserts inlined from hashbrown; `check_class` 7.5M;
+  trait binding 6M): ~19k instructions a class. A 2x gain here is ~1%.
+- include paths: 3,202 `tsrm_realpath` calls, ~3,100 instructions each
+  (FNV key of the full path, one `lstat` for the file, cache hits for its
+  directories), the same walk as php-src's.
+- tape building: 32,802 ops lowered, ~11M.
+
+The remaining gap is still the call path and dispatch (step 3 of the plan
+above): `return_plain` + `call_plain` + `push_simple_ucall` + `run_call`
+self costs are ~20M for ~56,000 calls and returns, against ~120
+instructions a call in C's handlers.
+
+Also measured (3 Dec 2026): opcache's `ensure_system_id` hashed every
+builtin name once a request although opcache is off for the CLI (1.5M,
+fixed in 9792b84a: PHPUnit and route:list -1.5M each). openssl's cipher
+calls cost ~3M more than C's per request, all of it OpenSSL's one-time
+initialisation, which C pays at startup instead. `array_literal_add`
+(run-once config arrays, 8,174 elements) costs ~360 instructions an
+element against C's few dozen: `array_key`'s numeric test of literal keys
+(~106) and the generic operand reads; ~1M in all. `obj_walk`'s large
+inclusive cost in callgrind is recursion through `__set`, not its own.
+
+#### Cold code and when to build a tape (3 Dec 2026)
+
+A reproducible cold-code workload: `target/perfwork/interp/cold.php`
+(generated: 1,500 classes with a constructor, a static factory and two
+small methods, and 1,500 functions with a two-element `foreach`, each
+called twice). Runtime with compiling excluded: ours 127.5M, C 30.5M
+(compiling 238.7M vs 194.5M; our empty script's startup is ~23M of the
+127.5M). Its largest item is tape building: 19.1M (~340 instructions an
+op lowered).
+
+`Tape::ready` tapes any op array with a backward jump at once. Making
+loops wait for 2-3x their op count in hot ops instead: cold.php runtime
+127.5M -> 118.8M (-7%), Laravel PHPUnit -3.9M, acceptance unchanged (like
+for like, within 0.03%). But then seven php-vm tests fail, because loops
+run in the general loop longer, and it differs from the tape in what PHP
+can observe: `debug_zval_refcount` (refcount 1 where php-src says 2,
+`possible_roots_are_php_srcs`), object handle reuse (`spl_object_id`,
+the `object_reuse` tests) and `memory_get_usage` (`literal_memory_is_returned`).
+Those differences also exist today in loop-free code run once. Fixing
+them comes first; the threshold change then follows (keeping loops taped
+at once and raising only the loop-free threshold gains nothing: Laravel
+-0.2M, cold.php worse).
+
+Correction (same day): the seven failures were not differences PHP code can
+see. Five `object_reuse` tests and one tape unit test assert counters of
+the tape's own fast paths (objects made in a block at hand, call plans),
+whose loops of 3-8 iterations no longer get a tape; their PHP output was
+php-src's. The seventh, `literal_memory_is_returned`, was debug-build
+bookkeeping (`vm::note_borrow`'s table of borrowed op arrays) counted as
+request memory, now persistent. Those tests now opt into the old rule
+(`php_vm::set_loops_at_once`), and the threshold change is in: loops wait
+for twice their op count in hot ops, loop-free op arrays three times.
+
+#### The first run of code (3 Dec 2026)
+
+Where the cold-code gap comes from, measured per first call: 2,000
+functions or classes, each run once, minus a baseline that compiles the
+same and calls an empty function instead (`target/perfwork/interp/firstcall/`,
+`k_X.php` minus `k0_X.php`, divided by 2,000; release build vs php8.5 -n):
+
+| first run of                                   | ours  | C     |
+|------------------------------------------------|-------|-------|
+| a function of ~15 arithmetic/assignment ops    | 4,776 | 1,272 |
+| a function building and reading a small array  | 5,797 | 1,533 |
+| a function calling three builtins              | 4,601 | 1,535 |
+| `new P(1, 2)` + `->sum()` (two declared props) | 7,531 | 1,164 |
+| a function setting two stdClass dynamic props  | 12,388| 2,010 |
+
+Hot loops are far below C (a two-call loop: 71 instructions an iteration
+vs C's 420); the first run is 3.5-6x C. php-src pays almost nothing extra
+the first time: its handlers fill a run-time cache slot on a miss with a
+pointer store. Ours, per first property access: `prop_cache_fill` ~640
+(a ~100-byte `PropCacheEntry` built, moved four times, the site's cache
+vector allocated on the op array's first fill, weak handles taken) plus
+the generic place walk the miss falls back to (~2,900 for a dynamic
+property: `place_assign` -> `resolve_place_ex` -> `write_place` ->
+`obj_walk` -> `write_property_ex`); per first instantiation
+`class_defaults` ~660 (C builds the default table when linking); per op
+in `Vm::run` ~200 instructions of dispatch.
+
+So the remaining gap is a first-run problem, not a hot-path one. The
+large step this asks for: misses that fill and retry in one pass (no
+generic place walk after a cache miss on a plain object), a compact cache
+entry (class pointer, slot, flags: what `CACHE_POLYMORPHIC_PTR` holds),
+class defaults built at link time, and a general loop with less per-op
+overhead.
+
+`check_class` returned early only after walking a class's methods; for a
+class with no parent and no interface it now stops before (1,000
+instructions a class).
+
+#### C's runtime by function (debug symbols, 3 Dec 2026)
+
+With php8.5-cli's debug symbols, Laravel PHPUnit outside compiling splits
+as: C `php_module_startup` 46.0M (26M of it `dlopen` of the shared
+extensions), `zend_execute` of the script **76.5M**, shutdown ~3M; ours:
+startup ~23M, `Vm::execute` **268.2M**. The script's execution is 3.5x C.
+Inside C's 76.5M: the VM's own handlers ~18M self (`zend_vm_execute.h`,
+`zend_execute.c/.h`), class linking ~9.6M (`zend_do_link_class`),
+`realpath` caching ~9M (`tsrm_realpath`, the same as ours), allocation
+~12M, hashing and strings ~10M. Builtins cost the same on both sides
+(`realpath()` 5.5M vs 6.2M, `openssl_encrypt` 4.3M vs 4.3M). Ours spreads
+over the call path (`call.rs` 11.8M, `tape/calls.rs` 10.2M self), the
+tape (16.2M), frames (`vm.rs` 13.9M), strings (12.4M: lowercasing names,
+interning, hashing at run time where php-src keeps lowercased literals),
+class linking (~28M): no single item is above 2% of the gap.
+
+#### Untaped code ran every second hot op generically (31622135)
+
+Before an op array has its tape, `Vm::run` still handed a hot op followed
+by another hot op to `run_tape`, which returned at once (no tape), and
+`Vm::run` took the returned op for a declined one: it ran as the generic
+op (`bin_slow` for `$d = $c * 2`). Every pair also cost a `run_tape` round
+trip and was counted twice towards the tape threshold. Fixed: Laravel
+PHPUnit -4.2M (plain), cold.php -12.8M, the first call of a 15-op
+arithmetic function 4,776 -> 3,571 instructions (C 1,272).
+
+Note on the per-call figures (`firstcall/k_X.php` minus `k0_X.php`): they
+move when the baseline (an empty function called 2,000 times) moves; check
+the absolute count of `k_X.php` too before calling a change a regression.
+
+#### New dynamic properties from the property cache (d41e9acf)
+
+`$o->name = v` for a property the object does not have yet missed the
+cache and walked the generic place path (~2,900 instructions). For classes
+that allow dynamic properties without `__set`, hooks, enum or readonly
+flags, the cache entry now inserts into the dynamic table itself.
+First-call props: 14,575 -> 8,731 instructions per call (C 2,010).
+
+What the 8,731 still is (per call of `$o = new stdClass; $o->x = $a;
+$o->y = $b; return $o->x + $o->y;`): ~1,000 per first write of a site
+(entry built by `cache_entry_for`, stored by `store_entry`, the dynamic
+table created), ~680 per first read, `new stdClass` ~1,035 (of which the
+class-cache slot vector allocation ~280 and the name lookup ~245), return
+~730, call setup and the rest ~1,300.
+
+Laravel PHPUnit runtime (outside compiling, plain profiling build): 314M.
+Class linking proper: `build_class` 13.8M (1,453 classes, ~9,500 each),
+`variance::check_class` 7.0M (~4,800 each; 3,068 signature obligations at
+~880), trait binding ~6M; C's `zend_do_inheritance_ex` +
+`do_interface_implementation` are ~6M together. The 797 property writes
+that still reach `write_property_ex` are mostly property hooks running
+user code (3.5M of 4.8M).
+
+PGO, d41e9acf: Laravel PHPUnit 1,131.5M (31622135: 1,131.6M), route:list
+644.4M (644.5M). Laravel hardly creates dynamic properties; the change
+helps code building `stdClass` objects, not this app.
+
+#### Compiling is level with C under PGO; the gap is execution (3 Dec 2026)
+
+Laravel PHPUnit, PGO d41e9acf, collected inside `compile_source_default`:
+861M (C `compile_file` 847M). Outside it: ~270M against C's 136M. Of
+that, our interpreter loops (`Vm::run`, `run_tape`, `step_ext`) ~40M and
+the call/return functions (`push_simple_ucall`, `call_plain`, `run_call`,
+`return_plain`, `return_simple`) ~26M (~500 instructions a call and
+return), against ~18M for C's whole executor (handlers + `execute_ex`).
+Class linking ~15M (C ~6M); path resolution even (ours 7M, C 7M).
+
+Tried: tape threshold 6x the op count instead of 3x: Laravel +1.3M,
+cold.php unchanged; kept 3x.
+
+c28b5cb1 (variance shortcut for repeated class names, compile-time
+lower-case method names): Laravel -1.4M. 2be2449c (one-walk
+`compute_call_shape`, address hasher for `bound_decls`, no `TypeDecl`
+clone in `coerce_prop_with`): Laravel -1.3M, cold.php -2.2M.
+
+#### Exit without dropping classes (ac67ded8)
+
+`Vm::discard` (the CLI's fast shutdown) dropped every user class one by
+one after emptying its values (~3,000 instructions a class), and the
+kept links of `classlink` dropped them again at thread exit: 7M of
+Laravel PHPUnit's runtime profile, against 2.2M for C's
+`destroy_zend_class`. Both are leaked now, as the internal entries were
+already. Laravel PHPUnit -4.1M, route:list -2.2M, cold.php -2.0M.
+Startup without an ini (`php -n` of an empty script) is level with C:
+18.45M (PGO) vs 18.63M.
+
+PGO, ac67ded8 (with c28b5cb1 and 2be2449c): Laravel PHPUnit 1,125.4M
+(d41e9acf: 1,131.5M; C 982.9M), route:list 641.1M (644.4M).
+
+#### The interpreted call is the target: ~650 vs C's 169 per call (3 Dec 2026)
+
+`target/perfwork/micro.sh BIN fcall` (JIT off, `$r = f2($x, $y)` in a
+loop, per iteration): ours 641 (PGO) / 667 (plain), C 169. Unchanged for
+many commits (php-keys, php-tape3, php-pgo-73b7 ... php-pgo-c4 all give
+641/667). The JIT hides it in hot loops; Laravel's calls (~50k per
+PHPUnit run) mostly take this path. Profile of the loop (profiling
+build, per iteration):
+
+| part | instructions |
+|---|---|
+| `calls::call_plain` (planned call: plan slot `RefCell` borrow, observer/depth/getter tests, argument checks and copies, frame readying, ~12 frame field stores) | ~245 |
+| `Vm::return_plain` (frame-stack split, return-type test, value move, `release_plain`: tmps in fours, cvs, ~10 field resets, `pop_cleared_top`) | ~173 |
+| `$r = <result>` (`scalar::assign_cv_any`, a string) | ~46 |
+| `run_tape` dispatch, `$i++`, `$i < N`, the call/return glue (`usable`, safe point, `ops.get(at)` re-checks) | ~150 |
+
+No single line costs more than ~9; it is the number of steps. Halving it
+needs the redesign, not tuning: a call site whose plan was checked once
+binding straight into a frame laid out by the plan (no per-call
+re-validation of what cannot change while the plan stands: `observer`,
+`getter`, `fetches`, `typed`, `uf_addr`), the call state packed into one
+word set by the call and cleared by the return in one store each, and the
+return of a plain frame handled inside `run_tape` without going back
+through `ops.get(at)`/`f.plain()`/`Op::Return` decoding.
+
+Tried this round, no gain: phar's include filter probe with `memchr`
+(Laravel +0.1M); reverted.
+
+#### Per-op comparison with C, JIT off (3 Dec 2026, `cmp.sh`, plain build)
+
+Worst ratios: func_get_args 3,007 vs 508 (after the extra-arguments commit: extra arguments
+now take the plain call; the rest is `func_get_args` itself), compact/
+extract 7,817 vs 1,151, global 1,180 vs 251, ret_false 593 vs 144, the
+call family (fcall/scall/mcall/closure) 3.4-3.9x. Below C: concat,
+concat_assign, dim_read, substr, strtolower. 9d57b905 (string
+assignments inline on the tape): fcall 667 -> 624, concat 519 -> 476.
+Next by ratio: `global`, `compact`/`extract`, `static_var` (3.5x).
+
+#### Name lookups by cached hash, compiler place lines (3 Dec 2026)
+
+491f2a77: `global` binding compares names as `ZStr` (global 1,180 ->
+1,135). cccc05aa: `compact`/`extract` find the caller's compiled
+variables with `OpArray::cv_named_str` (cached hash, handle compare)
+and `extract` assigns in one lookup: compact_extract 7,817 -> 6,834 (C
+1,151; the rest is the native call and the symbol-table protocol;
+neither function shows in the Laravel profile). The compiler's
+`take_place_lines` allocates room for the next segment's line instead
+of growing from empty: Laravel PHPUnit 1,195.98M -> 1,194.90M (plain).
+
+Where Laravel's runtime goes, against C (runtime = all - compile):
+path resolution is below C (`vcwd` 10.1M vs `tsrm_realpath` 13.2M);
+class linking is ~2x (`build_class` 13.8M + `check_class` 7.0M + trait
+binding ~6M for 1,453 classes, against ~12M of zend_inheritance.c),
+spread over hash lookups, `Rc` handles and allocations with no line
+above 0.15M. The variance check already takes its shortcuts
+(`builtin_only`, `named_in_proto`); the 1,208 `class_subtype_of_type`
+calls left need real lookups. Vector growth (`finish_grow`, 152k calls)
+is mostly compiling outside `compile_source_default` (lazy bodies).
+
+PGO, ae224579: Laravel PHPUnit 1,124.5M (ac67ded8: 1,125.4M; C 982.9M),
+route:list 640.7M (641.1M). Binary `target/perfwork/php-pgo-c5`.
+
+Tried, not kept: the planned call testing its variable arguments as it
+copies them (one pass instead of a check pass then a copy pass), for a
+frame the same function's last return released (undone by
+`unbind_planned` on an undefined or reference argument): fcall 624 ->
+611, but Laravel PHPUnit 1,194.90M -> 1,195.07M (plain): most of its
+calls ready a frame another function released, which pays the extra
+tests without the gain. Patch kept in `target/perfwork/fused-args.patch`
+(with its test) should the readying change.
+
+Tape::ready inlined (count inline, first-count loop test out of line):
+Laravel PHPUnit 1,194.90M -> 1,193.30M, route:list -1.0M, cold.php
+-1.8M (plain). Note on comparing runtime with C: C links a class whose
+parent is already known while compiling (`zend_try_early_bind` inside
+`compile_file`), so its "runtime" (total minus `compile_file`) leaves
+out linking that ours does at run time; compare inclusive totals
+(e.g. `php_array_walk` 131.1M vs our `array_walk` 139.6M, profiling
+build) rather than runtime splits.
+
+b88f7ef3: untaped returns (`Vm::return_simple`) test `: static`/`: self`
+with the frame's scope and called class, as `return_plain` does; before,
+`return $this` / `new static` from a `: static` method took
+`return_generic` (~370 instructions). cold.php -1.25M, Laravel +0.1M
+(its such returns are taped already).
+
+Leads not yet taken (Laravel PHPUnit profile, 3 Dec): memcpy is 48.8M
+in total (4%), most of it compiling: `region_realloc` from vector growth
+(4.8M, 7.7k large reallocs), the lexer's `scan_label` (2.5M, 170k
+copies), `finish_fn`/`compile_body` boxing (3.4M). The untaped call
+(`push_simple_ucall`, ~380 a call in cold.php) and return are tuned
+line by line already: what is left is the number of fields a call
+touches.
+
+#### Lower-casing without memcpy (3 Dec 2026)
+
+4db2984e: the lexer's keyword lookup lower-cases while copying (a
+variable-length `copy_from_slice` was a `memcpy` call per label, 170k
+in Laravel PHPUnit): Laravel -3.2M, route:list -1.6M. e3654935: the
+same for php-vm's name helpers (`with_lc`, `with_lower`,
+`class_declared`, now `compiler::lower_into`): Laravel -1.3M,
+route:list -0.8M (plain). Look for more of this: a short copy of
+variable length into a stack buffer is an out-of-line `memcpy`.
+
+PGO, e3654935: Laravel PHPUnit 1,119.7M (ae224579: 1,124.5M; C 982.9M),
+route:list 638.0M (640.7M); acceptance passes (82 workloads).
+Binary `target/perfwork/php-pgo-c6`.
+
+Next lead (compiling, ~3M of Laravel PHPUnit): `memcpy` calls for
+moves of large values out of the compiler's functions:
+`compile_body` returns a whole `UserFunction` that `Rc::new` then moves
+again (decl.rs:570 and :2231, 13.8k + 13.2k copies), the parameter
+tuple of the body compile (:955, 27.6k) and `resolve_type`'s
+`CResult<TypeDecl>` (:977, 20.5k). Building the `Rc<UserFunction>` in
+its final place, and making `CResult`'s error small (boxed) so a
+`Result<TypeDecl>` is no bigger than a `TypeDecl`, should remove most
+of them. Check `size_of` of `TypeDecl`, `CompileError` and
+`UserFunction` first.
+
+fceae4c1: `TypeDecl`'s lazily built `ClassRefs` boxed, 144 -> 104 bytes
+(LLVM copies up to 128 bytes inline; past that each move is a `memcpy`
+call): Laravel PHPUnit 1,188.93M -> 1,185.26M, route:list -1.9M,
+cold.php -1.9M (plain); typed-call micros unchanged. Sizes measured
+(3 Dec): parser `ArrayItem` 160 (an inline `Option<Expr>` key; boxing
+it would add an allocation per keyed element, not tried), `Param` 256,
+`ClassMember` 224, php-vm `UserFunction` 336 (moved twice per compiled
+function), `PendingCall` 216 (its pushes show only 0.17M of memcpy),
+`Frame` 312, `Op` 32, `Expr` 72, `Stmt` 96.
+
+#### PGO builds vary from build to build (3 Dec 2026)
+
+Two PGO builds of the same commit (9a4b32e5) differ: Laravel PHPUnit
+1,125.1M and 1,115.9M, route:list 641.1M and 636.1M; the binaries
+differ. Laravel is not in the training set, so its code layout and
+inlining follow profile counts that change from run to run (parallel
+training, timing). A single PGO build is not a measurement of a change
+to within ~1%: judge changes on plain builds (reproducible to ~0.05M)
+and report PGO numbers as a range or the best of two builds. Binaries:
+`target/perfwork/php-pgo-c7` (1,125.1M), `php-pgo-c7b` (1,115.9M).
+
+#### Compiler lookups (3 Dec 2026, plain builds)
+
+92596c16: `lit_idx` finds an existing string literal by handle and
+cached hash (`LitStrs::get_str`; 170k lookups in Laravel PHPUnit):
+1,185.26M -> 1,181.03M, route:list -2.9M. f3291c96: `try_fold` inline,
+its folder called only for kinds it folds (the stack check, which is
+the compiler's stack limit, still runs for every expression):
+-> 1,179.43M, route:list -0.7M.
+
+Seen and left: vector growth is 29M of the run in total (2.5%), but
+the bodies' op/line/literal vectors are already sized from the source,
+and what is left is first allocations (`Place::segs`, 18k) and a few
+huge array literals; `specialise` (14M) and `thread_short_circuits`
+(7.4M) are linear scans at a few instructions an op (merging passes
+is the way to cut them); `Compiler::cv` scans at most 16 names.
+
+Tried, not kept: `FnCtx::find_cv` comparing a per-variable key (length
+and first eight bytes as a word, in a parallel vector) before the bytes:
+Laravel PHPUnit +3.1M (1,179.43M -> 1,182.49M), the key vector's
+allocation per function costing more than the `memcmp` calls it saved.
+`Compiler::cv` (143k calls, 15.8M inclusive) is 6.5M of its own; the
+rest is the new variables' names and the comparisons.
+
+Compiling against C, profiling build (no PGO): parse+validate 564M vs
+`zendparse` 523M (lexing included in both); the rest of compiling 343M
+vs C's 324M (`zend_compile_top_stmt` 288M, `pass_two` 44M,
+`zend_ast_destroy` 26M). The parse region (bump allocator) serves 740k
+allocations at ~28 instructions (21M): fewer AST allocations, not a
+faster bump, is what would cut it.
+
+2786795d: `FnCtx::places` reserved from the body's source length (one
+per 40 bytes), like ops/lines/literals: Laravel PHPUnit 1,179.43M ->
+1,178.39M. Doc comments are most of `lex_from`'s copies (owned, as C's
+are). Left: `Place::segs` first allocations (18k; plain-variable places
+have none, so reserving up front would waste).
+
+#### Runtime profile at 82073b5e: nothing left that a small change fixes (3 Dec 2026)
+
+Laravel PHPUnit, profiling build, runtime (all minus compiling) 280.3M.
+Checked, and each is near its floor or already below C:
+
+- Dynamic linking: our whole `php -r ''` start is 21.2M (ld.so 6.3M),
+  C's 56.3M (ld.so 25.7M). Lazy binding would not pay: the libraries
+  (ICU, OpenSSL, libxml2) are BIND_NOW themselves.
+- Parse region: `alloc_while_region` is ~24 instructions per block
+  including the call (owner test, bump, store); inlining it at every
+  allocation site would save ~5 of them (~3.7M) for a lot of code.
+- Class linking, 1,453 classes: `build_class` 12.7M (8.7k a class),
+  `check_class` 6.1M (one `Obligation::check` ~460 per method checked,
+  the signature comparison itself), trait binding 5.6M. The method-table
+  lookups (`HashMap<ZStr,_>::get`, 31k from `check_class`, 26k from
+  `build_class`) cost ~56 each.
+- Planned calls: `return_plain` 31.5k returns at ~307 inclusive,
+  `call_plain` 20.4k; untaped `push_simple_ucall` 22.7k, `return_simple`
+  14.4k at ~430 inclusive. Together ~25M of their own.
+- `global $v; return $v['x'];` (micro `global`, 1,180 vs C 251): the
+  bind is the cached one (~135), the read through the reference the
+  ref-lean path (~120 with a literal key), the rest the call.
+
+So the gap (ours ~280M vs C's ~136M at runtime) is the number of steps
+per call and per op, not any one hot function: the call-path redesign
+described under "The interpreted call is the target" is what is left.
+
+#### What the call-path redesign could gain on Laravel (3 Dec 2026)
+
+The `fcall` micro (one function called 200k times) overstates the call
+path for applications. Laravel PHPUnit makes ~52k user calls per run;
+the call and return functions' own cost there (runtime, profiling
+build) is `return_plain` 7.1M, `call_plain` 5.6M, `push_simple_ucall`
+4.7M, `run_call` 3.9M, `return_simple` 3.3M: ~25M, 2% of the run.
+Readying a pooled frame for another function (`ready_frame_slow`) is
+only 3.4M of it. Halving the whole path would gain ~1%: worth doing for
+the micro benchmarks and hot loops the JIT does not take, but it does
+not close Laravel's gap (~280M vs C's ~136M at runtime), which has no
+part larger than a few percent.
+
+`call_plain` in the micro, instruction by instruction (245 per call):
+no dead work; ~20 for the plan slot `RefCell` borrow and the
+prologue/epilogue (6 saved registers), ~40 for the argument checks and
+copies of two variables, ~30 frame field stores, the rest tests of the
+plan's kind, `$this`, `typed`, `defaults`, `bound` and the observer.
+
+Method-table lookups (`HashMap<ZStr, _>::get`, one instantiation by
+identical code folding): ~45 instructions on a first-probe hit with a
+cached hash, of which 14 are the saved-register prologue/epilogue the
+miss path needs; a hand-inlined first-probe check before the call would
+save ~1.5M on Laravel.
+
+#### Includes: path check by word, frame readied in the pool (3 Dec 2026)
+
+aeeb86c1: `is_normalized_absolute` (every include) scans eight bytes at
+a time for a `/` followed by `/` or `.`, where it split the path into
+segments: Laravel PHPUnit 1,178.39M -> 1,177.23M (plain).
+
+`FrameStack::push_with_vars`: an included file's (or `eval()`'s) frame
+is readied in the released frame pooled at its depth
+(`Frame::reinit_with_vars`, `with_vars`'s work on the kept buffers),
+where `push` dropped that frame (~690 instructions) and `with_vars`
+built a new one (~600); the next call at that depth then also finds a
+frame. -> 1,174.87M, route:list -0.76M; PHPT gate unchanged.
+
+Class linking against C (Laravel PHPUnit): C links 754 classes at run
+time for ~3.8M (the rest bound while compiling); we link 1,453 at
+~16k each (`build_class` 12.7M, `check_class` 6.1M). The per-class
+work is spread over clones and inserts building the class from its
+declaration, which C does while compiling: no single fix.
+
+c852cb25, 5af7c8d3: the linking checks walked each class's whole method
+table (inherited methods included) three times: `check_class`'s own
+count, `interface_method_protos`' test, `link_class`'s abstract test.
+`variance::scan_methods` walks it once (the abstract flag tested before
+a scope upgrade): -> 1,174.26M (plain), route:list 670.27M.
+
+Builtin calls' own overhead (Laravel PHPUnit, runtime): `call_native`
+(tape) ~500 instructions a call (3.3k calls), `call_builtin_pooled`
+~350 (5.6k), `call_builtin_impl` ~690 (2.2k): ~5M, spread over ~100
+lines each (no line above ~17 a call), like the user call path.
+`realpath()` (1,228 calls, 6.2M) is level with C's `zif_realpath`.
+
+#### Execution outside includes against C; two dead ends (3 Dec 2026)
+
+Laravel PHPUnit, inclusive totals compiling included (profiling build,
+`rtfn.py ALL /tmp/empty.cg N --incl`, an empty profile as the second
+argument): our `run_top_level` 1,150M against C's
+`php_execute_script` 923M; of it the includes (file handling plus
+compiling) are 939M (`op_include`) against 858M
+(`zend_include_or_eval`), compiling alone 910M against 847M. So what
+runs outside includes is ours ~211M against C's ~65M (3.2x); C's lower
+total "runtime" figure (136M) also holds 46M of module startup
+(dlopen) we do not pay. C's `execute_ex` costs only ~11M of its own at
+runtime: its calls, returns and dispatch together cost less than our call/return
+functions alone (~25M for ~52k calls: `return_plain` ~223 a return
+on Laravel, `call_plain`, `push_simple_ucall`, `run_call`,
+`return_simple`). Linking stays ~1.2x C inclusive (`link_class` 272M
+against `zend_do_link_class` 231M, parents' autoloading included).
+
+Tried, no gain (plain builds, reverted):
+- `concat_in` building results of up to 48 bytes on the stack, then
+  one exact allocation, where `ZStrBuilder` grows a 64-byte block and
+  frees or shrinks it: Laravel -0.03M, the first-run arithmetic micro
+  -0.2%.
+- The parse region resizing a realloc'd block in place when it is the
+  last block carved: Laravel +0.03M. The parser allocates child nodes
+  between a vector's pushes, so the vector being grown is almost never
+  the last block (`region_realloc`'s 30.7k calls, 5.3M).
+
+#### One-time setup costs (3 Dec 2026)
+
+Setup done once per process hides in the runtime profile among the
+per-call costs; `rtfn.py ALL /tmp/empty.cg N --incl | grep -E
+"OnceLock|call_once|lazy"` lists it (the Laravel PHPUnit profile covers
+two processes, so it shows twice).
+
+- e76e851e: the strtotime scanner was compiled from its re2c rules into
+  an NFA and determinised lazily on the first date parse (~2M
+  instructions; C's re2c scanner is code). The DFA is now built ahead
+  of time into `crates/php-date/src/parse/*.dfa` (1,688 states, 80 byte
+  classes): `new DateTime(str)` 2.0M -> 50k (C 26k); Laravel PHPUnit
+  1,173.59M -> 1,172.08M (plain).
+- 14774af6: `php_xsl::class::constants` initialised libxslt (EXSLT,
+  module functions) at registration, ~0.76M per process; it now waits
+  for the first processor: -> 1,171.29M, an empty script 21.11M ->
+  20.35M. PHPT gate unchanged (new113.json).
+- Left: builtin signatures parsed from stub strings on first use
+  (`OnceCell<Signature>` 3.25M over the run, `sig_head` 1.39M at
+  startup; C's arginfo is static data); `zend_test` registered in every
+  process (0.57M; C loads it only when asked, and
+  `extension_loaded("zend_test")` differs, but the PHPT runner relies
+  on it); OpenSSL's library init on first use (~2.5M per process, C
+  pays ~1.6M at module startup).
+
+#### Literals without a reuse table (3 Dec 2026)
+
+3f858bf1: the compiler looked every string literal up in a table of
+its op array's strings to reuse an equal one's slot (`LitStrs`, then a
+`NameMap` insert per new string): ~24M of Laravel PHPUnit's compiling
+(`lit_idx` ~300 instructions a call from `compile_expr_body`). php-src's
+`zend_add_literal` appends every literal; only opcache's optimizer
+shares equal ones (our optimizer's `compact` pass does too). Laravel
+PHPUnit 1,171.29M -> 1,154.71M, route:list 667.70M -> 659.03M (plain);
+PHPT gate unchanged (new114.json); acceptance passes, 82/82. Call
+sites naming the same function no longer share a run-time cache slot
+(neither do php-src's per-opline caches).
+
+Compiling against C (profiling build, self): the lexer is level
+(`lex_scan` 247M against `next_kind` 163M + `scan_label` 39M + comments,
+strings, `memchr` ~30M), the parser too. Left on our side: `memcpy`
+33M against 18M, `specialise` 14M + `thread_short_circuits` 7M (C has
+no such pass without opcache), `finish_fn` 14M.
+
+Not taken: builtin signatures are parsed from stub text on first use
+(~3.3k instructions each, 487 in a Laravel run: ~1.6M); a faster parse
+would save under 1M, prebuilt data needs every extension's stubs at
+build time.
+
+#### Reused function buffers; compiling after (3 Dec 2026)
+
+dc5453b4: each function's ops, lines and literals started small, grew
+by reallocation and were shrunk to their length at the end (`trim`,
+`pass_two`'s `erealloc`): ~11M of Laravel PHPUnit's compiling. The
+compiler keeps the emptied vectors of finished functions for the next
+one of the file and copies a finished function's out at their length:
+1,154.71M -> 1,150.75M, route:list 659.03M -> 655.65M (plain); PHPT gate
+unchanged (new115.json). The allocator already keeps a block when a
+resize stays in its size class (`raw_realloc`), so the shrinks were
+real moves.
+
+Fresh compile-only profile (`/tmp/cp/lv9-{all,comp}.cg`, profiling
+build at dc5453b4): no item left above ~1% besides the lexer and the
+parser, which are level with C's (`next_kind` 163M + `scan_label` 39M
++ pieces against `lex_scan` 247M + `zendlex` 16M). `specialise` (14M)
+and `thread_short_circuits` (7.4M) are linear passes, ~14 and ~3
+instructions an op over ~1M ops; merging `specialise`'s three passes
+could save a few M but must keep the third pass reading the
+specialised successors. Token drops (`drop_glue::<Tok>`, 4.5M) are ~17
+instructions each, spread over the parser.
+
+PGO at dc5453b4 (`target/perfwork/php-pgo-c10`, one build): Laravel
+PHPUnit 1,087.82M (b1c215cf's: 1,111.07M; C 982.9M, so 10.7% above),
+route:list 618.92M (633.57M).
+
+#### Two more dead ends (3 Dec 2026, plain builds against 1,150.75M)
+
+- `TAPE_AFTER` (how many times its op count a loop-free op array runs
+  untaped): 5 gives Laravel PHPUnit +0.5M; 2 gives +0.04M and cold.php
+  +6%. 3 stays.
+- `specialise`'s three passes fused into one loop (the step and branch
+  fusions done as the first pass goes, lagged two ops so they see the
+  same ops): output unchanged (PHPT gate identical), but Laravel +6.0M
+  with the fusions inlined, +0.5M with them out of line behind two tag
+  tests (cold.php compiling +0.3M). The separate passes are tight
+  loops; the profiling build's per-line figures for them (~3M) were
+  mostly the iterator's attribution, not removable work.
+
+#### Where the gap is now, and the workloads still above C (3 Dec 2026)
+
+Laravel PHPUnit under PGO (php-pgo-c10), compiling only
+(`--toggle-collect=*compile_source_default*`): 831.4M against C's
+`compile_file` 847M: compiling is below C. The whole gap is execution:
+1,087.8M - 831.4M = 256M against C's 136M (of which 46M is C's module
+startup, which we don't pay). It is the interpreter core (`run_tape`
+13.9M + `Vm::run` 10.2M + `step_ext` 5.6M, against `execute_ex` ~11M
+with C's calls and returns inside it) plus the call path (~25M), then
+class linking: the frame redesign.
+
+On Laravel 73% of planned calls ready a frame another function released
+(`ready_frame_slow`, ~88 instructions each: cheap); `call_plain`'s own
+cost is ~273 a call (method plans' class and scope checks), against the
+micro's 245. OpenSSL's init is the same call as C's
+(`OPENSSL_init_ssl(OPENSSL_INIT_LOAD_CONFIG)`), only done on first use.
+
+Acceptance workloads above 1.0x C (3f858bf1, plain): `zend:matrix` 1.06,
+`micro:x_eq_str_0` 1.05, `ops:new_obj` 1.03, `suite:builtins` 1.02.
+`x_eq_str_0` (`$x = $str[1]` in a loop): the JIT refuses the loop
+("array row not inlinable": its plan inlines array reads only), so it
+runs on the tape at 122 instructions an iteration against C's 117:
+`fetch_dim_int` 76 (offset decode, the string arm of
+`fetch_packed_into_cv`, `ZStr::from_byte`, `store_plain_into`'s slot
+tests, each 4-9) and dispatch 46. Either the JIT learns string offsets
+or the tape path loses ~10 instructions.
+
+#### zend:matrix below C (3 Dec 2026)
+
+c64693ab: the trace's two-offset read (`jit_row_fetch_dims`, called
+twice an iteration of `mmult`'s inner loop) decoded its place on every
+call; the plan now passes the two offset variables' slots in the
+helper's word. A multiplication: 9.29M -> 8.25M (C 8.82M); acceptance
+`zend:matrix` 1.06 -> 0.94. Left above 1.0x C: `micro:x_eq_str_0`
+1.05 (`$str[1]`: the JIT's plan refuses string offsets), `ops:new_obj`
+1.03, `suite:builtins` 1.02.
+
+#### Doctrine DBAL `tests/Platforms`: what left the tape (5 Dec 2026)
+
+A PHPUnit run of 1,644 tests (`app-tests/apps/doctrine-dbal`, profiling
+build under callgrind): ours 7,846M, C 2,583M. Five commits took it to
+7,235M (-7.8%), WordPress unchanged (2,278.8M -> 2,277.9M):
+
+| commit | what | DBAL |
+|---|---|---|
+| aeb25b78 | `<`/`<=` of two strings (`rel_strings_in`): 753k character-class tests of a SQL tokenizer went through `bin_slow` | -383M |
+| 51a3626e | a one-argument frameless builtin as a callback (`array_map('strtoupper', ...)`) answered by `frameless_inline`: ~1,270 -> ~150 a callback | -77M |
+| b2713128 | `new self(...)` prepared on the tape (`new_self_object`); `declined_vm_step` may now enter a frame (`ENTERED`, tested inside the rare `CALL_THREW` branch: a separate branch cost WordPress +1.5M by layout alone) | -53M |
+| 8b6454dd | constructors of up to 16 arguments prepared (`MAX_CTOR_ARGS`; `materialize` puts more than 6 in `call.args`): PHPUnit's 12-argument `GarbageCollectorStatus` on every test event | -80M |
+| b34f3d17 | the calling scope's own private/protected constructor in the pending-call path too (`new_with_ctor_in`): `new self(...$m)` into a variadic constructor | -18M |
+
+How they were found: an `eprintln!` probe (behind an environment
+variable) at the entry of `declined_vm_step` and `step_slow` printing the
+op's `Debug` and the frame's scope class, counted with `sort | uniq -c`
+over a native (not valgrind) run. The same probe on WordPress (after
+b34f3d17) finds ~135k declined or slow steps per measured round, spread
+over dozens of shapes (nested `isset` ~5k, `Send` of a dimension ~4k,
+`===`/`!==` of temporaries ~3k each): ~1.8% of the run if every one were
+removed. Small fixes are exhausted there too; what remains of DBAL's gap
+is the call path itself (see "The interpreted call is the target"), plus
+autoloading and compiling.
+
+#### Light frames for static and instance methods; the non-leaf call (6 Dec 2026)
+
+d6286858 and 429313aa run leaf static methods (`C::name()`) and leaf
+methods of a variable's object or `$this` on light frames, as leaf
+functions were (`light_call` repeats `call_planned`'s receiver/scope
+tests; `light_materialize` gives a real frame `$this`, scope and called
+class). JIT off, per call: fcall 519 -> 500, scall 673 -> 460, mcall
+765 -> 535. Applications barely move (WordPress -1.4M): their callees
+are rarely leaves.
+
+The non-leaf call is the next target. `target/perfwork/interp/mcallp.php`
+(`$r = $d->mp($y, $x)`, `mp` returning `$this->p + $a`): ours 933 per
+call, C 262. Split: `call_plain` (with `call_planned` inlined) 336,
+`run_tape` 285 (dispatch of the loop and the callee's three ops),
+`return_plain` 231, `fetch_prop` 93. Line by line nothing costs more
+than ~10; the field resets of `release_plain` are one instruction each
+(packing them into one word saves ~5 a return, not worth it alone).
+
+Why a light frame cannot take `mp`: the property read (`fetch_prop` and
+the other frame-taking rows) reads `$this`, the op array's places and the
+property cache through the `Frame`, and a light run's `St::f` is the
+caller's. Letting such rows run light means giving them `$this` and the
+code through `St` instead of the frame: the frame-layout part of the
+redesign. In WordPress the call path is large (`return_plain` inclusive
+~660 per return over 355k returns, `run_call` 281M), so that is where a
+real gain is.
+
+Tried and reverted (6 Dec 2026): "frame leaves". A body of leaf rows plus
+the frame-only property rows (`FetchObjProp`, `AssignObjProp`, ... which
+take `(frame, inst)` alone) made its planned call as usual and then ran
+at once in a core of its own on the entered frame (`frame_leaf_run`:
+`St` from the frame, `vm`/`prep` null), returning through
+`return_plain`. mcallp 933 -> 913 (`run_tape` 285 -> 152, the new run
+104, `return_plain` unchanged at 231), but WordPress +1.6M and MediaWiki
++1.5M: application methods leave such a body early often enough that the
+extra core setup is paid on top of the tape's own switch. What would pay
+is the return: 231 of the 913 go to `return_plain` and `release_plain`
+for a frame the call itself just readied.
+
+#### Design: the call frame split into a hot header and a cold rest (6 Dec 2026)
+
+State: `Frame` (vm.rs) is one pooled `Box<Frame>` per depth with ~30
+fields: the slots (`FrameSlots`, raw pointers into the frame's own
+buffers), `this`/`closure`/`scope`/`called`/`func`/`ufn`/`code`, nine
+flags (`direct`, `plain`, `released_direct`, `is_ctor`, `caller_strict`,
+`called_from_internal`, `scopes_borrowed`, `code_borrowed`, `observed`,
+...), and the rarely used parts (`iters`, `fins`, `calls`, `args`,
+`vars_store`, `statics`, `cold`, `builtin_name`, `magic_name`). Every
+call readies it field by field and every return checks and resets it
+field by field (`release_plain`, `plain_releasable`, `clear_scopes`,
+`pop_cleared_top`), and every row takes `&Frame` for `$this`, the op
+array and the slots. Measured: no step costs more than ~10, the call
+path is ~800 instructions of a non-leaf method call against C's ~260,
+and in WordPress returns alone average ~660 inclusive.
+
+Target, in phases, each measured on its own (micro `fcall`, `mcall`,
+`mcallp`; WordPress, MediaWiki, DBAL; acceptance), each kept only if the
+applications do not get slower:
+
+1. **Call state in one word.** `direct`, `plain`, `released_direct`,
+   `is_ctor`, `caller_strict`, `called_from_internal`, `scopes_borrowed`
+   and `direct_argc` packed into a `u64` with accessors of the same names:
+   the planned call sets it with one store, `release_plain` clears it
+   with one, `plain_releasable` tests one mask. Alone ~5-10 per call;
+   it is the base for 3.
+2. **Rows read `$this` and the op array through `St`.** Add `this:
+   *const Obj` and `code: *const Code` to `St`, filled where `St` is
+   built (`run_tape`'s reload, `light_run`); change the property rows'
+   lean paths (`plain_key_lean`, `plain_obj`, `fetch_prop_lean`,
+   `assign_plain`) to take them instead of `&Frame`. Then the light
+   frame can take methods that touch `$this`'s properties (the reverted
+   "frame leaf" without its extra core setup): `mcallp`-shaped methods
+   (getters with arithmetic, setters, `$this->n++`) skip the frame
+   entirely.
+3. **The planned return inside `run_tape`.** For a frame entered by a
+   planned call (state word says so) whose `Return` the tape reaches:
+   the result moved, the slots released by the frame's own counts, the
+   handles released, the state word cleared, `live -= 1`, `St` reloaded
+   for the caller, without `return_plain`'s re-derivation of what the
+   call already established (`placed`, `plain_releasable`, the result
+   slot test, `return_parts_mut`).
+4. **Check each call site once.** The plan already records the callee;
+   the per-call tests that cannot change while the plan stands
+   (`observer` is a VM-wide switch: invalidate plans when it flips;
+   `getter`, `fetches`, `typed`, `uf_addr`) move to plan validation.
+
+Dead ends so far: the frame-leaf nested core (above), packing alone
+without 3, a hand-inlined method-table probe (~1.5M on Laravel).
+
+#### Phase 1 landed: the call state word (6 Dec 2026)
+
+`Frame::call_state: u64` holds `is_ctor`, `caller_strict`,
+`called_from_internal`, `direct`, `plain` and `released_direct` as the
+`CS_*` bits and `direct_argc` in the high 32 bits (`scopes_borrowed`
+stays apart: its release has its own logic). Every release group is one
+store (`= 0`, `= CS_RELEASED`, or `&= CS_PLAIN` where `plain` was kept),
+and the entries that matter (`call_plain`, `light_materialize`, the
+prepared call `enter`, the native call of a plain declaration) set the
+whole word once through `Frame::set_entered`.
+
+Measured on the profiling build against 7848e4ca (/tmp/{wp,mw,dbal}186.cg):
+the packing with the old per-flag setters made the applications
+*slower* (WordPress +0.7M, MediaWiki +0.7M, DBAL +3.8M: each setter
+became a read-modify-write of the word). With `set_entered`: WordPress
+2,276.5M -> 2,276.4M, MediaWiki 1,646.3M -> 1,644.8M, DBAL Platforms
+7,234.8M -> 7,230.5M; micro benchmarks unchanged (fcall 500, mcall 535,
+getter 370). Small, as expected: it is the base for phase 3, whose
+return reads and clears the word in one go.
+
+#### Where a planned return goes in WordPress (6 Dec 2026, /tmp/wp186.cg)
+
+357,768 `return_plain` calls, 236.6M inclusive (~660 each), but most of
+that is the values the return releases: `release_rooted_cv` 516k calls
+(123M, of which `release_rooted_value` 97.7M freeing 74,782 arrays).
+`return_plain`'s own instructions, its inlined pieces summed across
+files, are ~104M, ~290 a return: the compiled-variable loop
+(`release_cv_in_place`'s tag dispatch, ~27 a return: application
+functions have many variables), the temporaries in fours (~6), the slot
+slices (~20M across call and return), the caller's result slot and the
+return-type test, `pop_cleared_top`. No piece is above ~30 a return; the
+loops over the slots are what C's `i_free_compiled_variables` does too
+(C frees temporaries at their last use instead, which needs the
+compiler's live ranges). So phase 3 as designed (skip re-deriving what
+the call knew) can save tens of instructions a return, not hundreds:
+~10M on WordPress at best. The larger part of the gap is the number of
+steps a call and a return take through generic code, i.e. a different
+frame layout (one contiguous VM stack, as C's), not this one tuned.
+
+Tried and not kept: `call_plain` and `light_materialize` leaving the
+clear of `released_direct` (a read-modify-write of the word) to
+`set_entered`'s store. mcallp 935 -> 924, WordPress -1.0M, but MediaWiki
++0.5M and DBAL +0.2M (code layout): not a gain the applications show.
+
+#### Census: what phase 2 would reach (6 Dec 2026, WordPress, probe build)
+
+Every planned call that is not run on a light frame, classified by
+why (a probe in `light_settle`/`leaf_of`, one measured request round
+of the four pages, 265k planned calls):
+
+- 133k are refused before the body is looked at (`defaults` 34.6k,
+  `Relative` 29.5k, argument not bound 18.1k, `fetches` 17.8k, a method
+  of a non-variable object 14.6k, ...), and every one of those bodies
+  makes a call or runs a row that needs the VM: none would be a leaf
+  if the refusal were lifted. The getters among them (2.2k) have their
+  own path.
+- Of the bodies `leaf_of` looks at, those that fail only on property
+  rows of `$this` or a variable (the rows phase 2 would admit) take
+  3.9k calls, 1.5% (MediaWiki: ~2.8%). Everything else calls something
+  (`CallInit`/`CallSend`/`DoCall`), binds globals or statics, or runs a
+  VM step.
+
+So phase 2 would save ~300 instructions on ~4k calls, ~1M on WordPress
+and ~2M on MediaWiki: not worth the rows' second frame view and the
+risk the frame-leaf attempt showed. Not pursued. The calls that cost
+are non-leaf calls; their price is the generic frame (`call_plain`
+~230 and `return_plain` ~290 own instructions a call in WordPress,
+against C's ~150 for the pair), which only a different frame layout
+changes.
+
+## WordPress against C, item by item (6 Dec 2026, after 603654ad)
+
+Profiling build, one measured round of `/`, `/?p=1`, `/?s=hello`,
+`/?feed=rss2` (wpprof.sh): ours 2,274.5M (/tmp/wp189.cg), C 731.9M
+(/tmp/wpc.cg, php8.5 with opcache). Same work where it can be counted:
+array duplications 138.4k (`ZArray::separate`) against C's 135.6k
+`zend_array_dup`, so copy-on-write is not separating more than C.
+What each costs instead:
+
+| item | calls | ours | C | per call, ours / C |
+|---|---|---|---|---|
+| array duplication | 138k | 48.2M | 30.4M | 348 / 224 |
+| alloc + free (counting allocator over its heap) | 872k pairs | 85.5M | (not separated in C's profile) | ~98 / ~40 (estimate) |
+| `global $x` bind (`bind_global_row`) | 173k | ~48M | ~7M (micro) | 280 / ~38 |
+| planned call + return (own code) | 285k / 358k | ~175M | | ~520 / ~150 a pair |
+
+Each of these was already tuned at the instruction level (the comments
+in `HashTable::clone`, `ThreadAlloc`, `bind_global_cached`, the
+`fe_fetch_*` steps record the rounds); what is left in each is
+structural:
+
+- the allocator: a thread-local lookup (`ATTACHED`) and the owner and
+  layout tests on every allocation and free, where `emalloc` reads one
+  global heap pointer and a size-class bin;
+- `global`: the bind proves on every call that the main script's own
+  variable of the name has not diverged from the global table's slot
+  (php-src has no such copy: its main frame's variables *are* the
+  table's slots, `zend_attach_symbol_table`);
+- calls: the pooled frame's per-call readying and per-return release
+  (see the phase notes above).
+
+No single remaining function is above ~2% of the request outside these;
+small fixes now gain well under 0.1% each (the last ones: include_path
+scan, -8.5M on MediaWiki; return of a reference CV, -1.1M on WordPress).
+
+## Nested calls go the generic way (6 Dec 2026)
+
+`BUZZS_CALL_STATS=1` on WordPress (one request round of the four
+pages): 178k `Send`s and 63k `InitFCall`s run as declined steps
+(`hot::step_ext`), the generic call protocol: a `PendingCall` pushed on
+the frame, each argument sent by its own step out of the core, then
+`push_simple_ucall`. The functions: `array_merge` 10.3k, `array_all`
+7.3k, `apply_filters` 4.0k, `__` 2.1k, `add_action`/`add_filter` 3.5k,
+`preg_replace` 1.6k, `implode`, `sprintf`, ... Their sites are not
+lowered as prepared calls because `stays_prepared` refuses a call with
+another call between its start and its `DoCall`: the tape has one
+prepared-call slot, so `f(g($x))`'s outer call cannot stay prepared
+while the inner one runs.
+
+Micro `target/perfwork/interp/nested.php` (`$r = f2(f1($x), $y)`, JIT
+off): ours 1,607 instructions an iteration against C's 291; the same
+loop with one call (`fcall`) is 500. Profile per iteration: `step_ext`
+322 (three steps: the init and two sends, ~107 each), `run_tape` 494
+(its exits and re-entries among them), `push_simple_ucall` 254,
+`PendingCall` push 39, `return_plain` 169, the inner call on a light
+frame ~570.
+
+Next step, designed but not started: defer the outer call of a nest.
+php-src's `INIT_FCALL` of a function already resolved has no effect a
+program can see before the arguments are evaluated, so the outer call
+can be made at its `DoCall` with the plan's machinery when:
+- a row at the outer `InitFCall` only checks that the name resolves (the
+  site's cache hit; a miss is the generic start, as now: an undefined
+  function must fail before the inner calls run);
+- every argument sent before the last inner `DoCall` is a literal or a
+  temporary (a compiled variable sent early must be read early: the
+  inner call may change it through a reference or `global`);
+- the plan's own conditions hold (no named or unpacked arguments, ...).
+A decline at the `DoCall` then starts the generic call there and sends
+the arguments from where the plan reads them, which is what the steps
+would have done, in the same order. Expected: the outer call costs a
+planned call (~500 with its arguments) instead of ~1,100; WordPress has
+~63k such calls a request round (~35M, 1.5%).
+
+Tried on the generic protocol itself (6 Dec 2026, not kept, nested
+micro 1,607 before):
+- `TOp::Ext` rows run in the core (`hot::step_ext` called there when no
+  prepared call is pending, instead of the way out to `run_tape` and
+  back): 1,591. The exits are cheap; the steps are not (~107 each:
+  `step_ext`'s dispatch, `init_fcall_in`/`send_in` on the
+  `PendingCall`).
+- `push_simple_ucall` setting the call state with one store
+  (`Frame::set_entered`) instead of six read-modify-writes: 1,603.
+Neither changes the picture: the outer call's ~1,100 is spread over the
+pending call's machinery. Only putting the outer call on the planned
+path (the deferral above) removes it.
+
+### Landed instead: the arguments first, in the compiler (02d42425, 0405d179)
+
+Rather than deferring the outer call in the tape, the compiler computes a
+known function's arguments up to its last call argument before the outer
+`InitFCall` (`Compiler::early_call_args`): a variable among them is copied
+into a temporary, so a later argument's call cannot change what is sent.
+It applies only when every one of those arguments is positional, by value,
+and a literal, a variable, a dimension/property read or a call. A known
+function cannot be undefined when the call runs, so its `InitFCall` cannot
+throw. A pending call shows in no backtrace, and deprecations and
+argument-count errors come with the `DoCall`. Checked against 8.5: argument
+order, destructors when a later argument throws, warnings, by-reference
+notices (`crates/php-vm/tests/early_call_args.php`). Compilations that
+opcache dumps keep php-src's order (`CompileOptions::dumped`).
+
+| | before | after | C |
+|---|---|---|---|
+| `f2(f1($x), $y)` /iteration | 1,607 | 906 | 291 |
+| `strrev(f1($x))` | 2,044 | 958 | 384 |
+| `str_repeat($x, f1($y))` | 2,739 | 1,542 | 556 |
+| WordPress | 2,270.6M | 2,258.0M | 731.9M |
+| MediaWiki | 1,632.4M | 1,631.6M | |
+| DBAL Platforms | 7,230.7M | 7,212.5M | |
+
+Extending it to user functions (0405d179) left the applications unchanged:
+their nested calls are mostly builtins around a call.
+
+Then closures and array literals (ca68e2c9): `InitArray` and `MakeClosure`
+run with the VM, so `array_all($a, function () {...})` and
+`implode(',', [...])` were refused the same way. WordPress 2,258.0M ->
+2,251.1M, DBAL Platforms 7,212.5M -> 7,154.7M, MediaWiki 1,631.6M ->
+1,633.4M (spread over many functions, none above 0.2M: noise). Generic
+`InitFCall`s in a WordPress round: 62.0k -> 42.7k. Of the rest, ~32.7k
+reach their `DoCall` with nothing in between: cold code, run before its
+tape is ready, which always takes the generic protocol. The others call
+user functions of other files, which the compiler does not know under
+opcache (`ZEND_COMPILE_IGNORE_OTHER_FILES`, as php-src): only the
+deferral at run time described above would cover those.
+
+## Cold code: execution against C's `execute_ex` (6 Dec 2026, on 800bec8a)
+
+`target/perfwork/interp/cold.php`: 1,500 classes and functions, each
+function run twice (3,000 runs; 18,000 user calls, 3,000 `new`, each
+call site met once or twice). Profiling build, callgrind:
+
+| | ours | C |
+|---|---|---|
+| whole run | 366.1M | |
+| inside compiling (`--toggle-collect=*compile_source_default*`) | 266.2M | |
+| executing (`Vm::execute` / `--toggle-collect=execute_ex`) | 62.7M | 11.3M |
+| per function run | ~20.9k | ~3.8k |
+
+The 5.5x is execution, not declarations or startup. Ours, inclusive,
+per event:
+
+| item | count | ours | per event |
+|---|---|---|---|
+| `step_ext` (generic steps: init, sends) | 72,000 | 10.5M | ~145 |
+| `return_simple` | 18,000 | 9.3M | ~518 |
+| `push_simple_ucall` | 18,000 | 7.4M | ~410 |
+| `assign_obj_prop_dim_fast` (`$this->items[$k] = $v`) | | 5.3M | |
+| `op_init_static_call` (`C0::make`, half misses) | 3,000 | 4.4M | ~1,470 |
+| `op_init_method_call_op` (first calls of `$o->add`/`get`) | 3,000 | 4.4M | ~1,460 |
+| `op_new` | 3,000 | 3.6M | ~1,200 |
+| `Vm::run`'s own dispatch | | 11.8M | |
+
+C's `ZEND_INIT_STATIC_METHOD_CALL` costs 517k for the same 3,000 calls
+(misses included: ~250 a miss). Ours a miss: `static_call_fill` ~850
+(`put_member` ~620: a member slot vector allocated per site),
+`resolve_class_spec` ~690 (~290 of it growing the class cache),
+`cache_static_site` ~476 (growing `fcall_cache` to literals + ops,
+`Option<CachedFunc>` filled one by one), `static_method_call_ex` ~330.
+php-src allocates a function's whole run-time cache once
+(`init_func_run_time_cache`, sized at compile time) and a miss only
+fills a slot. Our caches are separate vectors (`fcall_cache`,
+`method_cache`, the class cache, member slots), each grown and filled
+element by element at its first miss in every function.
+
+Candidates, in order:
+1. One run-time cache per op array, sized by the compiler (slot counts
+   per kind known at compile time), allocated once at the first call:
+   the per-site misses then cost a lookup and a store, as in C.
+2. The generic call's per-call cost (`step_ext` ~145 a step,
+   `push_simple_ucall` ~410, `return_simple` ~518, against C's whole
+   function run of ~3.8k with seven calls in it): the frame layout.
+
+Where the generic protocol's cost is, and two tries (6 Dec 2026, on
+1843861b, profiling builds):
+- On WordPress, the cache-miss path is small: every call-starting op
+  together (`op_init_fcall`, `op_init_method_call_op`,
+  `op_init_static_call`, `op_new`) is ~15M inclusive; one run-time cache
+  per op array would gain under 0.5% there. The generic protocol is the
+  larger item: `step_ext` 53.4M, `return_simple` 22.0M,
+  `push_simple_ucall` 14.7M (~4% of the request), mostly in code run
+  before its tape is ready.
+- `step_ext`'s own entry, dispatch and exit cost ~25 instructions a
+  step (a large function); its sends are cheap. `return_simple`'s own
+  code is ~270 a return; the rest is freeing the frame's objects, which
+  C pays as well.
+- `TAPE_AFTER` (loop-free op arrays taped after this many times their
+  op count in hot ops), against 3 (WordPress 2,251.1M, MediaWiki
+  1,633.4M, cold.php 366.1M):
+  - 2: WordPress 2,257.3M (+6.2M), MediaWiki 1,628.8M (-4.6M), cold.php
+    398.7M (+32.6M). Not kept.
+  - 4: WordPress 2,249.6M (-1.5M), MediaWiki 1,630.5M (-2.9M), cold.php
+    366.1M (unchanged: its functions run twice). At the noise level, and
+    Laravel, which the threshold was tuned for, not measured. Not kept.
+
+## Temporaries: 14 per function where php-src has 2 (6 Dec 2026)
+
+The planned call and return are now WordPress's largest call items
+(profile wp194: `return_plain` ~82M of its own code, ~230 a return;
+`call_plain` 36.9M). A return sweeps every temporary of the frame
+(`Frame::release_direct_tmps`, four at a time): `is_counted` 6.1M, the
+loop over the slice ~7.4M, `release_tmp_in_place` 3.0M, ~16M a request
+round (~0.7%).
+
+php-src keeps few temporaries: opcache's `zend_optimize_temporary_variables`
+gives each one a slot for the interval from its first definition to its
+last use (a backward scan), so slots are shared. Ours only drops unused
+ones (`optimizer::compact::compact_tmps`, pass 9) and runs only with
+opcache; the compiler numbers every temporary afresh (`Compiler::tmp`).
+Measured on 520 functions of seven WordPress files (formatting, plugin,
+class-wp-hook, l10n, post, general-template, option), through the dump
+path's own port of the php-src pass (`dump::passes::compact_tmps`):
+ours 14.0 temporaries a function on average (max 262), php-src's 2.0.
+
+Plan: interval-based slot reuse in pass 9 (and in plain compiles, where
+no optimizer runs), as php-src does. Expected: the return's sweep from
+~4 chunks to ~1 (~10-12M on WordPress, ~0.5%), smaller frames to ready,
+less memory. What it needs first, and why it was not done in passing:
+- one exact definition/use enumeration for every op (today pass 9 marks
+  uses through `for_each_operand`/`def_tmp`/`array_build_tmp`/`FeFetch`/
+  places/live ranges but remaps definitions through a hand-written list
+  of op kinds; gh24577 was a miss there). Reuse makes any miss a wrong
+  value instead of a wasted slot;
+- multi-slot temporaries (ropes: `rope_slots`), `TmpKeep` operands, the
+  finally/`FAST_CALL` rule php-src has, live ranges remapped;
+- handlers that store into a temporary assuming it is empty (a forgotten
+  old value would leak once slots are shared); a debug assertion on every
+  temporary store would find them;
+- the whole gate, opcache's dump tests (which already print php-src's
+  numbering), and the apps.
+
+### Landed: shared temporary slots (fd0e2079)
+
+`optimizer::compact::share_tmps`, php-src's `zend_optimize_temporary_variables`:
+each temporary gets a slot for the span from its first to its last
+occurrence, and spans that do not overlap share one. It runs after every
+optimizer pass (they read a temporary as written once) and before
+specialisation (whose ops the remapping does not know), so only where
+the optimizer runs (opcache). Not where opcache dumps the ops (they
+renumber the compiler's temporaries themselves). Three rules
+came from failures:
+- a sent temporary is read when the call is made (prepared and direct
+  calls take their arguments from the slots at the `DoCall`), so it
+  lives to the op that ends its call (two stream-wrapper tests);
+- a value live into a loop lives to the loop's back edge;
+- a function with a `try` keeps its slots: after a caught exception a
+  temporary the throwing op was to consume still holds its value (php-src
+  frees it while unwinding, `cleanup_live_vars`; ours keeps it until the
+  frame is released), and a later temporary in the slot would free it at
+  another point (the order of freed object handles changed in
+  zend_object_init_with_constructor_classes_without_constructor).
+
+WordPress (opcache on) 2,251.1M -> 2,228.3M (-1.0%), MediaWiki
+1,633.4M -> 1,617.1M (-1.0%). Found on the way, fixed apart (ac47323b):
+a builtin a JIT trace called had no frame, so its warnings lost their
+`name(): ` origin. The gate never compiles a trace (1,000 back edges);
+`--env BUZZS_JIT_HOT=2` does.
+
+Tried and dropped: the same sharing in a compile without the optimizer
+(after jump threading, before specialisation). Correct (gate 0 changed,
+JIT at 2 back edges clean) but slower: DBAL Platforms 7,154.6M ->
+7,180.1M (+0.36%), MediaWiki 1,617.1M -> 1,624.1M.
+
+Measured apart afterwards, the guess at the time (the tape's fast stores
+into a temporary, which require it to hold a scalar, declining more
+often into a shared slot) was wrong: counting the declines and the stale
+values `put_tmp`/`set_tmp` overwrite gave the same numbers with sharing
+on and off. The cost is the pass itself. DBAL's suite compiles every
+file on each run, without the optimizer. The first version's `HashMap`
+remaps (SipHash), per-op `Vec`s and a forward search per send cost
+~30M, against the runtime it saves: `return_plain` -10.3M and small
+gains elsewhere. Rewritten with vectors indexed by temporary, closures
+instead of per-op buffers, and the calls paired in the same scan, the
+pass costs ~17M (allocation included) for those 1,672 functions. That is
+still more than the ~11M it saves, so the plain-compile variant stays
+dropped. Under opcache a function is compiled once and runs on every
+request, and the cheaper pass makes that compile cheaper too.
+
+## `global $x` on WordPress: what the warm bind pays, and why only the table model removes it (6 Dec 2026, c451a40b)
+
+Profiling build, /tmp/wp197.cg: 172.6k binds, nearly all on the warm path
+(`bind_global_row` -> `Vm::bind_global_cached`; the generic
+`attach_globals_symbol_table` runs 6.5k times, 1.3M). The warm bind's own
+code, its inlined pieces summed across files, is 40.6M: ~235 instructions
+a bind (the glob.php micro: ~107, its main frame is not attached). C: ~38.
+
+Where the 235 go: no line above ~4 a bind. About a third is the
+cache and the table slot (literal, `global_slot_cache`, the borrow, the
+name compare, the reference). The rest proves that the main frame's copy
+has not diverged: `global_scope_top` (the hint, the root stack),
+`vars_store`/`symtab_slots_of` identity, the main frame's variable of the
+name (`global_main_cv`, then its name compare, then its value against
+the reference), and finally the store into the function's variable. In
+WordPress the global scope's newest frame is an attached `include` frame
+with recorded slots, which is the longest of these paths.
+
+A cheaper proof does not exist in the current model. A "nothing changed
+since the last proof" generation counter would need every write to a
+main-frame compiled variable to bump it. Those writes go through the
+tape's unchecked CV stores, and one ordinary case breaks the proof:
+`$x = 5` in the main script while its `$x` is undefined and the table
+holds the function's reference.
+
+What removes it is php-src's model (`zend_attach_symbol_table`,
+`IS_INDIRECT`). Note the direction: the *table's* entries point at the
+running frame's compiled variables, not the frame's slots into the
+table. The other direction (a global-scope frame's `FrameSlots::cv_ptr`
+into the store's slots) only works for a frame whose variables are in
+the table's order: the main script's. WordPress's global-scope code runs
+in `include` frames with their own variable order, and those frames are
+the ones that take the longest proof. Hence:
+1. a `VarStore` slot can be an indirection to a frame's `CvSlot`
+   (attach writes them, detach turns them back into values, in
+   `zend_detach_symbol_table`'s order). The frames' slot buffers do not
+   move while they run, so the pointers stay valid between attach and
+   detach;
+2. every read and write of a store slot follows the indirection: ~84
+   direct `.slots` accesses in php-vm (60 in place.rs) and
+   php-ext-stdarr's `symtab.rs` go through accessors first (a
+   mechanical step, measurable on its own: it must cost nothing);
+   `global_slot_addr`/`jit::C_GREAD` and the run-time caches of
+   global slots (`global_slot_cache`, `rtcache::GlobalSlot`) resolve it;
+3. `sync_cvs_to_symtab`, `sync_from_symbol_table` and the attach copy
+   become no-ops for attached frames;
+4. `bind_global_cached` reduces to cache, slot (following the
+   indirection), make-reference, store. `global_main_cv` and the
+   `global_scope_top` walk go away from it;
+5. checks: everything that lists or deletes variables
+   (`VarStore::defined`, `delete_undefined`, the include/eval
+   detach/reattach order), `$GLOBALS` writes, `extract`, the GC's
+   traversal of the store (an indirection is not a second root), and
+   the `memory_get_usage` constraints (bug79881) that shaped `FrameCold`.
+
+Expected: ~150 a bind on WordPress (~25M, ~1.1%), the same on MediaWiki
+in proportion to its binds, plus the generic syncs that remain. Step 2
+alone is a large mechanical change; the whole goes on a branch of its
+own, measured at each step.
+
+Allocator, looked at in the same round (/tmp/wp197.cg, server build): the
+fast paths are ~38 instructions a small allocation and ~40 a free
+(`objdump` of `__rust_alloc`/`__rust_dealloc`), 871k of each per round.
+What is left above `emalloc`/`efree`: the attached-thread test and TLS
+heap load (~6), the layout's size/align arithmetic (~8, C gets a size
+only), the limit and peak tests (~8), the statistics counters (~2). At
+most ~10-15M on WordPress; not started.
+
+## The yardstick for the frame layout: a non-leaf call (6 Dec 2026)
+
+The benchmark, run with `BUZZS_JIT=0` under callgrind, minus the same
+loop with an empty body:
+
+```php
+<?php
+function g($a) { return $a; }
+function f($a, $b) { $c = g($a); return $c; }
+function bench() {
+  $x = 'xyz'; $y = 5;
+  for ($i = 0; $i < 200000; $i++) { $r = f($x, $y); }
+}
+bench();
+```
+ Ours 1,115 instructions an iteration, C 330
+(`fcall.php`, the leaf call alone: ours 500, C 169). So the outer,
+non-leaf call costs ours ~615 against C's ~160.
+
+By function, per iteration (profiling build): `run_tape` 379 (both
+frames' instructions and the switches between them, the loop's ~90
+included), `call_plain` 293 (the outer ~245, the inner ~50 before its
+light frame), `light_run` 253 (the inner leaf), `return_plain` 206 (the
+outer). Line by line no step is above ~15; ~43 of `call_plain`'s are
+inlined code without line information. This is the same picture as the
+WordPress census above: the cost is the number of steps, not one of
+them. The layout change (a frame as a header plus its slots in one
+contiguous stack, readied by a bump and a few header stores, released by
+one loop over its slots) is measured against this file first.
+
+## Option 1 tried: the plain return inside the core (6 Dec 2026)
+
+Branch `perf/call-in-loop` (579e3152, not for merging). `run_core`'s `Exit`
+arm makes a plain frame's return itself through an `#[inline(never)]`
+helper (`core_return`: `return_plain`, then `take_up`, then the caller's
+bases put into the core's state), so the core no longer leaves and comes
+back in for each return. Nonleaf micro, profiling build, JIT off:
+
+| | nonleaf | fcall | mcall |
+|---|---|---|---|
+| before (2f02a071) | 1,115 | 500 | 535 |
+| `&mut st` into the helper | 1,231 | 542 | 577 |
+| `st` by value, state handed back | 1,257 | 540 | 575 |
+
+`core_return` costs ~89 instructions a return: it repeats the checks and
+the `take_up` that `run_tape`'s arm does. And `run_tape` itself grew by
+~30 an iteration, because the core's state is now a loop-carried value
+rather than constants. Leaving the core and re-entering it was cheap all
+along: the cost is inside `call_plain` and `return_plain` (the steps the
+layout change targets), not in the switch around them. Moving the call
+into the core (the other half of option 1) would carry the same
+loop-carried-state cost plus `call_plain`'s, so it was not pursued.
+
+## Option 2, S1 tried: one slot block per frame (6 Dec 2026)
+
+Branch `perf/slot-block` (3f52e03d, not for merging). `FrameSlots` holds
+one `Vec<RawSlot>` (a union of `Value` and `CvSlot`): slots `..hcv` are
+compiled variables, `hcv..` temporaries, the accessors unchanged. It is
+the first step toward the `[header | cvs | tmps]` block and one base
+register in `St` (S2). Fitting a released frame to another function now
+moves the boundary over the released slots between the two counts, each
+one rewritten as the other kind (`move_boundary`); before, it was two
+length stores.
+
+| | before (b96a8e04) | S1 |
+|---|---|---|
+| nonleaf / fcall / mcall | 1,115 / 500 / 535 | 1,115 / 500 / 535 |
+| WordPress | 2,228.4M | 2,246.6M (+0.8%) |
+| MediaWiki | 1,614.7M | 1,636.4M (+1.3%) |
+| DBAL | 7,154.8M | 7,250.0M (+1.3%) |
+
+On WordPress, `move_boundary` alone is +16.4M: 83% of planned calls
+change the callee, and nearly every change moves the boundary. The micro
+calls one function per site and never pays it. Acceptance passed; the
+php-vm tests showed only the 5 known failures; the gate was stopped once
+the apps had lost.
+
+This is the third measurement of the same fact (2b's slot stack:
+f 520 -> 574; 3.4a's flags word: no gain): with a pooled frame, any per-call
+work proportional to the slot count costs more than the pool's
+high-water length stores. A single-base block only pays if the calls
+that change their callee stop paying for the change: two vectors (as
+today) avoid it, or a block whose temporaries live at a fixed offset
+(for example, after the largest variable count the frame has held) with
+no boundary to move. S2 (one base register in `St`) cannot be measured
+without S1 in some form, so it waits for such a layout.
+
+## A fresh look: where the 3x on WordPress comes from (6 Dec 2026)
+
+WordPress (four pages, warm, profiling build of b96a8e04): ours
+2,228.4M, C 731.9M (opcache, JIT off). Neither compiles in these
+requests. Tape building and cache clearing are ~1.5%; 90% of ours is
+inside `run_tape`.
+
+The per-op micros against C (`cmp.sh`, JIT off, empty loop subtracted,
+no opcache on either side) split the ops into three groups:
+
+| group | examples (ours / C, instructions) | ratio |
+|---|---|---|
+| scalar ops | `$a = $b` 22 / 28, `$a = $b + $c` 32 / 38, `concat` 478 / 543, `strtolower`, `substr` | 0.8-1.0 |
+| rich ops: objects, array elements, type tests | `prop_read` 128 / 49, `prop_write` 211 / 62, `is_array` 81 / 37, `instanceof` 114 / 55, `identical` 103 / 57, `dim_write` 176 / 95, `array_key_exists` 208 / 92 | 1.8-3.4 |
+| calls and returns | `fcall` 500 / 169, `ret_null` 621 / 171, `mcall` 535 / 221, `closure` 1,025 / 253, `func_get_args` 3,156 / 508, `global` 1,126 / 251 | 2.4-6 |
+
+So the core loop and dispatch are not the problem: the simplest ops beat
+C. WordPress is made of the other two groups. Their cost is not one
+expensive step but a fixed run-time tax of checks C settles at compile
+time or never needs. `fetch_prop_to` (a property read with a cache hit,
+~105 instructions against C's ~25), line by line:
+- is a symbol table attached to the frame (`symtab_attached`, tested in
+  136 places: our variables and the symbol table are separate copies to
+  keep in sync, where php-src's table entries point at the variable
+  slots);
+- is it a builtin frame, and what is the calling scope (recomputed from
+  the frame on every access, where C compares one class pointer cached
+  in the op's run-time cache slot);
+- the object's borrow flag and lazy flag (`RefCell`-style aliasing
+  checks C does not have);
+- bounds checks on the slot slices, and `Option` wrapping of each
+  variable.
+
+Each costs 1-6 instructions, and together they double the op. The same
+shape shows in WordPress's array writes: `assign_dims` (~1,200 an
+execution, 92k executions) tries a plain path that refuses any array
+value (WordPress writes arrays: `$wp_filter[$hook][$prio][$id] = [...]`),
+then a wide path that computes the keys again (`write_keys_in` twice,
+12.3M). `unset_dims` looks every key up twice (`contains_key`, then
+`get_mut`/`remove`), ~425 of its own an execution.
+
+Where WordPress's time goes, by group (inclusive, overlapping):
+array-element ops ~420M, calls and returns ~600M (with the builtins they
+run), freeing ~150M (C ~70M), properties ~100M, `global` binds ~85M
+(C ~7M).
+
+What would close it, in order of size:
+1. Calls and returns (3-4x): the frame work per call. Options 1 and 2
+   (above) did not pay as small steps.
+2. The rich ops' check tax: decide at tape-build or frame-entry time
+   what each op now tests at run time. A frame with a symbol table runs
+   another tape (no per-op `symtab_attached`); the scope is a constant
+   of the op array; the property and element fast paths take any value
+   and compute their keys once. Each op is a small change and measurable
+   alone; together they cover the 2x on ~600M.
+3. Freeing and allocation (~2x of ~200M).
+
+First item of 2, as a demonstration (branch `perf/type-check`):
+`type_mask::matches` mapped the tag to its bit through a nine-arm match
+in an out-of-line recursive function; inlined as a table lookup with the
+reference and resource cases out of line, `is_array` goes 81 -> 75 and
+four type checks per iteration -22 (C: `(1 << Z_TYPE_P(v)) & mask`).
+
+### First batch of the rich-op work (6 Dec 2026)
+
+| change | WordPress |
+|---|---|
+| type checks: the tag's bit by a table lookup, inline (`is_array` micro 81 -> 75) | -6.1M (`type_mask::matches`) |
+| nested array writes (`$a[k1][k2] = [...]`) compute their keys once: the plain path refused array values after computing them, the wide path computed them again | ~-20M net |
+| `unset($a[k1][k2])` on an unshared array: one lookup per key, not `contains_key` then `get_mut` | -1.9M |
+| `call_user_func` of a function name: a site that already remembers a function keeps it (no cache rewrite per miss) | small |
+| a tape row for `isset()`/`empty()` of a temporary's elements (was the generic step) | -3.6M |
+
+WordPress 2,228.4M -> 2,208.9M (-0.9%), MediaWiki 1,614.7M ->
+1,614.5M, DBAL 7,154.8M -> 7,154.2M. Gate 0 of 12,630 changed,
+acceptance passes, php-vm tests only the 5 known failures, clippy clean.
+Next in the same vein, measured but not done: a property write re-reads
+its operands from the op array (`assign_prop`, ~9 a write); callback
+misses build a `PendingCall` and copy it into a prepared call (~3M);
+`global` binds (85M against C's ~7M) need the table model.
+
+### Property writes: two tries that did not pay (6 Dec 2026)
+
+MediaWiki against C (same three pages, opcache, C's JIT off): ours
+1,614.5M, C 481.9M (`/tmp/mwc.cg`), the same 3.35x as WordPress. Its
+property writes: 137k a round, `assign_prop` ~185 of its own code each
+(34.2M; C's `ZEND_ASSIGN_OBJ_SPEC_UNUSED_CONST_OP_DATA_CV` 4.5M).
+- The operands in the tape row instead of re-reading the `Op` from the
+  op array (~9 instructions a write in the line profile): `prop_write`
+  micro 211 -> 215. The row decode costs what the op read did.
+- `assign_prop` inlined into the family handler `prop_in` (one call
+  level, its prologue and epilogue, less): 211 -> 211.
+Neither kept. Per line, the write is the cache key and scope test, the
+value's type acceptance, the object slots' borrow flag, the copy and the
+old value's release, none above ~10.
+
+### `global`, measured to its ceiling, and warm-up (6 Dec 2026, on 6a0ccd27)
+
+- `global $x` on WordPress is `bind_global_row` 43.8M inclusive (the
+  ~85M quoted before counted `bind_global_cached` twice), against C's
+  ~7M. Its main-frame proof, removed altogether in a throwaway build
+  (incorrect, a ceiling only): WordPress 2,208.9M -> 2,190.0M (-0.86%);
+  `global.php` micro 1,126 -> 999 (C 251). A correct memo of the proof
+  would win part of that, with a silent wrong value for any missed
+  invalidation: not pursued. The rest of the bind is the reference
+  itself, which php-src makes too.
+- An element read through a `global`'s reference (`$gv['x']`): 184
+  instructions (`fetch_dim_key` refuses the reference, then
+  `fetch_dim_key_any`), C ~25, mostly the lookup, copy and store
+  themselves; restructuring would save ~20-30 of them.
+- Warm-up: tapes are built after an op array has run 2-3x its op count,
+  counted across requests. WordPress after 8 warm-up rounds instead of
+  2: 2,199.2M against 2,208.9M (-0.4%). The measurement is close to
+  steady state; warm-up is not the gap. (`target/perfwork/wpprofn.sh`,
+  `ROUNDS=n`.)
+
+### Check-free handlers, a ceiling on property reads (6 Dec 2026, on a9af9e53)
+
+The question: how close to C does a handler get once the checks
+tape-build time could prove are gone? Measured on `$r = $obj->p`
+(`prop_read` micro, JIT off; ours 128, C 49), branch `exp/prop-proto`
+(f36c6dbb keeps the sound version).
+
+| step | prop_read |
+|---|---|
+| head | 128 |
+| avoidable checks removed (builtin frame, cache borrow/bounds, alternates, scope, slots borrow/bounds, symbol table; unsound, ceiling only) | 100 |
+| that path inlined into `run_tape`, type-ID test skipped | 69 |
+| sound version: every check kept, inlined into `run_tape` | 109 |
+| C | 49 |
+
+- The handler call protocol (prologue/epilogue, `Br` result and its
+  branch back in `run_tape`) is worth about as much as all the checks:
+  ~25 instructions an out-of-line handler.
+- The checks a correct handler keeps are ~10 of 2-6 instructions each;
+  none dominates.
+- What separates even the 69 from C's 49: the `Obj` type-ID downcast
+  (6), `Option<Value>` slots and the tag-dispatched copy (jump table,
+  ~8; C copies 16 bytes and tests one refcounted bit), the CV/slot
+  tag tests.
+- Scaled to WordPress: `$cv = $obj->p` runs only 9k times a profile.
+  `fetch_prop`, `isset_dim_lean` and `fe_fetch_v` (the frequent ones,
+  ~0.9M calls) inlined the same way (`target/perfwork/inline3.patch`):
+  `isset_dim` 149 -> 138, `prop_read` 128 -> 105, but `fcall`/`mcall`
+  +4 (register pressure in `run_tape`); estimated net on WordPress
+  ~+0.2%. Not kept.
+- WordPress by layer (exclusive, wp206 vs C): hash tables 170M vs 142M,
+  allocator 96M vs 49M, strings/mem 49M vs 26M, pcre level; the VM's own
+  code 1,705M vs C's 387M (`execute_ex` + `zend_*`). `run_tape` alone is
+  275M exclusive; it makes 6.0M out-of-line handler calls a profile.
+  The gap is the VM's per-op code, spread over many handlers; removing
+  checks or the call protocol one handler at a time gains <0.5% each.
+  Closing it needs every frequent handler cheaper at once (a value
+  representation with a uniform refcount bit, handlers that tail-call
+  the next instead of returning to a loop), which is the redesign, not
+  a series of trims.
+
+### Uniform value copies (6 Dec 2026, 2b083c83)
+
+`Value::clone` has been php-src's `ZVAL_COPY` for a while (16 bytes, one
+tag-range test, one bit test, one increment: `addref_raw`), but a dozen
+copy helpers in the VM (`write_copy`, `clone_value`, `cv_value`,
+`push_copy`, `copy_of`, `cached_copy`, ...) still matched each scalar
+tag by hand, from when the clone was an out-of-line call. The match
+compiles to a jump table in front of the same copy. Replaced by the
+clone: `fcall`/`mcall` micros -28, `scall` -16, `prop_write` -9,
+`prop_read`/`dim_read` -5/-6. WordPress 2,208.9M -> 2,200.6M (-0.38%),
+MediaWiki 1,614.5M -> 1,608.1M (-0.40%), DBAL 7,154.8M -> 7,141.3M
+(-0.19%); acceptance passes, gate unchanged.
+
+### Survey of what is left (6 Dec 2026, on c7086da1)
+
+Measured on WordPress (wp208) against C (wpc), per operation:
+
+- Allocator: about as many allocations as C (871k vs ~770k), 96M vs 49M.
+  The hot paths are already zend_mm's shape: `__rust_alloc` ~33
+  instructions on an attached thread (C `_emalloc_56` ~26), free ~45
+  (C ~17, which knows the size class from the call site; ours tests the
+  chunk map and the owner). Room ~0.4%, not taken.
+- Array frees: about as many as C (280k vs 249k); the per-element
+  release loop is already tag-tested in place. Scalar/string arms in
+  `gc::release_element` made it slower (+11 a micro iteration).
+- Returns: `return_plain` 246 instructions of its own a return (87.6M),
+  spread over the CV release loop (~12M), the result move and tests, the
+  frame's fields; plus 122M in `release_rooted_cv`, nearly all freeing
+  the locals' arrays, which C does too.
+- `isset($a[k])`: 113 of its own a call on WordPress (micro 149 vs C
+  127): the lookup, ~16 of call protocol, the key test. Spread.
+- Calls (`fcall` micro 472 vs C 169): `light_run` 279 a call for a leaf
+  `return $a;` (entry tests ~35, argument copies ~25 each, setup ~35,
+  return ~60), `run_tape` 157, `call_plain` 49. `FrameStack::last_mut`
+  was an out-of-line call (540k a profile): inlined as one index
+  (calls -7, `nested` -14; WordPress/MediaWiki/DBAL -0.01..-0.04%).
+
+No single operation holds more than ~1% of WordPress any more; the gap
+is the sum of per-op overheads of 1.5-3x across the VM's handlers.
+
+### Tail-call dispatch, measured (6 Dec 2026, branch `exp/tailcall`)
+
+Nightly rustc 1.102 (`#![feature(explicit_tail_calls)]`), built with
+`cargo +nightly` into `target/nightly`. The prototype generates, from
+`tape_ops!`'s own arm bodies, one function per tape instruction that
+ends in `become TC[next.op](st, ctx, ip)` (a table of function
+pointers); the rows it does not cover (calls, echo, VM rows) fall back
+to the loop core. `BUZZS_TC=1` switches it on, so one binary measures
+both. Micros, JIT off, loop mode -> tail-call mode:
+
+| micro | loop | tail calls | + prop fast path in its function |
+|---|---|---|---|
+| prop_read | 121 | 136 | 113 |
+| prop_write | 201 | 216 | |
+| dim_read | 119 | 134 | |
+| isset_dim | 147 | 175 | |
+| coalesce | 225 | 281 | |
+| foreach_kv | 825 | 935 | |
+| nested | 925 | 1,032 | |
+
+- As-is, every row is slower: each instruction's function still calls
+  the out-of-line handler (its prologue and epilogue), and adds its own
+  (callee-saved registers, because the slow path calls out) plus the
+  table jump: a layer added, not removed.
+- With the fast path inside the instruction's function (the sound
+  `fetch_prop_to_quick`), `prop_read` 121 -> 113; inlined into the
+  loop instead it was 109 (at the cost of +4 on calls). The tail-call
+  dispatch costs about what the loop's does: the saving is the
+  register-pressure side effect only, ~8-12 instructions an
+  instruction where a fast path exists.
+- Ceiling for WordPress: ~6M handler calls x ~10 = ~60M (~2.7%), after
+  converting every frequent handler to an inline fast path, on a
+  nightly toolchain. C's 49 for the same read stays out of reach: what
+  remains is the work of the read itself (cache key, class, slot, copy)
+  in our data layout.
+
+Not pursued: nightly-only, a rewrite of every handler, for under 3%.
+
+### The JIT on WordPress (6 Dec 2026, on 1758fb7e)
+
+`BUZZS_JIT_DEBUG=1` on the WordPress paths (3 rounds, profiling build):
+the trace JIT compiles nothing that matters there. Loops: 26 regions
+counted hot, 25 rejected by the planner (rows not whitelisted:
+`AssignObjProp`, `FetchObjProp`, `EqLitJmpC/T`, `ConcatCv/T`, calls,
+`FramelessQ`, `ClassConst`, `KeyExistsC`, ...). Whole functions: 1,299
+attempts refused at the first row that is not an int row, by
+`BindGlobalV` 162, `CallInit` 122, `TypeCheckJmpC` 116, `AssignLitC` 94,
+`FetchObjProp` 69, `IssetJmpC` 62, `VmOp` 42, `IssetDimL` 42,
+`FramelessQ` 40, `StaticProp` 30. Making the JIT count on applications
+means machine code for these ~30 row kinds, each with inline guards on
+what the run-time caches hold (class address, slot, function) rather
+than a call to the interpreter's handler: a call-out per row would only
+save dispatch, bounded by the tail-call measurement above (~2.7%). The
+specialised form could beat C's interpreter (the property read without
+cache-entry loads was 69 even unspecialised), but it is weeks of work
+on a 17k-line JIT.
+
+### The optimizer's share (6 Dec 2026, on 6819a45e)
+
+WordPress with `-d opcache.optimization_level=0` against the default:
+C 792.4M -> 731.9M (its optimizer saves 7.6%), ours 2,247.0M ->
+2,200.4M (2.1%). Our port's output was compared with C's
+(`opt_debug_level=0x20000`) over 20 WordPress files: 73,446 ops against
+72,521 (+1.3%). The one systematic difference: php-src's compiler
+(`zend_compile_binary_op`) emits `TYPE_CHECK` for `===`/`!==` against
+`null`/`false`/`true`; ours does so for `=== null` only (our 8-bit type
+mask cannot say `false` alone). Not a speed lever: the tape's literal
+comparison row costs what the fused type check does (`if ($x !==
+false)` 49 instructions an iteration, `if (!is_bool($x))` 48). It only
+makes our opcache dumps differ from C's (no php-src test covers it). So
+the optimizer is not where the gap is either: C's handlers do the same
+ops at a third of our cost.
+
+### What the loop JIT's rows are worth (6 Dec 2026, on a35af4ae)
+
+The same micros with the trace JIT on (`BUZZS_JIT=1`; the loop is hot,
+so the whole loop is machine code), instructions an iteration above the
+empty loop:
+
+| micro | interpreter | loop JIT | C |
+|---|---|---|---|
+| prop_read | 123 | 31 | 49 |
+| prop_write | 203 | 24 | 62 |
+| dim_read | 121 | 85 | — |
+| isset_dim | 149 | 141 | 127 |
+
+The JIT's property rows (inline class/slot guards, no handler call)
+beat C's interpreter by 1.6-2.6x; rows it runs by calling the
+interpreter's handler (`isset`, most dims) gain only the dispatch. So
+native rows with inline cache guards are the lever, as estimated; what
+keeps them off WordPress is that they exist only inside hot loops,
+which WordPress barely has. A method JIT (whole functions, compiled
+after N calls) reusing these row emitters, with native forms for the
+blockers listed above (`global`, calls, type checks, literal
+assignments, `isset`), is the path to parity or better.
+
+### Calls under the loop JIT, and an unplanned-site fix (6 Dec 2026, 18d97643)
+
+Calls with the JIT on (`BUZZS_JIT=1`, the default), instructions an
+iteration: `getter` 38 (inlined into the compiled loop; JIT off 365,
+C 182), `mcallp` 50 (917), `fcall` 476 (465: `f2($x, $y)` with a string
+is not inlined), `nested` 866 (855). Inlined into a trace, a method call
+beats C by ~5x: the method-JIT route keeps that for hot functions.
+
+`mcall` was 1,287 with the JIT on against 500 off: a method short
+enough for the frameless accessor path never reached `jit::native_call`,
+the only counter of the JIT's compile-whole decision, so it stayed
+undecided; `plan_store` leaves an undecided callee's sites unplanned, so
+every call paid the plan attempt and the accessor scan. 18d97643 counts
+the accessor's calls as non-int ones (`not_int_argument`): 1,287 -> 511.
+WordPress/MediaWiki/DBAL unchanged (-0.0..-0.02%; no such site on their
+paths).
+
+The JIT's net on the applications: WordPress 2,196.8M with it off
+against 2,200.4M on (+0.16%), MediaWiki 1,603.0M against 1,607.6M
+(+0.29%), nearly all `run_tape` (the instantiation with the back-edge
+hook). Not chased.
+
+### Method JIT: what the trace planner's rows cover (6 Dec 2026, branch `exp/jit-cover`)
+
+`BUZZS_JIT_COVER=1` (experimental branch) scans each function's tape
+once, on its 50th entry (run-time caches warm), as one region from its
+first row to its last, with the loop planner's own row planners, and
+prints every row they have no code for. WordPress, 6 rounds of the four
+paths:
+
+- 1,260 functions audited; **22 coverable whole** (1.7%). Of the 410
+  entered 1,000+ times, 7.
+- Missing row kinds per function: 1 kind in 73 functions, 2 in 279,
+  3 in 199, 4 in 144, 5 in 123, 6+ in 423.
+- By functions containing the kind: calls (`CallInit` 1,098, `CallSend`
+  1,040: the planner only inlines leaf callees), `Ext` 561, `VmOp` 378,
+  `EqLitJmpC/T` 232/169, `FetchObjProp` 217 (refused where its cache or
+  shape does not fit), `BindGlobalV` 204, `AssignObjProp` 133,
+  `AssignDimC/IC` 127/112, `UnaryT` 126, `TypeCheckX` 100, then a long
+  tail (`FramelessQ`, dims, constants, `RopeT`, `FeFree*`, ...).
+
+So the gate to a method JIT is not more row kinds first: it is real
+(non-inlined) calls from compiled code, in 87% of functions, which
+needs a call protocol from machine code into the interpreter's frames
+and back (frame push, argument stores, resumption after a callee that
+throws or is itself interpreted). With that, 30-40 row kinds bring the
+hot functions in. Estimate: the call protocol 1-2 weeks, the rows
+several more. Not started.
+
+### Method JIT, step 1 designed: calls out of machine code (6 Dec 2026)
+
+What exists to build on: the trace's memory model (every slot written
+through, so any row boundary is a valid interpreter state), helper rows
+with the VM at hand (`TRACE_VM`, `jit_row_vm_read`), and nested
+executions that run a user function's body on the tape and return its
+value (`Vm::run_base_on_tape`, `return_plain::<true>`,
+`tape_base_value`: the path native code already uses for callbacks).
+
+The protocol, as a new row class `C_UCALL` covering a call site's
+`CallInit`, `CallSend`s and `DoCall`:
+
+1. Machine code stores nothing extra: the arguments are slots already.
+   It calls one helper `jit_row_ucall(frame, row)`.
+2. The helper does what `run_call` + `call_plain` do for the site's call
+   plan (prepare, arguments into the pooled frame, push), then runs the
+   callee as a nested execution with `tape_base` set (so the callee's
+   own hot calls stay on the tape, and a JIT-compiled callee runs its
+   own machine code), and stores the result into the site's temporary.
+3. Answers: 0 done (continue at the next row); 1 declined before
+   anything happened (side exit to the `CallInit`, the interpreter makes
+   the call: unplanned site, by-reference arguments, generators,
+   observers, a full stack); 2 threw after the call began (a new exit
+   kind, `Target::Throw(at)`: the trace returns with the exception left
+   pending in the VM and the frame's `ip` at the `DoCall`, and
+   `back_edge`/`run_tape` hand it to the usual unwinding, which finds the
+   same frames and the same live temporaries as an interpreted call).
+4. Safe point after the call, as `run_tape` polls after a call.
+
+Costs and limits: one native stack frame per nested call level (C's
+internal callbacks have the same; the existing stack limit check
+applies); a callee that `exit()`s or yields leaves through answer 2's
+path. Nothing observable changes: the frames pushed are the
+interpreter's own, so backtraces, `debug_backtrace()`, `func_get_args()`
+and destructor order are the same.
+
+First milestone, measurable alone: `C_UCALL` in loops (the trace
+planner refuses any non-inlinable call today: `CallInit` in 25 of the 26
+hot WordPress regions). Then the compile-whole entry (region = function
+body, entered from `call_plain`'s planned call after N calls) on top.
+
+Coverage curve from the same audit (WordPress, functions coverable whole
+by the loop planner's rows plus the kinds added, in order of how many
+functions contain them; hot = entered 1,000+ times, of 410):
+
+| added | coverable | hot |
+|---|---|---|
+| nothing (today) | 22 | 7 |
+| calls (`C_UCALL`) | 268 | 54 |
+| + `Ext` | 359 | 84 |
+| + 5 kinds (to `BindGlobalV`) | 496 | 123 |
+| + 13 kinds | 637 | 163 |
+| + 21 kinds | 791 | 228 |
+| + 29 kinds | 940 | 281 |
+| + 40 kinds | 1,113 | 347 |
+
+Calls alone multiply the coverable functions by 12; half the hot ones
+need about 25 further row kinds. (Counts are functions, not time: the
+next measurement would weigh each by its share of the profile.)
+
+### Step 1 measured before building it (6 Dec 2026)
+
+The first milestone was to be measurable alone, so its best case was
+measured first. `nonleaf` (a loop calling `f($x, $y)`, which calls
+`g($a)`: the planner refuses `f`) costs 1,085 instructions an iteration
+with the JIT off, 1,096 with it on, and 329 under C. Nearly all of it
+is the two calls themselves: `call_plain` and `light_run` for the calls,
+and `return_plain` for the returns. A `C_UCALL` row runs those same
+paths through its helper (`call_pending_ex`), so it saves only the
+loop's own dispatch, about 10 instructions of the 1,085. On WordPress
+it saves less: the 25 refused regions also hold `BindGlobalV`,
+`TypeCheckJmpC`, `AssignLitC` and `FetchObjProp` rows. Step 1 is
+groundwork for the compiled function bodies of the whole method JIT, not
+a speed step of its own, and it was not built.
+
+Where the calls' time goes on WordPress (chain 210 profile, 2,200.4M):
+
+| function | self | calls | per call |
+|---|---|---|---|
+| `Vm::return_plain` | 87.6M | 358k | 245 (plus 122.6M under `release_rooted_cv`, 97M of it array and object frees) |
+| `calls::call_plain` | 70.3M | | |
+| `tape::run_call` (builtin call sites) | 34.2M | 365k | 94, of which ~15 prologue |
+| `calls::ready_frame_slow` | 16.1M | 254k | 63 (frame of another function: two thirds of calls) |
+
+Together with the smaller helpers, call and return code is ~12% of
+WordPress. A plain call with the JIT off costs 465 instructions (`fcall`;
+C 169). The cost is spread across these functions' many lines: per-CV
+release tests, cache tests, prologues. No one line is worth a change of
+its own. Halving it means not running these generic paths per call:
+compiled callers and callees that agree on where the arguments and the
+result are (the method JIT), or a callee frame laid out by the compiler
+so that entry and exit become a few stores. Both are the multi-week
+redesign described above.
+
+### What a JIT buys on WordPress: C's own, measured (6 Dec 2026)
+
+Same four warm requests, `wpprof.sh` under callgrind, C PHP 8.5:
+`opcache.jit=disable` 731.1M, `opcache.jit=tracing` (64M buffer) 605.2M.
+C's tracing JIT, years of work over an interpreter already 3x
+faster than ours, saves 17% on WordPress. Its machine code still calls
+the same runtime helpers for calls, arrays, strings and properties.
+Ours would too. A method JIT of ours could gain more than 17%, because
+its native rows skip our heavier handler entry (the loop JIT's
+prop_read 31 against the handler's 123). But WordPress at 2,200M is 3x
+C without its JIT. Even a 40% gain (beyond what C reaches) leaves 1,320M,
+1.8x C. The JIT cannot close the gap by itself. The per-op cost of the
+interpreter and the runtime helpers is the gap, and any JIT keeps
+calling those helpers.
+
+Calls measured the same way (`nonleaf`, real frame for `f`): entry
+(`call_plain`/`call_planned`) ~236 instructions, return (`return_plain`)
+~206, against C's 329 for the micro's two calls together. Both are already
+one specialised sequence each, with the cost flat across their lines
+(prologue and spills ~17 a call). No restructuring in Rust found more
+than ~1%.
+
+### Top WordPress functions against C's (6 Dec 2026, chain 210 vs C JIT off)
+
+| ours | M | per call | C counterpart | M |
+|---|---|---|---|---|
+| `isset_dim_lean` | 45.2 | 113 (400k) | ISSET_ISEMPTY_DIM handlers (+ part of `zend_hash_find`) | ~23 |
+| `bind_global_cached` | 38.8 | 224 (173k) | BIND_GLOBAL, inside `execute_ex` | small |
+| alloc + dealloc | 82.0 | | `_emalloc`/`_efree`/`_emalloc_56` | 32.3 |
+| `HashTable::clone` | 25.2 | | `zend_array_dup` | 16.9 |
+| `in_array_identical` | 15.6 | | `_php_search_array` + `zend_is_identical` | 45.5 (ours better) |
+
+`isset_dim_lean` is C's algorithm already (one lookup with the stored
+hash, a type test): the extra ~50 a call is spread across its lines (CV
+tag match 9, prologue 7, ...). `bind_global_cached` is 224 a call
+because our main-script variables are not views into the global table,
+as C's are (IS_INDIRECT): each bind proves that the main frame's
+variable of that name is undefined or shares the reference. That takes
+the global-scope frame from a hint, compares the stores and the code,
+looks up the cached CV index and compares names. A design where the
+main frame's CVs live in the global table (C's layout) removes the proof
+along with `sync_cvs_to_symtab`, but touches every main-frame CV access.
+The `global` micro (a call, `global $gv`, `$gv['x']`, return) is 1,110
+against C's 251: bind 235, return 182, call 151, the element read
+through the reference 175 (`fetch_dim_key_any`: the lean row takes no
+reference).
+
+### Statics through the GOT: a non-PIE build (6 Dec 2026)
+
+The release `php` (PIE, linked by rust-lld) holds 216,890 loads through
+the GOT in its 5.57M instructions. LLVM reaches every static defined in
+another crate through its GOT slot (`mov slot(%rip),%r; mov (%r),...`),
+and the linker does not fold the extra load. The allocator's free path
+alone has three of them (`THREADED`, `SIZE_INFO`, `CHUNK_MAP`). GCC
+building C PHP as a PIE assumes the executable's own globals are local
+and reaches them directly. The same code built with
+`RUSTFLAGS="-C relocation-model=static"` (`--target
+x86_64-unknown-linux-gnu`, `CARGO_TARGET_DIR=target/nopie`) leaves
+25,513 GOT loads:
+
+| | PIE | non-PIE | |
+|---|---|---|---|
+| Zend/bench.php (JIT off) | 8,558M | 8,128M | -5.0% |
+| WordPress (4 requests) | 2,200.4M | 2,132.1M | -3.1% |
+| MediaWiki (3 requests) | 1,607.6M | 1,564.8M | -2.7% |
+| micros fcall / global / prop_read / isset_dim / concat | 465 / 1,110 / 123 / 149 / 480 | 449 / 1,089 / 120 / 144 / 471 | -2..-3.5% |
+
+The costs:
+- Without PIE, the executable's image loses ASLR, a hardening Ubuntu
+  applies to its own `php`.
+- The flag must not reach `php-sapi-apache2` (a cdylib: mod_php needs
+  PIC) or proc-macros. A workspace `rustflags` setting does reach them,
+  so it needs either per-binary builds with `--target` (cargo applies
+  `RUSTFLAGS` only to target artefacts then) or a build script.
+- Nightly's `-Z direct-access-external-data=yes` would keep PIE and remove
+  the GOT loads; it is not available on the stable toolchain.
+
+Not landed: the build change and the hardening trade are the owner's
+call. DBAL, acceptance and the PHPT gate have not been run on the
+non-PIE build.
+
+Where the non-PIE gain comes from (measured after): not the GOT. The
+GOT slots are almost all function addresses (`call *slot(%rip)`, the
+same instruction count as a direct call). Data loads through the GOT are
+~5.8k sites. Nightly's `-Z direct-access-external-data=yes` (PIE kept)
+leaves 191,538 GOT references and bench.php at 8,551M (8,558M before):
+no gain. The gain is in `match` jump tables. In a PIE each takes `lea
+table(%rip)`, `movslq (table,idx,4)`, `add`, `jmp *%r` (6,085 such
+indirect jumps in the release binary). Without PIE 5,373 of them are one
+`jmp *table(,idx,8)`. Our dispatch and value-tag `match`es are such
+tables throughout. C's VM dispatches through the handler address each
+opline holds and takes the table cost far less often. Keeping PIE and
+getting most of the gain would mean the hottest `match`es (the tape
+dispatch first) jumping through stored addresses instead of a table. No
+compiler option makes PIC jump tables absolute. Fat LTO (which would make
+statics internal) needs more than 8 GB for the link here and was not
+measured.
+
+Per function, PIE minus non-PIE on WordPress (68.2M in all): `run_tape`
+26.3M (the `match inst.op` dispatch), `drop_glue::<Value>` 7.5M (the
+tag `match`), `__rust_dealloc`/`__rust_alloc` 6.1M, `free_array_with`
+4.0M, then ~1M each in `return_plain`, `step_ext`, `run_call`, `Vm::run`,
+`type_check_jmp_cv`. Stable Rust cannot jump to a stored address inside
+a function, so with PIE kept every `match` pays the table form. The way
+around it is threaded handlers (function pointers, ideally tail calls),
+measured earlier in this document as slower on stable and ~2.7% at best
+on nightly. Recovering this gain with PIE kept is therefore not cheap. The
+non-PIE build is the practical form of it.
+
+Opt-in since 6 Dec 2026: `scripts/nopie-build.sh` (output in
+`target/nopie/x86_64-unknown-linux-gnu/release/`) and
+`ACCEPTANCE_BUILD=nopie scripts/acceptance.sh`. Verified on that build:
+acceptance PASS (all workloads), DBAL 7,137.3M -> 6,927.1M (-2.9%), PHPT
+gate 12,630 tests with one change: `Zend/tests/zend_mm_chunk_alloc_mmap_failure.phpt`
+runs only on non-PIE builds and failed. Our address-space cap set the
+hard `RLIMIT_AS` too, so the test's `posix_setrlimit()` could not raise it.
+`memcap::limit_memory` now lowers the soft limit only and keeps the
+inherited hard limit, as C (which sets no cap) reports it. The test
+passes, and `posix_getrlimit()` shows the hard limit C shows on PIE builds
+too.
+
+### The dispatch in machine code (6 Dec 2026, release PIE)
+
+`run_tape` (62 KB) has one central dispatch: `movzwl (%rcx),%eax; lea
+table(%rip),%rdx; movslq (%rdx,%rax,4),%rcx; add %rdx,%rcx; jmp *%rcx`,
+and every handler arm jumps back to it. Per op that is 5 instructions plus
+the jump back, against C's `jmp *opline->handler` (one load and one jump,
+replicated in each handler). Without PIE the table costs two (`movzwl;
+jmp *table(,%rax,8)`). Stable Rust has no way to reach C's form: no
+computed goto, no way to put a label's address into the tape, no
+guaranteed tail calls (`become` is nightly; measured in this document at
+~2.7% WordPress for a full rewrite). An interpreter-core redesign on
+stable Rust therefore cannot change the dispatch shape. What it can change
+is what each handler does, which this document has worked through op by
+op. The remaining structural levers are the non-PIE build (opt-in) and
+generated machine code (the JIT, bounded above).
+
+### Fresh PGO profile, and PGO with non-PIE (6 Dec 2026)
+
+`PGO_KEEP=1 scripts/pgo-build.sh` at 836182f8: Zend/bench.php 8,558M ->
+7,774M (-9.2%), WordPress 2,200.4M -> 2,088.1M (-5.1%). The same profile
+applied to the non-PIE build (`--target x86_64-unknown-linux-gnu`,
+`-C relocation-model=static`) gave 8,171M / 2,131.2M, the non-PIE figure
+without any PGO gain. The profile did not match. A build with `--target`
+has other symbol hashes than the profiled one built without it, so no
+function found its counts. Combining the two needs the training build
+made the same way (`pgo-build.sh` taught to build non-PIE with `--target`
+in both of its builds); not measured yet.
+
+PGO and non-PIE combined (`PGO_NOPIE=1 scripts/pgo-build.sh`, both
+stages built with `--target` and the static model; same training):
+Zend/bench.php 7,399M (-13.5% against 8,558M plain), WordPress 2,033.5M
+(-7.6%), MediaWiki 1,506.5M (-6.3%). The gains add up: PGO alone
+-9.2% / -5.1%, non-PIE alone -5.0% / -3.1% / -2.7%.
+Verified on the combined build: acceptance PASS (all workloads), DBAL
+tests/Platforms 7,137.3M -> 6,426.8M (-10.0%; DBAL's suite is part of
+the PGO training, so this figure is flattered), PHPT gate 12,630 tests
+with no new failure (the only change: `zend_mm_chunk_alloc_mmap_failure.phpt`
+SKIP -> PASS, as it runs on non-PIE builds only).
+
+### Method JIT, step 1: the build plan (6 Dec 2026, branch `exp/method-jit`)
+
+Started on the user's go ("build method jit"). The pieces already in the
+tree, found while planning:
+
+- **Template row:** `jit_row_builtin` (`jit.rs`), planned by
+  `plan_builtin_row` as a `C_ROW` covering `CallInit`..`DoCall`, with a
+  leaked per-site record (`BuiltinSite`: sent operands, result slot,
+  resume `ip`) in `lit_b` and the helper's address in `lit_a`. A user
+  call gets the same shape: `plan_ucall_row` for a `CallInit` whose
+  `fcall_cache` cell holds a `Func::User` with a call plan (the sites
+  `plan_store` decided), value sends only, no observer
+  (`OBSERVER_ON`), not a generator.
+- **The call:** the helper runs what `run_call` + `call_plain` do for the
+  site's plan and then the callee as a nested execution on the tape
+  (`Vm::run_base_on_tape`, `return_plain::<true>`, `tape_base_value`),
+  storing the result as `BuiltinSite::finish` does.
+- **A throw must never re-run the call.** `jit_row_builtin` answers
+  `false` on `Err` (a side exit to the `CallInit`, which re-runs it):
+  acceptable only for its pure builtins. The user row instead uses the
+  path `run_call` already has: the throw goes into `Vm::tape_throw`, and
+  `run_tape` returns `(DoCall index, hot::THREW)` (`CALL_THREW`,
+  `tape.rs` ~2609). From a trace: the helper stores the throw and a
+  marker of the `DoCall` index, raises the safe point
+  (`interrupt::request_safe_point`-style), and answers done; the row's
+  poll (`inc: true`) leaves the trace through the existing
+  `Target::Poll` exit, and `run_tape`'s `WHY_POLL` arm (~2729) checks the
+  marker first and returns `hot::THREW` at the `DoCall`. No new exit
+  kind, no change to the emitter.
+- **Declines** (nothing done yet: by-ref sends, unplanned site, full
+  stack, `error_handlers`, pending memory limit): answer `false`, the
+  ordinary side exit to the `CallInit`.
+
+Measure first on `nonleaf` and the 26 hot WordPress loop regions
+(`BUZZS_JIT_DEBUG=1`); the step's own gain is small (~10 instructions a
+call, see "Step 1 measured"), its point is that compiled function bodies
+(step 2) can contain calls.
+
+### Method JIT, step 1 built and measured (7 Dec 2026, branch `exp/method-jit`)
+
+`plan_ucall_row` + `jit_row_ucall` (`jit.rs`): a `C_ROW` for a plain
+user-function call whose site cache holds a `Func::User` (value
+arguments, no generator, `#[\Deprecated]`, `#[\NoDiscard]` or by-reference
+return, no observer), only in a function body without a symbol table,
+and never in a trace that also has rows resting on what a callee can
+reach (`C_GREAD`, static and instance property rows, inlined calls). A
+throw goes to `Vm::jit_threw`; the row answers done, its poll leaves the
+trace and `safe_point_checks` raises the throw with the frame's `ip` past
+the `DoCall`. The call is never run twice.
+
+Correct: with `BUZZS_JIT_UCALL=1 BUZZS_JIT_HOT=1`, Zend/tests +
+tests/lang 5,978 pass, 0 fail; the scripts of `/tmp/uc` (throws caught
+inside the loop, uncaught, `finally`, `exit()`, destructors, backtraces,
+`strict_types`, undefined arguments) print the same with the row on and
+off. `nonleaf`'s loop, refused before, compiles.
+
+Slow: `nonleaf` 244.0M (row off) -> 511.0M (row on), ~1,330 instructions
+a call more. The helper calls through `Vm::call_pending_ex`, the general
+path for calls from Rust (interrupt check, argument normalisation, a
+nested `Vm::execute` with its own entry and exit), where the interpreter's
+planned call is `call_plain` + `light_run` on the same tape loop. So the
+row is off by default (`BUZZS_JIT_UCALL=1` turns it on).
+
+Next, before anything else: enter the callee as `run_call` does for the
+site's call plan (`calls::call_plain` readying the pooled frame from the
+sent slots) and run it with `run_base_on_tape` directly, skipping
+`call_pending_ex`'s generic preparation. Target: the row at or below the
+interpreted call's cost (~1,085 an iteration of `nonleaf`). Only then
+does step 2 (compiled function bodies) have a call to build on.
+
+### Step 1 through the planned entry (7 Dec 2026)
+
+`ucall_planned`: the row calls `calls::call_plain` with the site's call
+plan (the interpreter's own entry: pooled frame readied from the caller's
+slots, a leaf on a light frame), then runs a pushed callee with
+`Vm::execute_inner` (the row checks depth and the native stack first and
+declines to the interpreter instead; nested executions are capped at 32).
+`call_pending_ex` stays the fallback. `nonleaf`: 511M -> 304M -> 295M,
+against 244M for the interpreted call (all release, callgrind).
+
+The remaining +256 a call is the nested execution itself (per call:
+`run_tape` entered again ~130, `run_base_on_tape` ~42, the row's helpers
+~90, base return), which the interpreter never pays: it makes the call
+inside its running loop. So no trace row that nests an execution can
+beat the interpreter; step 1 stays opt-in (`BUZZS_JIT_UCALL=1`), correct
+(Zend/tests + tests/lang forced on: 0 failures), as the call protocol's
+correctness scaffold (throws, `exit`, backtraces, the guard rule). Gains
+need step 2: a compiled callee entered from compiled code directly,
+with its frame set up by the caller's code and no `run_tape` in between.
+That is where the method JIT's weeks are.
+
+### Step 2 scoped against the code (7 Dec 2026)
+
+Reading the planner and emitter for "region = function body":
+
+- **Mechanically close.** Exits to any instruction exist
+  (`Target::Stub(idx)`), so `return` rows could be exits back to the
+  interpreter; a straight body runs the head once and leaves by a stub.
+  What would change: a body mode in `plan`/`plan_scan` (no backward close,
+  `Return*` rows as exits), JIT tables for tapes without loops (today
+  only `has_loop_close` tapes get them; counting every tape cost ~0.25% on
+  MediaWiki when tried), an entry hook where `run_tape` enters a fresh
+  frame (calling `back_edge` with the body's last row as `at`), and an
+  exemption from `UNPRODUCTIVE_LIMIT` (a body always runs one "iteration").
+- **It cannot pay while bodies make calls.** 87% of WordPress functions
+  call something; from a body trace each call is a step-1 row, +256
+  instructions over the interpreted call (the nested execution). And
+  without calls, 22 of 1,260 functions (7 of 410 hot) are coverable.
+- **The crux is re-entry.** For compiled code to call compiled code
+  directly (no `run_tape` in between), a callee that side-exits to the
+  interpreter must, when it returns, resume the *caller's trace* after
+  the call. Traces have one external entry, the head, where the slot
+  guards run (`entries` are internal jump labels only; the guard model is
+  "checked at the head, holds for the iteration"). Re-entry after a call
+  needs an external entry per call-return point with its own guard set,
+  or the caller finishing interpreted (then every callee side exit sends
+  the whole caller to the interpreter: a deoptimisation cascade).
+
+So step 2's order is: (1) per-call-return entries with their own guards
+in the emitter; (2) direct compiled-to-compiled calls (frame pushed by a
+helper, callee body called as a function, its exit handled by (1));
+(3) body mode and the entry hook; (4) the ~25 native row kinds. Nothing
+before (3) is measurable on applications; (1)-(3) are the weeks of the
+estimate. Step 1's row and its throw protocol (`jit_threw`) are what (2)
+falls back on.
+
+### Step 2, piece 1: re-entry after a call (7 Dec 2026, branch `exp/method-jit`)
+
+Built: a compiled loop takes a fourth argument, the entry (0: the head;
+else the instruction index of a resume row). After the entry guards the
+prologue jumps to that row's label (`Plan::resume`: the rows right after
+user-call rows; x86-64). With `BUZZS_JIT_REENTER=1` (on top of
+`BUZZS_JIT_UCALL=1`) a call row whose resume row exists does not nest an
+execution. It records a `Reenter` (frame, tape, resume row, trace code,
+closing row) and side-exits to its `CallInit`. The interpreter makes the
+call on its own path, and `run_tape`, taking the caller frame up again at
+the resume row, re-enters the trace there (`jit::take_reenter`,
+`jit::reenter`). Such exits do not count as unproductive. Correct:
+Zend/tests + tests/lang with both switches and `BUZZS_JIT_HOT=1`:
+0 failures; `/tmp/uc` scripts identical; php-vm jit unit tests pass.
+
+Measured (release, callgrind), the first gain of this work:
+
+| micro | interpreter | call row nested | leave + re-enter |
+|---|---|---|---|
+| `nonleaf` (loop is just the call) | 243.8M | 296.4M | 301.8M |
+| `work` (call + 10 int statements) | 341.4M | 308.4M (-9.7%) | 316.2M (-7.4%) |
+
+A loop that calls pays once it has enough native rows around the call
+(break-even somewhere between `nonleaf`'s 2 and `work`'s 10). The
+re-entry path costs ~+290 a call over the interpreter (trace exit
+through `back_edge_slow`, the frame taken up again, guards on entry) and
+is the piece direct compiled-to-compiled calls (piece 2) build on: a
+callee that side-exits returns to the caller through it.
+
+Next: (a) plan call rows only in regions with enough native rows (count
+them in `plan_scan`), then measure WordPress / MediaWiki / DBAL to see
+whether that heuristic may become the default; (b) piece 2.
+
+### Call rows on by default, with a rule (7 Dec 2026, b17af3ef)
+
+Unset `BUZZS_JIT_UCALL` now plans user-call rows only in regions with at
+least 8 rows of their own machine code per call row (`=1` always, `=0`
+never). Release, callgrind, default vs `=0`: `nonleaf` 243.8M either
+way; call + 10 int statements 341.4M -> 308.4M (-9.7%); WordPress
+2,191.42M vs 2,191.43M (no region meets the rule); MediaWiki within its
+noise (two runs each: 1,604.4 / 1,605.9M vs 1,607.8 / 1,605.3M); DBAL
+tests/Platforms 7,134.27M vs 7,134.26M. Acceptance PASS. So: safe on, a
+gain only for loops doing real int work around a call. Application gains
+still need native rows for what WordPress loops do (object properties,
+strings, arrays, `global`) and piece 2.
+
+### WordPress loops under the trace JIT, with call rows (7 Dec 2026)
+
+24 warm WordPress requests, `BUZZS_JIT_DEBUG=1`, release: about 30 loop
+regions are attempted and none compiles. WordPress loops are mostly
+`foreach`, and a tape whose loops all hold a `foreach` step gets no
+tables (`iterates`, 85417c24, written when `FeFetchV/KV` had no planner
+row; they are handler rows now, only `FeFetchA` has none).
+
+`BUZZS_JIT_FOREACH=1` (experiment) gives by-value `foreach` loops their
+tables again: 21 regions compile; refusals are then led by calls the
+call row does not take (64: method calls, dynamic calls), `EqLitJmpC`
+17, spec rows 16, VM ops 14, `KeyExistsC` 10, `IssetObjPropDim` 8. But
+WordPress gets slower, 2,191.7M -> 2,204.6M (+0.59%): the frames of the
+tapes that now have tables run the hooked `run_core::<true>` (`run_tape`
++7.9M) and count back edges (`back_edge*` +3.3M), and the 21 traces,
+mostly handler rows, save less than that. Off by default.
+
+So the loop JIT is not WordPress's route even with calls allowed: its
+loops are short and their rows are handler calls. What WordPress runs is
+function bodies (calls ~12% of its time, the rest spread per op): the
+method JIT's pieces 2-3 (direct compiled calls, body traces) and native
+rows for property, array and string operations are the route, as above.
+
+### Body traces: what blocks WordPress function bodies (7 Dec 2026)
+
+Before writing the body-mode planner (piece 3), the `BUZZS_JIT_COVER=1`
+audit (cherry-picked onto `exp/method-jit`, now with user-call rows and
+the op kind in the reason) scanned every WordPress function on its 50th
+entry with the planner's rows, `Recv*` and the return excepted. 24
+requests, release: 1,534 functions, 158 coverable whole; of the 627 that
+run 1,000 times or more, **25** are coverable (22 of 1,260 before call
+rows). 37 hot functions have one blocking op kind, 97 have ten or more.
+
+Hot functions containing each blocker (a function counts once per kind):
+`CallInit` 505 (plain `f()` the call rows refuse: builtins with nested or
+many-temporary arguments, non-user callees; then method and static
+calls), `CallSend` 482 and `Ext Send` (the sends of a call whose
+arguments are computed between them, which the tape leaves as separate
+rows), `Ext` 304 (`Send`, `InitFCall`, `RecvInit`, `FetchClassConst`),
+`VmOp` 229 (`FramelessICall`, `Unset`, `Defined`), `EqLitJmpC/T`
+154/128, `FetchObjProp` 116, `BindGlobalV` 96, `AssignDimC` 91,
+`TypeCheckX` 78, `AssignObjProp` 73, `AssignObjPropDim` 68, `FetchDimC`
+64, then a tail of ~30 kinds at 15-60 functions each.
+
+So a body planner would plan almost nothing today: a body trace needs a
+row for every op it holds, and calls alone (fused or split into
+`CallInit`/`CallSend`/`DoCall` rows) are in 80% of the hot functions.
+The order of work this gives: (1) a generic call row for every call
+shape, split sends included (the interpreter's call path, as
+`call_pending_ex` already is for the user-call row's fallback), which is
+piece 2's call protocol in its slow form; (2) a generic row for any op
+the tape leaves to the VM (`Ext`, `VmOp`), so that a body never has to be
+refused for a rare op; (3) only then native rows by the counts above.
+(1) and (2) alone make bodies plannable but no faster (a trace of handler
+rows ran slower than the tape, see `helper_only`); the speed comes from
+(3), about 30 row kinds with inline-cache guards, as estimated before.
+That is weeks of work; it stays on `exp/method-jit`.
+
+The refused calls by shape (1,557 call sites in hot WordPress functions,
+`call_refusal` in the audit: init op / what the site's `fcall_cache`
+holds on the function's 50th entry / argument shape): `InitFCall` with
+an **empty cache cell and plain value arguments 589**, method calls 343
+(`InitMethodCall`, 1-2 plain arguments mostly), static calls 133,
+builtins whose arguments are computed between the sends ("split": an
+element or property read, a rope) 128, user functions with plain
+arguments still refused 94, builtins with plain arguments 85.
+
+The empty cells are the cheapest lever: those sites call through the
+tape's call plan (or a namespaced name's fallback) and never fill
+`fcall_cache`, which is the only place `plan_ucall_row` and
+`plan_builtin_row` look for the callee. Reading the callee from the call
+plan (`row.k == CALL_PLAN`, site `row.p`) as well is the first step of
+the generic call row; method and static calls (476 sites) need the
+receiver/class resolution rows next.
+
+Follow-up (7 Dec 2026): the empty cells are not a lookup gap. They are
+call sites that have not run yet on the function's 50th entry (untaken
+branches: `redirect_canonical` alone holds 151). The JIT's planners now
+share `calls::fcall_callee` with the call plan, so a namespaced name
+with a global fallback (`strlen()` inside `namespace A;`) plans as well
+(WordPress audit unchanged, DBAL tests/Platforms 17,034.1M vs 17,034.4M,
+no region compiles there either way). The lever for call sites is a call
+row that resolves its callee when it runs (the generic call row), not a
+planner lookup.
+
+### The generic call row (7 Dec 2026)
+
+`jit_row_gcall` / `plan_gcall_row`: a `C_ROW` for a call whose callee
+the planner does not know, or that is a method call on a variable or
+`$this`, or a `self::`/`parent::`/`static::` call, followed by value
+sends and its `DoCall`. When the row runs, the init op's generic fast
+path (`hot::step_ext`, on the site's run-time cache hit) readies the
+call; the row pops it, refuses anything but a plain user function
+(closures, `__call`, named arguments, by-reference parameters or return,
+`#[\Deprecated]`, `#[\NoDiscard]`), copies the arguments and makes the
+call with `call_pending_ex`. A refusal drops the readied call, which
+undoes the init op exactly (receivers are variables or `$this`, copied,
+never a moved temporary), and side-exits to the `CallInit`. It counts
+as a call row for the 8-native-rows rule.
+
+WordPress audit: 38 of 625 hot functions plannable whole (25 before).
+Release, callgrind, rows default vs `BUZZS_JIT_UCALL=0` (4 WordPress /
+3 MediaWiki requests): WordPress 4,466.66M vs 4,466.48M, MediaWiki
+3,492.46M vs 3,491.98M (noise; no WordPress region compiles under the
+rule). A by-reference-parameter method, an undefined argument, a
+throwing callee and a receiver replaced mid-loop match PHP 8.5 with the
+rows forced on; Zend objects/closures/namespaces/function_arguments/
+static_variables/traits/generators PHPT with `BUZZS_JIT_HOT=1
+BUZZS_JIT_UCALL=1`: 0 new failures. Next on the list: a generic row for
+`Ext`/`VmOp` ops, then the split-send calls, then native rows.
+
+### Calls made in steps (7 Dec 2026)
+
+A call whose arguments are computed between its sends (`f($i + 1,
+g($x))`) is not one row: its init op, each send and its `DoCall` are rows
+of their own, with the argument rows between them. `plan_split_row`
+makes each a one-op `C_ROW`: the init op (as the generic call row takes
+them) and by-value sends (`Val`/`CallResult` of a literal, variable or
+temporary) through `hot::step_ext` (`jit_row_step`), which keeps the
+call being built on the frame's stack of pending calls exactly as the
+interpreter's generic path does, and the `DoCall` (`jit_row_docall`)
+through `call_pending_ex` for a plain user function. A decline changes
+nothing and side-exits to that op: the interpreter finds the pending
+calls as its own steps would have left them. By-reference sends
+(`Place`) stay refused: they may turn a variable into a reference, which
+the trace's guards rule out. A `DoCall` row counts as a call for the
+8-native-rows rule.
+
+WordPress audit: 49 of 625 hot functions plannable whole (38 before).
+Rows default vs `BUZZS_JIT_UCALL=0`: WordPress 4,467.05M vs 4,466.59M
+(+0.01%: planning gets further before it refuses; still no region
+compiles under the rule), MediaWiki 3,492.64M vs 3,492.72M. With the
+rows forced on and `BUZZS_JIT_HOT=1`: all of Zend/tests, 0 new
+failures; a throw inside a half-built call matches PHP 8.5.
+
+What still blocks the 576 others is now led by property and array rows
+(`FetchObjProp`, `AssignDimC`, `FetchDimC`, `AssignObjProp`), literal
+compares (`EqLitJmpC/T`), `BindGlobalV`, `TypeCheckX` and frameless
+builtins (`FramelessQ`, `Strlen` rows): the native-row list.
+
+Two follow-ups (7 Dec 2026): the cover audit paired some frames with
+another function's tape (its hook's `tape` is not refreshed on every
+frame switch: 492 of 1,292 audited functions); it now skips a tape that
+is not the op array's, which leaves 370 hot functions, **33** of them
+plannable whole. The leading refusal was then `f($v)` of a callee not
+known at compile time (`Send` of a `Place`, 155 hot functions):
+`plan_split_row` takes it for a plain variable (`send_in` copies it for a
+by-value parameter and declines a by-reference one before changing
+anything). Left after it: `RecvInit` (the parameter prologue, before a
+body trace's start), frameless builtin calls, `unset`, `isset`, `defined`,
+literal compares, array/property rows, `global`.
+
+### Rows for ops the VM runs (7 Dec 2026)
+
+The audit now leaves the parameter prologue (`Recv*`) out, a body
+trace's start being after it: at d8793b2c (split calls with `Place`
+sends) **55 of 372** hot WordPress functions were plannable whole.
+
+`plan_vm_row` / `jit_row_vmop`: a frameless builtin call
+(`FramelessICall`, with the `Nop`s of its folded sends), `isset`/`empty`,
+`defined()` and `instanceof`, run with `run_vm_op` as the tape's `VmOp`
+exit runs them. Each writes only its result temporary (a frameless
+call's temporary arguments are counted consumed). A decline changes
+nothing and side-exits to the op; a throw (`CALL_THREW`, in
+`Vm::tape_throw`) goes to `jit_threw` with the frame's `ip` at the op.
+Frameless calls and `isset`/`empty` may run user code (an error handler,
+`__isset`, `offsetExists`) and count as call rows for the rule that
+keeps property and inlined-call rows out of such traces. `unset` and
+closures stay refused (they change a variable's type or make it a
+reference).
+
+WordPress audit: **60 of 370** hot functions plannable whole. Rows
+default vs `BUZZS_JIT_UCALL=0`: WordPress 4,465.56M vs 4,466.10M,
+MediaWiki 3,490.19M vs 3,491.70M. Forced on with `BUZZS_JIT_HOT=1`:
+Zend/tests and ext/standard strings + array PHPT 0 new failures;
+deprecations, a `TypeError` (lines) and `__isset` counts from compiled
+rows match PHP 8.5.
+
+Leading blockers now: `EqLitJmpC/T` (literal compares, ~100/77 hot
+functions), `VmOp` rest (`Unset`, `Assign`, `Fetch`, `MakeClosure`),
+`CallSend`/`CallInit` rest (by-reference sends, `New`), `AssignDimC`,
+`BindGlobalV`, `FetchObjProp`, `TypeCheckX`.
+
+### Literal compares (7 Dec 2026)
+
+`EqLitJmpC/T/K` (`$x == null`, `=== true`, `!= 'str'`, `== []`, as the
+tape fused them) are `C_ROWBR` rows over the tape's own handler
+(`scalar::eq_lit_jmp`, through `jit_row_eq_lit_jmp`): fall, jump or
+decline (an undefined variable, a numeric string, an object: the
+interpreted compare, nothing changed); the temporary form releases its
+operand, as the handler does. WordPress audit: **76 of 371** hot
+functions plannable whole (60 before). WordPress 4,466.26M (previous
+build 4,465.56M: planner work and build-to-build layout, no WordPress
+region compiles), MediaWiki 3,490.64M (3,490.19M). Zend/tests 0 new
+failures with the rows forced on.
+
+Leading blockers now: by-reference-capable sends of a dimension or
+property (`f($a['k'])`, `Send` of a `Place` with segments) and the rest
+of the calls (91 + 68 hot functions), `VmOp` rest (`Unset`, `Assign`,
+`Fetch`), `AssignDimC` 63, `BindGlobalV` 59 (the sole blocker of 18),
+`FetchObjProp` 54, `TypeCheckX` 44.
+
+## Trace call rows and the trace ABI, handed over (7 Dec 2026)
+
+On `perf/frame-stack` from `exp/method-jit`: user-call rows in loop traces (on where a region has 8 native rows per call), the generic call row (method calls, relative and named static calls, unresolved user calls; callee looked up when the row runs), calls made in steps (init, sends and `DoCall` as rows on the frame's pending calls), rows for frameless calls / `isset` / `empty` / `defined` / `instanceof` through `run_vm_op`, literal compare-and-branch rows, and the trace ABI change: traces enter through a trampoline that saves rbx/rbp/r12/r13 and mirror their bases there, so a handler row saves only `r8` around its call (10 push/pop -> 2 + 4 moves). The `BUZZS_JIT_COVER` audit is included without its `run_tape` hook (a flag test per frame switch cost WordPress +0.3%; the hook lives on `exp/method-jit`).
+
+Measured against `0cd0a5bf` (release, callgrind; apps warm requests on `php-server`):
+
+| | `0cd0a5bf` | handover | |
+|---|---:|---:|---:|
+| WordPress, 4 pages | 2,195.8M | 2,191.5M | −0.19% |
+| MediaWiki, 3 requests | 1,606.4M | 1,606.1M | −0.02% |
+| DBAL `tests/Platforms` | 7,137.8M | 7,134.4M | −0.05% |
+| acceptance, 83 workloads (geomean) | | | −0.52% |
+
+Acceptance: 12 workloads more than 2% cheaper (`zend:ary3` −4.0%, `suite:array_rw` −2.8%, `suite:builtins` −2.5%, `micro:x_eq_hash_v` −4.1%); `suite:float_math` +0.56%; four per-op workloads one instruction up (rounding). PHPT gate (Zend/tests, tests, ext/standard strings+array, ext/spl, ext/reflection) unchanged with the JIT default and with `BUZZS_JIT_HOT=1`.
+
+Left on `exp/method-jit` (not handed over): function-body traces (`BUZZS_JIT_BODY=1`). Entered from `run_tape`'s frame switch they lose even when they run on every call: handler-row bodies only move the tape's own (cheap) dispatch into the trace, and most calls enter through `take_up`, where any extra test costs the default path (WordPress +0.5% for one flag read). A method JIT that pays needs calls from machine code into machine code, which needs a cheap frame first: stage 3.5 above (one block per call, `St` derived from the frame pointer).

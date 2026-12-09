@@ -1,0 +1,21 @@
+3210
+Coll::from(): Argument #2 must be of type Meta, string given, called in t.php on line 35
+ctor 0
+0 ctor 0
+0
+base self child
+Call to private Priv::__construct() from scope Other
+3210
+Coll::from(): Argument #2 must be of type Meta, string given, called in t.php on line 35
+ctor 0
+0 ctor 1
+1
+base self child
+Call to private Priv::__construct() from scope Other
+3210
+Coll::from(): Argument #2 must be of type Meta, string given, called in t.php on line 35
+ctor 0
+0 ctor 2
+2
+base self child
+Call to private Priv::__construct() from scope Other

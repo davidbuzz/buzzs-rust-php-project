@@ -2,27 +2,55 @@
 //!
 //! Enabled by setting `BUZZS_CALL_STATS=1`. Counts user-function frame
 //! activations and builtin handler invocations, and dumps the table to
-//! stderr at process exit. Not compiled out, but each site is a single
-//! `LazyLock<bool>` read when disabled.
+//! stderr at process exit. Not compiled out, but each site is a load and
+//! a test of [`STATE`] when disabled.
 
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::LazyLock;
 use std::sync::Mutex;
 
-pub(crate) static ON: LazyLock<bool> = LazyLock::new(|| {
-    if std::env::var_os("BUZZS_CALL_STATS").is_none() {
-        return false;
-    }
-    unsafe extern "C" {
-        fn atexit(f: extern "C" fn()) -> i32;
-    }
-    extern "C" fn dump() {
-        dump_stats();
-    }
-    unsafe { atexit(dump) };
-    true
-});
+/// Whether the statistics are on: [`UNKNOWN`] until the first test reads
+/// the environment, then [`OFF`] or [`ON`]. (A `LazyLock<bool>` cost its
+/// once-state test on top of the flag's, on every op of the tape's slower
+/// paths.)
+static STATE: AtomicU8 = AtomicU8::new(UNKNOWN);
+const UNKNOWN: u8 = 0;
+const OFF: u8 = 1;
+const ON: u8 = 2;
+
+/// Whether the statistics are on: the test in line, the first one's
+/// reading of the environment out of line.
+#[inline(always)]
+#[allow(clippy::inline_always)] // a load and a test on each counted site
+fn on() -> bool {
+    let s = STATE.load(Ordering::Relaxed);
+    s != OFF && (s == ON || init())
+}
+
+#[cold]
+#[inline(never)]
+fn init() -> bool {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        if std::env::var_os("BUZZS_CALL_STATS").is_none() {
+            STATE.store(OFF, Ordering::Relaxed);
+            return;
+        }
+        unsafe extern "C" {
+            fn atexit(f: extern "C" fn()) -> i32;
+        }
+        extern "C" fn dump() {
+            dump_stats();
+        }
+        // SAFETY: `atexit` registers a plain `extern "C"` function without
+        // arguments, as libc expects; it runs once, at process exit.
+        unsafe { atexit(dump) };
+        STATE.store(ON, Ordering::Relaxed);
+    });
+    STATE.load(Ordering::Relaxed) == ON
+}
 
 static COUNTS: LazyLock<Mutex<HashMap<String, u64>>> = LazyLock::new(Default::default);
 
@@ -37,7 +65,7 @@ pub(crate) fn note(key: String) {
 #[inline(always)]
 #[allow(clippy::inline_always)] // a load and a test per builtin call
 pub(crate) fn note_native(name: &[u8]) {
-    if *ON {
+    if on() {
         note_native_slow(name);
     }
 }
@@ -56,7 +84,7 @@ fn note_native_slow(name: &[u8]) {
 #[inline(always)]
 #[allow(clippy::inline_always)] // a load and a test per op on those paths
 pub(crate) fn note_op(site: &str, op: &crate::opcode::Op) {
-    if *ON {
+    if on() {
         note_op_slow(site, op);
     }
 }
@@ -74,7 +102,7 @@ fn note_op_slow(site: &str, op: &crate::opcode::Op) {
 }
 
 pub(crate) fn enabled() -> bool {
-    *ON
+    on()
 }
 
 pub(crate) fn note_frame(code: &Rc<crate::opcode::Code>, kind: crate::vm::FrameKind) {
@@ -101,5 +129,22 @@ fn dump_stats() {
     eprintln!("=== BUZZS_CALL_STATS: {} distinct keys ===", rows.len());
     for (k, v) in rows {
         eprintln!("{v:>9} {k}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{enabled, OFF, ON, STATE};
+    use std::sync::atomic::Ordering;
+
+    /// The first test settles the state from the environment, and later
+    /// ones read the settled state.
+    #[test]
+    fn the_first_test_settles_the_state() {
+        let want = std::env::var_os("BUZZS_CALL_STATS").is_some();
+        assert_eq!(enabled(), want);
+        let settled = STATE.load(Ordering::Relaxed);
+        assert_eq!(settled, if want { ON } else { OFF });
+        assert_eq!(enabled(), want);
     }
 }

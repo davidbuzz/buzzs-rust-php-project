@@ -432,9 +432,7 @@ impl Vm {
     /// Strictness of the code performing the current assignment
     /// (`EX_USES_STRICT_TYPES` of the innermost user frame).
     pub(crate) fn uses_strict_types(&self) -> bool {
-        self.frames
-            .iter()
-            .rev()
+        self.walk_frames()
             .find(|f| f.kind() != crate::vm::FrameKind::Builtin)
             .is_some_and(|f| f.code().strict_types)
     }
@@ -1174,7 +1172,10 @@ pub(crate) fn static_accept(cell: &Rc<RefCell<Value>>) -> (u32, Option<ZStr>) {
     } else {
         ty.mask & !mask::NULL
     };
-    (bits, crate::place::propcache::single_class_name(ty))
+    (
+        bits,
+        crate::place::propcache::single_class_name(ty).map(|n| n.to_ascii_lowercase()),
+    )
 }
 
 impl StaticInfo {

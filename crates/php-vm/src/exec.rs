@@ -136,7 +136,8 @@ impl Vm {
     }
 
     /// [`Vm::cmp_simple_fast`] for the operators it decides (`==`, `!=`,
-    /// `===`, `!==`), and `None` at once for any other. The call is out of
+    /// `===`, `!==`, and `<`, `<=` of two strings), and `None` at once for
+    /// any other. The call is out of
     /// line: in the release build of 4e1c2df8 its own early `None` still
     /// cost the call and a full prologue and epilogue (about 30
     /// instructions) on every `Bin` that missed the numeric form (`.`,
@@ -146,7 +147,12 @@ impl Vm {
     fn equality_fast(&mut self, op: BinKind, a: Operand, b: Operand) -> Option<bool> {
         if matches!(
             op,
-            BinKind::Equal | BinKind::NotEqual | BinKind::Identical | BinKind::NotIdentical
+            BinKind::Equal
+                | BinKind::NotEqual
+                | BinKind::Identical
+                | BinKind::NotIdentical
+                | BinKind::Less
+                | BinKind::LessEqual
         ) {
             self.cmp_simple_fast(op, a, b)
         } else {
@@ -1080,10 +1086,21 @@ impl Vm {
     pub fn execute(&mut self, base: usize) -> VmResult<Value> {
         // `zend_call_stack_overflowed()`: nested executions (callbacks,
         // destructors, __clone, ...) use the native stack.
-        if self.native_stack_exhausted() {
+        let tripped = match self.stack_trip_depth {
+            Some(d) => self.depth >= d,
+            None => false,
+        };
+        if tripped || self.native_stack_exhausted() {
+            if !tripped {
+                self.stack_trip_depth = Some(self.depth);
+            }
+            // Made while the callee's frame is still pushed: php-src's
+            // error has it on top of the trace (`#0 [internal function]:
+            // {closure}(...)`), though none of its code ran.
+            let err = crate::builtins::dump::stack_size_error(self);
             self.observer_unwind(base, None);
             self.frames.truncate(base);
-            return Err(crate::builtins::dump::stack_size_error(self));
+            return Err(err);
         }
         // `zend_call_function`: a pending OOM is raised before user code
         // called from a builtin runs.
@@ -1094,16 +1111,22 @@ impl Vm {
             return Err(Throw::Fatal);
         }
         if self.depth >= MAX_NESTED_EXECUTIONS {
-            self.observer_unwind(base, None);
             // A backstop for native stacks whose size we were not told.
+            let err = crate::builtins::dump::stack_size_error(self);
+            self.observer_unwind(base, None);
             self.frames.truncate(base);
-            return Err(crate::builtins::dump::stack_size_error(self));
+            return Err(err);
         }
         self.depth += 1;
         let guard = crate::interrupt::ExecutionGuard::enter();
         let r = self.execute_inner(base);
         drop(guard);
         self.depth -= 1;
+        if let Some(d) = self.stack_trip_depth {
+            if self.depth + 1 < d {
+                self.stack_trip_depth = None;
+            }
+        }
         r
     }
 
@@ -1184,6 +1207,12 @@ impl Vm {
         let outer = std::mem::replace(&mut self.tape_base, base + 1);
         let (next, last) = tape::run_tape(self, base, ip);
         self.tape_base = outer;
+        // (Untaped: `Vm::run` runs the op, its fast path first.)
+        let last = if last == hot::UNTAPED {
+            hot::NO_SAFE_POINT
+        } else {
+            last
+        };
         if last == hot::BASE_RETURNED {
             let v = std::mem::take(&mut self.tape_base_value);
             if Self::safe_point_due() {
@@ -1359,7 +1388,27 @@ impl Vm {
             if fidx <= base && self.frames[fidx].kind() == crate::vm::FrameKind::Main {
                 return Err(Throw::Exception(exc));
             }
+            // An included file or `eval()`'d code left by the exception:
+            // its variables are the caller's (`zend_detach_symbol_table`
+            // and the caller's reattach in `zend_leave_helper`), as when it
+            // returns (the `Op::Return` path).
+            let code_frame = matches!(
+                self.frames[fidx].kind(),
+                crate::vm::FrameKind::Include | crate::vm::FrameKind::Eval
+            ) && self.frames[fidx].symtab_attached();
+            if code_frame {
+                self.frames[fidx].sync_cvs_to_symtab();
+                self.delete_undefined_code_vars(fidx);
+            }
             let popped = self.frames.pop();
+            if code_frame {
+                if let Some(caller) = self.frames.last_mut() {
+                    if caller.symtab_attached() {
+                        caller.sync_from_symbol_table();
+                        caller.sync_cvs_to_symtab();
+                    }
+                }
+            }
             if let Some(p) = &popped {
                 // `i_free_compiled_variables`: released values may be
                 // cycle roots (and may fill the root buffer).
@@ -1655,7 +1704,10 @@ impl Vm {
                                 ip = self.safe_point(ip, op)?;
                                 continue 'ops;
                             }
-                            if !ops.get(ip).is_some_and(hot::enters_hot) {
+                            // (An op array without its tape yet runs op by
+                            // op here: `run_tape` would only hand the next
+                            // op back.)
+                            if !code.tape.is_built() || !ops.get(ip).is_some_and(hot::enters_hot) {
                                 continue 'ops;
                             }
                             ip
@@ -1684,6 +1736,12 @@ impl Vm {
                             // frame holds this op array.
                             code = unsafe { &*Rc::as_ptr(self.frame().code()) };
                             ops = &code.ops;
+                        }
+                        if last == hot::UNTAPED {
+                            // No tape yet: the op runs through
+                            // `hot::step` above, not as a declined one.
+                            ip = next;
+                            continue 'ops;
                         }
                         if last != hot::NO_SAFE_POINT {
                             // A builtin called on the tape threw: the frame's
@@ -2720,7 +2778,7 @@ impl Vm {
                         let idx = self.frames.len() - 1;
                         let mut args = match crate::builtins::plain_frame_args(&self.frames[idx]) {
                             Some(a) => a,
-                            None => self.frame_args(idx),
+                            None => self.frame_args(self.chain_base() + idx),
                         };
                         if let Some(n) = *skip {
                             args = Vm::frame_args_after(&args, n as usize);
@@ -3336,6 +3394,9 @@ impl Vm {
     /// The four checks of [`Vm::safe_point_work`]; `defers` is whether
     /// the instruction just run [defers](defers_oom) a pending OOM.
     fn safe_point_checks(&mut self, defers: bool) -> VmResult<()> {
+        if let Some(t) = self.jit_threw.take() {
+            return Err(t);
+        }
         if crate::interrupt::take_trace_fatal() {
             return Err(Throw::Fatal);
         }
@@ -3859,6 +3920,25 @@ impl Vm {
                 }
             }
         }
+        if matches!(
+            self.frames[fidx].kind(),
+            crate::vm::FrameKind::Include | crate::vm::FrameKind::Eval
+        ) && self.frames[fidx].symtab_attached()
+        {
+            self.delete_undefined_code_vars(fidx);
+        }
+        // An included file's frame returning into a function: the function
+        // gets its variables back in its own slots and leaves the table
+        // detached, as after a place walk on it (`Vm::with_cv_symtab`), so
+        // the rest of its body runs on the tape again (a `require_once` in
+        // a loop, as PHPUnit's class-map preload, kept the whole loop off
+        // it). Lossless: a variable only the table holds stays in its
+        // store, which the next attach (`$$name`, `compact()`, another
+        // include) finds.
+        let detach_caller = self.frames[fidx].kind() == crate::vm::FrameKind::Include
+            && fidx > base
+            && self.frames[fidx - 1].kind() == crate::vm::FrameKind::Function
+            && !Rc::ptr_eq(self.frames[fidx - 1].vars_store(), &self.globals);
         let (ret, by_ref) = {
             let frame = &self.frames[fidx];
             let by_ref = frame
@@ -3869,6 +3949,11 @@ impl Vm {
         // `zend_leave_helper`: the possible roots of the frame (the
         // caller's `$this` from the frame below), then its release.
         self.frames.release_top_returning(&self.empty_code);
+        if detach_caller {
+            if let Some(f) = self.frames.last_mut() {
+                f.detach_symbol_table();
+            }
+        }
         // An exception from a destructor the release above ran is
         // rethrown in the caller once the frame is left
         // (`zend_leave_helper`'s `zend_rethrow_exception`).
@@ -3883,6 +3968,40 @@ impl Vm {
             self.set_tmp(t, v);
         }
         Ok(Flow::Reload)
+    }
+
+    /// The end of an included file's or `eval()`'d code's frame `fidx`
+    /// for its symbol table: the variables of that code left undefined
+    /// are deleted from the table (`zend_detach_symbol_table`), and the
+    /// caller's reattach (`zend_attach_symbol_table`) adds back its own
+    /// compiled variables among them, in its order. Only the listing
+    /// order changes: a deleted variable comes after the others in
+    /// `get_defined_vars()` and `$GLOBALS` once it is defined again
+    /// (ref: `Zend/zend_vm_def.h` `zend_leave_helper`).
+    #[cold]
+    fn delete_undefined_code_vars(&mut self, fidx: usize) {
+        let frame = &self.frames[fidx];
+        let store = frame.vars_store();
+        let mut st = store.borrow_mut();
+        let mut undefined: Vec<u32> = Vec::new();
+        for n in &frame.code().cv_names {
+            if let Some(i) = st.find(n.as_bytes()) {
+                if st.slots.get(i as usize).is_some_and(Option::is_none) {
+                    undefined.push(i);
+                }
+            }
+        }
+        if undefined.is_empty() {
+            return;
+        }
+        st.delete_undefined(&undefined);
+        if let Some(caller) = fidx.checked_sub(1).map(|i| &self.frames[i]) {
+            if Rc::ptr_eq(caller.vars_store(), store) {
+                for (i, n) in caller.code().cv_names.iter().enumerate() {
+                    st.find_or_add_cv(i, n.as_bytes());
+                }
+            }
+        }
     }
 
     /// The release of a result the caller does not use, in the returning
@@ -3952,9 +4071,7 @@ impl Vm {
 
     /// The current class scope.
     pub(crate) fn scope(&self) -> Option<Rc<crate::class::Class>> {
-        self.frames
-            .iter()
-            .rev()
+        self.walk_frames()
             .find(|f| f.kind() != crate::vm::FrameKind::Builtin)
             .and_then(|f| f.scope().cloned())
     }

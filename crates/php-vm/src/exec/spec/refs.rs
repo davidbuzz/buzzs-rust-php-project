@@ -205,14 +205,14 @@ fn plain_operand(f: &Frame, lits: &[Value], op: Operand) -> Option<Value> {
 /// A copy of `v` when it is null, a bool, an int, a float or a string.
 #[inline]
 fn plain_copy(v: &Value) -> Option<Value> {
-    Some(match v {
-        Value::Null => Value::Null,
-        Value::Bool(b) => Value::Bool(*b),
-        Value::Int(i) => Value::Int(*i),
-        Value::Float(x) => Value::Float(*x),
-        Value::Str(s) => Value::Str(s.clone()),
-        _ => return None,
-    })
+    if matches!(
+        v,
+        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Str(_)
+    ) {
+        Some(v.clone())
+    } else {
+        None
+    }
 }
 
 /// Releases the string a consumed temporary operand held (`FREE_OP`), after

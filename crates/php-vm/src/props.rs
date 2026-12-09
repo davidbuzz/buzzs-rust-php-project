@@ -81,7 +81,17 @@ pub(crate) fn new_with_ctor(
     cls: Rc<Class>,
     calls: &mut Vec<crate::vm::PendingCall>,
 ) -> Option<Obj> {
-    let (func, scope) = ctor_call(&cls)?;
+    new_with_ctor_in(cls, calls, false)
+}
+
+/// [`new_with_ctor`] from code whose scope is `cls` itself when
+/// `own_scope` is set ([`ctor_call_in`]).
+pub(crate) fn new_with_ctor_in(
+    cls: Rc<Class>,
+    calls: &mut Vec<crate::vm::PendingCall>,
+    own_scope: bool,
+) -> Option<Obj> {
+    let (func, scope) = ctor_call_in(&cls, own_scope)?;
     let o = new_for_ctor(&cls)?;
     let this = o.clone();
     calls.extend(std::iter::once_with(move || crate::vm::PendingCall {
@@ -98,9 +108,15 @@ pub(crate) fn new_with_ctor(
 /// `scope`: a constructor inherited from a parent is scoped to it) when
 /// [`new_with_ctor`] applies to the class: an instantiable class (not
 /// `Generator`) without internal hooks, not a `Throwable`, whose
-/// constructor is public and not static. Nothing is created.
-#[inline]
-pub(crate) fn ctor_call(cls: &Rc<Class>) -> Option<(crate::func::Func, Rc<Class>)> {
+/// constructor is public and not static. Nothing is created. With
+/// `own_scope` (code whose scope is `cls` itself: `new self` in a method
+/// of `cls`), a private or protected constructor declared in `cls` is
+/// accessible too (`zend_std_get_constructor`: the scope is the
+/// constructor's class).
+pub(crate) fn ctor_call_in(
+    cls: &Rc<Class>,
+    own_scope: bool,
+) -> Option<(crate::func::Func, Rc<Class>)> {
     if cls.flags & NOT_INSTANTIABLE != 0
         || cls.hooks.is_some()
         || cls.internal == InternalKind::Throwable
@@ -109,10 +125,11 @@ pub(crate) fn ctor_call(cls: &Rc<Class>) -> Option<(crate::func::Func, Rc<Class>
         return None;
     }
     let ctor = cls.magic.construct.as_ref()?;
-    if ctor.visibility() != flags::PUBLIC || ctor.is_static() {
+    let declared_here = std::rc::Weak::as_ptr(&ctor.scope) == Rc::as_ptr(cls);
+    if (ctor.visibility() != flags::PUBLIC && !(own_scope && declared_here)) || ctor.is_static() {
         return None;
     }
-    let scope = if std::rc::Weak::as_ptr(&ctor.scope) == Rc::as_ptr(cls) {
+    let scope = if declared_here {
         cls.clone()
     } else {
         ctor.scope.upgrade()?
@@ -120,7 +137,7 @@ pub(crate) fn ctor_call(cls: &Rc<Class>) -> Option<(crate::func::Func, Rc<Class>
     Some((ctor.func.clone(), scope))
 }
 
-/// [`ctor_call`] without the handles, for a caller that makes no call (a
+/// [`ctor_call_in`] without the handles, for a caller that makes no call (a
 /// constructor run as stores, `exec/tape/calls.rs`): the constructor's
 /// function and the address of its declaring class (the scope its frame
 /// would have), under the same conditions.
@@ -140,7 +157,7 @@ pub(crate) fn ctor_ref(cls: &Rc<Class>) -> Option<(&crate::func::Func, usize)> {
     Some((&ctor.func, std::rc::Weak::as_ptr(&ctor.scope) as usize))
 }
 
-/// The object [`new_with_ctor`] creates for a class [`ctor_call`]
+/// The object [`new_with_ctor`] creates for a class [`ctor_call_in`]
 /// accepted: its slots copied from `default_properties_table`. `None`,
 /// having created nothing, when the defaults are not evaluated yet.
 #[inline]
@@ -201,7 +218,7 @@ impl Vm {
             }
             _ => {
                 // `is_protected_compatible_scope(prototype->ce, scope)`.
-                let ok = scope.is_some_and(|s| match self.prop_proto_class(pi) {
+                let ok = scope.is_some_and(|s| match self.prop_proto_class_from(cls, pi) {
                     Some(root) => s.is_subclass_of(&root) || root.is_subclass_of(s),
                     None => true,
                 });
@@ -217,7 +234,29 @@ impl Vm {
     /// `prop_info->prototype->ce`: the class of the topmost non-private
     /// declaration of an instance property.
     fn prop_proto_class(&self, pi: &PropInfo) -> Option<Rc<Class>> {
-        let mut root = self.class_by_name(&pi.class)?;
+        self.class_by_name(&pi.class)
+            .map(|root| Self::prop_proto_above(root, pi))
+    }
+
+    /// [`Vm::prop_proto_class`] of a property of class `cls` (`pi` from
+    /// its property table): the declaring class is `cls` or one of its
+    /// ancestors, found by walking up from `cls` instead of by name in the
+    /// class table (a lower-casing and a lookup on every miss of the
+    /// property cache); by name when the walk does not meet it.
+    fn prop_proto_class_from(&self, cls: &Rc<Class>, pi: &PropInfo) -> Option<Rc<Class>> {
+        let mut c = cls;
+        while !c.name.eq_ignore_ascii_case(pi.class.as_bytes()) {
+            match &c.parent {
+                Some(p) => c = p,
+                None => return self.prop_proto_class(pi),
+            }
+        }
+        Some(Self::prop_proto_above(c.clone(), pi))
+    }
+
+    /// The topmost class from `root` up whose declaration of `pi`'s
+    /// property is an instance property that is not private.
+    fn prop_proto_above(mut root: Rc<Class>, pi: &PropInfo) -> Rc<Class> {
         while let Some(p) = root.parent.clone() {
             if p.prop_map
                 .get(&pi.name)
@@ -228,7 +267,7 @@ impl Vm {
                 break;
             }
         }
-        Some(root)
+        root
     }
 
     fn guard_active(&self, o: &Obj, name: &ZStr, kind: u8) -> bool {
@@ -246,9 +285,7 @@ impl Vm {
             // A proxy's guard covers its instance: the frames' `$this` are
             // tested for being the proxy first, which nearly none is, and
             // only then looked up in the set.
-            || self
-                .frames
-                .iter()
+            || self.walk_frames()
                 .filter_map(|f| f.this())
                 .any(|this| {
                     object::data(this)
@@ -334,9 +371,7 @@ impl Vm {
     /// Whether the current code is a hook of property `pi` on `o`.
     fn in_hook(&self, pi: &PropInfo, o: &Obj) -> bool {
         let Some(f) = self
-            .frames
-            .iter()
-            .rev()
+            .walk_frames()
             .find(|f| f.kind() != crate::vm::FrameKind::Builtin)
         else {
             return false;
@@ -968,9 +1003,7 @@ impl Vm {
     /// (`zend_get_called_scope`).
     fn asym_error_scope(&self) -> String {
         let called = self
-            .frames
-            .iter()
-            .rev()
+            .walk_frames()
             .find(|f| f.kind() != crate::vm::FrameKind::Builtin)
             .and_then(|f| f.called().cloned().or_else(|| f.scope().cloned()));
         scope_display(called.as_ref())
@@ -1116,9 +1149,7 @@ impl Vm {
             return Ok(v);
         }
         let strict = self
-            .frames
-            .iter()
-            .rev()
+            .walk_frames()
             .find(|f| f.kind() != crate::vm::FrameKind::Builtin)
             .is_some_and(|f| f.code().strict_types);
         self.coerce_prop_with(o, pi, v, strict)
@@ -1144,8 +1175,9 @@ impl Vm {
             strict,
             internal_arg: None,
         };
-        let ty = ty.clone();
-        if self.verify_type(&ty, &mut v, &ctx)? {
+        // (The declaration itself, not a copy: its lazily filled class
+        // lookups and learned class stay for the next write.)
+        if self.verify_type(ty, &mut v, &ctx)? {
             return Ok(v);
         }
         let tyname = ty.display(None, None, None);
@@ -1926,7 +1958,7 @@ impl Vm {
         }
         let lazy_target = self.lazy_object_for_write(o, name)?;
         let o = &lazy_target;
-        if crate::place::take_nonvar_ref(self.frames.len()) {
+        if crate::place::take_nonvar_ref(self.frame_key()) {
             return self.assign_property_nonvar_ref(o, name, r.deref());
         }
         if let Some(r) = self.assign_uninit_typed_prop_ref(o, name, &r)? {

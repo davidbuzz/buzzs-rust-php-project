@@ -154,8 +154,7 @@ fn set_pending_chained(vm: &mut Vm, t: Throw) {
 /// written directly.
 fn set_stream_property(vm: &mut Vm, obj: &Obj, v: Value, scope: &Rc<Class>) -> VmResult<()> {
     if vm
-        .frames
-        .iter()
+        .walk_frames()
         .all(|f| f.kind() == php_vm::vm::FrameKind::Builtin)
     {
         vm.set_property_raw(obj, "stream", v);
@@ -223,8 +222,7 @@ impl UserFilterObject for FilterObject {
                 };
                 let msg = format!("Invalid callback {class_name}::filter, {why}");
                 if vm
-                    .frames
-                    .iter()
+                    .walk_frames()
                     .all(|f| f.kind() == php_vm::vm::FrameKind::Builtin)
                 {
                     // At shutdown (no stack frame) zend_call_function()

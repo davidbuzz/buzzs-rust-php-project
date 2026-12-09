@@ -183,6 +183,10 @@ pub struct Net {
     unc_pos: usize,
     prefetch: Vec<u8>,
     pre_pos: usize,
+    /// What a socket read fills: kept at its largest size, zeroed once, so
+    /// that each read does not zero the whole chunk again (the bytes read
+    /// are copied into `prefetch`).
+    read_buf: Vec<u8>,
     /// TLS is active on the stream.
     pub ssl: bool,
     /// The stream is a Unix socket.
@@ -455,15 +459,17 @@ impl Net {
                 self.opts.net_read_buffer_size
             };
             let want = chunk.max(buf.len() - done);
-            self.prefetch.resize(want, 0);
+            if self.read_buf.len() < want {
+                self.read_buf.resize(want, 0);
+            }
+            self.prefetch.clear();
             self.pre_pos = 0;
-            match s.read(&mut self.prefetch) {
+            match s.read(&mut self.read_buf[..want]) {
                 Ok(0) => {
-                    self.prefetch.clear();
                     ok = false;
                     break;
                 }
-                Ok(n) => self.prefetch.truncate(n),
+                Ok(n) => self.prefetch.extend_from_slice(&self.read_buf[..n]),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => self.prefetch.clear(),
                 Err(_) => {
                     self.prefetch.clear();

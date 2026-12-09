@@ -1,0 +1,54 @@
+"c0" p0,"c1" p1,"c2" p2 30
+InvalidArgumentException: empty
+int(0)
+int(7)
+array(2) {
+  [0]=>
+  string(2) "a0"
+  [1]=>
+  string(1) "b"
+}
+int(2)
+int(2)
+int(7)
+array(2) {
+  [0]=>
+  string(2) "a1"
+  [1]=>
+  string(1) "b"
+}
+int(2)
+int(4)
+int(7)
+array(2) {
+  [0]=>
+  string(2) "a2"
+  [1]=>
+  string(1) "b"
+}
+int(2)
+args evaluated
+object(NoCtor)#1 (1) {
+  ["x"]=>
+  int(1)
+}
+Base ctor
+bool(true)
+Error: Call to private Base::__construct() from scope Child
+Error: Cannot instantiate abstract class Abs
+Error: Call to private Base::__construct() from scope Child
+Error: Cannot instantiate abstract class Abs
+int(5)
+int(6)
+object(Prot)#4 (1) {
+  ["n"]=>
+  int(3)
+}
+object(Pub)#3 (1) {
+  ["log"]=>
+  array(1) {
+    [0]=>
+    string(1) "3"
+  }
+}
+Error: Cannot access "self" when no class scope is active

@@ -139,11 +139,7 @@ pub(crate) fn to_throw(vm: &mut Vm, e: RuntimeError) -> Throw {
 /// The name `php_error_docref` prefixes: the innermost native function
 /// (`Class::method` for methods).
 fn active_builtin(vm: &Vm) -> Option<String> {
-    let f = vm
-        .frames
-        .iter()
-        .rev()
-        .find(|f| f.kind() == FrameKind::Builtin)?;
+    let f = vm.walk_frames().find(|f| f.kind() == FrameKind::Builtin)?;
     let n = f.builtin_name().cloned()?;
     Some(match f.scope_ref() {
         Some(c) if f.this().is_some() || f.called().is_some() => {

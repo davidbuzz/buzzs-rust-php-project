@@ -82,6 +82,147 @@ use std::sync::atomic::AtomicBool;
 mod a64;
 mod nx;
 
+/// Whether a user-call row leaves its call to the interpreter and the
+/// trace is entered again after it ([`reenter`]) rather than making the
+/// call as a nested execution: only with `BUZZS_JIT_REENTER=1` (the nested
+/// call is cheaper so far, 7 Dec 2026).
+fn reenter_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BUZZS_JIT_REENTER").is_some_and(|v| v == "1"))
+}
+
+/// A trace that left at a user-call row for the interpreter to make the
+/// call, to be entered again at the row after it ([`reenter`]): the
+/// frame, the tape's base, the resume row, the trace's code and its
+/// closing row.
+#[derive(Clone, Copy)]
+pub(crate) struct Reenter {
+    frame: usize,
+    tbase: usize,
+    ip: usize,
+    func: usize,
+    close: usize,
+}
+
+thread_local! {
+    /// The trace running now (its code, closing row and tape base), for a
+    /// user-call row recording its [`Reenter`].
+    static CUR_TRACE: Cell<(usize, usize, usize)> = const { Cell::new((0, 0, 0)) };
+    /// The pending [`Reenter`], if any.
+    static REENTER: Cell<Option<Reenter>> = const { Cell::new(None) };
+}
+
+/// Whether a [`Reenter`] is pending.
+fn reenter_pending() -> bool {
+    REENTER.with(|r| r.get().is_some())
+}
+
+/// The pending [`Reenter`] for frame `f` resuming at `ip` of the tape at
+/// `tbase`, taken; `None` (and nothing taken) for any other.
+#[inline]
+pub(super) fn take_reenter(
+    f: *const crate::vm::Frame,
+    tbase: *const Inst,
+    ip: usize,
+) -> Option<Reenter> {
+    REENTER.with(|r| {
+        let p = r.get()?;
+        if p.frame != f as usize || p.tbase != tbase as usize || p.ip != ip {
+            return None;
+        }
+        r.set(None);
+        Some(p)
+    })
+}
+
+/// Runs the trace of `rec` again from its resume row, in frame `f` of
+/// the context's tape, once the interpreter made the call the trace left
+/// to it. The instruction to go on at: the resume row itself when the
+/// trace is gone (disarmed, replaced), else where the trace left.
+///
+/// # Safety
+/// `f` is the current frame, running the tape of `ctx`, at `rec.ip`.
+pub(super) unsafe fn reenter(f: *mut crate::vm::Frame, ctx: &JitCtx, rec: Reenter) -> *const Inst {
+    // SAFETY: `rec.ip` is an instruction of this tape (it was the row
+    // after a call of it).
+    let at = unsafe { ctx.tbase.add(rec.ip.min(ctx.tlen - 1)) };
+    if !ctx.alive() {
+        return at;
+    }
+    // SAFETY: the cells cover the whole tape.
+    let cell = unsafe { &*ctx.jtr.get().add(rec.close) };
+    if cell.load(Ordering::Relaxed) != rec.func {
+        return at;
+    }
+    TRACE_VM.with(|vm| vm.set(ctx.vm.get()));
+    CUR_TRACE.with(|t| t.set((rec.func, rec.close, rec.tbase)));
+    ctx.poll_row.set(std::ptr::null());
+    // SAFETY: the cell holds the trace's code (compared above).
+    let func: LoopFn = unsafe { std::mem::transmute(rec.func) };
+    // SAFETY: the current frame of the tape the trace was compiled for;
+    // the entry is one of its resume rows, entered after its guards.
+    let ret = unsafe {
+        let fr = &mut *f;
+        func(
+            fr.slots.cvs_mut().as_mut_ptr().cast(),
+            fr.slots.tmps_mut().as_mut_ptr().cast(),
+            f.cast::<u8>(),
+            rec.ip as u64,
+        )
+    };
+    let r = ret.r;
+    if debug_on() {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let k = N.fetch_add(1, Ordering::Relaxed);
+        if k < 5 || k.is_multiple_of(100_000) {
+            eprintln!("jit: reentry #{k} at={} r={r}", rec.ip);
+        }
+    }
+    let last = i64::try_from(ctx.tlen - 1).unwrap_or(i64::MAX);
+    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+    let to = |i: i64| -> *const Inst { unsafe { ctx.tbase.add(i.clamp(0, last) as usize) } };
+    if r < -REPLAN {
+        cell.store(0, Ordering::Release);
+        return to(-(r + REPLAN) - 1);
+    }
+    if r < 0 {
+        cell.store(usize::MAX, Ordering::Release);
+        return to(-(r + 1));
+    }
+    // (Not negative here: a negative `r` returned above.)
+    let poll_row = usize::try_from(r >> 32).unwrap_or(0);
+    if poll_row != 0 {
+        ctx.poll_row
+            .set(unsafe { ctx.tbase.add((poll_row - 1).min(ctx.tlen - 1)) });
+    }
+    to(r & 0xFFFF_FFFF)
+}
+
+/// Whether traces may contain user-function call rows at all.
+fn ucall_rows_on() -> bool {
+    ucall_mode() != 0
+}
+
+/// How traces may contain user-function call rows ([`plan_ucall_row`]):
+/// `BUZZS_JIT_UCALL=0` never, `=1` always, unset (the default) only in a
+/// region with at least [`UCALL_MIN_NATIVE`] rows of machine code of its
+/// own per call row. A call row costs ~256 instructions a call more than
+/// the interpreter's call (the nested execution) and each native row
+/// saves ~40 (7 Dec 2026: a loop of the call alone 244M -> 296M, the call
+/// and ten int statements 341M -> 308M).
+fn ucall_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var_os("BUZZS_JIT_UCALL") {
+        Some(v) if v == "0" => 0,
+        Some(v) if v == "1" => 2,
+        _ => 1,
+    })
+}
+
+/// The native rows a region needs per user-call row when the rows are
+/// planned by default ([`ucall_mode`] 1).
+const UCALL_MIN_NATIVE: usize = 8;
+
 /// Whether a hook observer is installed (set once by `Vm::set_observer`).
 /// An observed call runs the function's `pass_two` observers on entry and
 /// exit, which an inlined call cannot, so plans with calls refuse one
@@ -1166,6 +1307,11 @@ struct Plan {
     /// label); sorted, and never the head or a covered slot.
     #[allow(dead_code)] // the plan's shape record (every label is emitted)
     entries: Vec<usize>,
+    /// The rows right after the user-call rows ([`plan_ucall_row`]): where
+    /// the trace is entered again ([`reenter`]) after the interpreter made
+    /// a call the row left to it. Their instruction indexes are the entry
+    /// arguments of [`LoopFn`].
+    resume: Vec<usize>,
     /// Per region instruction: the region instructions its class covers
     /// (1, 2 or 3 for the fused rows; the call's full span for `C_CALL`).
     span: Vec<u32>,
@@ -1778,7 +1924,11 @@ fn jit_site_call(vm: &mut crate::vm::Vm, f: &mut crate::vm::Frame, s: &BuiltinSi
     }
     f.set_ip(s.ip);
     args.func = Some(Rc::clone(&s.b));
+    // Without a builtin frame, its diagnostics still name it (`strtok():
+    // ...`), not an outer builtin's frame or none.
+    vm.frameless_builtin = Rc::as_ptr(&s.b);
     let r = (s.handler)(vm, &mut args);
+    vm.frameless_builtin = std::ptr::null();
     args.release_in_place();
     vm.call_bufs.put_args(args);
     match r {
@@ -2201,16 +2351,8 @@ fn plan_builtin_row(code: &crate::opcode::Code, i: usize) -> Option<(JitMeta, us
     if OBSERVER_ON.load(Ordering::Relaxed) {
         return None;
     }
-    let Some(Op::InitFCall { name, .. }) = code.ops.get(i) else {
+    let Some(Func::Builtin(b)) = super::calls::fcall_callee(code, i) else {
         return None;
-    };
-    let b = {
-        let cache = code.fcall_cache.try_borrow().ok()?;
-        let cell = cache.get(*name as usize)?.as_ref()?;
-        match cell.get() {
-            Some(Func::Builtin(b)) => b,
-            _ => return None,
-        }
     };
     // An array mutator's array is a variable, which the row changes.
     if matches!(
@@ -2427,6 +2569,837 @@ fn plan_builtin_row(code: &crate::opcode::Code, i: usize) -> Option<(JitMeta, us
     Some((m, (ci + 1) - i))
 }
 
+/// A plain call of a user function from a trace ([`plan_ucall_row`]):
+/// everything about the site that does not change from one call to the
+/// next. Leaked with the trace, as [`BuiltinSite`] is.
+struct UserSite {
+    /// The callee (`Func::User`, from the site's `fcall_cache` cell: a
+    /// function name, once resolved, keeps its function).
+    func: crate::func::Func,
+    /// The caller's `strict_types` (the call's argument coercion).
+    strict: bool,
+    /// The `InitFCall`'s op index and the site's call-plan slot
+    /// (`calls::CALL_PLAN` rows; `usize::MAX`: none), for the planned
+    /// entry ([`ucall_planned`]).
+    at: usize,
+    plan_site: usize,
+    /// The `ip` after the call (the op past its `DoCall`).
+    ip: usize,
+    n: usize,
+    args: [SiteArg; MAX_CALL_ARGS],
+    consumed: [u32; MAX_CALL_ARGS],
+    n_consumed: usize,
+    /// The result temporary (`u32::MAX`: the result is dropped).
+    dst: u32,
+    /// Whether the row after the call is one of the trace's resume rows
+    /// ([`Plan::resume`], set by [`plan_scan`]): only then may the row
+    /// leave the call to the interpreter and the trace be entered again.
+    resumable: Cell<bool>,
+}
+
+/// A user-function call made from a trace (`C_ROW` covering the site's
+/// `CallInit`, `Send`s and `DoCall`): the call runs as a nested execution
+/// ([`crate::vm::Vm::call_pending_ex`] as from user code), on the
+/// interpreter's own frames, so backtraces, `func_get_args()` and
+/// destructor order are those of the interpreted call. `false`, nothing
+/// changed, when an argument is not one the row passes (an undefined
+/// variable or a reference: the interpreter's), or a `memory_limit`
+/// violation is pending: the trace side-exits to the `CallInit`.
+///
+/// A call that throws (or exits) is never made again: the throw goes to
+/// [`crate::vm::Vm::jit_threw`], the safe point is raised, and the row
+/// answers done; its poll leaves the trace and the safe point raises the
+/// throw with the frame's `ip` past the `DoCall`, where the interpreted
+/// call would have thrown it.
+///
+/// # Safety
+/// `frame` is the running frame and `site` the [`UserSite`]
+/// [`plan_ucall_row`] made for a `TOp::CallInit` row of its tape.
+unsafe extern "C" fn jit_row_ucall(
+    frame: *mut crate::vm::Frame,
+    _inst: *const Inst,
+    site: *const u8,
+) -> bool {
+    let vm_ptr = TRACE_VM.with(Cell::get);
+    if vm_ptr.is_null() || site.is_null() {
+        return false;
+    }
+    // SAFETY: `TRACE_VM` names the live VM running this trace; `frame` is
+    // its active frame, in a heap block that stays where it is while the
+    // callee's frames are pushed above it; `site` is leaked.
+    #[allow(clippy::cast_ptr_alignment)] // `site` is the leaked `UserSite`'s address
+    let (vm, f, s) = unsafe { (&mut *vm_ptr, &mut *frame, &*site.cast::<UserSite>()) };
+    // Each call made here nests a native execution, which an interpreted
+    // call does not: past a few levels the interpreter makes the call,
+    // so a recursion through traced loops never meets a native stack
+    // limit the interpreter would not.
+    if php_memlimit::is_pending() || vm.depth >= MAX_UCALL_DEPTH || vm.native_stack_exhausted() {
+        return false;
+    }
+    // Left to the interpreter's own call path (no nested execution), the
+    // trace entered again after the call ([`reenter`]).
+    if s.plan_site != usize::MAX && s.resumable.get() {
+        let (func, close, tbase) = CUR_TRACE.with(Cell::get);
+        if func != 0 {
+            if debug_on() {
+                eprintln!("jit: ucall leaves for the interpreter, resume at {}", s.ip);
+            }
+            REENTER.with(|r| {
+                r.set(Some(Reenter {
+                    frame: frame as usize,
+                    tbase,
+                    ip: s.ip,
+                    func,
+                    close,
+                }));
+            });
+            return false;
+        }
+    }
+    if s.plan_site != usize::MAX {
+        if let Some(done) = ucall_planned(vm, f, s) {
+            return done;
+        }
+    }
+    let null = &php_runtime::Value::Null;
+    let mut sent = [null; MAX_CALL_ARGS];
+    for (slot, &a) in sent.iter_mut().zip(&s.args[..s.n]) {
+        let Some(v) = BuiltinSite::sent(a, f) else {
+            return false;
+        };
+        *slot = v;
+    }
+    let mut call = crate::vm::PendingCall::new(s.func.clone());
+    for (k, v) in sent[..s.n].iter().enumerate() {
+        call.inline_args[k] = Some(crate::func::copy_arg(v));
+    }
+    #[allow(clippy::cast_possible_truncation)] // at most `MAX_CALL_ARGS`
+    {
+        call.inline_count = s.n as u8;
+    }
+    call.strict = s.strict;
+    // The consumed temporaries are the call's now, as when the
+    // interpreter sends them.
+    let tmps = f.slots.tmps_mut();
+    for &t in &s.consumed[..s.n_consumed] {
+        if let Some(slot) = tmps.get_mut(t as usize) {
+            put_tmp(slot, php_runtime::Value::Null);
+        }
+    }
+    f.set_ip(s.ip);
+    match vm.call_pending_ex(call, false) {
+        Ok(v) => {
+            let v = match v {
+                php_runtime::Value::Reference(r) => r.get(),
+                v => v,
+            };
+            let tmps = f.slots.tmps_mut();
+            match tmps.get_mut(s.dst as usize) {
+                Some(slot) if s.dst != u32::MAX => put_tmp(slot, v),
+                _ => drop(v),
+            }
+            true
+        }
+        Err(t) => {
+            vm.jit_threw = Some(t);
+            crate::interrupt::raise_safe_point();
+            true
+        }
+    }
+}
+
+/// How many nested executions deep [`jit_row_ucall`] still makes a call.
+const MAX_UCALL_DEPTH: u32 = 32;
+
+/// [`jit_row_ucall`] through the site's call plan, as the interpreter
+/// makes the call (`calls::call_plain`: the pooled frame readied from the
+/// caller's slots, or a leaf run on a light frame), the callee then run
+/// to its return as a nested execution on the tape. `None`, nothing
+/// changed, when the plan declines (the generic path is tried next);
+/// else the row's answer.
+#[inline(never)]
+fn ucall_planned(vm: &mut crate::vm::Vm, f: &mut crate::vm::Frame, s: &UserSite) -> Option<bool> {
+    // SAFETY: the running frame's op array, held by it for the whole call.
+    let code: &crate::opcode::Code = unsafe { &*Rc::as_ptr(f.code()) };
+    if super::calls::plan_missing(code, s.plan_site) {
+        super::calls::plan_build_fcall(code, s.at, s.plan_site);
+    }
+    let before = vm.frames.len();
+    f.set_ip(s.ip);
+    if !super::calls::call_plain(vm, code, s.at, s.plan_site) {
+        return None;
+    }
+    // A leaf the light frame ran to its return: the result is in place.
+    if vm.frames.len() == before {
+        return Some(true);
+    }
+    // `Vm::execute` without its stack and depth checks, which
+    // `jit_row_ucall` made before anything changed (it declines the call
+    // to the interpreter rather than report a stack error the interpreted
+    // call would not), and without a second count of this thread as
+    // executing PHP (the trace's execution counted it).
+    vm.depth += 1;
+    let r = vm.execute_inner(before);
+    vm.depth -= 1;
+    // The caller is the current frame again (the execution returns with
+    // the frames above `before` gone).
+    Some(match r {
+        Ok(v) => {
+            let v = match v {
+                php_runtime::Value::Reference(r) => r.get(),
+                v => v,
+            };
+            match f.slots.tmps_mut().get_mut(s.dst as usize) {
+                Some(slot) if s.dst != u32::MAX => put_tmp(slot, v),
+                _ => drop(v),
+            }
+            true
+        }
+        Err(t) => {
+            vm.jit_threw = Some(t);
+            crate::interrupt::raise_safe_point();
+            true
+        }
+    })
+}
+
+/// The user function the call site at op `i` (an `InitFCall`) calls,
+/// from its `fcall_cache` cell, when [`plan_ucall_row`] can call it: no
+/// generator, `#[\Deprecated]`, `#[\NoDiscard]` or by-reference return.
+fn ucall_callee(code: &crate::opcode::Code, i: usize) -> Option<Func> {
+    use crate::func::flags;
+    let Some(Func::User(uf)) = super::calls::fcall_callee(code, i) else {
+        if debug_on() {
+            eprintln!("jit:   ucall reject at {i}: {:?}", code.ops.get(i));
+        }
+        return None;
+    };
+    if uf.is_generator()
+        || uf.flags & (flags::DEPRECATED | flags::NODISCARD | flags::RETURN_REF) != 0
+    {
+        return None;
+    }
+    Some(Func::User(uf))
+}
+
+/// Plans a `TOp::CallInit` of a plain user-function call (`f(...)` whose
+/// site cache holds a `Func::User`) as a `C_ROW` calling
+/// [`jit_row_ucall`]. Value arguments only (a variable, a temporary or a
+/// literal; a by-reference parameter is refused), at most
+/// [`MAX_CALL_ARGS`], no generator, nothing a call adds to the interpreted
+/// one (`#[\Deprecated]`, `#[\NoDiscard]`), no observer. Only in a function
+/// body (`st`'s frame runs a user function and has no symbol table): the
+/// trace checks its variables once at its entry, and a callee can reach
+/// the variables of the global scope (`global`, `$GLOBALS`) but not a
+/// function's (a variable another frame can reach is a reference, which
+/// the trace's guards refuse). [`plan_scan`] refuses the rows a callee
+/// could invalidate besides (pinned global slots and static properties,
+/// property rows, inlined calls) in a trace with such a row.
+fn plan_ucall_row(
+    st: &St,
+    code: &crate::opcode::Code,
+    row: &Inst,
+    i: usize,
+) -> Option<(JitMeta, usize)> {
+    if OBSERVER_ON.load(Ordering::Relaxed) {
+        return None;
+    }
+    // SAFETY: the frame outlives the plan (the trace runs in it).
+    let frame = unsafe { &*st.f };
+    if frame.ufunc().is_none() || frame.symtab_attached() {
+        return None;
+    }
+    let func = ucall_callee(code, i)?;
+    let params = func.params();
+    let by_value = |k: usize| {
+        params
+            .get(k)
+            .or_else(|| params.last().filter(|p| p.variadic))
+            .is_none_or(|p| !p.by_ref)
+    };
+    let mut ci = i + 1;
+    let mut n_args = 0usize;
+    let mut tmps = [NO_DST; 3];
+    let mut n_tmps = 0usize;
+    let mut args = [SiteArg::Cv(0); MAX_CALL_ARGS];
+    let mut consumed = [u32::MAX; MAX_CALL_ARGS];
+    let mut n_consumed = 0usize;
+    let dst = loop {
+        match code.ops.get(ci) {
+            Some(Op::Send { src }) => {
+                if n_args >= MAX_CALL_ARGS || !by_value(n_args) {
+                    return None;
+                }
+                args[n_args] = match src {
+                    ArgSrc::Val(Operand::Lit(l)) => {
+                        SiteArg::Lit(std::ptr::from_ref(code.literals.get(*l as usize)?))
+                    }
+                    ArgSrc::Val(Operand::Cv(cv)) => SiteArg::Cv(*cv),
+                    ArgSrc::Val(Operand::Tmp(t)) | ArgSrc::CallResult(Operand::Tmp(t)) => {
+                        if n_tmps >= tmps.len() {
+                            return None;
+                        }
+                        tmps[n_tmps] = t.checked_shl(SLOT_SHIFT)?;
+                        n_tmps += 1;
+                        consumed[n_consumed] = *t;
+                        n_consumed += 1;
+                        SiteArg::Tmp(*t)
+                    }
+                    ArgSrc::Place(pid) => SiteArg::Cv(super::calls::place_cv(code, *pid)?),
+                    _ => return None,
+                };
+                n_args += 1;
+                ci += 1;
+            }
+            Some(Op::DoCall { dst }) => break *dst,
+            _ => return None,
+        }
+    };
+    let db = match dst {
+        Some(t) if t < code.num_tmps => t.checked_shl(SLOT_SHIFT)?,
+        Some(_) => return None,
+        None => NO_DST,
+    };
+    let site = UserSite {
+        func,
+        strict: code.strict_types,
+        at: i,
+        plan_site: if row.k == super::calls::CALL_PLAN {
+            row.p
+        } else {
+            usize::MAX
+        },
+        ip: ci + 1,
+        n: n_args,
+        args,
+        consumed,
+        n_consumed,
+        dst: dst.unwrap_or(u32::MAX),
+        resumable: Cell::new(false),
+    };
+    // Leaked: the trace's code holds the address and is never freed.
+    let site: &'static UserSite = php_memlimit::persistent(|| Box::leak(Box::new(site)));
+    let handler = jit_row_ucall as *const ();
+    let m = JitMeta {
+        class: C_ROW,
+        ka: KI,
+        kb: KI,
+        db,
+        arith: ROW_VAL,
+        sb: tmps[0],
+        slot: tmps[1],
+        sw: tmps[2],
+        lit_c: -1,
+        inc: true,
+        lit_a: i64::try_from(handler as usize).ok()?,
+        lit_b: i64::try_from(std::ptr::from_ref(site) as usize).ok()?,
+        ..JitMeta::default()
+    };
+    Some((m, (ci + 1) - i))
+}
+
+/// A call row of any call the interpreter's generic call ops make
+/// ([`plan_gcall_row`]): the call site, its value arguments and where the
+/// interpreted call goes on.
+struct GenSite {
+    /// The `CallInit` op (an `InitFCall`, an `InitMethodCall` of a variable
+    /// or `$this`, or a relative `InitStaticCall`).
+    at: usize,
+    /// The op after the `DoCall`.
+    ip: usize,
+    n: usize,
+    args: [SiteArg; MAX_CALL_ARGS],
+    consumed: [u32; MAX_CALL_ARGS],
+    n_consumed: usize,
+    dst: u32,
+}
+
+/// The row of a call [`plan_ucall_row`] cannot plan (the callee not known
+/// when the trace is planned, a method or a relative static call): the
+/// call readied by the init op's generic fast path (`hot::step_ext`, on
+/// the site's run-time cache hit), its arguments copied as
+/// [`jit_row_ucall`] copies them and the call made through
+/// `call_pending_ex`. A decline (a cache miss, a callee that is not a
+/// plain user function, a by-reference parameter, an undefined variable)
+/// drops the readied call, which takes back all the init op did (its
+/// receiver is a variable or `$this`, which it copied), and side-exits to
+/// the `CallInit`. Throws as [`jit_row_ucall`].
+///
+/// # Safety
+/// `frame` is the running frame and `site` the [`GenSite`]
+/// [`plan_gcall_row`] made for a `TOp::CallInit` row of its tape.
+unsafe extern "C" fn jit_row_gcall(
+    frame: *mut crate::vm::Frame,
+    _inst: *const Inst,
+    site: *const u8,
+) -> bool {
+    use crate::func::flags;
+    let vm_ptr = TRACE_VM.with(Cell::get);
+    if vm_ptr.is_null() || site.is_null() {
+        return false;
+    }
+    // SAFETY: as `jit_row_ucall`.
+    #[allow(clippy::cast_ptr_alignment)] // `site` is the leaked `GenSite`'s address
+    let (vm, f, s) = unsafe { (&mut *vm_ptr, &mut *frame, &*site.cast::<GenSite>()) };
+    if php_memlimit::is_pending() || vm.depth >= MAX_UCALL_DEPTH || vm.native_stack_exhausted() {
+        return false;
+    }
+    // SAFETY: the running frame's op array, held by it for the whole call.
+    let code: &crate::opcode::Code = unsafe { &*Rc::as_ptr(f.code()) };
+    let depth = f.calls_mut().len();
+    if crate::exec::hot::step_ext(f, &code.ops, &code.literals, s.at) == crate::exec::hot::DECLINED
+    {
+        return false;
+    }
+    if f.calls_mut().len() != depth + 1 {
+        return false;
+    }
+    let Some(mut call) = f.calls_mut().pop() else {
+        return false;
+    };
+    let Func::User(uf) = &call.func else {
+        return false;
+    };
+    if call.closure.is_some()
+        || call.magic_name.is_some()
+        || call.has_named
+        || call.pfa.is_some()
+        || call.inline_count != 0
+        || !call.args.is_empty()
+        || uf.flags & (flags::DEPRECATED | flags::NODISCARD | flags::RETURN_REF) != 0
+    {
+        return false;
+    }
+    let params = &uf.params;
+    for k in 0..s.n {
+        if params
+            .get(k)
+            .or_else(|| params.last().filter(|p| p.variadic))
+            .is_some_and(|p| p.by_ref)
+        {
+            return false;
+        }
+    }
+    for (k, &a) in s.args[..s.n].iter().enumerate() {
+        let Some(v) = BuiltinSite::sent(a, f) else {
+            return false;
+        };
+        call.inline_args[k] = Some(crate::func::copy_arg(v));
+    }
+    #[allow(clippy::cast_possible_truncation)] // at most `MAX_CALL_ARGS`
+    {
+        call.inline_count = s.n as u8;
+    }
+    let tmps = f.slots.tmps_mut();
+    for &t in &s.consumed[..s.n_consumed] {
+        if let Some(slot) = tmps.get_mut(t as usize) {
+            put_tmp(slot, php_runtime::Value::Null);
+        }
+    }
+    f.set_ip(s.ip);
+    match vm.call_pending_ex(call, false) {
+        Ok(v) => {
+            let v = match v {
+                php_runtime::Value::Reference(r) => r.get(),
+                v => v,
+            };
+            match f.slots.tmps_mut().get_mut(s.dst as usize) {
+                Some(slot) if s.dst != u32::MAX => put_tmp(slot, v),
+                _ => drop(v),
+            }
+        }
+        Err(t) => {
+            vm.jit_threw = Some(t);
+            crate::interrupt::raise_safe_point();
+        }
+    }
+    true
+}
+
+/// Plans a `TOp::CallInit` whose init op `hot::step_ext` readies (a
+/// function call, a method call on a variable or `$this`, `self::`/
+/// `parent::`/`static::` calls) followed by value sends and its `DoCall`
+/// as a `C_ROW` calling [`jit_row_gcall`]: the callee is looked up when
+/// the row runs. In a function body only, as [`plan_ucall_row`].
+fn plan_gcall_row(st: &St, code: &crate::opcode::Code, i: usize) -> Option<(JitMeta, usize)> {
+    if OBSERVER_ON.load(Ordering::Relaxed) {
+        return None;
+    }
+    // SAFETY: the frame outlives the plan (the trace runs in it).
+    let frame = unsafe { &*st.f };
+    if frame.ufunc().is_none() || frame.symtab_attached() {
+        return None;
+    }
+    match code.ops.get(i)? {
+        Op::InitFCall { .. }
+        | Op::InitMethodCall {
+            obj: Operand::Cv(_) | Operand::Unused,
+            name: Operand::Lit(_),
+        }
+        | Op::InitStaticCall {
+            class: ClassSpec::SelfClass | ClassSpec::Parent | ClassSpec::Static,
+            name: Operand::Lit(_),
+        } => {}
+        _ => return None,
+    }
+    let mut ci = i + 1;
+    let mut n_args = 0usize;
+    let mut tmps = [NO_DST; 3];
+    let mut n_tmps = 0usize;
+    let mut args = [SiteArg::Cv(0); MAX_CALL_ARGS];
+    let mut consumed = [u32::MAX; MAX_CALL_ARGS];
+    let mut n_consumed = 0usize;
+    let dst = loop {
+        match code.ops.get(ci) {
+            Some(Op::Send { src }) => {
+                if n_args >= MAX_CALL_ARGS {
+                    return None;
+                }
+                args[n_args] = match src {
+                    ArgSrc::Val(Operand::Lit(l)) => {
+                        SiteArg::Lit(std::ptr::from_ref(code.literals.get(*l as usize)?))
+                    }
+                    ArgSrc::Val(Operand::Cv(cv)) => SiteArg::Cv(*cv),
+                    ArgSrc::Val(Operand::Tmp(t)) | ArgSrc::CallResult(Operand::Tmp(t)) => {
+                        if n_tmps >= tmps.len() {
+                            return None;
+                        }
+                        tmps[n_tmps] = t.checked_shl(SLOT_SHIFT)?;
+                        n_tmps += 1;
+                        consumed[n_consumed] = *t;
+                        n_consumed += 1;
+                        SiteArg::Tmp(*t)
+                    }
+                    ArgSrc::Place(pid) => SiteArg::Cv(super::calls::place_cv(code, *pid)?),
+                    _ => return None,
+                };
+                n_args += 1;
+                ci += 1;
+            }
+            Some(Op::DoCall { dst }) => break *dst,
+            _ => return None,
+        }
+    };
+    let db = match dst {
+        Some(t) if t < code.num_tmps => t.checked_shl(SLOT_SHIFT)?,
+        Some(_) => return None,
+        None => NO_DST,
+    };
+    let site = GenSite {
+        at: i,
+        ip: ci + 1,
+        n: n_args,
+        args,
+        consumed,
+        n_consumed,
+        dst: dst.unwrap_or(u32::MAX),
+    };
+    // Leaked: the trace's code holds the address and is never freed.
+    let site: &'static GenSite = php_memlimit::persistent(|| Box::leak(Box::new(site)));
+    let m = JitMeta {
+        class: C_ROW,
+        ka: KI,
+        kb: KI,
+        db,
+        arith: ROW_VAL,
+        sb: tmps[0],
+        slot: tmps[1],
+        sw: tmps[2],
+        lit_c: -1,
+        inc: true,
+        lit_a: i64::try_from(jit_row_gcall as *const () as usize).ok()?,
+        lit_b: i64::try_from(std::ptr::from_ref(site) as usize).ok()?,
+        ..JitMeta::default()
+    };
+    Some((m, (ci + 1) - i))
+}
+
+/// A row of a call the trace makes in steps (its arguments computed
+/// between its sends): the init op or a value send, through the op's
+/// generic fast path (`hot::step_ext`), which readies the call on the
+/// frame's stack of pending calls or adds the argument to it, as the
+/// interpreter's generic path does. `site` is the op's index plus one. A
+/// decline changes nothing and side-exits to the op, where the interpreter
+/// finds the pending calls as its own steps would have left them.
+///
+/// # Safety
+/// `frame` is the running frame; `site` an op index of its op array plus
+/// one ([`plan_split_row`]).
+unsafe extern "C" fn jit_row_step(
+    frame: *mut crate::vm::Frame,
+    _inst: *const Inst,
+    site: *const u8,
+) -> bool {
+    // SAFETY: the running frame.
+    let f = unsafe { &mut *frame };
+    let at = (site as usize).wrapping_sub(1);
+    // SAFETY: the running frame's op array, held by it.
+    let code: &crate::opcode::Code = unsafe { &*Rc::as_ptr(f.code()) };
+    crate::exec::hot::step_ext(f, &code.ops, &code.literals, at) != crate::exec::hot::DECLINED
+}
+
+/// The `DoCall` of a call the trace made in steps ([`jit_row_step`]): the
+/// newest pending call made with `call_pending_ex` when it is a plain user
+/// function's (as [`jit_row_gcall`] takes them), its result stored; else
+/// nothing changed and a side exit to the `DoCall`. Throws as
+/// [`jit_row_ucall`].
+///
+/// # Safety
+/// `frame` is the running frame and `site` the [`DoSite`]
+/// [`plan_split_row`] made.
+unsafe extern "C" fn jit_row_docall(
+    frame: *mut crate::vm::Frame,
+    _inst: *const Inst,
+    site: *const u8,
+) -> bool {
+    use crate::func::flags;
+    let vm_ptr = TRACE_VM.with(Cell::get);
+    if vm_ptr.is_null() || site.is_null() {
+        return false;
+    }
+    // SAFETY: as `jit_row_ucall`.
+    #[allow(clippy::cast_ptr_alignment)] // `site` is the leaked `DoSite`'s address
+    let (vm, f, s) = unsafe { (&mut *vm_ptr, &mut *frame, &*site.cast::<DoSite>()) };
+    if php_memlimit::is_pending() || vm.depth >= MAX_UCALL_DEPTH || vm.native_stack_exhausted() {
+        return false;
+    }
+    {
+        let Some(call) = f.calls_mut().last() else {
+            return false;
+        };
+        let Func::User(uf) = &call.func else {
+            return false;
+        };
+        if call.closure.is_some()
+            || call.magic_name.is_some()
+            || call.has_named
+            || call.pfa.is_some()
+            || call.is_ctor
+            || uf.flags & (flags::DEPRECATED | flags::NODISCARD | flags::RETURN_REF) != 0
+        {
+            return false;
+        }
+    }
+    let Some(call) = f.calls_mut().pop() else {
+        return false;
+    };
+    f.set_ip(s.ip);
+    match vm.call_pending_ex(call, false) {
+        Ok(v) => {
+            let v = match v {
+                php_runtime::Value::Reference(r) => r.get(),
+                v => v,
+            };
+            match f.slots.tmps_mut().get_mut(s.dst as usize) {
+                Some(slot) if s.dst != u32::MAX => put_tmp(slot, v),
+                _ => drop(v),
+            }
+        }
+        Err(t) => {
+            vm.jit_threw = Some(t);
+            crate::interrupt::raise_safe_point();
+        }
+    }
+    true
+}
+
+/// [`jit_row_docall`]'s site: the op after the `DoCall` and its result
+/// temporary (`u32::MAX`: none).
+struct DoSite {
+    ip: usize,
+    dst: u32,
+}
+
+/// Plans the op at `i` of a call made in steps: an init op `hot::step_ext`
+/// readies (as [`plan_gcall_row`] takes them), a by-value send, or the
+/// `DoCall`, each a `C_ROW` of one op ([`jit_row_step`],
+/// [`jit_row_docall`]). In a function body only, as [`plan_ucall_row`].
+/// The flag is whether the row makes a call.
+fn plan_split_row(st: &St, code: &crate::opcode::Code, i: usize) -> Option<(JitMeta, bool)> {
+    if OBSERVER_ON.load(Ordering::Relaxed) {
+        return None;
+    }
+    // SAFETY: the frame outlives the plan (the trace runs in it).
+    let frame = unsafe { &*st.f };
+    if frame.ufunc().is_none() || frame.symtab_attached() {
+        return None;
+    }
+    let mut m = JitMeta {
+        class: C_ROW,
+        ka: KI,
+        kb: KI,
+        db: NO_DST,
+        sb: NO_DST,
+        slot: NO_DST,
+        sw: NO_DST,
+        lit_c: -1,
+        inc: true,
+        ..JitMeta::default()
+    };
+    let step = jit_row_step as *const ();
+    let calls = match code.ops.get(i)? {
+        Op::InitFCall { .. }
+        | Op::InitMethodCall {
+            obj: Operand::Cv(_) | Operand::Unused,
+            name: Operand::Lit(_),
+        }
+        | Op::InitStaticCall {
+            class: ClassSpec::SelfClass | ClassSpec::Parent | ClassSpec::Static,
+            name: Operand::Lit(_),
+        }
+        | Op::Send {
+            src: ArgSrc::Val(Operand::Lit(_) | Operand::Cv(_)),
+        } => {
+            m.lit_a = i64::try_from(step as usize).ok()?;
+            m.lit_b = i64::try_from(i + 1).ok()?;
+            false
+        }
+        // `f($v)` of a callee not known when compiled: `send_in` copies
+        // the variable for a by-value parameter and declines a by-reference
+        // one (which would make the variable a reference) before changing
+        // anything.
+        Op::Send {
+            src: ArgSrc::Place(pid),
+        } if super::calls::place_cv(code, *pid).is_some() => {
+            m.lit_a = i64::try_from(step as usize).ok()?;
+            m.lit_b = i64::try_from(i + 1).ok()?;
+            false
+        }
+        Op::Send {
+            src: ArgSrc::Val(Operand::Tmp(t)) | ArgSrc::CallResult(Operand::Tmp(t)),
+        } => {
+            if *t >= code.num_tmps {
+                return None;
+            }
+            m.sb = t.checked_shl(SLOT_SHIFT)?;
+            m.lit_a = i64::try_from(step as usize).ok()?;
+            m.lit_b = i64::try_from(i + 1).ok()?;
+            false
+        }
+        Op::DoCall { dst } => {
+            let (db, d) = match *dst {
+                Some(t) if t < code.num_tmps => (t.checked_shl(SLOT_SHIFT)?, t),
+                Some(_) => return None,
+                None => (NO_DST, u32::MAX),
+            };
+            m.db = db;
+            m.arith = ROW_VAL;
+            let site: &'static DoSite =
+                php_memlimit::persistent(|| Box::leak(Box::new(DoSite { ip: i + 1, dst: d })));
+            m.lit_a = i64::try_from(jit_row_docall as *const () as usize).ok()?;
+            m.lit_b = i64::try_from(std::ptr::from_ref(site) as usize).ok()?;
+            true
+        }
+        _ => return None,
+    };
+    Some((m, calls))
+}
+
+/// A row the interpreter runs with the VM (`run_vm_op`, the tape's
+/// `VmOp` exit): a frameless builtin call, `isset`/`empty`, `defined()` or
+/// `instanceof`, each of which writes only its result temporary. `site`
+/// is the op's index plus one. A decline changes nothing and side-exits to
+/// the op; a throw goes to [`crate::vm::Vm::jit_threw`] as a call row's.
+///
+/// # Safety
+/// `frame` is the running frame; `site` an op index of its op array plus
+/// one ([`plan_vm_row`]).
+unsafe extern "C" fn jit_row_vmop(
+    frame: *mut crate::vm::Frame,
+    _inst: *const Inst,
+    site: *const u8,
+) -> bool {
+    let vm_ptr = TRACE_VM.with(Cell::get);
+    if vm_ptr.is_null() {
+        return false;
+    }
+    // SAFETY: `TRACE_VM` names the live VM running this trace, whose
+    // current frame is `frame`.
+    let (vm, f) = unsafe { (&mut *vm_ptr, &mut *frame) };
+    let at = (site as usize).wrapping_sub(1);
+    // SAFETY: the running frame's op array, held by it.
+    let code: &crate::opcode::Code = unsafe { &*Rc::as_ptr(f.code()) };
+    let next = super::run_vm_op(vm, &code.ops, at);
+    if next == crate::exec::hot::DECLINED {
+        return false;
+    }
+    if next & super::CALL_THREW != 0 {
+        if let Some(t) = vm.tape_throw.take() {
+            f.set_ip(at);
+            vm.jit_threw = Some(t);
+            crate::interrupt::raise_safe_point();
+        }
+    }
+    true
+}
+
+/// Plans the op at `i` as a [`jit_row_vmop`] row, with the ops it covers
+/// and whether it may run user code (an error handler, `__isset`,
+/// `offsetExists`: planned as a call row is).
+fn plan_vm_row(st: &St, code: &crate::opcode::Code, i: usize) -> Option<(JitMeta, usize, bool)> {
+    // SAFETY: the frame outlives the plan (the trace runs in it).
+    let frame = unsafe { &*st.f };
+    if frame.ufunc().is_none() || frame.symtab_attached() {
+        return None;
+    }
+    let mut m = JitMeta {
+        class: C_ROW,
+        ka: KI,
+        kb: KI,
+        db: NO_DST,
+        sb: NO_DST,
+        slot: NO_DST,
+        sw: NO_DST,
+        lit_c: -1,
+        inc: true,
+        arith: ROW_VAL,
+        ..JitMeta::default()
+    };
+    let tmp = |t: u32| {
+        (t < code.num_tmps)
+            .then(|| t.checked_shl(SLOT_SHIFT))
+            .flatten()
+    };
+    let (dst, step, calls) = match code.ops.get(i)? {
+        Op::FramelessICall(fc) => {
+            let mut used = [NO_DST; 3];
+            let mut n = 0;
+            for v in &fc.vals[..usize::from(fc.argc).min(3)] {
+                if let Operand::Tmp(t) = v {
+                    used[n] = tmp(*t)?;
+                    n += 1;
+                }
+            }
+            (m.sb, m.slot, m.sw) = (used[0], used[1], used[2]);
+            (fc.dst, 1 + fc.tail(), true)
+        }
+        Op::Isset { dst, .. } | Op::Empty { dst, .. } => (Some(*dst), 1, true),
+        Op::Defined { dst, .. } => (*dst, 1, false),
+        Op::InstanceOf { dst, .. } => (Some(*dst), 1, false),
+        _ => return None,
+    };
+    if let Some(d) = dst {
+        m.db = tmp(d)?;
+    }
+    m.lit_a = i64::try_from(jit_row_vmop as *const () as usize).ok()?;
+    m.lit_b = i64::try_from(i + 1).ok()?;
+    Some((m, step, calls))
+}
+
+/// The tape's `EqLitJmp*` handler (`scalar::eq_lit_jmp`) as a branching
+/// row's entry point.
+///
+/// # Safety
+/// `frame` is the running frame and `inst` an `EqLitJmp*` row of its tape
+/// of kind `K`.
+unsafe extern "C" fn jit_row_eq_lit_jmp<const K: u8>(
+    frame: *mut crate::vm::Frame,
+    inst: *const Inst,
+) -> super::Br {
+    // SAFETY: the caller's contract.
+    unsafe { super::scalar::eq_lit_jmp::<K>(frame, &*inst) }
+}
+
 /// The handler row of the instruction at op `i`, for the rows the trace has
 /// no code of its own for, with the ops it covers: the handler's entry
 /// point in `lit_a` (the tape's own handler, `extern "C"` for this: the
@@ -2487,6 +3460,22 @@ fn plan_row(code: &crate::opcode::Code, i: usize, inst: &Inst) -> Option<(u16, J
         TOp::IssetJmpC => {
             m.mask = ROW_BR_RET;
             (C_ROWBR, super::strs::isset_jmp_cv as *const (), 2)
+        }
+        // `$x == <literal>` and its kin, compared and branched on by the
+        // tape's handler (a null, a bool, a non-numeric string or `[]`);
+        // the temporary form releases its operand.
+        TOp::EqLitJmpC => {
+            m.mask = ROW_BR_RET;
+            (C_ROWBR, jit_row_eq_lit_jmp::<0> as *const (), 2)
+        }
+        TOp::EqLitJmpT => {
+            m.mask = ROW_BR_RET;
+            m.sb = inst.a;
+            (C_ROWBR, jit_row_eq_lit_jmp::<1> as *const (), 2)
+        }
+        TOp::EqLitJmpK => {
+            m.mask = ROW_BR_RET;
+            (C_ROWBR, jit_row_eq_lit_jmp::<2> as *const (), 2)
         }
         // The operators of two numbers the trace has no code for: the
         // comparisons (a bool), `<=>` (an int), `/` (an int or a float).
@@ -2671,6 +3660,54 @@ fn plan_row(code: &crate::opcode::Code, i: usize, inst: &Inst) -> Option<(u16, J
     m.class = class;
     m.lit_a = i64::try_from(handler as usize).ok()?;
     Some((class, m, step))
+}
+
+/// `$v = $str[$i]` (a `TOp::FetchDimIC` with a folded variable, over a
+/// variable that holds a string right now) as a handler row: the tape's
+/// fast path ([`jit_row_fetch_dim_int`]) covers the read and the folded
+/// `AssignCv`, so the loop around it still runs as a trace. A string's
+/// offsets have no code of the trace's own, and its array rows would
+/// leave at the string in every iteration. `None` for any other shape.
+fn plan_str_offset_row(code: &crate::opcode::Code, inst: &Inst) -> Option<(u16, JitMeta, usize)> {
+    if inst.op != TOp::FetchDimIC
+        || inst.d == u32::MAX
+        || inst.d as usize >= code.cv_names.len()
+        || inst.d >= super::SLOT_LIMIT
+    {
+        return None;
+    }
+    let handler = jit_row_fetch_dim_int as *const ();
+    let m = JitMeta {
+        class: C_ROW,
+        ka: KI,
+        kb: KI,
+        db: NO_DST,
+        sb: NO_DST,
+        slot: NO_DST,
+        sw: NO_DST,
+        // The folded variable is written; an old array or object it
+        // releases may queue a destructor, run by the poll after the row.
+        lit_c: i64::from(inst.d << SLOT_SHIFT),
+        inc: true,
+        lit_a: i64::try_from(handler as usize).ok()?,
+        ..JitMeta::default()
+    };
+    Some((C_ROW, m, 2))
+}
+
+/// The tape's `$v = $cv[$i]` fast path as a trace calls it
+/// ([`plan_str_offset_row`]): `dims::fetch_dim_int_row` behind the helper
+/// convention (`false`: declined, nothing changed).
+///
+/// # Safety
+/// `frame` is the running frame and `inst` a `TOp::FetchDimIC` row of its
+/// tape with a folded variable.
+unsafe extern "C" fn jit_row_fetch_dim_int(
+    frame: *mut crate::vm::Frame,
+    inst: *const Inst,
+) -> bool {
+    // SAFETY: the caller's contract.
+    unsafe { super::dims::fetch_dim_int_row(frame, &*inst) }
 }
 
 /// Whether the compiled variable at byte offset `off` of the frame a plan
@@ -4019,7 +5056,7 @@ fn plan_dim(st: &St, code: &crate::opcode::Code, inst: &Inst) -> Option<(u16, Ji
             // off, its compile wasted (`read_str_offset` in
             // Zend/micro_bench.php).
             if matches!(cv_now(st, sb), Some(php_runtime::Value::Str(_))) {
-                return None;
+                return plan_str_offset_row(code, inst);
             }
             let (kb, slot, lit_b, _) = operand(dk, inst.b, true)?;
             // The destination: the variable of the folded `AssignCv`
@@ -4523,8 +5560,17 @@ unsafe extern "C" fn jit_row_fetch_dims(
     frame: *mut crate::vm::Frame,
     inst: *const Inst,
     _unused: *const u8,
-    _word: u32,
+    word: u32,
 ) -> u32 {
+    // `$cv[$i][$k]` with both offsets in variables ([`two_cv_dims`]):
+    // their slots come with the call, without the place's decoding.
+    if word != 0 {
+        // SAFETY: the caller's contract; `frame` is the running frame.
+        let (f, row) = unsafe { (&mut *frame, &*inst) };
+        if super::dims::fetch_two_cv_ints(f, row, (word & 0xffff) - 1, (word >> 16) - 1).is_some() {
+            return 0;
+        }
+    }
     // SAFETY: the caller's contract.
     let mut row = unsafe { *inst };
     row.b = super::dims::NO_TO;
@@ -4537,6 +5583,22 @@ unsafe extern "C" fn jit_row_fetch_dims(
     // the value goes.
     match unsafe { super::dims::fetch_dims_general(frame, &row) } {
         super::Br::Decline => 1,
+        _ => 0,
+    }
+}
+
+/// For a `$cv[$i][$k]` read row ([`C_DIMSR`]) whose place has exactly
+/// two offsets, each a compiled variable: both slots, each plus one, in
+/// the low and high half (`JitMeta::slot`, passed to
+/// [`jit_row_fetch_dims`] as its word); 0 for any other place.
+fn two_cv_dims(code: &crate::opcode::OpArray, place: u32) -> u32 {
+    use crate::opcode::{Operand, Seg};
+    match code.places.get(place as usize).map(|p| p.segs.as_slice()) {
+        Some([Seg::Dim(Operand::Cv(a)), Seg::Dim(Operand::Cv(b))])
+            if *a < 0xffff && *b < 0xffff =>
+        {
+            (a + 1) | ((b + 1) << 16)
+        }
         _ => 0,
     }
 }
@@ -4722,7 +5784,7 @@ fn plan(
     let mut unfused: Vec<usize> = Vec::new();
     loop {
         let before = unfused.len();
-        match plan_scan(st, code, tape, head, close, &mut unfused) {
+        match plan_scan(st, code, tape, head, close, &mut unfused, None) {
             Some(p) => return Some(p),
             None if unfused.len() > before => {}
             None => return None,
@@ -4737,6 +5799,7 @@ fn plan_scan(
     head: usize,
     close: usize,
     unfused: &mut Vec<usize>,
+    mut audit: Option<&mut Vec<String>>,
 ) -> Option<Plan> {
     macro_rules! rej {
         ($why:expr) => {{
@@ -4748,7 +5811,7 @@ fn plan_scan(
     }
     // `head == close` is a loop of one instruction: the fused
     // step-compare-jump of an empty `for` loop, jumping onto itself.
-    if head > close || close - head + 1 > MAX_REGION {
+    if head > close || (audit.is_none() && close - head + 1 > MAX_REGION) {
         rej!("not a loop or too big");
     }
     let len = close - head + 1;
@@ -4761,10 +5824,23 @@ fn plan_scan(
     // global slots is its rank among them.
     let mut greads = 0u32;
     let mut has_builtin_row = false;
+    let mut has_ucall_row = false;
 
     // Class every instruction; a fused instruction's coverage marks
     // the ops it consumes, exactly as `run_core` skips them.
     let mut i = head;
+    // Audit mode (`exp/jit-cover`): an unsupported row is recorded and
+    // the scan goes on with the next row.
+    macro_rules! skip {
+        ($why:expr) => {{
+            if let Some(a) = audit.as_deref_mut() {
+                a.push(format!("{:?}|{}", tape[i].op, $why));
+                i += 1;
+                continue;
+            }
+            rej!($why)
+        }};
+    }
     let mut last = usize::MAX;
     while i <= close {
         let (c, m, step, call) = if unfused.contains(&i) {
@@ -4780,24 +5856,44 @@ fn plan_scan(
             };
             match classify(st, &row) {
                 Some((c, m)) => (c, m, 1, None),
-                None => rej!(format!("[{i}] step of a split row not whitelisted")),
+                None => skip!(format!("[{i}] step of a split row not whitelisted")),
             }
         } else if tape[i].op == TOp::CallInit {
             if tape[i].k == super::calls::CALL_NEW {
                 // The tape's own `new` instruction, through its handler.
                 let Some((m, step)) = plan_new(code, tape, i) else {
-                    rej!(format!("[{i}] new not a handler row"));
+                    skip!(format!("[{i}] new not a handler row"));
                 };
                 (C_ROW, m, step, None)
             } else if let Some((m, step)) = plan_builtin_row(code, i) {
                 has_builtin_row = true;
                 (C_ROW, m, step, None)
-            } else {
-                let Some(cp) = plan_call(st, code, i) else {
-                    rej!(format!("[{i}] call not inlinable"));
-                };
+            } else if let Some(cp) = plan_call(st, code, i) {
                 let span = cp.span;
                 (C_CALL, JitMeta::default(), span, Some(cp))
+            } else if let Some((m, step)) = ucall_rows_on()
+                .then(|| plan_ucall_row(st, code, &tape[i], i))
+                .flatten()
+            {
+                has_ucall_row = true;
+                (C_ROW, m, step, None)
+            } else if let Some((m, step)) = ucall_rows_on()
+                .then(|| plan_gcall_row(st, code, i))
+                .flatten()
+            {
+                has_ucall_row = true;
+                (C_ROW, m, step, None)
+            } else if let Some((m, c)) = ucall_rows_on()
+                .then(|| plan_split_row(st, code, i))
+                .flatten()
+            {
+                has_ucall_row |= c;
+                (C_ROW, m, 1, None)
+            } else {
+                skip!(format!(
+                    "[{i}] call not inlinable {}",
+                    call_refusal(code, i)
+                ));
             }
         } else if matches!(tape[i].op, TOp::FetchObjProp | TOp::FetchObjPropTo) {
             // A property read never spans: the folded `AssignCv` of a
@@ -4806,32 +5902,32 @@ fn plan_scan(
             // it, mirroring the interpreted fall-through).
             match plan_prop_row(scope, code, &tape[i], C_PROP, plan_prop) {
                 Some((c, m)) => (c, m, 1, None),
-                None => rej!(format!("[{i}] property read not inlinable")),
+                None => skip!(format!("[{i}] property read not inlinable")),
             }
         } else if tape[i].op == TOp::AssignObjProp {
             match plan_prop_row(scope, code, &tape[i], C_PROPW, plan_prop_write) {
                 Some((c, m)) => (c, m, 1, None),
-                None => rej!(format!("[{i}] property write not inlinable")),
+                None => skip!(format!("[{i}] property write not inlinable")),
             }
         } else if tape[i].op == TOp::IncDecObjProp {
             match plan_prop_row(scope, code, &tape[i], C_PROPINC, plan_prop_incdec) {
                 Some((c, m)) => (c, m, 1, None),
-                None => rej!(format!("[{i}] property inc/dec not inlinable")),
+                None => skip!(format!("[{i}] property inc/dec not inlinable")),
             }
         } else if tape[i].op == TOp::IssetObjProp {
             match plan_prop_row(scope, code, &tape[i], C_PROPISSET, plan_prop_isset) {
                 Some((c, m)) => (c, m, 1, None),
-                None => rej!(format!("[{i}] property isset/empty not inlinable")),
+                None => skip!(format!("[{i}] property isset/empty not inlinable")),
             }
         } else if tape[i].op == TOp::AssignOpObjProp {
             match plan_prop_row(scope, code, &tape[i], C_PROPOPA, plan_prop_opa) {
                 Some((c, m)) => (c, m, 1, None),
-                None => rej!(format!("[{i}] property op= not inlinable")),
+                None => skip!(format!("[{i}] property op= not inlinable")),
             }
         } else if tape[i].op == TOp::IncDecStatic {
             match plan_sprop_incdec(st, code, i) {
                 Some(m) => (C_SPROPINC, m, 1, None),
-                None => rej!(format!("[{i}] static property ++/-- not inlinable")),
+                None => skip!(format!("[{i}] static property ++/-- not inlinable")),
             }
         } else if matches!(tape[i].op, TOp::ThisConst | TOp::ThisConstTo) {
             // The row covers the `FetchThis` and the constant read; the
@@ -4839,13 +5935,30 @@ fn plan_scan(
             // a property read.
             match plan_this_const(st, code, i) {
                 Some(m) => (C_CONSTI, m, 2, None),
-                None => rej!(format!("[{i}] $this::NAME not foldable")),
+                None => skip!(format!("[{i}] $this::NAME not foldable")),
             }
+        } else if let Some((m, step, c)) =
+            (tape[i].op == TOp::VmOp && ucall_rows_on() && plan_vm_read(code, i).is_none())
+                .then(|| plan_vm_row(st, code, i))
+                .flatten()
+        {
+            has_ucall_row |= c;
+            (C_ROW, m, step, None)
         } else if tape[i].op == TOp::VmOp {
             // A read through the global scope; any other `VmOp` (a
             // frameless call with its handler) stays the interpreter's.
             let Some((mut m, step)) = plan_vm_read(code, i) else {
-                rej!(format!("[{i}] op with the VM not compiled"));
+                skip!(format!(
+                    "[{i}] op with the VM not compiled {}",
+                    code.ops
+                        .get(i)
+                        .map(|o| format!("{o:?}")
+                            .split([' ', '(', '{'])
+                            .next()
+                            .unwrap_or("")
+                            .to_owned())
+                        .unwrap_or_default()
+                ));
             };
             // The slot holds a scalar or an array right now: the trace
             // reads it itself. Else the tape's read, through its helper.
@@ -4860,23 +5973,24 @@ fn plan_scan(
         } else if tape[i].op == TOp::FetchDimsC {
             // Through the tape's handler; the result temporary is `p`.
             let Ok(t) = u32::try_from(tape[i].p) else {
-                rej!(format!("[{i}] element read's temporary out of range"));
+                skip!(format!("[{i}] element read's temporary out of range"));
             };
             if t >= code.num_tmps {
-                rej!(format!("[{i}] element read's temporary out of range"));
+                skip!(format!("[{i}] element read's temporary out of range"));
             }
             let m = JitMeta {
                 class: C_DIMSR,
                 ka: KI,
                 kb: KI,
                 db: t << SLOT_SHIFT,
+                slot: two_cv_dims(code, tape[i].d),
                 ..JitMeta::default()
             };
             (C_DIMSR, m, 1, None)
         } else if is_dim_row(tape[i].op) {
             match plan_dim(st, code, &tape[i]) {
                 Some((c, m, step)) => (c, m, step, None),
-                None => rej!(format!("[{i}] array row not inlinable")),
+                None => skip!(format!("[{i}] array row not inlinable")),
             }
         } else if matches!(
             tape[i].op,
@@ -4897,7 +6011,27 @@ fn plan_scan(
             // else stays the interpreted row).
             match plan_ext(st, code, i) {
                 Some((c, m)) => (c, m, 1, None),
-                None => rej!(format!("[{i}] spec row not inlinable")),
+                #[allow(clippy::single_match_else)] // the arm's own fallback chain
+                None => match ucall_rows_on()
+                    .then(|| plan_split_row(st, code, i))
+                    .flatten()
+                {
+                    Some((m, c)) => {
+                        has_ucall_row |= c;
+                        (C_ROW, m, 1, None)
+                    }
+                    None => skip!(format!(
+                        "[{i}] spec row not inlinable {}",
+                        code.ops
+                            .get(i)
+                            .map(|o| format!("{o:?}")
+                                .split([' ', '(', '{'])
+                                .next()
+                                .unwrap_or("")
+                                .to_owned())
+                            .unwrap_or_default()
+                    )),
+                },
             }
         } else {
             // No code of the trace's own: the tape's handler, if the row
@@ -4942,8 +6076,29 @@ fn plan_scan(
                 (c, m, step, None)
             } else if let Some((c, m, step)) = plan_extra_row(code, &tape[i]) {
                 (c, m, step, None)
+            } else if let Some((m, c)) = ucall_rows_on()
+                .then(|| plan_split_row(st, code, i))
+                .flatten()
+            {
+                has_ucall_row |= c;
+                (C_ROW, m, 1, None)
+            } else if let Some((m, step, c)) =
+                ucall_rows_on().then(|| plan_vm_row(st, code, i)).flatten()
+            {
+                has_ucall_row |= c;
+                (C_ROW, m, step, None)
             } else {
-                rej!(format!("{:?} not whitelisted", tape[i].op))
+                skip!(format!(
+                    "{:?} not whitelisted {}",
+                    tape[i].op,
+                    code.ops
+                        .get(i)
+                        .map(|o| {
+                            let d = format!("{o:?}");
+                            d.chars().take(40).collect::<String>()
+                        })
+                        .unwrap_or_default()
+                ))
             }
         };
         class[i - head] = c;
@@ -4961,6 +6116,9 @@ fn plan_scan(
         last = i;
         i += step;
     }
+    if audit.is_some() {
+        return None;
+    }
     // The scan must land *on* the close (a fused instruction's coverage
     // may run past it: those slots are outside the loop).
     if last != close {
@@ -4977,6 +6135,24 @@ fn plan_scan(
             "close jumps to {}, not the head",
             jump_target(tape, close)
         ));
+    }
+
+    // A loop whose every row calls the tape's own handler (a `foreach`
+    // step, a row with no code of its own) or is an element write whose key
+    // variable holds a string now (the int code hands such a key to its
+    // helper on every pass) gains nothing compiled: each row is the
+    // handler's call with the trace's register saves around it. Zend
+    // bench's hash2 (`foreach ($h1 as $k => $v) $h2[$k] += $v;`) ran 91.5M
+    // instructions compiled against 88.6M on the tape.
+    let helper_only = (0..len).all(|j| match class[j] {
+        0 | C_JMP | C_ROW | C_ROWBR => true,
+        C_DIMOP => {
+            meta[j].kb == KC && matches!(cv_now(st, meta[j].slot), Some(php_runtime::Value::Str(_)))
+        }
+        _ => false,
+    });
+    if helper_only {
+        rej!("only helper rows");
     }
 
     // Every mid-region jump must land on the head, on a region
@@ -5657,6 +6833,80 @@ fn plan_scan(
         }
     }
 
+    // A user call runs PHP code between two rows, where nothing the trace
+    // checked at its entry may change: no row may rest on what a callee
+    // can reach (a global slot or static property pinned at the entry,
+    // an object's property, an inlined call's `$this`).
+    if has_ucall_row
+        && class.iter().any(|&c| {
+            matches!(
+                c,
+                C_GREAD
+                    | C_SPROP
+                    | C_SPROPW
+                    | C_SPROPISSET
+                    | C_SPROPINC
+                    | C_PROP
+                    | C_PROPW
+                    | C_PROPINC
+                    | C_PROPISSET
+                    | C_PROPOPA
+                    | C_CALL
+            )
+        })
+    {
+        rej!("a user call with rows a callee could invalidate");
+    }
+
+    // The re-entry points after the user-call rows (x86-64: the prologue's
+    // entry dispatch is in its emitter only).
+    let mut resume: Vec<usize> = Vec::new();
+    if cfg!(target_arch = "x86_64") && has_ucall_row && reenter_on() {
+        let ucall = jit_row_ucall as *const () as usize;
+        for j in 0..len {
+            if class[j] == C_ROW && usize::try_from(meta[j].lit_a).is_ok_and(|a| a == ucall) {
+                let r = j + span[j] as usize;
+                if r < len && class[r] != 0 {
+                    resume.push(head + r);
+                    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+                    // the leaked site's address
+                    // SAFETY: `lit_b` of a user-call row is its leaked
+                    // `UserSite` (`plan_ucall_row`).
+                    unsafe { &*(meta[j].lit_b as usize as *const UserSite) }
+                        .resumable
+                        .set(true);
+                }
+            }
+        }
+    }
+
+    if debug_on() && has_ucall_row {
+        eprintln!("jit:   ucall rows, resume at {resume:?}");
+    }
+    // Calls the interpreter makes cheaper than a trace does: worth it only
+    // with enough of the region running as machine code of its own (not a
+    // handler call: `C_ROW`, `C_ROWBR`) per call row.
+    if has_ucall_row && ucall_mode() == 1 {
+        let ucall = jit_row_ucall as *const () as usize;
+        let gcall = jit_row_gcall as *const () as usize;
+        let docall = jit_row_docall as *const () as usize;
+        let calls = (0..len)
+            .filter(|&j| {
+                class[j] == C_ROW
+                    && usize::try_from(meta[j].lit_a)
+                        .is_ok_and(|a| a == ucall || a == gcall || a == docall)
+            })
+            .count();
+        let native = class
+            .iter()
+            .filter(|&&c| c != 0 && c != C_ROW && c != C_ROWBR && c != C_NOP)
+            .count();
+        if native < UCALL_MIN_NATIVE * calls {
+            rej!(format!(
+                "{calls} user call(s) with only {native} native rows"
+            ));
+        }
+    }
     guards.sort_by_key(|g| (g.base, g.off));
     // A pinned cell or constant fold is only as fresh as the runtime
     // caches that produced it; the prologue's version guard covers the
@@ -5665,6 +6915,7 @@ fn plan_scan(
     // site's cache test, `strs::frameless_quick_known`).
     let known = super::strs::frameless_quick_known as *const () as usize;
     let version_guard = has_builtin_row
+        || has_ucall_row
         || class
             .iter()
             .any(|&c| matches!(c, C_SPROP | C_SPROPW | C_SPROPISSET | C_SPROPINC | C_CONSTI))
@@ -5678,6 +6929,7 @@ fn plan_scan(
         meta,
         guards,
         entries,
+        resume,
         span,
         calls,
         has_calls,
@@ -6128,6 +7380,10 @@ fn plan_call(st: &St, code: &crate::opcode::Code, init: usize) -> Option<CallPla
         tmps: std::ptr::null_mut(),
         lits: uf.code.literals.as_ptr().cast(),
         f: std::ptr::null_mut(),
+        vm: std::ptr::null_mut(),
+        poll: std::ptr::null(),
+        prep: std::ptr::null_mut(),
+        tbase: std::ptr::null(),
     };
     let ncvs = uf.code.cv_names.len();
     let nt = uf.code.num_tmps as usize;
@@ -6676,6 +7932,28 @@ const REX: u8 = 0x40; // a REX prefix without W (the bits below need it)
 const REX_R: u8 = 0x04;
 const REX_B: u8 = 0x01;
 
+/// The entry trampoline ([`Emitter::emit`]): `push rbx; push rbp; push
+/// r12; push r13; sub rsp, 8; call <the trace, right after>; add rsp, 8;
+/// pop r13; pop r12; pop rbp; pop rbx; ret`.
+#[rustfmt::skip]
+const TRAMPOLINE: [u8; 26] = [
+    0x53, 0x55, 0x41, 0x54, 0x41, 0x55,
+    0x48, 0x83, 0xEC, 0x08,
+    0xE8, 11, 0, 0, 0,
+    0x48, 0x83, 0xC4, 0x08,
+    0x41, 0x5D, 0x41, 0x5C, 0x5D, 0x5B, 0xC3,
+];
+
+/// What a helper call ends with: `pop r8`, then the bases back from their
+/// callee-saved mirrors (`mov rdi, rbx; mov rsi, rbp; mov r10, r12; mov
+/// r11, r13`).
+#[rustfmt::skip]
+const HELPER_RESTORE: [u8; 14] = [
+    0x41, 0x58,
+    0x48, 0x89, 0xDF, 0x48, 0x89, 0xEE,
+    0x4D, 0x89, 0xE2, 0x4D, 0x89, 0xEB,
+];
+
 impl Emitter {
     fn put(&mut self, b: &[u8]) {
         self.code.extend_from_slice(b);
@@ -7127,7 +8405,7 @@ impl Emitter {
                 self.emit_helper(
                     jit_row_fetch_dims as *const () as usize,
                     [HArg::Frame, row, HArg::Null],
-                    0,
+                    m.slot,
                     Target::Side(i),
                 );
                 self.put(&[0x41, 0x80, 0x3B, 0x00]); // cmp byte [r11], 0
@@ -8667,8 +9945,9 @@ impl Emitter {
     /// [`Emitter::emit_helper`]'s call alone: what the helper returned is
     /// in `eax`.
     fn emit_helper_call(&mut self, helper: usize, args: [HArg; 3], word: u32) {
-        // push rdi; push rsi; push r8; push r10; push r11
-        self.put(&[0x57, 0x56, 0x41, 0x50, 0x41, 0x52, 0x41, 0x53]);
+        // push r8 (the count: the one base that changes; one push keeps
+        // the stack on the call boundary as the trampoline left it).
+        self.put(&[0x41, 0x50]);
         self.helper_arg(0, args[0]);
         self.helper_arg(1, args[1]);
         self.helper_arg(2, args[2]);
@@ -8677,8 +9956,7 @@ impl Emitter {
         self.mov_ecx(word); // the fourth argument
         self.movabs_rax(helper as i64);
         self.put(&[0xFF, 0xD0]); // call rax
-                                 // pop r11; pop r10; pop r8; pop rsi; pop rdi
-        self.put(&[0x41, 0x5B, 0x41, 0x5A, 0x41, 0x58, 0x5E, 0x5F]);
+        self.put(&HELPER_RESTORE);
         if self.plan.has_calls {
             self.movabs_rdx(self.scratch);
         }
@@ -9306,11 +10584,24 @@ impl Emitter {
     }
 
     /// Emit the whole region (branches still need `resolve`).
+    #[allow(clippy::too_many_lines)] // the prologue, then the rows' loop
     fn emit(&mut self) {
+        // The trampoline every entry goes through: it saves the
+        // callee-saved registers the trace mirrors its bases in (`rbx`
+        // the variables, `rbp` the temporaries, `r12` the frame, `r13` the
+        // poll address), keeps the stack 8 bytes off the call boundary as
+        // the trace expects it (four pushes and `sub rsp, 8`), calls the
+        // trace, and restores them around its return value (`rax:rdx`).
+        // A helper call then restores the bases from the mirrors instead
+        // of saving them around itself.
+        self.put(&TRAMPOLINE);
         // Prologue, run once per compiled call: the poll address, the
         // iteration counter, and the entry guards (all exit at the
         // head so the interpreted step decides what to do instead).
+        self.put(&[REX_W, 0x89, 0xFB]); // mov rbx, rdi
+        self.put(&[REX_W, 0x89, 0xF5]); // mov rbp, rsi
         self.movabs(false, crate::interrupt::jit_poll_addr() as i64);
+        self.put(&[REX_W | REX_R | REX_B, 0x89, 0xDD]); // mov r13, r11
         self.put(&[REX | REX_R | REX_B, 0x31, 0xC0]); // xor r8d, r8d
         for k in 0..self.plan.guards.len() {
             let g = self.plan.guards[k];
@@ -9350,6 +10641,7 @@ impl Emitter {
             // source `rdx`). `4C 89 D2` would be the `89` form,
             // which moves the *other* way (`mov rdx, r10`).
             self.put(&[REX_W | REX_R, 0x8B, 0xD2]);
+            self.put(&[REX_W | REX_R | REX_B, 0x89, 0xD4]); // mov r12, r10
         }
         // With inlined calls in the region: the scratch buffer base in
         // `rdx` (every `KR` offset is relative to it) and the function-
@@ -9396,6 +10688,16 @@ impl Emitter {
                 n,
                 Target::Stub(self.plan.head),
             );
+        }
+        // A re-entry ([`reenter`]): the entry argument (`rcx`, untouched
+        // by the prologue: a plan with resume rows has no global-slot
+        // helper call) names the resume row, entered once the guards
+        // above held.
+        for k in 0..self.plan.resume.len() {
+            let r = self.plan.resume[k];
+            self.put(&[0x81, 0xF9]); // cmp ecx, imm32
+            self.put(&u32::try_from(r).unwrap_or(u32::MAX).to_le_bytes());
+            self.jcc(0x84, Target::Label(r)); // je
         }
         // The head: per-iteration interrupt poll and iteration cap,
         // both exiting at the head (the interpreter then runs one
@@ -9961,6 +11263,10 @@ fn plan_native_in(
         tmps: std::ptr::null_mut(),
         lits: code.literals.as_ptr().cast(),
         f: std::ptr::null_mut(),
+        vm: std::ptr::null_mut(),
+        poll: std::ptr::null(),
+        prep: std::ptr::null_mut(),
+        tbase: std::ptr::null(),
     };
     // Decode every op the function can reach from its first op after the
     // `RECV`s of its parameters (all of them are passed).
@@ -10126,6 +11432,7 @@ fn emit_native(plan: &NPlan) -> (Vec<u8>, usize) {
         meta: Vec::new(),
         guards: Vec::new(),
         entries: Vec::new(),
+        resume: Vec::new(),
         span: Vec::new(),
         calls: Vec::new(),
         has_calls: false,
@@ -10529,7 +11836,10 @@ fn mmap_scratch(total: usize) -> Option<*mut u8> {
 
 /// The compiled entry: `fn(cvs, tmps, frame) -> resume index` (the frame
 /// pointer is only read by `$this` receiver guards; others ignore it).
-type LoopFn = unsafe extern "C" fn(*mut u8, *mut u8, *mut u8) -> TraceRet;
+/// The compiled loop: the frame's variable and temporary bases, the
+/// frame, and the entry (0: the head; else the instruction index of a
+/// resume row, [`Plan::resume`], entered after the entry guards).
+type LoopFn = unsafe extern "C" fn(*mut u8, *mut u8, *mut u8, u64) -> TraceRet;
 
 /// What a compiled loop returns (`rax` and `rdx`, the two-word return of
 /// the C ABI): `r`, where to resume - negative for "disarm this trace
@@ -10942,11 +12252,12 @@ unsafe fn back_edge_slow(
             }
         }
         ctx.poll_row.set(std::ptr::null());
+        CUR_TRACE.with(|t| t.set((c, idx, ctx.tbase as usize)));
         // SAFETY: `f` is the trace's code (above), called with the slot
         // bases of the frame it was compiled for; the region only touches
         // the frame's slots, and exits leave them exactly as an
         // interpreted run would.
-        let ret = unsafe { f(st.cvs, st.tmps, st.f.cast::<u8>()) };
+        let ret = unsafe { f(st.cvs, st.tmps, st.f.cast::<u8>(), 0) };
         let r = ret.r;
         if debug_on() {
             static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -11028,7 +12339,9 @@ unsafe fn back_edge_slow(
         // SAFETY: the counters cover the whole tape, and the context is
         // alive (tested above).
         let exits = unsafe { &*ctx.jcnt.get().add(idx) };
-        if ret.iters == 1 {
+        // (A trace that left to have a call made, to be entered again
+        // after it, [`REENTER`], did its iteration's work so far.)
+        if ret.iters == 1 && !reenter_pending() {
             if exits.fetch_add(1, Ordering::Relaxed) + 1 >= UNPRODUCTIVE_LIMIT {
                 if debug_on() {
                     eprintln!(
@@ -11368,6 +12681,113 @@ fn plan_prop_row(
     plan_extra_row(code, inst).map(|(c, m, _)| (c, m))
 }
 
+/// Whether the coverage audit runs (`BUZZS_JIT_COVER=1`): read once per
+/// frame switch, before anything is formatted for it.
+#[allow(dead_code)] // the audit's hook in `run_tape` is not wired in here
+#[inline]
+pub(super) fn cover_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BUZZS_JIT_COVER").is_some_and(|v| v == "1"))
+}
+
+/// [`cover_audit`] of the running frame's function, named
+/// `<name>@<ops>` (kept out of `run_tape`'s code).
+#[allow(dead_code)] // the audit's hook in `run_tape` is not wired in here
+#[cold]
+#[inline(never)]
+pub(super) fn cover_frame(st: &St, code: &crate::opcode::Code, tape: &[Inst]) {
+    // SAFETY: `st.f` is the running frame.
+    if let Some(uf) = unsafe { &*st.f }.ufunc() {
+        let name = format!("{}@{}", uf.name.to_string_lossy(), code.ops.len());
+        cover_audit(st, code, tape, &name);
+    }
+}
+
+/// `exp/jit-cover`: with `BUZZS_JIT_COVER=1`, each function's tape is
+/// scanned once, on its 50th entry, as one region from its first row to
+/// its last, and the rows the trace planner has no code for are printed
+/// (`cover|<name>|<rows>|<op>|<reason>`, or `cover-ok|<name>|<rows>`);
+/// `cover-hot|<name>|<n>` at 1,000 and 10,000 entries.
+pub(super) fn cover_audit(st: &St, code: &crate::opcode::Code, tape: &[Inst], name: &str) {
+    thread_local! {
+        static SEEN: std::cell::RefCell<HashMap<usize, u32>> = std::cell::RefCell::new(HashMap::new());
+    }
+    if !cover_on() {
+        return;
+    }
+    // The tape of this op array (one row per op and the sentinel): the
+    // hook's `tape` is not refreshed on every frame switch.
+    if tape.len() != code.ops.len() + 1 {
+        return;
+    }
+    let key = std::ptr::from_ref(code) as usize;
+    let n = SEEN.with(|s| {
+        let mut s = s.borrow_mut();
+        let e = s.entry(key).or_insert(0);
+        *e += 1;
+        *e
+    });
+    if n == 1000 || n == 10000 {
+        eprintln!("cover-hot|{name}|{n}");
+    }
+    if n != 50 || tape.len() < 2 {
+        return;
+    }
+    let close = tape.len() - 2;
+    let mut out = Vec::new();
+    let _ = plan_scan(st, code, tape, 0, close, &mut Vec::new(), Some(&mut out));
+    // Parameter receipt and the return leave the region by design.
+    let bad: Vec<&String> = out
+        .iter()
+        .filter(|r| !(r.starts_with("Exit|") || r.contains("Recv")))
+        .collect();
+    if bad.is_empty() {
+        eprintln!("cover-ok|{name}|{}", tape.len());
+    }
+    for r in bad {
+        eprintln!("cover|{name}|{}|{r}", tape.len());
+    }
+}
+
+/// Why a call at op `i` got no row, for the coverage audit: the init op,
+/// the callee kind its cache holds, and the first op between it and its
+/// `DoCall` that is no plain value send.
+fn call_refusal(code: &crate::opcode::Code, i: usize) -> String {
+    let name = |o: Option<&Op>| {
+        o.map(|o| {
+            format!("{o:?}")
+                .split([' ', '(', '{'])
+                .next()
+                .unwrap_or("")
+                .to_owned()
+        })
+        .unwrap_or_default()
+    };
+    let init = name(code.ops.get(i));
+    let callee = match code.ops.get(i) {
+        Some(Op::InitFCall { .. }) => match super::calls::fcall_callee(code, i) {
+            Some(Func::User(_)) => "user",
+            Some(Func::Builtin(_)) => "builtin",
+            _ => "uncached",
+        },
+        _ => "-",
+    };
+    let mut ci = i + 1;
+    let mut n = 0;
+    let shape = loop {
+        match code.ops.get(ci) {
+            Some(Op::Send {
+                src: ArgSrc::Val(_) | ArgSrc::Place(_),
+            }) => n += 1,
+            Some(Op::Send { .. }) => break "send-other".to_owned(),
+            Some(Op::DoCall { .. }) => break format!("args{}", n.min(4)),
+            o => break format!("split:{}", name(o)),
+        }
+        ci += 1;
+    };
+    format!("{init}/{callee}/{shape}")
+}
+
 #[cfg(test)]
 mod layout_tests {
     use super::*;
@@ -11468,6 +12888,7 @@ mod layout_tests {
             meta: vec![m],
             guards: Vec::new(),
             entries: Vec::new(),
+            resume: Vec::new(),
             span: vec![1],
             calls: Vec::new(),
             has_calls: false,
@@ -11525,7 +12946,7 @@ mod layout_tests {
         want.put(&[0x0F, 0x85, 0, 0, 0, 0]); // jne to the poll exit
         assert_eq!(em.code, want.code);
         // The rows a handler row is planned for, by what they leave behind.
-        let code = crate::opcode::OpArray::default();
+        let code = crate::opcode::Code::new(crate::opcode::OpArray::default());
         let strlen = Inst {
             c: 0x40,
             ..Inst::plain(TOp::StrlenC)
@@ -11547,14 +12968,26 @@ mod layout_tests {
         let (_, m, _) = plan_row(&code, 0, &cmp).expect("a handler row");
         assert_eq!((m.db, m.arith), (0x50, ROW_BOOL));
         assert!(plan_row(&code, 0, &Inst::plain(TOp::Jmp)).is_none());
+        // `$cv = $cv2`: the handler writes the variable; it declines
+        // whatever a release could run a destructor for, so no poll.
+        let copy = Inst {
+            a: 0x30,
+            b: 0x10,
+            ..Inst::plain(TOp::AssignC)
+        };
+        let (class, m, step) = plan_row(&code, 0, &copy).expect("a handler row");
+        assert_eq!(
+            (class, step, m.db, m.lit_c, m.inc),
+            (C_ROW, 1, NO_DST, 0x30, false)
+        );
         // (A frameless call's row needs its op.)
         assert!(plan_row(&code, 0, &Inst::plain(TOp::FramelessQ)).is_none());
         // The generic rows: the result temporary and what it holds, a
         // consumed operand, and nothing for a temporary outside the frame.
-        let code = crate::opcode::OpArray {
+        let code = crate::opcode::Code::new(crate::opcode::OpArray {
             num_tmps: 4,
             ..crate::opcode::OpArray::default()
-        };
+        });
         let cast = Inst {
             k: 1,
             a: 2,
@@ -11985,6 +13418,7 @@ mod layout_tests {
                 meta: Vec::new(),
                 guards: Vec::new(),
                 entries: Vec::new(),
+                resume: Vec::new(),
                 span: Vec::new(),
                 calls: Vec::new(),
                 has_calls: false,
@@ -12566,7 +14000,7 @@ mod layout_tests {
         );
         #[rustfmt::skip]
         let want: Vec<u8> = vec![
-            0x57, 0x56, 0x41, 0x50, 0x41, 0x52, 0x41, 0x53, // push rdi, rsi, r8, r10, r11
+            0x41, 0x50,                                     // push r8
             0x48, 0x8D, 0x87, 0x10, 0, 0, 0,                // lea rax, [rdi + 0x10]
             0x31, 0xC9,                                     // xor ecx, ecx
             0x48, 0x8D, 0x96, 0x20, 0, 0, 0,                // lea rdx, [rsi + 0x20]
@@ -12575,7 +14009,9 @@ mod layout_tests {
             0xB9, 7, 0, 0, 0,                               // mov ecx, 7
             0x48, 0xB8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, // movabs rax
             0xFF, 0xD0,                                     // call rax
-            0x41, 0x5B, 0x41, 0x5A, 0x41, 0x58, 0x5E, 0x5F, // pop r11, r10, r8, rsi, rdi
+            0x41, 0x58,                                     // pop r8
+            0x48, 0x89, 0xDF, 0x48, 0x89, 0xEE,             // mov rdi, rbx; mov rsi, rbp
+            0x4D, 0x89, 0xE2, 0x4D, 0x89, 0xEB,             // mov r10, r12; mov r11, r13
             0x85, 0xC0,                                     // test eax, eax
             0x0F, 0x85, 0, 0, 0, 0,                         // jnz (patched by `resolve`)
         ];

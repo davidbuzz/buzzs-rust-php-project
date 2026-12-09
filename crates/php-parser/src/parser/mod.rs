@@ -44,7 +44,11 @@ pub struct ParseOptions {
 }
 
 /// Result type of parser functions.
-pub(crate) type PResult<T> = Result<T, ParseError>;
+/// The parser's result: the error boxed, so that `PResult<()>` is one
+/// register and `PResult<Expr>` no larger than an `Expr` (a 64-byte error
+/// inline made every `Ok` go through memory: the parse of the files
+/// Laravel's tests include took 0.8% more).
+pub(crate) type PResult<T> = Result<T, Box<ParseError>>;
 
 /// A token with its semantic value.
 ///
@@ -191,13 +195,37 @@ impl<'a> Lookahead<'a> {
         self.len += 1;
     }
 
+    /// [`Self::push_fields`] into an empty ring: the slot is the head's,
+    /// with no room to check.
+    #[inline(always)]
+    fn push_fields_front(
+        &mut self,
+        kind: TokenKind,
+        end_line: u32,
+        span: Span,
+        value: Option<TokenValue>,
+        text: &'a [u8],
+    ) {
+        debug_assert_eq!(self.len, 0);
+        let slot = &mut self.slots[self.head & RING];
+        slot.kind = kind;
+        slot.end_line = end_line;
+        slot.span = span;
+        // SAFETY: valid fields of `slot`, a free one (see `push_fields`),
+        // whose `None`s own nothing.
+        unsafe { std::ptr::write(&raw mut slot.value, value) };
+        slot.text = text;
+        debug_assert!(slot.extra.is_none());
+        self.len = 1;
+    }
+
     /// Takes the first token out.
     #[inline(always)]
     fn pop_front(&mut self) -> Option<Tok<'a>> {
         if self.len == 0 {
             return None;
         }
-        let slot = &mut self.slots[self.head];
+        let slot = &mut self.slots[self.head & RING];
         // SAFETY: a live slot holds a valid token, moved out here; its
         // owning fields are then cleared without a drop (the token owns
         // them now), so the slot owns nothing, as a free slot must (it is
@@ -221,7 +249,7 @@ impl<'a> Lookahead<'a> {
         if self.len == 0 {
             return;
         }
-        let slot = &mut self.slots[self.head];
+        let slot = &mut self.slots[self.head & RING];
         if slot.value.is_some() || slot.extra.is_some() {
             *slot = Tok::empty();
         }
@@ -239,7 +267,7 @@ impl<'a> Lookahead<'a> {
     /// The first token's slot: the token when the ring is not empty.
     #[inline(always)]
     fn first(&self) -> &Tok<'a> {
-        &self.slots[self.head]
+        &self.slots[self.head & RING]
     }
 
     /// The `i`th token (0 = the first); `None` past the filled ones.
@@ -330,12 +358,16 @@ pub(crate) struct Parser<'a> {
 
 /// A scratch list from `pool` for a list being parsed, to be finished by
 /// [`exact`].
+///
+/// A parser's pools start empty, so a new list starts with room for 16
+/// elements rather than growing from 4 by copying.
 pub(crate) fn scratch<T>(pool: &mut Vec<Vec<T>>) -> Vec<T> {
-    pool.pop().unwrap_or_default()
+    pool.pop().unwrap_or_else(|| Vec::with_capacity(16))
 }
 
 /// The list in `buf` moved into one allocation of exactly its length,
-/// `buf` back to `pool` (unless it grew large). The AST of a large file is
+/// `buf` back to `pool` (unless it grew very large: a large array literal
+/// keeps its room for the next one, which then does not regrow). The AST of a large file is
 /// held whole while it compiles, so its lists keep no spare room; parsed
 /// into a `Vec` and shrunk, each list was allocated twice (a `Vec`'s first
 /// allocation holds four elements, `shrink_to_fit` reallocated it).
@@ -343,7 +375,7 @@ pub(crate) fn exact<T>(pool: &mut Vec<Vec<T>>, mut buf: Vec<T>) -> Vec<T> {
     // Collected, not taken: the new list is allocated at its length.
     #[allow(clippy::drain_collect)]
     let out: Vec<T> = buf.drain(..).collect();
-    if buf.capacity() <= 64 {
+    if buf.capacity() <= 1024 {
         pool.push(buf);
     }
     out
@@ -405,33 +437,67 @@ impl<'a> Parser<'a> {
     /// its 80 bytes a token).
     #[inline(always)]
     #[allow(clippy::inline_always)] // once per token, in `front_slow` and `fill_slow`
-    fn push_lexed(&mut self) {
-        if let (false, Some(src)) = (self.lexer_stopped, self.plain_src) {
-            let kind = self.lexer.next_kind();
-            if self.lexer.warnings().is_empty()
-                && !matches!(
-                    kind,
-                    TokenKind::Whitespace
-                        | TokenKind::Comment
-                        | TokenKind::OpenTag
-                        | TokenKind::DocComment
-                        | TokenKind::Error
-                )
-            {
-                let t = self.lexer.last_token();
-                if let Some(text) = src.get(t.span.lo()..t.span.hi()) {
-                    let value = self.lexer.take_value();
-                    // Written field by field into the free slot (a whole
-                    // token built first was then copied there, 72 bytes).
-                    self.buf.push_fields(kind, t.end_line, t.span, value, text);
-                    return;
-                }
-            }
-            let tok = self.lex_from(Some(self.lexer.last_token()));
-            self.buf.push_back(tok);
-            return;
+    /// Returns the kind of a token built in its slot that way (which has
+    /// no doc comment), `None` for one built by [`Self::lex_from`].
+    ///
+    /// `front`: the buffer is empty (from `front_slow`), so the token goes
+    /// to the front slot (a constant at each call, folded away).
+    fn push_lexed(&mut self, front: bool) -> Option<TokenKind> {
+        if self.lexer_stopped || self.plain_src.is_none() {
+            self.push_lexed_slow(false);
+            return None;
         }
-        let tok = self.lex_one();
+        // Only `self` is live across the scan (the source is read again
+        // after it): the caller saves no more registers than that.
+        let kind = self.lexer.next_kind();
+        if self.lexer.warnings().is_empty()
+            && !matches!(
+                kind,
+                TokenKind::Whitespace
+                    | TokenKind::Comment
+                    | TokenKind::OpenTag
+                    | TokenKind::DocComment
+                    | TokenKind::Error
+            )
+        {
+            let t = self.lexer.last_token();
+            if let Some(text) = self
+                .plain_src
+                .and_then(|src| src.get(t.span.lo()..t.span.hi()))
+            {
+                // (Most tokens have no value: its tag tested before a
+                // take, which copies all of it.)
+                let value = if self.lexer.has_value() {
+                    self.lexer.take_value()
+                } else {
+                    None
+                };
+                // Written field by field into the free slot (a whole
+                // token built first was then copied there, 72 bytes).
+                if front {
+                    self.buf
+                        .push_fields_front(kind, t.end_line, t.span, value, text);
+                } else {
+                    self.buf.push_fields(kind, t.end_line, t.span, value, text);
+                }
+                return Some(kind);
+            }
+        }
+        self.push_lexed_slow(true);
+        None
+    }
+
+    /// [`Self::push_lexed`] of a token built by [`Self::lex_from`]: from
+    /// the token just scanned when `scanned`. Out of line, so that the
+    /// common path keeps few registers.
+    #[cold]
+    #[inline(never)]
+    fn push_lexed_slow(&mut self, scanned: bool) {
+        let tok = if scanned {
+            self.lex_from(Some(self.lexer.last_token()))
+        } else {
+            self.lex_one()
+        };
         self.buf.push_back(tok);
     }
 
@@ -526,7 +592,7 @@ impl<'a> Parser<'a> {
     #[inline(never)]
     fn fill_slow(&mut self, n: usize) {
         while self.buf.len() <= n {
-            self.push_lexed();
+            let _ = self.push_lexed(false);
         }
     }
 
@@ -552,7 +618,29 @@ impl<'a> Parser<'a> {
         // The next token scanned here (the common case, nothing looked
         // ahead), not through `fill_slow`: one call less per token.
         if self.buf.is_empty() {
-            self.push_lexed();
+            if let Some(kind) = self.push_lexed(true) {
+                // Built in the front slot just now, without a doc comment:
+                // only its kind to note (`front_applied` is false here, as
+                // the buffer was empty).
+                self.front_applied = true;
+                self.front_kind = kind;
+                if kind == TokenKind::RBrace {
+                    self.doc_comment = None;
+                }
+                return;
+            }
+        }
+        self.front_apply();
+    }
+
+    /// The rest of [`Self::front_slow`]: a token looked ahead or built by
+    /// [`Self::lex_from`] (which may carry a doc comment) becomes the
+    /// front one.
+    #[cold]
+    #[inline(never)]
+    fn front_apply(&mut self) {
+        if self.buf.is_empty() {
+            let _ = self.push_lexed(false);
         }
         if !self.front_applied {
             self.front_applied = true;
@@ -680,12 +768,13 @@ impl<'a> Parser<'a> {
 
     /// A syntax error at the current token, with bison's expected-token
     /// list (only printed when it has 1 to 4 entries).
-    pub fn unexpected(&mut self, expected: &[TokenKind]) -> ParseError {
+    #[allow(clippy::unnecessary_box_returns)] // the error side of `PResult`, boxed
+    pub fn unexpected(&mut self, expected: &[TokenKind]) -> Box<ParseError> {
         self.front();
         let tok = self.buf[0].clone();
         if tok.kind == TokenKind::Error {
             if let Some(e) = &self.lex_error {
-                return ParseError::parse(e.message.clone(), e.line);
+                return Box::new(ParseError::parse(e.message.clone(), e.line));
             }
         }
         let text = &self.lexer.source()[tok.span.lo()..tok.span.hi()];
@@ -694,7 +783,10 @@ impl<'a> Parser<'a> {
         } else {
             expected
         };
-        ParseError::parse(syntax_error_message(tok.kind, text, expected), tok.end_line)
+        Box::new(ParseError::parse(
+            syntax_error_message(tok.kind, text, expected),
+            tok.end_line,
+        ))
     }
 
     // ---- helpers ---------------------------------------------------------
@@ -719,10 +811,10 @@ impl<'a> Parser<'a> {
     pub fn ident_checked(&mut self, tok: &Tok<'a>) -> PResult<Ident> {
         if tok.text() == b"<?=" {
             let line = self.cur().end_line;
-            return Err(ParseError::parse(
+            return Err(Box::new(ParseError::parse(
                 "Cannot use \"<?=\" as an identifier",
                 line,
-            ));
+            )));
         }
         if tok.kind != TokenKind::String {
             self.record_identifier(tok.span.lo());
@@ -769,12 +861,13 @@ impl<'a> Parser<'a> {
     /// [`Self::enter`] past the limit: the error, out of line.
     #[cold]
     #[inline(never)]
-    fn enter_failed(&mut self, low_stack: bool) -> ParseError {
+    #[allow(clippy::unnecessary_box_returns)] // the error side of `PResult`, boxed
+    fn enter_failed(&mut self, low_stack: bool) -> Box<ParseError> {
         {
             self.stack_exhausted |= low_stack && self.depth <= MAX_DEPTH;
             let line = self.cur().end_line;
             self.depth -= 1;
-            ParseError::parse("memory exhausted", line)
+            Box::new(ParseError::parse("memory exhausted", line))
         }
     }
 
@@ -834,7 +927,7 @@ fn parse_program_inner(p: &mut Parser<'_>) -> Result<Program, ParseError> {
         }
         Err(mut e) => {
             e.warnings = std::mem::take(&mut p.warnings);
-            Err(e)
+            Err(*e)
         }
     }
 }

@@ -148,6 +148,10 @@ pub struct OptContext<'a> {
     /// made, written or freed ([`fold_local_objects`]). `None`: only
     /// `stdClass` is known to.
     pub plain_class: Option<ClassCheck<'a>>,
+    /// Temporaries whose lifetimes do not overlap share slots after the
+    /// passes ([`compact::share_tmps`]): off where opcache dumps the ops,
+    /// which renumbers the compiler's temporaries as php-src does.
+    pub share_tmps: bool,
 }
 
 /// [`OptContext::plain_class`].
@@ -509,6 +513,11 @@ pub fn optimize_op_array_with(op_array: &mut OpArray, level: u32, ctx: &OptConte
     if (level & (PASS_6 | PASS_8)) != 0 && (level & PASS_14) != 0 {
         fold_local_objects(op_array, level, ctx);
     }
+    // After every pass (they read a temporary as defined once), before
+    // specialisation (whose ops `compact::apply_tmp_map` does not know).
+    if ctx.share_tmps && (level & PASS_9) != 0 {
+        compact::share_tmps(op_array);
+    }
     // (The tail of the rounds' function: specialisation.)
     finish_optimized(op_array);
 }
@@ -618,7 +627,7 @@ pub fn optimize_unit(unit: &mut CompiledUnit, level: u32) {
         // so `get_mut` succeeding proves nothing about frames. This runs
         // before any frame can borrow the unit's code.
         debug_assert!(!crate::vm::code_is_borrowed(Rc::as_ptr(&user_fn.code)));
-        if let Some(code) = Rc::get_mut(&mut user_fn.code).and_then(Code::data_mut) {
+        if let Some(mut code) = Rc::get_mut(&mut user_fn.code).and_then(Code::data_mut) {
             let ctx = OptContext {
                 is_main: true,
                 bound_cvs: &[],
@@ -629,8 +638,9 @@ pub fn optimize_unit(unit: &mut CompiledUnit, level: u32) {
                 known: None,
                 inline: None,
                 plain_class: None,
+                share_tmps: false,
             };
-            optimize_op_array_with(code, level & !PASS_13, &ctx);
+            optimize_op_array_with(&mut code, level & !PASS_13, &ctx);
         }
     }
 }
@@ -1508,7 +1518,7 @@ mod tests {
         );
         let code = find_code(&unit, named(b"foo"));
         let mut fetches = 0;
-        for op in &code.ops {
+        for op in code.ops.iter() {
             if let Op::FeFetch { val, key, .. } = op {
                 fetches += 1;
                 assert!(*val < code.num_tmps, "value tmp {val} out of range");

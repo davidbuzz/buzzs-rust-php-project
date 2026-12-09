@@ -928,6 +928,7 @@ impl Vm {
             ct_constants: Some(self.ct_constants()),
             stack_limit: None,
             user_opcodes: Vec::new(),
+            dumped: dump_level.is_some(),
             optimization_level: dump_level.unwrap_or(0),
         };
         let compiled = crate::compiler::compile(&program, Rc::from(src), opts);

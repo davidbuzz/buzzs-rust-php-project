@@ -285,9 +285,7 @@ pub(crate) fn active_function(vm: &Vm) -> Option<String> {
             _ => name,
         });
     }
-    vm.frames
-        .iter()
-        .rev()
+    vm.walk_frames()
         .find(|f| f.kind() == FrameKind::Builtin)
         .and_then(|f| {
             let n = f.builtin_name().cloned()?;
@@ -521,9 +519,7 @@ pub(crate) fn type_name(v: &Value) -> String {
 /// `ZEND_ARG_USES_STRICT_TYPES()`: whether the code calling the running
 /// builtin (the innermost non-builtin frame) declares `strict_types=1`.
 pub(crate) fn caller_strict(vm: &Vm) -> bool {
-    vm.frames
-        .iter()
-        .rev()
+    vm.walk_frames()
         .find(|f| f.kind() != FrameKind::Builtin)
         .is_some_and(|f| f.code().strict_types)
 }

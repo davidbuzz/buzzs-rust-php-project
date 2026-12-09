@@ -499,7 +499,7 @@ impl<'r, 'a> Decoder<'r, 'a> {
             units.push(Rc::new(self.unit()?));
         }
         let n = self.r.count()?;
-        let mut halt_offsets = HashMap::new();
+        let mut halt_offsets = HashMap::default();
         for _ in 0..n {
             let file = self.r.zstr()?;
             halt_offsets.insert(file, self.r.i64()?);
@@ -517,7 +517,7 @@ impl<'r, 'a> Decoder<'r, 'a> {
             aliases,
             units,
             halt_offsets,
-            parsed_sources: HashMap::new(),
+            parsed_sources: HashMap::default(),
             info: Rc::new(info),
         })
     }
@@ -646,7 +646,7 @@ impl<'r, 'a> Decoder<'r, 'a> {
         }
         let f = Rc::new(UserFunction {
             name: self.r.zstr()?,
-            params: self.params()?,
+            params: Rc::new(self.params()?),
             required: self.r.u32()?,
             return_type: Option::decode(self.r)?,
             flags: self.r.u32()?,
@@ -736,8 +736,10 @@ impl<'r, 'a> Decoder<'r, 'a> {
         let n = self.r.count()?;
         let mut methods = prealloc(n);
         for _ in 0..n {
+            let name = self.r.zstr()?;
             methods.push(MethodDecl {
-                name: self.r.zstr()?,
+                lc_name: name.to_ascii_lowercase(),
+                name,
                 func: self.function()?,
                 flags: self.r.u32()?,
             });

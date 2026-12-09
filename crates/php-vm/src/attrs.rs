@@ -290,10 +290,29 @@ pub(crate) fn check_override(cls: &Rc<Class>) -> Option<(String, u32)> {
     let parent = cls.parent.as_ref();
     // Every form prints the whole class name (`%pS`), the NUL of an
     // anonymous class name and what follows it included (GH-25352).
-    let full = cls.name.to_string_lossy();
+    let full = crate::classlink::FullName(&cls.name);
     // (As `variance::check_class`: past the class's own methods, the rest
     // of `method_order` is inherited.)
-    let own = cls.methods.values().filter(|m| m.is_scope(cls)).count();
+    // Most classes have no `#[\Override]` method: found by a walk over
+    // the table's values, which skips the ordered walk's name lookups.
+    // A class's own methods come from its declaration or its traits:
+    // those are walked when the class has a declaration, not the whole
+    // table with its inherited methods.
+    let marked = |m: &Rc<crate::func::Method>| matches!(&m.func, Func::User(uf) if has_attr(&uf.attributes, b"override"));
+    let any_marked = match &cls.decl {
+        Some(decl) => {
+            decl.methods
+                .iter()
+                .any(|md| has_attr(&md.func.attributes, b"override"))
+                || cls.traits.iter().any(|t| t.methods.values().any(marked))
+        }
+        None => cls.methods.values().any(|m| m.is_scope(cls) && marked(m)),
+    };
+    let own = if any_marked {
+        cls.methods.values().filter(|m| m.is_scope(cls)).count()
+    } else {
+        0
+    };
     let mut seen = 0;
     for lc in &cls.method_order {
         if seen == own {

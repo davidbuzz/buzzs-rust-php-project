@@ -175,7 +175,7 @@ pub enum GlobalSlot {
     /// Not resolved yet.
     #[default]
     Empty,
-    /// Resolved to CV `cv` in the main frame (`self.frames[0]`, the VM's global scope).
+    /// Resolved to CV `cv` in the main frame (`root_frames()[0]`, the VM's global scope).
     GlobalCv(u32),
     /// Resolved to slot `slot` in the global symbol table (`self.globals`).
     GlobalStore(u32),
@@ -316,18 +316,12 @@ fn class_const_value(cls: &Class, e: &MemberSlot) -> Option<Value> {
     }
 }
 
-/// A copy of a cached value: a scalar inline, anything else through
-/// `Value::clone` (out of line).
+/// A copy of a cached value (`Value::clone`: the 16 bytes and one test for
+/// a count to raise, inline).
 #[inline(always)]
 #[allow(clippy::inline_always)] // the value copy of every cache hit
 fn cached_copy(v: &Value) -> Value {
-    match v {
-        Value::Int(i) => Value::Int(*i),
-        Value::Float(x) => Value::Float(*x),
-        Value::Bool(b) => Value::Bool(*b),
-        Value::Null => Value::Null,
-        other => other.clone(),
-    }
+    v.clone()
 }
 
 /// Whether a member entry's access check holds for the calling scope
@@ -786,9 +780,7 @@ impl Vm {
     /// The called scope (`static`), as `resolve_class_spec` finds it.
     #[inline]
     fn rt_called(&self) -> Option<Rc<Class>> {
-        self.frames
-            .iter()
-            .rev()
+        self.walk_frames()
             .find(|f| f.kind() != FrameKind::Builtin)
             .and_then(|f| f.called().cloned())
     }

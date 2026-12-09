@@ -870,6 +870,7 @@ pub(crate) fn release_rooted_value(v: Value) {
 /// ([`release_rooted_value`]): an unshared non-empty array is destroyed
 /// the same way, in turn; anything else is buffered if it stays held
 /// ([`possible_root`]) and released.
+#[inline]
 fn release_element(v: Value) {
     match v {
         Value::Array(a) if a.refcount() == 1 && !a.is_empty() => {

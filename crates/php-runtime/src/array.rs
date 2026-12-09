@@ -3471,17 +3471,34 @@ impl HashTable {
     /// [`destroy`](Self::destroy) with each array, object or reference
     /// element handed to `release` (which owns it), in order, and anything
     /// else released in place; the table is left empty, its block freed.
-    fn release_elements_with(&mut self, release: &mut dyn FnMut(Value)) {
+    fn release_elements_with<F: FnMut(Value)>(&mut self, release: &mut F) {
         /// One element slot (a value, or a hole: `None`).
         ///
         /// # Safety
         /// `slot` is an initialised element slot, not used again.
         #[inline(always)]
-        unsafe fn one(slot: *mut Option<Value>, release: &mut dyn FnMut(Value)) {
+        unsafe fn one<F: FnMut(Value)>(slot: *mut Option<Value>, release: &mut F) {
+            // The tag tested where the element is: a scalar or a hole owns
+            // nothing (no move, no drop), a string is released as a
+            // string (no generic value drop), and only what `release`
+            // takes is moved out.
             // SAFETY: the caller's.
-            match unsafe { ptr::read(slot) } {
-                Some(v @ (Value::Array(_) | Value::Object(_) | Value::Reference(_))) => release(v),
-                other => drop(other),
+            match unsafe { &*slot } {
+                None | Some(Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)) => {}
+                Some(Value::Str(_)) => {
+                    // SAFETY: as above; read once.
+                    if let Some(Value::Str(s)) = unsafe { ptr::read(slot) } {
+                        drop(s);
+                    }
+                }
+                Some(Value::Array(_) | Value::Object(_) | Value::Reference(_)) => {
+                    // SAFETY: as above; read once.
+                    if let Some(v) = unsafe { ptr::read(slot) } {
+                        release(v);
+                    }
+                }
+                // SAFETY: as above; read once.
+                Some(_) => drop(unsafe { ptr::read(slot) }),
             }
         }
         if self.cap == 0 {
@@ -4332,7 +4349,7 @@ impl ZArray {
     /// and releases it (the collector's root buffering goes there: one pass
     /// over the elements where a walk before the drop made two). Anything
     /// else is released in place.
-    pub fn release_last_with(self, release: &mut dyn FnMut(Value)) {
+    pub fn release_last_with<F: FnMut(Value)>(self, release: &mut F) {
         let this = std::mem::ManuallyDrop::new(self);
         if this.is_empty_handle() {
             return;
@@ -4350,7 +4367,7 @@ impl ZArray {
 /// [`free_array`] with the elements released through `release`
 /// ([`ZArray::release_last_with`]).
 #[inline(never)]
-fn free_array_with(p: NonNull<ArrBox>, release: &mut dyn FnMut(Value)) {
+fn free_array_with<F: FnMut(Value)>(p: NonNull<ArrBox>, release: &mut F) {
     // SAFETY: the last handle is gone; the block came from a `Box`, and
     // nothing else reaches its table.
     unsafe {

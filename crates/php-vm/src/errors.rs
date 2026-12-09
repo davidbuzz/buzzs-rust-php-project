@@ -92,7 +92,7 @@ fn is_fatal(l: i64) -> bool {
 impl Vm {
     /// The file and line of the currently executing user code.
     pub fn current_location(&self) -> (ZStr, u32) {
-        for f in self.frames.iter().rev() {
+        for f in self.walk_frames() {
             if f.kind() == FrameKind::Builtin {
                 continue;
             }
@@ -104,7 +104,7 @@ impl Vm {
 
     /// Whether code is executing.
     pub fn is_executing(&self) -> bool {
-        self.frames.iter().any(|f| f.kind() != FrameKind::Builtin)
+        self.walk_frames().any(|f| f.kind() != FrameKind::Builtin)
     }
 
     /// Reports an error at the current location.
@@ -121,9 +121,13 @@ impl Vm {
     /// The function `php_error_docref()` names (`get_active_function_name()`):
     /// the innermost builtin frame, as `Class::method` for methods.
     pub(crate) fn docref_function_name(&self) -> Option<String> {
-        self.frames
-            .iter()
-            .rev()
+        if !self.frameless_builtin.is_null() {
+            // SAFETY: set only around a JIT trace's call of a builtin, to
+            // the builtin of a call site the JIT leaked (`jit_site_call`).
+            let b = unsafe { &*self.frameless_builtin };
+            return Some(b.name.to_string_lossy());
+        }
+        self.walk_frames()
             .find(|f| f.kind() == FrameKind::Builtin)
             .and_then(|f| {
                 let n = f.builtin_name().cloned()?;
@@ -144,10 +148,10 @@ impl Vm {
         if !self.ini.get_bool("error_include_args") {
             return String::new();
         }
-        let Some(idx) = self
-            .frames
-            .iter()
-            .rposition(|f| f.kind() == FrameKind::Builtin)
+        // (A chain index: the nearest builtin may be below a fiber's stack.)
+        let Some(idx) = (0..self.chain_len())
+            .rev()
+            .find(|&i| self.chain_frame(i).kind() == FrameKind::Builtin)
         else {
             return String::new();
         };
@@ -189,7 +193,7 @@ impl Vm {
             return Ok(());
         }
         if let Some((depth, kind, name)) = &self.including {
-            if *depth == self.frames.len() {
+            if *depth == self.frame_key() {
                 let (kind, name) = (*kind, name.clone());
                 let origin = self.include_error_origin(kind, name.as_bytes());
                 if self.ini.get_bool("html_errors") {
