@@ -420,6 +420,14 @@ optimization log these came from, with its landed-change tables, is git history:
     next libxml call printed (C's `XML_PARSE_NOERROR` drops it). Now ours: 0 errors, 0 failures,
     15 skipped. C: 58 errors and 23 failures, all from Ubuntu's C having no GD (JpGraph,
     drawings, metafiles).
+  - 9 Dec, phpseclib (a519aab, unit suite, 3,386 tests): C's results exactly (200 skipped).
+    Ours peaked at 780MB (C 148MB) and ran 4x longer: every `eval()` that only made a closure
+    kept its unit for the whole request (EvalBarrett evals one ~60KB closure per modulus);
+    now freed once run, as php-src frees the op array. What is left is speed:
+    PrimeField's square-root test is 32G instructions vs C's 15.2G (JIT off): compiling the
+    eval'd code 5.8G vs 4.4G, running it ~26G vs ~10.8G, the general interpreter gap on
+    array-heavy code (as WordPress), not something specific to it. The functional suite needs
+    SSH/SFTP servers (not run).
   - 9 Dec, the other 60 Symfony components (C with `-d zend.assertions=1`, ours without an
     ini): 55 give C's counts exactly. The 5 others are master or the host, not ours:
     HttpFoundation skips one test more (master's `session.use_strict_mode` default is 1,
