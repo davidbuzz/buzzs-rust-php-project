@@ -133,6 +133,9 @@ pub struct CompiledUnit {
     /// `ping_auto_globals_mask` and friends). Filled by
     /// `Vm::compile_source_default`; empty for `eval` and fresh units.
     pub meta: UnitMeta,
+    /// The unit's codes, flat, for its request-start clear (built on
+    /// first use; see `CompiledUnit::clear_runtime_caches`).
+    pub clear_list: crate::include::ClearList,
 }
 
 /// The side effects of compiling a file that a cache hit has to repeat.
@@ -1017,6 +1020,7 @@ impl<'f> Compiler<'f> {
             warnings: std::mem::take(&mut c.warnings),
             anon_end: c.anon_counter,
             meta: UnitMeta::default(),
+            clear_list: crate::include::ClearList::default(),
         })
     }
 }

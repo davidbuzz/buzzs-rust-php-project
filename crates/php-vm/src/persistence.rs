@@ -292,6 +292,7 @@ impl ImageBuilder {
             warnings: original.warnings.clone(),
             anon_end: original.anon_end,
             meta: original.meta.clone(),
+            clear_list: crate::include::ClearList::default(),
         })
     }
 

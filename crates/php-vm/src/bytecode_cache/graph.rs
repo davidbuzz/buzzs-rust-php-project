@@ -851,6 +851,7 @@ impl<'r, 'a> Decoder<'r, 'a> {
                 halt_offset: Option::decode(self.r)?,
                 auto_globals: Vec::decode(self.r)?,
             },
+            clear_list: crate::include::ClearList::default(),
         };
         self.tables()?;
         Ok(unit)

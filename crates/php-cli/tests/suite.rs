@@ -719,6 +719,7 @@ mod php_vm_tests {
     mod reference_op_paths;
     mod reflection_semantics;
     mod repeated_errors;
+    mod request_state_reset;
     mod return_static_untaped;
     mod return_types;
     mod send_place_args;

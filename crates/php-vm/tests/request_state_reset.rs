@@ -141,3 +141,51 @@ fn what_a_request_used_starts_the_next_request_fresh() {
     assert_eq!(run(full(&t.0, 3)), "12 11,22 1 12 12 12 3 3 3 3 1 same\n");
     assert_eq!(run(full(&t.0, 4)), "12 11,22 1 12 12 12 3 4 4 4 1 same\n");
 }
+
+/// Code a cached unit's clear reaches beyond its functions and methods: a
+/// property hook's static variables, a parameter default's and an
+/// attribute argument's constant expressions (expected outputs from
+/// `/usr/bin/php8.5`).
+const HOOKS: &str = "<?php
+class H {
+    public int $v { get { static $n = 0; return ++$n + FOO; } }
+}
+function d($x = FOO * 2, $y = [FOO, H::class]) { return $x . $y[0]; }
+#[Attribute] class At { public function __construct(public $a) {} }
+#[At(FOO + 1)] function att() {}
+";
+
+fn hooks_request(dir: &std::path::Path, value: u32) -> String {
+    format!(
+        "<?php
+define('FOO', {value});
+require_once '{d}/hooks.php';
+$h = new H; echo $h->v, $h->v, ' ', d(), ' ', (new ReflectionFunction('att'))->getAttributes()[0]->newInstance()->a, \"\\n\";
+",
+        d = dir.display()
+    )
+}
+
+#[test]
+fn hooks_defaults_and_attributes_start_the_next_request_fresh() {
+    Vm::set_compile_hook(compile_and_keep);
+    Vm::set_precompiled_hook(kept_unit);
+    let dir = std::env::temp_dir().join(format!(
+        "php-vm-request-state-reset-hooks-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let t = Tree(dir.canonicalize().expect("canonical temp dir"));
+    std::fs::write(t.0.join("hooks.php"), HOOKS).expect("write");
+    let sink = Sink::default();
+    let mut vm = Vm::new(&VmOptions::default(), Box::new(sink.clone()));
+    let mut run = |main: String| {
+        sink.0.borrow_mut().clear();
+        vm.run_script(main.as_bytes(), "index.php");
+        vm.request_reset();
+        String::from_utf8_lossy(&sink.0.borrow()).into_owned()
+    };
+    assert_eq!(run(hooks_request(&t.0, 1)), "23 21 2\n");
+    assert_eq!(run(hooks_request(&t.0, 5)), "67 105 6\n");
+    assert_eq!(run(hooks_request(&t.0, 1)), "23 21 2\n");
+}

@@ -1907,41 +1907,168 @@ impl CompiledUnit {
     /// next request's clear empties what it filled.
     pub fn clear_runtime_caches(&self) {
         let keep = !self.note_seen();
-        clear_function(&self.main, keep);
+        let list = self.clear_list.get(self);
+        // `OpArray::clear_runtime_caches`, once for all the codes.
+        crate::func::bump_func_table_version();
+        for &(code, func) in &list.codes {
+            // SAFETY: `list` holds the unit's main function and every
+            // element of its declaration table (`ClearListData::_main` and the rest), which own
+            // every code and function the walk reached (all behind `Rc`s that
+            // are never replaced: `UserFunction`, `ClassDecl`, `ParamInfo`
+            // and attribute lists are not changed once shared), so the
+            // pointers are live while `list` is.
+            let code = unsafe { &*code };
+            if !code.was_used() {
+                continue;
+            }
+            if !func.is_null() {
+                // SAFETY: as for `code`.
+                unsafe { &*func }.statics.borrow_mut().clear();
+            }
+            code.clear_caches(keep);
+        }
+    }
+
+    /// Every code [`CompiledUnit::clear_runtime_caches`] clears, in the
+    /// order it clears them, each with the function whose static variables
+    /// go with it: the main code, the functions and methods, and the code
+    /// of every constant expression and property hook.
+    fn walk_codes(&self, out: &mut Vec<CodeEntry>) {
+        walk_function(&self.main, out);
         for f in self.decls.functions.borrow().iter() {
-            clear_function(f, keep);
+            walk_function(f, out);
         }
         for c in self.decls.classes.borrow().iter() {
-            clear_attributes(&c.attributes, keep);
+            walk_attributes(&c.attributes, out);
             for k in &c.consts {
-                clear_expr(&k.value, keep);
-                clear_attributes(&k.attributes, keep);
+                walk_expr(&k.value, out);
+                walk_attributes(&k.attributes, out);
             }
             for p in &c.props {
                 if let Some(e) = &p.default {
-                    clear_expr(e, keep);
+                    walk_expr(e, out);
                 }
-                clear_attributes(&p.attributes, keep);
+                walk_attributes(&p.attributes, out);
                 if let Some(h) = &p.hooks {
                     for f in [&h.get, &h.set].into_iter().flatten() {
-                        clear_function(f, keep);
+                        walk_function(f, out);
                     }
                 }
             }
             for m in &c.methods {
-                clear_function(&m.func, keep);
+                walk_function(&m.func, out);
             }
             for (_, e, _) in &c.cases {
                 if let Some(e) = e {
-                    clear_expr(e, keep);
+                    walk_expr(e, out);
                 }
             }
             for a in &c.case_attributes {
-                clear_attributes(a, keep);
+                walk_attributes(a, out);
             }
         }
         for a in self.decls.const_attributes.borrow().iter() {
-            clear_attributes(a, keep);
+            walk_attributes(a, out);
+        }
+    }
+}
+
+/// The codes of a unit, flat (see [`CompiledUnit::walk_codes`]): a
+/// request's clear of a large unit (thousands of functions, a few of which
+/// ran) reads one line of each code to find its `used` mark, instead of a
+/// walk through each function, its parameters and attributes (~9 cold lines
+/// a function, 40% of the last-level data misses of a warm request of a large
+/// application).
+#[derive(Default)]
+pub struct ClearList(std::cell::RefCell<Option<Rc<ClearListData>>>);
+
+impl std::fmt::Debug for ClearList {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ClearList")
+    }
+}
+
+/// A code of a unit, with the function whose static variables go with it
+/// (null for a constant expression's code).
+type CodeEntry = (*const crate::opcode::Code, *const crate::func::UserFunction);
+
+/// What a [`ClearList`] holds.
+struct ClearListData {
+    /// The declaration table's vectors the list was built from, by buffer
+    /// and length (they are filled while the unit is built; checked so a
+    /// later change of them rebuilds the list).
+    key: [(usize, usize); 3],
+    /// The unit's main function and the table's elements: owned, so the
+    /// pointers in `codes` stay live whatever happens to the table.
+    _main: Rc<crate::func::UserFunction>,
+    _functions: Vec<Rc<crate::func::UserFunction>>,
+    _classes: Vec<Rc<crate::class::ClassDecl>>,
+    _const_attributes: Vec<Rc<Vec<crate::class::AttributeInfo>>>,
+    /// Each code, with its function (null for a constant expression's).
+    codes: Box<[CodeEntry]>,
+}
+
+impl ClearList {
+    /// The list of `unit`'s codes, built on first use or when its
+    /// declaration table changed. Returned owned: clearing drops values,
+    /// whose destructors may include the unit again.
+    fn get(&self, unit: &CompiledUnit) -> Rc<ClearListData> {
+        let d = &unit.decls;
+        let key = {
+            let f = d.functions.borrow();
+            let c = d.classes.borrow();
+            let a = d.const_attributes.borrow();
+            [
+                (f.as_ptr() as usize, f.len()),
+                (c.as_ptr() as usize, c.len()),
+                (a.as_ptr() as usize, a.len()),
+            ]
+        };
+        if let Some(l) = self.0.borrow().as_ref() {
+            if l.key == key {
+                return l.clone();
+            }
+        }
+        let mut codes = Vec::new();
+        unit.walk_codes(&mut codes);
+        let l = Rc::new(ClearListData {
+            key,
+            _main: unit.main.clone(),
+            _functions: d.functions.borrow().clone(),
+            _classes: d.classes.borrow().clone(),
+            _const_attributes: d.const_attributes.borrow().clone(),
+            codes: codes.into_boxed_slice(),
+        });
+        *self.0.borrow_mut() = Some(l.clone());
+        l
+    }
+}
+
+/// [`CompiledUnit::walk_codes`] of a function: its code, its parameters'
+/// defaults and attributes and its own.
+fn walk_function(f: &crate::func::UserFunction, out: &mut Vec<CodeEntry>) {
+    out.push((Rc::as_ptr(&f.code), std::ptr::from_ref(f)));
+    for p in f.params.iter() {
+        if let Some(e) = &p.default_expr {
+            walk_expr(e, out);
+        }
+        walk_attributes(&p.attributes, out);
+    }
+    walk_attributes(f.attributes(), out);
+}
+
+/// [`CompiledUnit::walk_codes`] of a constant expression.
+fn walk_expr(e: &crate::class::ConstExpr, out: &mut Vec<CodeEntry>) {
+    if let crate::class::ConstExpr::Code(code) = e {
+        out.push((Rc::as_ptr(code), std::ptr::null()));
+    }
+}
+
+/// [`walk_expr`] of attribute arguments.
+fn walk_attributes(attrs: &[crate::class::AttributeInfo], out: &mut Vec<CodeEntry>) {
+    for a in attrs {
+        for (_, e) in &a.args {
+            walk_expr(e, out);
         }
     }
 }
