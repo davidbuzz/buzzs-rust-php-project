@@ -4960,3 +4960,60 @@ either application. The soundness questions are those listed above
 (what owns a function or class while a cache names it, units cleared
 twice in a request, the file cache's replaced tables); they need a
 design before code.
+
+#### What each cache's drops cost on MediaWiki (9 Dec 2026, forget experiment)
+
+The WordPress experiment above, repeated on MediaWiki (four requests,
+`cycles.sh`, deterministic): a throwaway build that `mem::forget`s
+instead of dropping the caches chosen by an environment mask.
+
+| forgotten | `CEst` | LL misses |
+|---|---|---|
+| none | 4,336M | 3.23M |
+| `fcall_cache` | 4,307M (-0.67%) | 2.98M |
+| `method_cache` | 4,307M (-0.67%) | 2.94M |
+| `rt_cache` | 4,316M (-0.46%) | 3.13M |
+| `prop_cache` | 4,317M (-0.44%) | 3.11M |
+| `class_cache` | 4,328M (-0.18%) | 3.19M |
+| call plans | 4,329M (-0.16%) | 3.20M |
+| all six | 4,271M (-1.5%) | 2.75M |
+
+(The single figures overlap: the caches name the same cold functions and
+classes.) So caches that own nothing are worth at most 1.5% on MediaWiki
+and ~0.65% on WordPress. The rest of the request clear's ~3.7% is the
+read of each code that ran (its cache fields, ~6 lines of `Code`) at the
+next include, when they are cold; clearing a code lazily when it first
+runs in a request (its lines are loaded then anyway) would save that,
+and pays only together with non-owning entries (else the lazy clear
+drops the same cold targets).
+
+Design, not built:
+
+1. Entries that own nothing. `CachedFuncKind::User(Weak)`, the
+   `Weak<Class>`es of `class_cache`, `PropCacheEntry`, `MemberSlot` and
+   `MethodCallCacheEntry`, the plans' `Weak<UserFunction>`: raw pointers.
+   `CachedFuncKind::Builtin(Rc)` can stay (builtins are never cold).
+   `MemberSlot`'s `Target::Value` (a class constant's value, owned) and
+   `Target::StaticProp`'s `Rc` cell need a pointer into the class's own
+   storage, which must then never be reallocated within a request.
+2. The invariant that makes them sound: an entry is read only in the
+   request that wrote it, and nothing it names is freed before that
+   request ends. Functions and classes leave their tables only in
+   `request_reset`; what must be checked case by case: closures and
+   hooks (their `UserFunction` lives in an object that can die
+   mid-request: no cache may name them), anonymous and `eval`-declared
+   classes, a unit cleared twice in one request (the `keep` case), the
+   file cache's replaced declaration tables, persistent declarations
+   (`InstalledImage`), a second `Vm` on one thread. Address reuse within
+   a request is then impossible because nothing named is freed.
+3. Lazy clearing: `Code::used: Cell<bool>` becomes the request epoch the
+   code last ran in; `CodeHandle::new`'s test compares it with the
+   thread's epoch (one load more a call) and clears on a mismatch; the
+   include-time list walk goes. With 1., the clear frees only the boxes.
+4. Gate: tests for each case of 2. (a debug build that checks every raw
+   read against a set of live addresses), the full PHPT gate, both
+   applications measured.
+
+Bound: ~1.5% (1.) + up to ~2% (3.) of MediaWiki's `CEst`, under 1.5% of
+WordPress's. Cost: ~120 cache read/write sites in 10 files, and an
+unsound case is undefined behaviour instead of a stale answer.
