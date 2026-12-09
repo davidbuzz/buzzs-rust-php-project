@@ -1341,6 +1341,19 @@ fn call_native_whole(vm: &mut Vm, code: &OpArray, plan: &Plan) -> bool {
     if vm.observer.enabled {
         return false;
     }
+    // The call must still be the plan's, as for a light frame: a site in
+    // code several classes share (an inherited or trait method's
+    // `static::name()`, a method call on another receiver) planned for one
+    // class's callee ran that callee's machine code for every class.
+    match vm.frames.last() {
+        Some(caller) if matches!(plan.kind, PlanKind::Relative(_)) => {
+            if plan_static_handles(plan, caller).is_none() {
+                return false;
+            }
+        }
+        Some(caller) if leaf_plan_holds(caller, plan) => {}
+        _ => return false,
+    }
     let Some(uf) = plan.uf.upgrade() else {
         return false;
     };
@@ -9285,38 +9298,8 @@ pub(super) unsafe fn light_call(
     let Some(caller) = vm.frames.last_mut() else {
         return false;
     };
-    // `C::name()`: the class and the method's scope still there, as
-    // `plan_static_handles` finds them (a leaf's body reads neither; a
-    // real frame made for it gets them, `light_materialize`).
-    match &plan.kind {
-        PlanKind::Function => {}
-        PlanKind::Static => {
-            if plan
-                .method_scope
-                .as_ref()
-                .is_some_and(|w| w.strong_count() == 0)
-                || plan.called.as_ref().is_some_and(|w| w.strong_count() == 0)
-            {
-                return false;
-            }
-        }
-        // `$obj->name()` / `$this->name()`: an object of the plan's class
-        // itself, called from the plan's scope, as `call_planned` tests it
-        // (a class only `plan_takes_class` takes is the planned call's).
-        PlanKind::Method(obj) => {
-            let Some(o) = light_receiver(caller, *obj) else {
-                return false;
-            };
-            let cls = crate::object::class_of(o);
-            let scope_addr = caller.scope().map_or(0, |s| Rc::as_ptr(s) as usize);
-            if plan.scope_addr != scope_addr
-                || plan.class_addr != Rc::as_ptr(cls) as usize
-                || cls.hooks.as_ref().and_then(|h| h.get_method).is_some()
-            {
-                return false;
-            }
-        }
-        PlanKind::Relative(_) => return false,
+    if !leaf_plan_holds(caller, plan) {
+        return false;
     }
     let n = plan.n as usize;
     let (_, _, _, ncv, ntmp) = plan.leaf_at.get();
@@ -9367,6 +9350,47 @@ pub(super) unsafe fn light_call(
 /// for anything else.
 #[inline(always)]
 #[allow(clippy::inline_always)] // part of `light_call`
+/// Whether the planned call `plan` still calls the plan's function from
+/// `caller` without a frame of its own (a light frame, or a body compiled
+/// whole): the class and the method's scope of `C::name()` still there, as
+/// `plan_static_handles` finds them (a leaf's body reads neither; a real
+/// frame made for it gets them, `light_materialize`), the receiver of
+/// `$obj->name()` of the plan's class. `self::`/`parent::`/`static::`
+/// calls are never made so (their class depends on the caller's).
+fn leaf_plan_holds(caller: &crate::vm::Frame, plan: &Plan) -> bool {
+    match &plan.kind {
+        PlanKind::Function => {}
+        PlanKind::Static => {
+            if plan
+                .method_scope
+                .as_ref()
+                .is_some_and(|w| w.strong_count() == 0)
+                || plan.called.as_ref().is_some_and(|w| w.strong_count() == 0)
+            {
+                return false;
+            }
+        }
+        // `$obj->name()` / `$this->name()`: an object of the plan's class
+        // itself, called from the plan's scope, as `call_planned` tests it
+        // (a class only `plan_takes_class` takes is the planned call's).
+        PlanKind::Method(obj) => {
+            let Some(o) = light_receiver(caller, *obj) else {
+                return false;
+            };
+            let cls = crate::object::class_of(o);
+            let scope_addr = caller.scope().map_or(0, |s| Rc::as_ptr(s) as usize);
+            if plan.scope_addr != scope_addr
+                || plan.class_addr != Rc::as_ptr(cls) as usize
+                || cls.hooks.as_ref().and_then(|h| h.get_method).is_some()
+            {
+                return false;
+            }
+        }
+        PlanKind::Relative(_) => return false,
+    }
+    true
+}
+
 fn light_receiver(caller: &crate::vm::Frame, obj: Operand) -> Option<&Obj> {
     match obj {
         Operand::Cv(cv) => match caller
