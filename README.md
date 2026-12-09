@@ -233,6 +233,7 @@ the same results on these binaries as on the plain build.
 ```sh
 rustup component add llvm-tools     # once: the compiler's llvm-profdata
 PGO_NOPIE=1 scripts/pgo-build.sh    # target/nopie/<host>/release/php, php-cgi and php-fpm: the standard build
+                                    # (+ BOLT layout of php and php-server when llvm-bolt is installed; PGO_BOLT=0: without)
 scripts/pgo-build.sh                # target/release/php, php-cgi and php-fpm, profile-guided, PIE
 ```
 

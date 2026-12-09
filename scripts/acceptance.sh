@@ -12,6 +12,7 @@
 #        ACCEPTANCE_BUILD     which release build (default pgo-nopie):
 #                             pgo-nopie  profile-guided and non-PIE (`PGO_NOPIE=1
 #                                        scripts/pgo-build.sh`, about 35 minutes;
+#                                        BOLT-laid-out when llvm-bolt is installed;
 #                                        target/nopie/<host>/release/php)
 #                             pgo        profile-guided, PIE (target/release/php)
 #                             nopie      non-PIE without a profile (scripts/nopie-build.sh)

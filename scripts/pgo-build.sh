@@ -32,7 +32,8 @@
 #                             (`--target <host>`, `-C relocation-model=static`; both builds
 #                             alike, or the profile matches no function); the result is in
 #                             target/nopie/<host>/release instead of target/release
-#        PGO_BOLT=1           with PGO_NOPIE=1: a fourth step, scripts/bolt-build.sh on php
+#        PGO_BOLT=0|1         with PGO_NOPIE=1 (default: 1 when llvm-bolt is installed,
+#                             PGO_BOLT=0 to leave it out): a fourth step, scripts/bolt-build.sh on php
 #                             and php-server (the code requests run packed together;
 #                             CPU time on top of this build, 8 Dec 2026: WordPress, not
 #                             trained on, 315 -> 302 ms a round (-4%), MediaWiki 357 ->
@@ -63,6 +64,19 @@ jobs=${PGO_JOBS:-3}
 # PGO_NOPIE: the same target triple and code model in both builds (the symbol names, by
 # which the profile is matched, differ between a build with `--target` and one without).
 extra="" tgt=() gen=$work/gen/release out_dir=${CARGO_TARGET_DIR:-$root/target} out=$out_dir/release
+# PGO_BOLT: part of the non-PIE build when the tool is there (the standard release build;
+# the PIE build does not survive the rewrite). Unset, it is decided here; 0 is off.
+bolt_auto=""
+if [ -n "${PGO_NOPIE:-}" ] && [ -z "${PGO_BOLT+set}" ]; then
+    if [ -n "${BOLT:-}" ] || command -v llvm-bolt-21 >/dev/null || command -v llvm-bolt >/dev/null; then
+        PGO_BOLT=1 bolt_auto=1
+    else
+        echo "pgo-build: no llvm-bolt: building without the BOLT step (apt install bolt-21; PGO_BOLT=0 silences this)" >&2
+    fi
+fi
+[ "${PGO_BOLT:-}" != 0 ] || PGO_BOLT=
+steps=3
+[ -z "${PGO_BOLT:-}" ] || steps=4
 [ -z "${PGO_BOLT:-}" ] || [ -n "${PGO_NOPIE:-}" ] || { echo "pgo-build: PGO_BOLT needs PGO_NOPIE=1 (BOLT does not rewrite the PIE build correctly)" >&2; exit 2; }
 if [ -n "${PGO_NOPIE:-}" ]; then
     extra=' -C relocation-model=static' tgt=(--target "$host")
@@ -75,7 +89,7 @@ app_paths() {
         mediawiki) echo "/index.php?title=Article /index.php?title=Special:RecentChanges /api.php?action=parse&page=Article&format=json /index.php?title=Article&action=history /index.php?title=Article&action=edit /index.php?title=Special:AllPages /index.php?title=Special:Search&search=article /index.php?title=Special:Version /api.php?action=query&list=allpages&format=json /index.php?title=Special:RecentChanges&feed=rss" ;;
     esac
 }
-echo "pgo-build: 1/3 instrumented build ($(rustc --version))"
+echo "pgo-build: 1/$steps instrumented build ($(rustc --version))"
 # -vp-counters-per-site: room for the value profile (the targets of indirect calls) of a
 # program this size; with the default the runtime runs out and says so on every exit.
 RUSTFLAGS="-Cprofile-generate=$raw -Cllvm-args=-vp-counters-per-site=8$extra" \
@@ -83,7 +97,7 @@ RUSTFLAGS="-Cprofile-generate=$raw -Cllvm-args=-vp-counters-per-site=8$extra" \
 # The runner is built plainly: it only starts the tests.
 cargo build --release -p phpt-runner || exit 2
 
-echo "pgo-build: 2/3 training"
+echo "pgo-build: 2/$steps training"
 # %8m: every process merges its counts into one of a pool of eight files of its binary.
 # (With one file, %m, a process killed while writing - a test timed out or killing
 # itself - left it truncated, and the whole training was lost: "truncated profile data",
@@ -140,7 +154,7 @@ unset LLVM_PROFILE_FILE
 # --failure-mode=all: a damaged file is reported and left out; only fails when none merges.
 "$profdata" merge --failure-mode=all -o "$work/php.profdata" "$raw" || exit 2
 
-echo "pgo-build: 3/3 optimised build"
+echo "pgo-build: 3/$steps optimised build"
 # PGO_BOLT: the relocations kept in the executables, for the rewrite (no code changes).
 relocs=""
 [ -z "${PGO_BOLT:-}" ] || relocs=' -C link-arg=-Wl,--emit-relocs'
@@ -150,7 +164,12 @@ if [ -n "${PGO_BOLT:-}" ]; then
     echo "pgo-build: 4/4 BOLT"
     bolt_one() { # binary, training command
         mv "$out/$1" "$out/$1.nobolt" || exit 2
-        BOLT_TRAIN=$2 scripts/bolt-build.sh "$out/$1.nobolt" "$out/$1" || { mv "$out/$1.nobolt" "$out/$1"; exit 2; }
+        BOLT_TRAIN=$2 scripts/bolt-build.sh "$out/$1.nobolt" "$out/$1" && return
+        mv "$out/$1.nobolt" "$out/$1" || exit 2
+        # Asked for, a failed rewrite fails the build; on by default, the build
+        # keeps the binary as built (llvm-bolt needs ~7 GB for php-server).
+        [ -n "$bolt_auto" ] || exit 2
+        echo "pgo-build: BOLT failed on $1: kept as built (bolt-build's messages above)" >&2
     }
     bolt_one php 'for jit in 1 0; do for s in modules/php-src/Zend/bench.php modules/php-src/Zend/micro_bench.php perf/bench/suite/*.php; do
         BUZZS_JIT=$jit "$BOLT_BIN" -d memory_limit=1G "$s" > /dev/null 2>&1; done; done'
