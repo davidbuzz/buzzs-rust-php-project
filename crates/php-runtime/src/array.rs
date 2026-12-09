@@ -2707,10 +2707,19 @@ impl HashTable {
         self.next_free = n;
     }
 
-    /// The values, renumbered from 0 (`array_values`).
+    /// The values, renumbered from 0 (`array_values`; ref:
+    /// `zend_array_to_list`). A reference only this table holds is copied
+    /// as its value: copied as the reference, a write to the list wrote
+    /// into this table's element.
     #[must_use]
     pub fn to_list(&self) -> HashTable {
-        fill_packed(self.len(), self.values().cloned())
+        fill_packed(
+            self.len(),
+            self.values().map(|v| match v {
+                Value::Reference(r) if r.refcount() == 1 => r.get(),
+                v => v.clone(),
+            }),
+        )
     }
 
     /// The slots of a non-empty list without holes (keys 0, 1, ... in
@@ -4509,6 +4518,26 @@ impl WeakZArray {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `to_list` (`zend_array_to_list`) copies a reference only the table
+    /// holds as its value, and keeps one held elsewhere too: in
+    /// `/usr/bin/php8.5`, after `foreach ($t as &$r) {} unset($r);`,
+    /// `$v = array_values($t); $v[0] = 'X';` leaves `$t` as it was, while
+    /// with `$q = &$t[1]` it writes through.
+    #[test]
+    fn to_list_unwraps_references_held_once() {
+        use crate::reference::PhpRef;
+        let mut h = HashTable::new();
+        let _ = h.add(
+            ArrayKey::Int(1),
+            Value::Reference(PhpRef::new(Value::Int(7))),
+        );
+        let shared = PhpRef::new(Value::Int(8));
+        let _ = h.add(ArrayKey::Int(2), Value::Reference(shared.clone()));
+        let list = h.to_list();
+        assert!(matches!(list.get_int(0), Some(Value::Int(7))));
+        assert!(matches!(list.get_int(1), Some(Value::Reference(_))));
+    }
 
     /// A list made with room and nothing in it yet (an array literal's)
     /// takes its first element at 0 on the fast path and goes on from
