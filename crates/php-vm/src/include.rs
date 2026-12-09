@@ -622,7 +622,7 @@ impl Vm {
                 .insert(filename.clone(), Rc::new(program));
         }
         let unit = Rc::new(unit);
-        if declares_anything(&unit) {
+        if declares_anything(&unit) && !(is_eval && declares_only_closures(&unit)) {
             // This unit is registered with the VM and outlives the request
             // scope (`Vm::units`): hand the strings its compilation interned
             // to the permanent table before anything can free them.
@@ -1810,6 +1810,21 @@ fn declares_anything(unit: &CompiledUnit) -> bool {
         || !unit.decls.functions.borrow().is_empty()
         || !unit.decls.classes.borrow().is_empty()
         || !unit.decls.const_attributes.borrow().is_empty()
+}
+
+/// Whether every declaration of `unit` is a closure (its function table
+/// holds closures only, nothing is hoisted, no class or attributed
+/// constant). An `eval()`'d unit like that is not kept: each closure made
+/// from it holds its own function, and php-src frees the op array once it
+/// has run (`zend_eval_stringl`), so phpseclib's Barrett reduction, which
+/// evals a new closure per modulus, kept every body (~60KB each) until the
+/// request ended.
+fn declares_only_closures(unit: &CompiledUnit) -> bool {
+    unit.hoisted_functions.is_empty()
+        && unit.hoisted_classes.is_empty()
+        && unit.decls.classes.borrow().is_empty()
+        && unit.decls.const_attributes.borrow().is_empty()
+        && unit.decls.functions.borrow().iter().all(|f| f.is_closure())
 }
 
 /// The unit's class declarations (indices of its table) in the order
