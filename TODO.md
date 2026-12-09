@@ -410,6 +410,16 @@ optimization log these came from, with its landed-change tables, is git history:
     `curl_multi_remove_handle()` not running the progress callback libcurl makes while
     removing a running transfer (fixed); the other skip differences are master's OpenSSL
     session API (8.6+). Monolog's dependencies do not resolve under 8.5 (not run).
+  - 9 Dec, PhpSpreadsheet (1836d65, 23,025 tests): ours ran out of 2G at about half the run
+    (C: 447MB peak) and failed 13 MathTrig tests; three bugs, now fixed. A warm direct
+    builtin site sent a reference variable as the reference (`$a = array_fill(0, 1, $a)` on a
+    by-reference `$a` made an array holding itself; Calculation recursed through it). Our
+    `to_list` (`array_values()`, `iterator_to_array($a, false)`) copied an element reference
+    held only by the source, so writes to the list reached the source (the Matrix library's
+    determinant). And `getimagesize()`'s SVG probe of a `<?php` file left a libxml error that the
+    next libxml call printed (C's `XML_PARSE_NOERROR` drops it). Now ours: 0 errors, 0 failures,
+    15 skipped. C: 58 errors and 23 failures, all from Ubuntu's C having no GD (JpGraph,
+    drawings, metafiles).
   - 9 Dec, the other 60 Symfony components (C with `-d zend.assertions=1`, ours without an
     ini): 55 give C's counts exactly. The 5 others are master or the host, not ours:
     HttpFoundation skips one test more (master's `session.use_strict_mode` default is 1,
