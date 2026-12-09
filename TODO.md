@@ -419,6 +419,15 @@ optimization log these came from, with its landed-change tables, is git history:
   so the object header (`ObjectData` 80 B + Rc header) is the lever, with the compiled
   function item below. Reflection objects were 299 vs 123 B (now 227: `Refl::Type`'s
   `TypeDecl` shared, not inline).
+  `10ca6938` (9 Dec): `ObjectData` 80 -> 48 bytes, the dynamic table and native state in
+  one `ObjExtra` boxed on first write (`dynamic()`/`internal()` read, `*_w()` write; the
+  shared empty one is never written). Empty object 140 -> 108 B (C 62), 2 props 171 -> 123
+  (C 91), `TestCase` 3,137 -> 2,577 (C 2,209), Route (9 slots) 224-byte class (C 208).
+  PHPUnit's test peaks at 151.8 MB (was 159.5, C 118): still over 128M; the rest is
+  mostly compiled code (next item). Acceptance PASS, `micro:new_Foo` 0.95 of C. Left in
+  the header: the 32-byte `Obj` block header (a `&'static TypeId` instead of the 16-byte
+  id would save 8 more, but blocks would then start at 24 and every class-size table
+  shifts: measured nothing yet).
  Symfony Routing's
   `CompiledUrlGeneratorDumperTest::testDumpWithTooManyRoutes` (32,770 routes) exhausts
   the default 128M under us; C peaks at 119 MB, we at 142 MB. Fixed so far: the AST's
