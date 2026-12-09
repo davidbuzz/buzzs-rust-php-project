@@ -5038,3 +5038,16 @@ it saves at the clear. Not kept (patch: `target/clr/named-userref.patch`
 in the perf/cycles worktree). A version that pays would need the epoch
 at hand without a thread-local read (the frame's code, the VM), which is
 the lazy per-code clear of the design above, not a per-cache change.
+
+#### MediaWiki's own items, by function (9 Dec 2026, not built)
+
+Past the executor, the request clear and `eval`'s compile (ours 51.8M
+against C's `compile_string` 38.1M: 1.36x, below the 4x average), the
+largest MediaWiki-specific items are each under ~0.5% of its `CEst`:
+`Frame::sync_cvs_to_symtab` 8.7M (2.3k global-scope includes a request,
+`attach_globals_symbol_table`; C attaches its symbol table the same
+way), `HashMap<ZStr, ZStr>::get` 8.9M with 30k last-level misses (class
+name lookups from `declare_class`, `callable_check_func`,
+`static_method_call_ex`, `request_reset`, ~100 instructions each),
+SHA-256 9.3M (C's SSE2 transform 7.2M). No library function is far
+behind C's. Nothing here is worth a change on its own.
