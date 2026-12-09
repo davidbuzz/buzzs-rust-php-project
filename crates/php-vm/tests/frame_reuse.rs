@@ -190,7 +190,8 @@ fn unpacked_assertion_rejects_generated_positional_description() {
 }
 
 fn reference_phpt(path: &str) {
-    let root = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../php-vm")).join("../../modules/php-src");
+    let root = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../php-vm"))
+        .join("../../modules/php-src");
     let text = std::fs::read_to_string(root.join(path)).expect("read-only reference PHPT");
     let (_, file) = text.split_once("--FILE--\n").expect("FILE section");
     let (source, expected) = file
@@ -306,7 +307,8 @@ var_dump($partial->bindTo(new C, D::class));
 }
 
 fn reference_fatal_phpt(path: &str) {
-    let root = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../php-vm")).join("../../modules/php-src");
+    let root = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../php-vm"))
+        .join("../../modules/php-src");
     let text = std::fs::read_to_string(root.join(path)).expect("read-only reference PHPT");
     let (_, file) = text.split_once("--FILE--\n").expect("FILE section");
     let (source, expected) = file.split_once("--EXPECTF--\n").expect("EXPECTF section");
@@ -407,7 +409,8 @@ fn pfa_closure_invoke_unknown_default_matches_reference() {
 
 #[test]
 fn func_num_args_reference_locations_are_exact() {
-    let root = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../php-vm")).join("../../modules/php-src");
+    let root = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../php-vm"))
+        .join("../../modules/php-src");
     let text = std::fs::read_to_string(root.join("Zend/tests/func_num_args_basic.phpt"))
         .expect("reference PHPT");
     let (_, file) = text.split_once("--FILE--\n").expect("FILE");
@@ -509,7 +512,7 @@ $ref = &$plain->p; $plain->p = 21; echo $ref, "\n";
 unset($ref); $plain->extra = 4; $plain->p = 22; echo $plain->p, "\n";
 foreach ([new Typed, new Hooked, new Child] as $o) { $o->p = 3; echo $o->p, "\n"; }
 try { $plain->hidden; } catch (Error $e) { echo "private\n"; }
-try { (new ReadonlySlot)->p = 2; } catch (Error $e) { echo "readonly\n"; }
+try { $ro = new ReadonlySlot; $ro->p = 2; } catch (Error $e) { echo "readonly\n"; }
 $typed = new Typed; $typedRef = &$typed->p;
 try { $typed->p = []; } catch (TypeError $e) { echo "typed-ref\n"; }
 echo $typedRef, "\n";

@@ -726,6 +726,7 @@ mod php_vm_tests {
     mod return_types;
     mod send_place_args;
     mod serialize_output;
+    mod shared_site_native_calls;
     mod simple_calls;
     mod special_constants;
     mod special_func_lines;
@@ -756,6 +757,7 @@ mod php_vm_tests {
     mod variadic_params;
     mod variadic_ref_entry;
     mod variadics;
+    mod write_context_temporaries;
     mod zend_misc2_regressions;
     mod zend_misc_regressions;
 }
