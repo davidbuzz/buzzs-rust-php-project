@@ -642,6 +642,7 @@ mod php_vm_tests {
     mod cv_access;
     mod cv_walk;
     mod declared_lists;
+    mod deep_recursion;
     mod defined_cache;
     mod destructor_unwinding;
     mod direct_extra;

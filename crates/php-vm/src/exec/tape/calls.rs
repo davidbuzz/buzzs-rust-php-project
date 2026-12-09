@@ -1557,7 +1557,7 @@ fn call_simple_static(
     mut fetched: Option<&mut [Value; PLAN_ARGS]>,
 ) -> bool {
     let live = vm.frames.len();
-    if vm.observer.enabled || live == 0 || live > 50_000 {
+    if vm.observer.enabled || live == 0 {
         return false;
     }
     vm.frames.ensure_pooled(&vm.empty_code, &vm.empty_vars);
@@ -1617,7 +1617,7 @@ fn call_simple_static(
 #[inline(never)]
 fn call_simple_method(vm: &mut Vm, code: &OpArray, at: usize, plan: &Plan) -> bool {
     let live = vm.frames.len();
-    if vm.observer.enabled || live == 0 || live > 50_000 {
+    if vm.observer.enabled || live == 0 {
         return false;
     }
     let PlanKind::Method(obj) = plan.kind else {
@@ -1714,7 +1714,7 @@ fn call_simple(
     mut fetched: Option<&mut [Value; PLAN_ARGS]>,
 ) -> bool {
     let live = vm.frames.len();
-    if vm.observer.enabled || live == 0 || live > 50_000 {
+    if vm.observer.enabled || live == 0 {
         return false;
     }
     vm.frames.ensure_pooled(&vm.empty_code, &vm.empty_vars);
@@ -1847,7 +1847,7 @@ fn call_planned(
     mut fetched: Option<&mut [Value; PLAN_ARGS]>,
 ) -> bool {
     let live = vm.frames.len();
-    if vm.observer.enabled || live == 0 || live > 50_000 {
+    if vm.observer.enabled || live == 0 {
         return false;
     }
     if plan.getter != NO_GETTER && getter_call(vm, plan) {
@@ -3708,7 +3708,7 @@ pub(super) fn prepare(vm: &mut Vm, name: u32) -> Option<Prepared> {
     }
     let live = vm.frames.len();
     // `push_user_call`'s stack-depth backstop is the generic path's.
-    if live == 0 || live > 50_000 {
+    if live == 0 {
         return None;
     }
     vm.frames.ensure_pooled(&vm.empty_code, &vm.empty_vars);
@@ -3774,7 +3774,7 @@ pub(super) fn prepare_ns(vm: &mut Vm, name: u32, site: usize) -> Option<Prepared
         return None;
     }
     let live = vm.frames.len();
-    if live == 0 || live > 50_000 {
+    if live == 0 {
         return None;
     }
     vm.frames.ensure_pooled(&vm.empty_code, &vm.empty_vars);
@@ -4066,7 +4066,7 @@ pub(crate) fn push_method_from_native(
     args: &mut [Value],
 ) -> Option<usize> {
     let live = vm.frames.len();
-    if live == 0 || live > 50_000 {
+    if live == 0 {
         return None;
     }
     vm.frames.ensure_pooled(&vm.empty_code, &vm.empty_vars);
@@ -4133,7 +4133,7 @@ pub(crate) fn push_callback_from_native(
     args: &mut [Value],
 ) -> Option<usize> {
     let live = vm.frames.len();
-    if live == 0 || live > 50_000 {
+    if live == 0 {
         return None;
     }
     // The closure's data, borrowed once for the test and the binding.
@@ -4236,7 +4236,7 @@ pub(super) fn prepare_method(
         return None;
     }
     let live = vm.frames.len();
-    if live == 0 || live > 50_000 {
+    if live == 0 {
         return None;
     }
     vm.frames.ensure_pooled(&vm.empty_code, &vm.empty_vars);
@@ -4767,7 +4767,7 @@ pub(super) fn in_place_now(
     done_flag: usize,
 ) -> Option<usize> {
     let live = vm.frames.len();
-    if vm.observer.enabled || live == 0 || live > 50_000 {
+    if vm.observer.enabled || live == 0 {
         return None;
     }
     let b = match &vm
@@ -4957,7 +4957,7 @@ pub(super) fn generic_now(
         return None;
     }
     let live = vm.frames.len();
-    if live == 0 || live > 50_000 {
+    if live == 0 {
         return None;
     }
     vm.frames.ensure_pooled(&vm.empty_code, &vm.empty_vars);
@@ -6293,7 +6293,7 @@ pub(super) fn prepare_static(vm: &mut Vm, at: usize) -> Option<Prepared> {
         return None;
     }
     let live = vm.frames.len();
-    if live == 0 || live > 50_000 {
+    if live == 0 {
         return None;
     }
     vm.frames.ensure_pooled(&vm.empty_code, &vm.empty_vars);
@@ -6416,7 +6416,7 @@ pub(super) fn prepare_relative_static(
         return None;
     }
     let live = vm.frames.len();
-    if live == 0 || live > 50_000 {
+    if live == 0 {
         return None;
     }
     vm.frames.ensure_pooled(&vm.empty_code, &vm.empty_vars);
@@ -6488,7 +6488,7 @@ pub(super) fn prepare_closure(vm: &mut Vm, cv: u32) -> Option<Prepared> {
         return None;
     }
     let live = vm.frames.len();
-    if live == 0 || live > 50_000 {
+    if live == 0 {
         return None;
     }
     vm.frames.ensure_pooled(&vm.empty_code, &vm.empty_vars);
@@ -6633,7 +6633,7 @@ fn new_object_of(vm: &mut Vm, lit: Option<u32>, dst: u32, skip: u32) -> Option<N
     let own_scope = lit.is_none() || caller.scope().is_some_and(|s| Rc::ptr_eq(s, &cls));
     let direct = match (crate::props::ctor_call_in(&cls, own_scope), pool) {
         (Some((Func::User(uf), scope)), Some(frame))
-            if !observed && live <= 50_000 && uf.call_shape() != CallShape::NOT_PLAIN =>
+            if !observed && uf.call_shape() != CallShape::NOT_PLAIN =>
         {
             Some((uf, scope, frame))
         }
@@ -8327,7 +8327,7 @@ pub(super) fn prepare_user_call(vm: &mut Vm, callee: Operand, at: usize) -> Opti
         return None;
     }
     let live = vm.frames.len();
-    if live == 0 || live > 50_000 {
+    if live == 0 {
         return None;
     }
     vm.frames.ensure_pooled(&vm.empty_code, &vm.empty_vars);
@@ -8522,7 +8522,7 @@ pub(super) fn prepare_pending(vm: &mut Vm, call: PendingCall) -> Result<Prepared
         return Err(call);
     }
     let live = vm.frames.len();
-    if live == 0 || live > 50_000 {
+    if live == 0 {
         return Err(call);
     }
     vm.frames.ensure_pooled(&vm.empty_code, &vm.empty_vars);

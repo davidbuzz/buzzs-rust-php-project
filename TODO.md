@@ -348,6 +348,15 @@ optimization log these came from, with its landed-change tables, is git history:
     directory") on a host where it connects under C. The WordPress step ended there
     before its first test and passed; the job now sets both sockets, as upstream's install
     action does, so that suite runs for the first time in the next nightly.
+  - 9 Dec, full Symfony monorepo (fd7d1df4): HtmlSanitizer's new
+    `testSanitizeDeeplyNestedHtml` (40,000 nested elements, ~80,000 calls deep) failed:
+    the VM threw "Maximum call stack size ... reached" at 50,000 live frames, a backstop
+    php-src does not have (its calls from PHP to PHP use no native stack; recursion ends
+    at `memory_limit`: ~730,000 frames in 128M). Removed: deep recursion now ends with
+    C's "Allowed memory size ... exhausted" fatal; HtmlSanitizer 941/941 as C (test
+    `deep_recursion`). Our frames are ~590 bytes against C's 160-270, so the depth
+    `memory_limit` allows is 2-3.5x smaller than C's (~228,000 in 128M); shrinking the
+    frame is the shelved frame redesign (perf/REDESIGN-FRAMES.md).
   - Laravel, all 13 settled 9 Dec (laravel/framework e044a6d, run under C and ours with the
     job's ini): `FileFailedJobProviderTest`, `ProviderMakeCommandTest`, `RouteCachingTest`
     and `CompiledRouteCollectionTest` pass as under C (fixed). `ConfigCacheCommandTest`'s 3

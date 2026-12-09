@@ -2380,8 +2380,7 @@ impl Vm {
             return false;
         }
         let live = self.frames.len();
-        // `push_user_call`'s stack-depth backstop is the general path's.
-        if live == 0 || live > 50_000 {
+        if live == 0 {
             return false;
         }
         let (spare_args, closure) = {
@@ -3440,21 +3439,11 @@ impl Vm {
     /// `uf` is the user function `call.func` holds.
     pub(crate) fn push_user_call(
         &mut self,
-        mut call: PendingCall,
+        call: PendingCall,
         ret: RetTarget,
         caller_strict: bool,
         from_internal: bool,
     ) -> VmResult<()> {
-        if self.frames.len() > 50_000 {
-            // A backstop like `execute`'s nesting limit: php-src would have
-            // hit its native stack limit by now, so the error is
-            // `zend_call_stack_size_error()`'s. The error object is created
-            // before the arguments are released (object handle reuse is
-            // observable); the rest of the call goes with it, in order.
-            let e = crate::builtins::dump::stack_size_error(self);
-            self.put_arg_vec(std::mem::take(&mut call.args));
-            return Err(e);
-        }
         let PendingCall {
             func,
             this,
@@ -6636,7 +6625,6 @@ impl Vm {
         if self.has_observers()
             || n < uf.required as usize
             || (n > uf.params.len() && !plain)
-            || self.frames.len() > 50_000
             || (!plain
                 && (uf.flags & flags::DEPRECATED != 0
                     || uf.is_generator()
