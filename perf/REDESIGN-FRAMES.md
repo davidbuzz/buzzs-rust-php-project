@@ -5017,3 +5017,24 @@ Design, not built:
 Bound: ~1.5% (1.) + up to ~2% (3.) of MediaWiki's `CEst`, under 1.5% of
 WordPress's. Cost: ~120 cache read/write sites in 10 files, and an
 unsound case is undefined behaviour instead of a stale answer.
+
+#### First step built and measured: function-cache entries by address (9 Dec 2026, reverted)
+
+`CachedFuncKind::User` held a `UserRef`: a `Weak` as before, or, for a
+function found in the function table by name (four sites), its address
+and a thread request epoch (bumped where `request_reset` drops the
+table, at `Vm` creation and in `Vm::discard`), checked in `upgrade()`.
+Tests: an epoch unit test and a cached unit calling `f()` declared from
+another file in each request; all green. `cycles.sh`:
+
+| | before | after |
+|---|---|---|
+| MediaWiki | 4,351M | 4,335M (-0.37%) |
+| WordPress | 3,751M | 3,755M (+0.1%; instructions +3.3M) |
+
+The epoch test is a thread-local read on every cached-function lookup,
+on the call path; on WordPress it costs more than the count decrements
+it saves at the clear. Not kept (patch: `target/clr/named-userref.patch`
+in the perf/cycles worktree). A version that pays would need the epoch
+at hand without a thread-local read (the frame's code, the VM), which is
+the lazy per-code clear of the design above, not a per-cache change.
