@@ -405,6 +405,11 @@ optimization log these came from, with its landed-change tables, is git history:
     reducing it: `(new A)->p = 1` and other writes to temporaries compiled (`ccbf161f`,
     master's rules, settled with `/home/agora/php-master`). Carbon's suite needs more than
     the default 128M under us (C: also run it with 1G to compare).
+  - 9 Dec, Twig (9fe051e, 3,014 tests) as C. Guzzle (f815427): the same 50 errors as C (the
+    Httplug tests need a server on port 10000); 3 tests skipped only under us were
+    `curl_multi_remove_handle()` not running the progress callback libcurl makes while
+    removing a running transfer (fixed); the other skip differences are master's OpenSSL
+    session API (8.6+). Monolog's dependencies do not resolve under 8.5 (not run).
   - 9 Dec, the other 60 Symfony components (C with `-d zend.assertions=1`, ours without an
     ini): 55 give C's counts exactly. The 5 others are master or the host, not ours:
     HttpFoundation skips one test more (master's `session.use_strict_mode` default is 1,
