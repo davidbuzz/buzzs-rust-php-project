@@ -387,22 +387,18 @@ optimization log these came from, with its landed-change tables, is git history:
     `opcache.file_update_protection=0`: the test rewrites a file within the second and
     requires it again, and C with that setting fails the same 11 (not ours). Routing's
     `testDumpWithTooManyRoutes` still exceeds the default 128M (next item).
-  - Symfony, other than the fault above, about 96: FrameworkBundle's secrets vault
-    (sodium, about 12), Routing's compiled URL generator for route names with special
-    characters (11; a dump-and-generate probe with dots, accents, quotes, backslash, `$`,
-    braces, newline and numeric names plus an alias gives C's output byte for byte, 8 Dec:
-    needs the test suite itself), HtmlSanitizer's `UrlSanitizer::parse()` giving null (8), Ldap's
-    security listener (10, `Call to a member function escape() on null`), Intl's
-    `GzipStreamWrapper` (`require` through a user wrapper returns an int;
-    `url_stat`/`mkdir` "is not implemented"), DependencyInjection's `AbstractKernelTest`
-    (5), VarDumper's closure caster (4; 8 Dec: `VarDumper/Tests/Caster` fails the same 5 tests as
-    C here, all for missing Twig/Messenger, and skips FFI's), Config's `ReflectionClassResourceTest` (4: the
-    string form of an attribute evaluates `new MissingClass` when the source cannot be
-    read again), Security/Http's stubbed `refreshUser()` returning null (3), Cache's
-    `PhpArrayAdapter` (2: "Warm up should create a PHP file that OPCache can load in
-    memory"; 8 Dec: both tests' checks, run standalone against the Symfony checkout in
-    /home/agora/sf-src, give C's output with OPcache off, on, and with the tracing JIT), AssetMapper (4), Messenger's configuration (4) and its AMPHP SQL transport
-    (4, needs a database service).
+  - Symfony, the ~96 of the nightly, all settled 9 Dec (full monorepo fd7d1df4, each
+    component under C and under ours with the same settings): Config, Security/Http, Ldap,
+    Messenger, Intl give C's counts. FrameworkBundle's secrets vault (19),
+    DependencyInjection's `AbstractKernelTest` (1 error + 6), AssetMapper (4) and Cache's
+    `PhpArrayAdapter` (2) are the job's `opcache.file_update_protection=0`: C with the job's
+    settings fails the same tests, ours without it passes them all. Cache's other
+    differences are Ubuntu's php.ini `zend.assertions=-1` (C's 137 failures are tests that
+    rely on `assert()`; with `-d zend.assertions=1` C gives 7262 tests, 4010 skipped, the
+    same skip list as ours). VarDumper's 11 extra tests and 20 fewer skips under C are FFI's
+    (out of scope: its data provider grows with FFI loaded). To compare C with ours, pass C
+    the job's settings as `-d` options: `PHP_INI_SCAN_DIR` replaces Ubuntu's conf.d and
+    drops C's extensions.
 - [ ] **Memory per object and per array element** (8 Dec). Symfony Routing's
   `CompiledUrlGeneratorDumperTest::testDumpWithTooManyRoutes` (32,770 routes) exhausts
   the default 128M under us; C peaks at 119 MB, we at 142 MB. Fixed so far: the AST's
