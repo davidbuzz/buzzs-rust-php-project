@@ -69,6 +69,10 @@ pub(super) struct Hs {
     /// Its tape.
     pub tbase: *const Inst,
     pub poll: *const AtomicBool,
+    /// The VM's light slots (`Vm::light_slots`).
+    slots: *mut Value,
+    /// The literals of `code`.
+    lits: *const Value,
     /// The light call being run (`calls::light_call`), or null.
     plan: *const calls::Plan,
     /// The caller's slot bases while a light call runs.
@@ -84,6 +88,14 @@ impl Hs {
         tbase: *const Inst,
         poll: *const AtomicBool,
     ) -> Hs {
+        // SAFETY: (both reads) the caller's: the VM and the code of its
+        // newest frame.
+        let (slots, lits) = unsafe {
+            (
+                (*vm).light_slots.as_mut_ptr().cast::<Value>(),
+                (*code).literals.as_ptr(),
+            )
+        };
         Hs {
             ip: std::ptr::null(),
             at: std::ptr::null(),
@@ -95,12 +107,18 @@ impl Hs {
             code,
             tbase,
             poll,
+            slots,
+            lits,
             plan: std::ptr::null(),
             caller_cvs: std::ptr::null_mut(),
             caller_tmps: std::ptr::null_mut(),
         }
     }
 }
+
+/// [`Inst::e`] of the `Exit` of a `Return` of a temporary, whose byte
+/// offset is then in [`Inst::a`] (`lower`).
+pub(super) const RET_TMP: u8 = 1;
 
 type Handler = unsafe fn(*const Inst, *mut u8, *mut u8, *mut Hs);
 
@@ -113,6 +131,8 @@ fn slot(op: TOp) -> usize {
     op as usize & (SLOTS - 1)
 }
 
+// Evaluated when the crate is compiled, into the static below: no stack.
+#[allow(clippy::large_stack_arrays)]
 const fn table() -> [Handler; SLOTS] {
     let mut t = [h_decline as Handler; SLOTS];
     t[TOp::CallInit as usize & (SLOTS - 1)] = h_call;
@@ -131,12 +151,20 @@ pub(super) fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("BUZZS_CHAIN").is_some_and(|v| v == "1"))
 }
 
-/// Whether the chain starts at an instruction `op`: one whose handler
-/// makes a call. (The other handlers are reached from there.)
+/// Whether the chain starts at `inst`, an instruction of `code`: a planned
+/// call site whose callee is known to run on a light frame. (The other
+/// handlers are reached from there. Any other call is the core's: handing
+/// it over only to have it declined cost a warm Laravel request 5%.)
+///
+/// # Safety
+/// `code` is live and none of its plan slots is mutably borrowed.
 #[inline(always)]
-#[allow(clippy::inline_always)] // one comparison in `run_tape`'s loop
-pub(super) fn starts_at(inst: &Inst) -> bool {
-    inst.op == TOp::CallInit && inst.k == calls::CALL_PLAN
+#[allow(clippy::inline_always)] // a few loads in `run_tape`'s loop
+pub(super) unsafe fn starts_at(code: *const Code, inst: &Inst) -> bool {
+    inst.op == TOp::CallInit
+        && inst.k == calls::CALL_PLAN
+        // SAFETY: the caller's contract.
+        && unsafe { calls::plan_peek(&*code, inst.p) }.is_some_and(calls::Plan::light)
 }
 
 /// Runs handlers from `ip` on the slot bases `cvs` and `tmps` until one
@@ -207,59 +235,40 @@ unsafe fn light_bail(ip: *const Inst, hs: *mut Hs) {
         let plan = &*hs.plan;
         let vm = &mut *hs.vm;
         let (_, ltape, _, _, _) = plan.leaf_parts();
-        let slots: *mut Value = vm.light_slots.as_mut_ptr().cast();
-        calls::light_materialize(vm, plan, slots, ip.offset_from(ltape) as usize);
+        calls::light_materialize(vm, plan, hs.slots, ip.offset_from(ltape) as usize);
         hs.plan = std::ptr::null();
         hs.why = FRAME;
     }
 }
 
-/// `CallInit` of a site with a plan: the whole call of a leaf, on a light
-/// frame. Returns the callee's first instruction with its slot bases in
-/// `hs.cvs`/`hs.tmps`, or null with nothing changed.
+/// [`h_call`]'s call as the loop makes it (`calls::light_call`: any leaf
+/// plan, arguments of any kind). Returns the callee's first instruction
+/// with its slot bases in `hs.cvs`/`hs.tmps`, or null with nothing changed.
 #[inline(never)]
 unsafe fn light_enter(ip: *const Inst, hs: *mut Hs) -> *const Inst {
-    // SAFETY: `ip` is an instruction of `hs.code`'s tape; no light frame
-    // runs when `hs.plan` is null.
+    // SAFETY: `ip` is a planned call site of `hs.code`'s tape; no light
+    // frame runs (`h_call` tested it).
     unsafe {
         let hs = &mut *hs;
-        if !hs.plan.is_null()
-            || (*ip).k != calls::CALL_PLAN
-            || crate::interrupt::safe_point_due_at(hs.poll)
-        {
-            return std::ptr::null();
-        }
         let vm = &mut *hs.vm;
         let code = &*hs.code;
-        let plan: *const calls::Plan = match calls::planned(code, (*ip).p) {
-            Some(p) => std::ptr::from_ref::<calls::Plan>(&p),
-            None => return std::ptr::null(),
+        let Some(plan) = calls::plan_peek(code, (*ip).p) else {
+            return std::ptr::null();
         };
-        let slots: *mut Value = vm.light_slots.as_mut_ptr().cast();
-        // The common case from the caller's slot bases (the handler left
-        // them in `hs`), else the call as the loop makes it.
-        if !calls::chain_call(
-            vm,
-            hs.f,
-            &*plan,
-            hs.caller_cvs.cast(),
-            hs.caller_tmps.cast(),
-            code.literals.as_ptr(),
-            slots,
-        ) && !calls::light_call(vm, code, &*plan, slots)
-        {
+        if !calls::light_call(vm, code, plan, hs.slots) {
             return std::ptr::null();
         }
-        let (_, ltape, _, ncv, _) = (*plan).leaf_parts();
+        let (_, ltape, _, ncv, _) = plan.leaf_parts();
         hs.plan = plan;
-        hs.cvs = slots.cast();
-        hs.tmps = slots.add(ncv as usize).cast();
-        ltape.add((*plan).first_op())
+        hs.cvs = hs.slots.cast();
+        hs.tmps = hs.slots.add(ncv as usize).cast();
+        ltape.add(plan.first_op())
     }
 }
 
-/// The return of a light frame: the caller's instruction after the call,
-/// or null when the frame had to be made real (`hs.why` is set).
+/// [`h_exit`]'s return as the loop makes it (`calls::light_return`): the
+/// caller's instruction after the call, or null when a safe point is due
+/// or the frame had to be made real (`hs.why` is set).
 #[inline(never)]
 unsafe fn light_leave(ip: *const Inst, hs: *mut Hs) -> *const Inst {
     // SAFETY: a light call runs (`hs.plan`), `ip` is in its callee's tape.
@@ -269,14 +278,11 @@ unsafe fn light_leave(ip: *const Inst, hs: *mut Hs) -> *const Inst {
         let vm = &mut *hs.vm;
         let (lcode, ltape, _, _, _) = plan.leaf_parts();
         let at = ip.offset_from(ltape) as usize;
-        let slots: *mut Value = vm.light_slots.as_mut_ptr().cast();
         hs.plan = std::ptr::null();
         // SAFETY: the callee's op array, held by its function.
         let lcode: &crate::opcode::OpArray = &*lcode;
         if let Some(&Op::Return { val }) = lcode.ops.get(at) {
-            if calls::chain_return(plan, slots, hs.caller_tmps.cast(), val)
-                || calls::light_return(vm, plan, slots, val)
-            {
+            if calls::light_return(vm, plan, hs.slots, val) {
                 // The safe point after a call, as `run_tape` has it.
                 if crate::interrupt::safe_point_due_at(hs.poll) {
                     hs.why = FRAME;
@@ -285,35 +291,111 @@ unsafe fn light_leave(ip: *const Inst, hs: *mut Hs) -> *const Inst {
                 return hs.tbase.add(plan.done());
             }
         }
-        calls::light_materialize(vm, plan, slots, at);
+        calls::light_materialize(vm, plan, hs.slots, at);
         hs.why = FRAME;
         std::ptr::null()
     }
 }
 
+/// `CallInit` of a site with a plan: the whole call of a leaf, on a light
+/// frame. A plain function's with scalar arguments is made here, without
+/// a call out (`calls::chain_call`); any other in [`h_call_slow`].
 unsafe fn h_call(ip: *const Inst, cvs: *mut u8, tmps: *mut u8, hs: *mut Hs) {
     // SAFETY: the chain's contract ([`run`]).
     unsafe {
+        let inst = &*ip;
         // (A leaf makes no call: none from a light frame.)
-        if !(*hs).plan.is_null() {
+        if !(*hs).plan.is_null()
+            || inst.k != calls::CALL_PLAN
+            || crate::interrupt::safe_point_due_at((*hs).poll)
+        {
             decline!(ip, cvs, tmps, hs);
         }
+        let Some(plan) = calls::plan_peek(&*(*hs).code, inst.p) else {
+            decline!(ip, cvs, tmps, hs);
+        };
+        let slots = (*hs).slots;
+        if !calls::chain_call(
+            &*(*hs).vm,
+            (*hs).f,
+            plan,
+            cvs.cast(),
+            tmps.cast(),
+            (*hs).lits,
+            slots,
+        ) {
+            return h_call_slow(ip, cvs, tmps, hs);
+        }
+        let (_, ltape, _, ncv, _) = plan.leaf_parts();
+        (*hs).plan = plan;
         (*hs).caller_cvs = cvs;
         (*hs).caller_tmps = tmps;
+        go!(
+            ltape.add(plan.first_op()),
+            slots.cast(),
+            slots.add(ncv as usize).cast(),
+            hs
+        )
+    }
+}
+
+/// [`h_call`] for what its straight path does not take.
+#[inline(never)]
+unsafe fn h_call_slow(ip: *const Inst, cvs: *mut u8, tmps: *mut u8, hs: *mut Hs) {
+    // SAFETY: as `h_call`, which tested the site and that no light frame runs.
+    unsafe {
         let first = light_enter(ip, hs);
         if first.is_null() {
             decline!(ip, cvs, tmps, hs);
         }
+        (*hs).caller_cvs = cvs;
+        (*hs).caller_tmps = tmps;
         go!(first, (*hs).cvs, (*hs).tmps, hs)
     }
 }
 
+/// The return of a light frame. A scalar temporary's from a frame of
+/// scalars is made here (`calls::chain_return`); any other in
+/// [`h_exit_slow`]. Without a light frame the loop runs the instruction.
 unsafe fn h_exit(ip: *const Inst, cvs: *mut u8, tmps: *mut u8, hs: *mut Hs) {
     // SAFETY: the chain's contract ([`run`]).
     unsafe {
-        if (*hs).plan.is_null() {
+        let plan = (*hs).plan;
+        if plan.is_null() {
             decline!(ip, cvs, tmps, hs);
         }
+        let inst = &*ip;
+        if inst.e != RET_TMP
+            || !calls::chain_return(
+                &*plan,
+                (*hs).slots,
+                (*hs).caller_tmps.cast(),
+                inst.a as usize,
+            )
+        {
+            return h_exit_slow(ip, cvs, tmps, hs);
+        }
+        (*hs).plan = std::ptr::null();
+        // The safe point after a call, as `run_tape` has it (the caller's
+        // resume point is stored: `chain_call`).
+        if crate::interrupt::safe_point_due_at((*hs).poll) {
+            (*hs).why = FRAME;
+            return;
+        }
+        go!(
+            (*hs).tbase.add((*plan).done()),
+            (*hs).caller_cvs,
+            (*hs).caller_tmps,
+            hs
+        )
+    }
+}
+
+/// [`h_exit`] for what its straight path does not take.
+#[inline(never)]
+unsafe fn h_exit_slow(ip: *const Inst, _cvs: *mut u8, _tmps: *mut u8, hs: *mut Hs) {
+    // SAFETY: a light call runs (`h_exit` tested it).
+    unsafe {
         let next = light_leave(ip, hs);
         if next.is_null() {
             return;

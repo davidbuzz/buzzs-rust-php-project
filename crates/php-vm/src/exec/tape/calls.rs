@@ -819,6 +819,21 @@ fn plan_slot(code: &crate::opcode::Code, site: usize) -> Option<&PlanSlot> {
     code.tape.plans.get()?.get(site)
 }
 
+/// Plan site `site`'s plan, when it has one, read without the slot's
+/// borrow count: for the handler chain (`super::chain`), whose call is
+/// made and returned from before anything stores or clears a plan.
+///
+/// # Safety
+/// No plan of `code` is being stored or cleared (`plan_store`,
+/// `Tape::clear_plans`): neither runs while a handler does.
+#[inline(always)]
+#[allow(clippy::inline_always)] // three loads
+pub(super) unsafe fn plan_peek(code: &crate::opcode::Code, site: usize) -> Option<&Plan> {
+    let slot = plan_slot(code, site)?;
+    // SAFETY: the caller's contract: no `borrow_mut` of the slot is live.
+    unsafe { (*slot.as_ptr()).as_ref()?.as_deref() }
+}
+
 /// Plan site `site`'s plan, borrowed, when it has one: tested in line
 /// where the core loop's call exit is handled, so that a site without one
 /// (an accessor's, a builtin's) pays three loads and not a call, and
@@ -9199,6 +9214,11 @@ impl Plan {
         self.first_op
     }
 
+    /// Whether the callee is known to be a leaf that runs on a light frame.
+    pub(super) fn light(&self) -> bool {
+        self.leaf.get() == 1
+    }
+
     /// The caller's op after the call.
     pub(super) fn done(&self) -> usize {
         self.done
@@ -9419,9 +9439,9 @@ pub(super) unsafe fn chain_call(
 }
 
 /// [`light_return`] as the handler chain makes it, for the common case:
-/// a temporary's scalar returned from a light frame that holds scalars
-/// only, into the caller's result temporary `ctmps[plan.dst]` (or
-/// nowhere). `false` with nothing changed for any other return, which
+/// the scalar in the temporary at byte offset `ret` returned from a light
+/// frame that holds scalars only, into the caller's result temporary
+/// `ctmps[plan.dst]` (or nowhere). `false` with nothing changed for any other return, which
 /// [`light_return`] then looks at.
 ///
 /// # Safety
@@ -9432,11 +9452,8 @@ pub(super) unsafe fn chain_return(
     plan: &Plan,
     slots: *mut Value,
     ctmps: *mut Value,
-    val: Operand,
+    ret: usize,
 ) -> bool {
-    let Operand::Tmp(t) = val else {
-        return false;
-    };
     let (_, _, _, ncv, ntmp) = plan.leaf_at.get();
     let (ncv, ntmp) = (ncv as usize, ntmp as usize);
     // SAFETY: the light frame's slots (see `light_call`); `plan.dst` is a
@@ -9454,15 +9471,14 @@ pub(super) unsafe fn chain_return(
                 return false;
             }
         }
-        if t as usize >= ntmp {
-            return false;
-        }
         if let Some(d) = plan.dst {
             let d = ctmps.add(d as usize);
             if !super::is_scalar(&*d) {
                 return false;
             }
-            std::ptr::write(d, std::ptr::read(tmps.add(t as usize)));
+            // `ret`: the returned temporary's byte offset (`lower`'s, of
+            // the callee's `Return`).
+            std::ptr::write(d, std::ptr::read(tmps.byte_add(ret)));
         }
     }
     true

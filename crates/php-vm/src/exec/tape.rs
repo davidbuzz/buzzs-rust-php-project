@@ -2342,6 +2342,26 @@ pub(crate) fn lower(code: &OpArray) -> Box<[Inst]> {
         }));
     }
     tape.push(Inst::plain(TOp::Exit));
+    // A return of a temporary carries the temporary's offset, for the
+    // handler chain's return (`chain::RET_TMP`); nothing else reads an
+    // `Exit`'s operands.
+    for (i, op) in code.ops.iter().enumerate() {
+        if let (
+            Op::Return {
+                val: Operand::Tmp(t),
+            },
+            TOp::Exit,
+        ) = (op, tape[i].op)
+        {
+            if let Some(off) = (*t as usize)
+                .checked_mul(std::mem::size_of::<Value>())
+                .and_then(|o| u32::try_from(o).ok())
+            {
+                tape[i].e = chain::RET_TMP;
+                tape[i].a = off;
+            }
+        }
+    }
     dims::shape_literals(code, &mut tape);
     calls::number_new_sites(&mut tape);
     calls::number_plan_sites(&mut tape);
@@ -2684,7 +2704,7 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                     None if chain::enabled()
                         && prep.is_none()
                         && p != chain_declined
-                        && chain::starts_at(unsafe { &*p }) =>
+                        && unsafe { chain::starts_at(code, &*p) } =>
                     {
                         let mut hs =
                             chain::Hs::new(std::ptr::from_mut(vm), st.f, code, tbase, poll);
@@ -2732,7 +2752,7 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                             && chain::enabled()
                             && prep.is_none()
                             && out.ip != chain_declined
-                            && chain::starts_at(unsafe { &*out.ip }) =>
+                            && unsafe { chain::starts_at(code, &*out.ip) } =>
                     {
                         p = out.ip;
                         continue;
