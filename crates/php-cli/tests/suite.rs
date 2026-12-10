@@ -55,6 +55,7 @@ mod php_cli_tests {
     mod gc_run_memory;
     mod globals_key_exists;
     mod implode_gc_roots;
+    mod include_cache_memory;
     mod include_replaced_file_wrapper;
     mod ini_options;
     mod intl_timezone_param_type;

@@ -187,14 +187,30 @@ impl RuntimeCache {
         if self.is_empty() {
             return;
         }
-        *self.consts.borrow_mut() = Box::default();
-        *self.class_consts.borrow_mut() = Box::default();
-        *self.static_props.borrow_mut() = Box::default();
-        *self.static_prop_entries.borrow_mut() = Box::default();
-        *self.static_calls.borrow_mut() = Box::default();
+        release_box(&mut self.consts.borrow_mut());
+        release_members(&mut self.class_consts.borrow_mut());
+        release_members(&mut self.static_props.borrow_mut());
+        release_box(&mut self.static_prop_entries.borrow_mut());
+        release_members(&mut self.static_calls.borrow_mut());
         if let Some(r) = self.rare.get() {
-            *r.globals.borrow_mut() = Box::default();
-            *r.defined.borrow_mut() = Box::default();
+            release_box(&mut r.globals.borrow_mut());
+            release_box(&mut r.defined.borrow_mut());
+        }
+    }
+}
+
+impl Drop for RuntimeCache {
+    fn drop(&mut self) {
+        release_box(self.consts.get_mut());
+        release_members(self.class_consts.get_mut());
+        release_members(self.static_props.get_mut());
+        release_box(self.static_prop_entries.get_mut());
+        release_members(self.static_calls.get_mut());
+        if let Some(mut r) = self.rare.take() {
+            release_box(r.globals.get_mut());
+            release_box(r.defined.get_mut());
+            // (The box itself was made outside the counted heap.)
+            php_memlimit::persistent(|| drop(r));
         }
     }
 }
@@ -302,6 +318,33 @@ pub(crate) fn grow_box<T>(v: &mut Box<[T]>, len: usize, fill: impl FnMut() -> T)
             *v = grown.into_boxed_slice();
         });
     }
+}
+
+/// Releases the run-time cache `v` the way [`grow_box`] made it: its
+/// slots' buffer outside the counted heap, what the slots hold (a class
+/// handle, a constant's value) as the counted memory it is. The code of an
+/// included file is released when it has run; a cache freed as counted
+/// memory then took `memory_get_usage()` below what the script uses, by a
+/// cache for each file (to 0 after a large one).
+pub(crate) fn release_box<T>(v: &mut Box<[T]>) {
+    if !v.is_empty() {
+        let mut slots = std::mem::take(v).into_vec();
+        slots.clear();
+        php_memlimit::persistent(|| drop(slots));
+    }
+}
+
+/// [`release_box`] for member slots, whose entry lists [`put_member`]
+/// grows outside the counted heap too.
+fn release_members(v: &mut Box<[Vec<MemberSlot>]>) {
+    for entries in v.iter_mut() {
+        if entries.capacity() != 0 {
+            let mut entries = std::mem::take(entries);
+            entries.clear();
+            php_memlimit::persistent(|| drop(entries));
+        }
+    }
+    release_box(v);
 }
 
 /// Stores `x` at `i`, growing the slot vector as needed.

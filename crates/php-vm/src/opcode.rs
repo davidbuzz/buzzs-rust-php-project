@@ -2303,7 +2303,17 @@ impl OpArray {
 /// Empties a run-time cache unless it is empty already.
 fn clear_if_used<T>(cache: &RefCell<Box<[T]>>) {
     if !cache.borrow().is_empty() {
-        *cache.borrow_mut() = Box::default();
+        crate::rtcache::release_box(&mut cache.borrow_mut());
+    }
+}
+
+impl Drop for Code {
+    fn drop(&mut self) {
+        // As they were made: outside the counted heap (`rtcache::grow_box`).
+        crate::rtcache::release_box(self.fcall_cache.get_mut());
+        crate::rtcache::release_box(self.class_cache.get_mut());
+        crate::rtcache::release_box(self.prop_cache.get_mut());
+        crate::rtcache::release_box(self.method_cache.get_mut());
     }
 }
 
