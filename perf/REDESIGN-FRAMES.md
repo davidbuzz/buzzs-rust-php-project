@@ -5417,3 +5417,75 @@ of Laravel's closures capture variables or `$this`, whose cost is the
 captures, not the block. Checks: 12,886 php-src tests (Zend, reflection,
 spl, standard, date, intl, tests), php-vm 756, php-cli suite 2,593.
 Clippy was not run on this change.
+
+## The execution-model question, with the Laravel numbers (10 Dec 2026)
+
+A design note, no code. It puts what this file has measured next to the
+warm Laravel request, to say what each route can and cannot earn.
+
+**The facts, each measured above.**
+
+1. A warm Laravel request is 76M instructions against C's 20.6M (3.6x);
+   WordPress is 2,168M against 731M (3.0x). The acceptance criterion
+   (83/83 workloads within 1.10x of C) passes; neither application
+   request is in that set.
+2. Of the 76M: calls and returns 25M (27,000 calls at ~930), the tape's
+   loop 10M, its handlers 8M, the old loop and its fallbacks 7M, objects
+   5M, allocation 6M, the rest 15M. C's whole executor is ~6M. So with
+   every call free the request would still be 2.5x C: the factor is in
+   every group, a third of it in calls.
+3. Per call: php-vm 387-611, C 148-242, the kernel (`exp/core2`) 84-90.
+   A leaf on php-vm's light frame still costs 416 (call 133, return 113,
+   entering a core 98, leaving `run_tape` 48): the cost is how the call
+   code is written and one core entry per call, not where the slots are.
+4. What lost, and must not be tried again in the same form: the slot
+   stack (2b), the return or the call inside the big-match core (state
+   becomes loop-carried: +90 to +120 a call), one slot block per pooled
+   frame (S1: +0.8 to +1.3% on the applications), the flags word (3.4a),
+   a method JIT (half of all dispatches are in functions under 30 ops a
+   call), the kernel as a second executor per callee (a call across the
+   bridge 1,057 against 464), typed plans on the simple shapes, a lazy
+   string table.
+5. What the kernel showed that php-vm does not have: handlers as
+   functions that jump to the next one with `ip`, `fp` and the state as
+   arguments (no loop-carried state, the call and the return are
+   handlers like any other), frames as a bump of a slot stack, values
+   let go without a call.
+
+**The routes.**
+
+*A. Stop here.* The criterion passes. The cache load is level with C;
+a deployed application is at 3-3.6x C per request, with no incremental
+item above ~1% left on either application.
+
+*B. Calls and returns as handlers, on nested light frames.* The one
+combination not yet tried: php-vm's tape in handler form (5), with the
+simple-shape call and the plain return as handlers that never leave it,
+on light frames that nest (today only a leaf gets one), a real `Frame`
+made only when something asks for one (a throw, a backtrace,
+`func_get_args`, a generator, a fiber, the debugger hooks). It removes
+the core entries and exits (3) without the loop-carried state that sank
+option 1 (4), and without S1's boundary cost, because a light frame's
+slots are bumped, not pooled. Ceiling on Laravel: the simple and typed
+plans are 16,000 of 27,000 calls; at ~250 instead of ~930 that is 11M,
+14% of the warm request (3.6x -> 3.1x), about 6% of WordPress. Cost:
+the handler form touches all of `run_tape` (some 170 arms), and every
+reader of `vm.frames` must be able to ask for a real frame ("Stage 3.6:
+the sites, classified" lists them). Three to five weeks, and the first
+measurable result comes only after the handler form exists. A cheap
+first test exists, though: the handler form alone, for the existing
+light leaf call, on the `fcall` micro (416 today); if a leaf call does
+not get under ~250 there, B is dead and has cost two or three days.
+
+*C. The kernel's design as php-vm's executor throughout.* The only
+route that addresses every group in (2), and the only one that could
+reach parity. It is `exec/` and `call.rs` again (some 70,000 lines) on
+the existing classes, objects and builtins: months, with the
+applications slower or unchanged until most of a request's call tree
+runs in it (the bridge measurement). Not recommended as a next step;
+B's handler form is its first piece anyway, so B's cheap test is also
+the first evidence for or against C.
+
+**Recommendation.** A, or B's two-to-three-day test with its kill
+criterion (a light leaf call under 250 on `fcall`). Not C before that
+test, and no further incremental work on the applications.
