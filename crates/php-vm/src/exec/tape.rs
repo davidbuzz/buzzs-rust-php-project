@@ -388,6 +388,13 @@ impl Tape {
 
 impl Drop for Tape {
     fn drop(&mut self) {
+        // The hot-loop tables were made outside the counted heap
+        // ([`Tape::get`]) and go the same way: released as counted memory,
+        // an included file with a loop took `memory_get_usage()` down by
+        // its tables when its code was released.
+        if let Some(tables) = self.jit.take() {
+            php_memlimit::persistent(|| drop(tables));
+        }
         let sites = self.new_sites.get_mut();
         if !sites.is_empty() {
             // The class handles go as the counted memory they pin, the
