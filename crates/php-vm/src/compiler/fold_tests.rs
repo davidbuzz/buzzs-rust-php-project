@@ -29,7 +29,7 @@ fn compile_src(src: &str, user_opcodes: Vec<&'static str>) -> CompiledUnit {
 
 /// The ops of the unit's first declared function.
 fn first_function_ops(unit: &CompiledUnit) -> Vec<Op> {
-    unit.decls.functions.borrow()[0].code.ops.to_vec()
+    unit.decls.functions.borrow()[0].code().ops.to_vec()
 }
 
 #[test]
@@ -44,7 +44,7 @@ fn magic_constant_concat_folds_to_one_echo() {
     };
     let f = &unit.decls.functions.borrow()[0];
     assert!(matches!(
-        f.code.literals.get(*i as usize),
+        f.code().literals.get(*i as usize),
         Some(Value::Str(s)) if s.as_bytes() == b"foo\n"
     ));
 }
@@ -196,10 +196,10 @@ fn multiline_binary_op_takes_the_line_of_its_last_operand() {
     );
     let f = unit.decls.functions.borrow()[0].clone();
     let lines: Vec<(BinKind, u32)> = f
-        .code
+        .code()
         .ops
         .iter()
-        .zip(&f.code.lines)
+        .zip(&f.code().lines)
         .filter_map(|(op, &line)| match op {
             Op::Bin { op, .. } => Some((*op, line)),
             _ => None,

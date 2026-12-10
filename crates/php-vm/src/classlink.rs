@@ -1009,7 +1009,9 @@ impl Vm {
             let msg = match existing {
                 Func::User(u) => format!(
                     "Cannot redeclare function {}() (previously declared in {}:{})",
-                    f.name, u.code.filename, u.line_start
+                    f.name,
+                    u.code().filename,
+                    u.line_start
                 ),
                 Func::Builtin(_) => format!("Cannot redeclare function {}()", f.name),
             };
@@ -1424,7 +1426,7 @@ impl Vm {
             .unwrap_or_else(|| object::display_name(&child_scope.name));
         let proto_name = object::display_name(&proto.scope().name);
         let (file, line) = match &child.func {
-            Func::User(u) => (u.code.filename.clone(), u.line_start),
+            Func::User(u) => (u.code().filename.clone(), u.line_start),
             Func::Builtin(_) => (ZStr::from("Unknown"), 0),
         };
         if proto.flags & flags::FINAL != 0 {
@@ -2521,7 +2523,7 @@ fn trait_method_copy(f: &Func, name: &ZStr) -> Func {
             required: u.required,
             return_type: u.return_type.clone(),
             flags: u.flags,
-            code: u.code.clone(),
+            body: u.body.clone(),
             line_start: u.line_start,
             line_end: u.line_end,
             statics: RefCell::new(Vec::new()),
@@ -2538,7 +2540,7 @@ fn trait_method_copy(f: &Func, name: &ZStr) -> Func {
 /// == fn->op_array.opcodes`).
 fn same_code(a: &Func, b: &Func) -> bool {
     match (a, b) {
-        (Func::User(x), Func::User(y)) => Rc::ptr_eq(&x.code, &y.code),
+        (Func::User(x), Func::User(y)) => Rc::ptr_eq(x.code(), y.code()),
         _ => Func::ptr_eq(a, b),
     }
 }

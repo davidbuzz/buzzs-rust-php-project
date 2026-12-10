@@ -389,7 +389,7 @@ impl Compiler<'_> {
         let mut uf = r?;
         // Implicit by-value capture of every non-parameter variable.
         let nparams = a.params.len();
-        let names: Vec<ZStr> = uf.code.cv_names.clone();
+        let names: Vec<ZStr> = uf.code().cv_names.clone();
         let mut uses = Vec::new();
         for (i, n) in names.iter().enumerate().skip(nparams) {
             let pcv = self.cv(n.as_bytes());
@@ -574,7 +574,7 @@ impl Compiler<'_> {
             required,
             return_type: return_type.map(Box::new),
             flags: fl,
-            code: crate::opcode::Code::shared(code),
+            body: crate::opcode::Code::shared(code).into(),
             line_start: spec.line_start,
             line_end: spec.line_end,
             statics: RefCell::new(Vec::new()),
@@ -2631,7 +2631,7 @@ impl Compiler<'_> {
                 | if is_final { flags::FINAL } else { 0 }
                 | if is_abstract { flags::ABSTRACT } else { 0 };
             // Backing store usage: `$this->prop` inside the hook body.
-            if has_body && uses_backing(&uf.code, prop) {
+            if has_body && uses_backing(uf.code(), prop) {
                 is_virtual = false;
             }
             let uf = Rc::new(uf);

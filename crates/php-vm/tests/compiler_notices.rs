@@ -310,7 +310,7 @@ if (false) { $g = function () {}; }
     for unit in vm
         .units
         .iter()
-        .filter(|u| u.main.code.filename.as_bytes() == b"t.php")
+        .filter(|u| u.main.code().filename.as_bytes() == b"t.php")
     {
         functions.extend(unit.decls.functions.borrow().iter().map(Rc::downgrade));
         classes.extend(unit.decls.classes.borrow().iter().map(Rc::downgrade));

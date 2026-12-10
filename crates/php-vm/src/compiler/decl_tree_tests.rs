@@ -65,23 +65,23 @@ fn assert_ops_index_own_table(code: &OpArray, what: &str) {
 #[test]
 fn nested_op_arrays_own_their_declarations() {
     let unit = compile_src(SRC);
-    assert!(Rc::ptr_eq(&unit.main.code.decls, &unit.decls));
-    assert_ops_index_own_table(&unit.main.code, "main");
+    assert!(Rc::ptr_eq(&unit.main.code().decls, &unit.decls));
+    assert_ops_index_own_table(unit.main.code(), "main");
     let all = functions(&unit);
     // f, $c, its arrow function, g, Inner::m's closure, C::m's closure,
     // cond, $h; and the methods Inner::m, C::m.
     assert_eq!(all.len(), 10, "{all:?}");
     for func in &all {
         assert!(
-            !Rc::ptr_eq(&func.code.decls, &unit.decls),
+            !Rc::ptr_eq(&func.code().decls, &unit.decls),
             "{} refers to the unit's table",
             func.name
         );
-        assert_ops_index_own_table(&func.code, &func.name.to_string_lossy());
+        assert_ops_index_own_table(func.code(), &func.name.to_string_lossy());
     }
     let f = all.iter().find(|u| u.name.as_bytes() == b"f").expect("f");
     let names: Vec<String> = f
-        .code
+        .code()
         .decls
         .functions
         .borrow()
@@ -91,15 +91,15 @@ fn nested_op_arrays_own_their_declarations() {
     assert_eq!(names.len(), 2, "{names:?}");
     assert!(names[0].starts_with("{closure:"), "{names:?}");
     assert_eq!(names[1], "g");
-    let classes = f.code.decls.classes.borrow();
+    let classes = f.code().decls.classes.borrow();
     assert_eq!(classes.len(), 1);
     assert_eq!(classes[0].name.as_bytes(), b"Inner");
     // The closure's table holds only its arrow function.
-    let closure = &f.code.decls.functions.borrow()[0];
-    assert_eq!(closure.code.decls.functions.borrow().len(), 1);
+    let closure = &f.code().decls.functions.borrow()[0];
+    assert_eq!(closure.code().decls.functions.borrow().len(), 1);
     // `g()` declares nothing: no table of its own to allocate.
-    let g = &f.code.decls.functions.borrow()[1];
-    assert!(g.code.decls.functions.borrow().is_empty());
+    let g = &f.code().decls.functions.borrow()[1];
+    assert!(g.code().decls.functions.borrow().is_empty());
 }
 
 #[test]
@@ -115,7 +115,7 @@ fn dropping_a_unit_frees_its_declarations() {
         .map(Rc::downgrade)
         .collect();
     let table = Rc::downgrade(&unit.decls);
-    let main = Rc::downgrade(&unit.main.code);
+    let main = Rc::downgrade(unit.main.code());
     assert_eq!(classes.len(), 2);
     drop(unit);
     assert!(table.upgrade().is_none(), "the unit's table leaked");

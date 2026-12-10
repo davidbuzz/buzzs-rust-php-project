@@ -709,7 +709,7 @@ fn array_key_exists_specialization_is_float_literal_only() {
         let unit = compile(&src).expect("valid call");
         assert!(!unit
             .main
-            .code
+            .code()
             .ops
             .iter()
             .any(|op| matches!(op, Op::ArrayKeyExists { .. })));
@@ -717,7 +717,7 @@ fn array_key_exists_specialization_is_float_literal_only() {
         // class, and the op runs the call's ops for other keys).
         assert!(unit
             .main
-            .code
+            .code()
             .ops
             .iter()
             .any(|op| matches!(op, Op::DoCall { .. } | Op::FramelessICall(_))));
@@ -730,7 +730,7 @@ fn array_key_exists_specialization_is_float_literal_only() {
         let unit = compile(src).expect("valid fallback call");
         assert!(!unit
             .main
-            .code
+            .code()
             .ops
             .iter()
             .any(|op| matches!(op, Op::ArrayKeyExists { .. })));
@@ -738,19 +738,19 @@ fn array_key_exists_specialization_is_float_literal_only() {
     let unit = compile("<?php array_key_exists(1e42, $array);").expect("float call");
     assert!(unit
         .main
-        .code
+        .code()
         .ops
         .iter()
         .any(|op| matches!(op, Op::InitFCall { .. })));
     assert!(unit
         .main
-        .code
+        .code()
         .ops
         .iter()
         .any(|op| matches!(op, Op::Send { .. })));
     assert!(unit
         .main
-        .code
+        .code()
         .ops
         .iter()
         .any(|op| matches!(op, Op::ArrayKeyExists { dst: None, .. })));

@@ -443,11 +443,11 @@ mod tests {
     /// Every op array reachable from `f`: its own, its declared functions
     /// and closures, and its classes' methods and property hooks.
     fn collect(f: &Rc<UserFunction>, seen: &mut Vec<Rc<Code>>) {
-        if seen.iter().any(|c| Rc::ptr_eq(c, &f.code)) {
+        if seen.iter().any(|c| Rc::ptr_eq(c, f.code())) {
             return;
         }
-        seen.push(Rc::clone(&f.code));
-        collect_decls(&f.code.decls, seen);
+        seen.push(Rc::clone(f.code()));
+        collect_decls(&f.code().decls, seen);
     }
 
     fn collect_decls(decls: &crate::opcode::DeclTable, seen: &mut Vec<Rc<Code>>) {

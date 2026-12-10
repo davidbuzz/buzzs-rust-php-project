@@ -28,7 +28,7 @@ fn function_code(unit: &CompiledUnit, name: &[u8]) -> Rc<Code> {
         .borrow()
         .iter()
         .find(|f| f.name.as_bytes() == name)
-        .map(|f| f.code.clone())
+        .map(|f| f.code().clone())
         .expect("function")
 }
 
@@ -128,6 +128,6 @@ fn without_optimizer_every_bind_stays() {
 #[test]
 fn top_level_statics_are_never_removed() {
     let unit = compile_src("<?php static $a = 42;", DEFAULT_OPTIMIZATION_LEVEL);
-    assert_eq!(binds(&unit.main.code), 2);
-    assert_eq!(unit.main.code.static_vars().len(), 1);
+    assert_eq!(binds(unit.main.code()), 2);
+    assert_eq!(unit.main.code().static_vars().len(), 1);
 }

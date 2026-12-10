@@ -7764,15 +7764,15 @@ fn plan_call(st: &St, code: &crate::opcode::Code, init: usize) -> Option<CallPla
     let cst = St {
         cvs: std::ptr::null_mut(),
         tmps: std::ptr::null_mut(),
-        lits: uf.code.literals.as_ptr().cast(),
+        lits: uf.code().literals.as_ptr().cast(),
         f: std::ptr::null_mut(),
         vm: std::ptr::null_mut(),
         poll: std::ptr::null(),
         prep: std::ptr::null_mut(),
         tbase: std::ptr::null(),
     };
-    let ncvs = uf.code.cv_names.len();
-    let nt = uf.code.num_tmps as usize;
+    let ncvs = uf.code().cv_names.len();
+    let nt = uf.code().num_tmps as usize;
     let mut classes: Vec<u16> = Vec::new();
     let mut metas: Vec<JitMeta> = Vec::new();
     let mut rows: Vec<Inst> = Vec::new();
@@ -7781,19 +7781,19 @@ fn plan_call(st: &St, code: &crate::opcode::Code, init: usize) -> Option<CallPla
     // temporary (`quick_tail`).
     let mut quick: Option<(u8, u32)> = None;
     let ret = loop {
-        match uf.code.ops.get(bc) {
+        match uf.code().ops.get(bc) {
             Some(Op::Return { val }) => break *val,
             Some(_) => {}
             None => rj!("callee body walk ran off the op array at {bc}"),
         }
-        let row = uf.code.tape.get(&uf.code)[bc];
+        let row = uf.code().tape.get(uf.code())[bc];
         // What a fused builtin call left of its `InitFCall` and `Send`.
         if row.op == TOp::Nop {
             bc += 1;
             continue;
         }
         if row.op == TOp::FramelessQ {
-            let Some((id, arg, ret)) = quick_tail(&uf.code, bc, &row) else {
+            let Some((id, arg, ret)) = quick_tail(uf.code(), bc, &row) else {
                 rj!("callee row {bc}: a builtin call that does not end the body");
             };
             quick = Some((id, arg));
@@ -7812,7 +7812,7 @@ fn plan_call(st: &St, code: &crate::opcode::Code, init: usize) -> Option<CallPla
             let Some((rk, roff, cls)) = recv else {
                 rj!("callee row {bc} ({:?}) without a receiver", row.op);
             };
-            match plan_callee_prop(&uf.code, &row, callee_scope, cls as usize, rk, roff) {
+            match plan_callee_prop(uf.code(), &row, callee_scope, cls as usize, rk, roff) {
                 Some(cm) => cm,
                 None => rj!("callee property row {bc} ({:?}) not inlinable", row.op),
             }
@@ -8134,7 +8134,7 @@ fn plan_call(st: &St, code: &crate::opcode::Code, init: usize) -> Option<CallPla
             chk: false,
         },
         o => {
-            let (mut kind, mut off) = match src(&uf.code, o) {
+            let (mut kind, mut off) = match src(uf.code(), o) {
                 Some(ko) => ko,
                 None => rj!("callee return {o:?} has no inlinable source"),
             };
@@ -11452,7 +11452,7 @@ fn native_call_seq(
     rows: &mut [Option<NRow>],
     inside: &mut [bool],
 ) -> Option<usize> {
-    let code = &uf.code;
+    let code = &uf.code();
     // The calls begun and not made yet: (body, parameters, sent so far).
     let mut pending: Vec<(usize, usize, usize)> = Vec::new();
     let mut j = start;
@@ -11661,7 +11661,7 @@ fn plan_native_in(
             return None;
         }};
     }
-    let code = &uf.code;
+    let code = &uf.code();
     let (ncvs, ntmps, nparams) = (code.cv_names.len(), code.num_tmps as usize, uf.params.len());
     if uf.call_shape() == crate::func::CallShape::NOT_PLAIN
         || !uf.uses().is_empty()

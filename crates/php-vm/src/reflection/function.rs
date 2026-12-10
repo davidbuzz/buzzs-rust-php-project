@@ -80,7 +80,7 @@ pub(crate) fn param_doc_comment(_vm: &Vm, f: &FnRef, idx: usize) -> Option<ZStr>
 /// The file declaring a user function.
 pub(crate) fn fn_file(f: &FnRef) -> Option<ZStr> {
     match &f.func {
-        Func::User(u) => Some(u.code.filename.clone()),
+        Func::User(u) => Some(u.code().filename.clone()),
         Func::Builtin(_) => None,
     }
 }
@@ -181,7 +181,7 @@ pub(crate) fn static_vars(vm: &Vm, f: &FnRef) -> Vec<(ZStr, Value)> {
             None => read(&u.statics.borrow()),
         }
     };
-    for (idx, decl) in u.code.static_vars().iter().enumerate() {
+    for (idx, decl) in u.code().static_vars().iter().enumerate() {
         let name = decl.name.clone();
         let v = match slots.get(idx).cloned().flatten() {
             Some(v) => v,
@@ -210,7 +210,7 @@ fn static_const_init(
 ) -> Option<Value> {
     let inits = super::source::static_initializers(
         vm,
-        u.code.filename.as_bytes(),
+        u.code().filename.as_bytes(),
         u.line_start,
         u.line_end,
     );
@@ -437,7 +437,7 @@ fn rf_get_doc_comment(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
             Some(d) => Value::Str(d.clone()),
             None if u.hook_prop().is_some() => super::source::hook_doc_comment(
                 vm,
-                u.code.filename.as_bytes(),
+                u.code().filename.as_bytes(),
                 u.line_start,
                 u.line_end,
             )
@@ -476,7 +476,7 @@ fn rf_get_file_name(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
         return Ok(Value::Bool(false));
     }
     Ok(match &f.func {
-        Func::User(u) => Value::Str(u.code.filename.clone()),
+        Func::User(u) => Value::Str(u.code().filename.clone()),
         Func::Builtin(_) => Value::Bool(false),
     })
 }

@@ -128,7 +128,7 @@ fn magic_constants_fold_into_compile_time_arrays() {
         ..CompileOptions::default()
     };
     let unit = compile(&program, Rc::from(&src[..]), opts).expect("compiles");
-    let code = &unit.main.code;
+    let code = &unit.main.code();
     assert!(
         !code
             .ops

@@ -42,7 +42,7 @@ fn clear_user_class(c: &crate::class::Class) {
     for m in c.methods.values() {
         // Unrun methods' static variables are empty (`clear_function`).
         if let Func::User(u) = &m.func {
-            if u.code.was_used() {
+            if u.code().was_used() {
                 u.statics.borrow_mut().clear();
             }
         }
@@ -306,7 +306,7 @@ impl Vm {
         if !self.functions_clean() {
             self.functions.retain(|_, f| match f {
                 Func::User(u) => {
-                    if u.code.was_used() {
+                    if u.code().was_used() {
                         u.statics.borrow_mut().clear();
                     }
                     false

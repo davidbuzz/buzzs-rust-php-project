@@ -220,7 +220,7 @@ fn ops(src: &str, special_builtins: u32) -> Vec<Op> {
     compile(&program, Rc::from(src.as_bytes()), opts)
         .expect("compile")
         .main
-        .code
+        .code()
         .ops
         .to_vec()
 }

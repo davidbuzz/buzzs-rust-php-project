@@ -2766,7 +2766,7 @@ impl Compiler<'_> {
                                     && function.return_type.is_none()
                                     && function.flags & flags::RETURN_REF == 0
                                     && matches!(
-                                        function.code.ops.first(),
+                                        function.code().ops.first(),
                                         Some(Op::Return {
                                             val: Operand::Lit(_)
                                         })
@@ -4629,7 +4629,7 @@ mod match_tests {
             ..CompileOptions::default()
         };
         let unit = compile(&program, Rc::from(src.as_bytes()), opts).expect("compile");
-        let code = unit.decls.functions.borrow()[0].code.clone();
+        let code = unit.decls.functions.borrow()[0].code().clone();
         code
     }
 
@@ -4812,7 +4812,7 @@ mod special_call_tests {
             ..CompileOptions::default()
         };
         let unit = compile(&program, Rc::from(src.as_bytes()), opts).expect("compile");
-        let found = unit.decls.functions.borrow()[0].code.ops.to_vec();
+        let found = unit.decls.functions.borrow()[0].code().ops.to_vec();
         found
     }
 
@@ -4862,7 +4862,7 @@ mod special_call_tests {
             ..CompileOptions::default()
         };
         let unit = compile(&program, Rc::from(src.as_bytes()), opts).expect("compile");
-        let ops = unit.decls.functions.borrow()[0].code.ops.to_vec();
+        let ops = unit.decls.functions.borrow()[0].code().ops.to_vec();
         ops.iter()
             .filter_map(|op| match op {
                 Op::InitFCall { .. } => Some("InitFCall"),
@@ -4965,7 +4965,7 @@ mod pipe_tests {
             ..CompileOptions::default()
         };
         let unit = compile(&program, Rc::from(src.as_bytes()), opts).expect("compile");
-        let ops = unit.decls.functions.borrow()[0].code.ops.to_vec();
+        let ops = unit.decls.functions.borrow()[0].code().ops.to_vec();
         ops.iter()
             .filter_map(|op| match op {
                 Op::Move {

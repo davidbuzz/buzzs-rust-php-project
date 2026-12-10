@@ -575,7 +575,7 @@ fn returns_ref(f: &Func, fflags: u32) -> bool {
 /// (`func_filename` / `func_lineno`).
 pub(crate) fn func_location(f: &Func) -> (ZStr, u32) {
     match f {
-        Func::User(u) => (u.code.filename.clone(), u.line_start),
+        Func::User(u) => (u.code().filename.clone(), u.line_start),
         Func::Builtin(_) => (ZStr::from("Unknown"), 0),
     }
 }
@@ -1054,7 +1054,7 @@ fn check_property_variance(vm: &Vm, cls: &Rc<Class>, out: &mut ClassCheck) {
                     .unwrap_or_else(|| cls.clone());
                 let ob = PropertyObligation {
                     child: child.clone(), child_scope: cls.clone(), proto: Rc::new(accepted),
-                    proto_scope: setter_scope, file: setter.code.filename.clone(), line: setter.line_start,
+                    proto_scope: setter_scope, file: setter.code().filename.clone(), line: setter.line_start,
                     invariant: false,
                     error: Some(format!(
                         "Type of parameter ${} of hook {}::${}::set must be compatible with property type",

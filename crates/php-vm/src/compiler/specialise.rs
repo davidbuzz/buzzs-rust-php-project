@@ -1324,7 +1324,7 @@ mod tests {
         compile(&program, Rc::from(src.as_bytes()), opts)
             .expect("compile")
             .main
-            .code
+            .code()
             .ops
             .to_vec()
     }
@@ -1340,7 +1340,7 @@ mod tests {
         compile(&program, Rc::from(src.as_bytes()), opts)
             .expect("compile")
             .main
-            .code
+            .code()
             .ops
             .to_vec()
     }

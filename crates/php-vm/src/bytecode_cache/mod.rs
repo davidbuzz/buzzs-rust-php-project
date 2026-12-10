@@ -13,6 +13,7 @@
 
 pub mod codec;
 mod graph;
+pub(crate) use graph::PendingCode;
 mod ops;
 
 use crate::compiler::CompiledUnit;
@@ -22,7 +23,7 @@ use codec::{DResult, DecodeError, EResult, Reader, Writer};
 /// Version of the encoding. Bump it whenever the encoding of any type
 /// changes (a field, a variant, a tag), so stale cache files are
 /// rejected instead of misread.
-pub const FORMAT_VERSION: u32 = 5;
+pub const FORMAT_VERSION: u32 = 6;
 
 /// Identifies this encoding for the cache's system id: the format
 /// version, the engine version and the build id (a hash of the engine's
@@ -76,8 +77,18 @@ fn unframe(image: &[u8]) -> DResult<(&[u8], &[u8])> {
 pub fn encode(unit: &CompiledUnit) -> EResult<Vec<u8>> {
     let mut w = Writer::new();
     graph::encode_unit(unit, &mut w)?;
-    Ok(frame(w))
+    let image = frame(w);
+    // Function bodies are decoded on first use, when a malformed one can
+    // no longer be answered by compiling the script: an image is only
+    // handed out once all of it has been decoded here.
+    let (table, body) = unframe(&image).map_err(|_| UNREADABLE)?;
+    let mut r = Reader::new(table, body).map_err(|_| UNREADABLE)?;
+    graph::decode_unit(&mut r, false).map_err(|_| UNREADABLE)?;
+    Ok(image)
 }
+
+/// An image its own decoder refuses: not stored.
+const UNREADABLE: codec::EncodeError = codec::EncodeError("image does not decode");
 
 /// Reads a unit written by [`encode`]. The result shares nothing with
 /// any other unit and has empty runtime caches.
@@ -87,7 +98,7 @@ pub fn encode(unit: &CompiledUnit) -> EResult<Vec<u8>> {
 pub fn decode(image: &[u8]) -> DResult<CompiledUnit> {
     let (table, body) = unframe(image)?;
     let mut r = Reader::new(table, body)?;
-    let unit = graph::decode_unit(&mut r)?;
+    let unit = graph::decode_unit(&mut r, true)?;
     r.expect_end()?;
     Ok(unit)
 }
@@ -102,7 +113,11 @@ pub fn decode(image: &[u8]) -> DResult<CompiledUnit> {
 pub fn encode_declarations(declarations: &PersistentDeclarations) -> EResult<Vec<u8>> {
     let mut w = Writer::new();
     graph::encode_declarations(declarations, &mut w)?;
-    Ok(frame(w))
+    let image = frame(w);
+    let (table, body) = unframe(&image).map_err(|_| UNREADABLE)?;
+    let mut r = Reader::new(table, body).map_err(|_| UNREADABLE)?;
+    graph::decode_declarations(&mut r, false).map_err(|_| UNREADABLE)?;
+    Ok(image)
 }
 
 /// Reads a preload image written by [`encode_declarations`]. The result
@@ -113,7 +128,7 @@ pub fn encode_declarations(declarations: &PersistentDeclarations) -> EResult<Vec
 pub fn decode_declarations(image: &[u8]) -> DResult<PersistentDeclarations> {
     let (table, body) = unframe(image)?;
     let mut r = Reader::new(table, body)?;
-    let declarations = graph::decode_declarations(&mut r)?;
+    let declarations = graph::decode_declarations(&mut r, true)?;
     r.expect_end()?;
     Ok(declarations)
 }
@@ -215,7 +230,7 @@ mod tests {
         let unit = compile_src(PROGRAM, DEFAULT_OPTIMIZATION_LEVEL);
         let back = decode(&encode(&unit).expect("encode")).expect("decode");
         // The unit's table is the main op array's table.
-        assert!(Rc::ptr_eq(&back.decls, &back.main.code.decls));
+        assert!(Rc::ptr_eq(&back.decls, &back.main.code().decls));
         // A function declared inside `outer` is in `outer`'s table and in
         // the unit's table: both must be the same decoded function.
         let unit_fns = back.decls.functions.borrow();
@@ -223,7 +238,7 @@ mod tests {
             .iter()
             .find(|f| f.name.as_bytes().eq_ignore_ascii_case(b"app\\outer"))
             .expect("outer");
-        let nested = outer.code.decls.functions.borrow();
+        let nested = outer.code().decls.functions.borrow();
         assert!(!nested.is_empty(), "outer declares functions");
         for f in nested.iter() {
             assert!(
@@ -234,7 +249,31 @@ mod tests {
         }
         // Runtime state starts empty.
         assert!(back.main.statics.borrow().is_empty());
-        assert!(back.main.code.fcall_cache.borrow().is_empty());
+        assert!(back.main.code().fcall_cache.borrow().is_empty());
+    }
+
+    #[test]
+    fn function_bodies_are_decoded_on_first_use() {
+        let unit = compile_src(PROGRAM, DEFAULT_OPTIMIZATION_LEVEL);
+        let back = decode(&encode(&unit).expect("encode")).expect("decode");
+        let fns = back.decls.functions.borrow();
+        let orig = unit.decls.functions.borrow();
+        assert!(!fns.is_empty());
+        assert_eq!(fns.len(), orig.len());
+        for (f, g) in fns.iter().zip(orig.iter()) {
+            assert_eq!(f.name.as_bytes(), g.name.as_bytes());
+            // What is known without the body does not decode it.
+            assert_eq!(f.num_statics(), g.num_statics());
+            assert!(!f.body.is_ready(), "body decoded at load");
+            // A copy (a trait's method in a class) shares the undecoded body.
+            let copy = f.body.clone();
+            assert!(!copy.is_ready());
+            assert_eq!(f.code().lines, g.code().lines);
+            assert_eq!(f.code().cv_names, g.code().cv_names);
+            assert_eq!(f.code().literals.len(), g.code().literals.len());
+            assert!(f.body.is_ready());
+            assert!(Rc::ptr_eq(copy.get(), f.code()), "copies share one code");
+        }
     }
 
     #[test]

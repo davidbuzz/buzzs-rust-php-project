@@ -5145,3 +5145,68 @@ of rows, nets on the order of 1-2% — far below the "~10%" bound written
 above, which assumed half of every op's cost goes. The loop route is
 not worth its cost on WordPress; what remains is (b) a new executor
 built C's way, or (c) stopping WordPress work here.
+
+## Lazy decoding of cached function bodies (10 Dec 2026)
+
+A profile of `artisan route:list` against C (on the local branch `exp/core2`) named the item: a request that loads Laravel from the
+file cache decodes 9,196 function bodies and calls about 1,250 of them.
+The bytecode cache now leaves a function's body encoded until something
+asks for its code.
+
+What changed (php-vm only; cache `FORMAT_VERSION` 6):
+
+- The encoder writes the leaf data of an op array — ops, lines, literals,
+  places, variable names, static-variable, try and liveness tables — as one
+  length-prefixed part. Nothing in it refers to the unit's graph (functions,
+  classes, declaration tables), so the id tables are read as before.
+- The decoder keeps that part as bytes (`PendingCode`: the bytes, the
+  image's strings, and the eager rest: counts, file name, declarations).
+  `UserFunction.code` became `UserFunction::code()`: one load and a test
+  when the code is there, a decode on the first call otherwise
+  (`LazyCode`, shared through `SharedCode` by the copies of a trait's
+  method). Code of constant expressions is decoded at load, with errors
+  reported as a bad cache entry. A malformed body found at first use
+  panics: by then the script cannot be compiled instead; the image's
+  checksum is what guards that case.
+- `BUZZS_LAZY_CODE_STATS=1` prints a line per body loaded and per body
+  decoded.
+
+Measured on `artisan route:list`, second run from the file cache,
+callgrind, same output as C:
+
+| | instructions |
+|---|---|
+| before | 253.4M |
+| lazy bodies (ops, lines, literals, places) | 223.2M |
+| + names and tables in the lazy part | 216.8M (−14.5%) |
+| C, for reference | 163M |
+
+2,081 of 9,196 bodies are decoded: 661 are the files' main code, ~1,190
+are called, 99 belong to constant expressions, the rest are static
+closures cached at creation (`mark_used`) and a few signature checks that
+print a file and line. Closure creation asked the code only for its number
+of static variables; that is answered from the eager part now
+(`UserFunction::num_statics`), which saved 208 decodes.
+
+A bug this exposed: an empty array that is a hash (not a list) was
+encoded as such and rebuilt as a list, and the decoder then refused the
+whole entry ("array layout mismatch"). With eager decoding that was silent:
+the script was compiled again on every request (php-src's
+`ext/standard/tests/file/file.inc` is one such file). With lazy bodies it
+became a panic at the first call, 60 failing tests. Fixed in
+`decode_array`, and `encode` now decodes its own image completely before
+handing it out, so a disagreement between encoder and decoder means "not
+stored", never a failure at first use.
+
+Checks: php-vm unit tests 756, php-cli suite 2,593, and Zend/tests, tests,
+ext/standard, spl, reflection, json, pcre, date with the file cache on,
+twice (fill, then use): 12,617 of 12,618, the one failure
+(`Zend/tests/bug72594.phpt`) being the same with the eager decoder.
+
+What is left of the load (49M + 10M lazy of the 217M): the functions'
+eager part (name, parameters with types, attributes, doc comment: 28M
+inclusive), the classes (26M inclusive, containing most of the functions),
+and the string table (14M: every string of a unit is made a `ZStr` at
+load). The next cuts in the same direction would be a lazy string table
+and classes decoded at first link — both larger changes than this one,
+because class tables are graph data.

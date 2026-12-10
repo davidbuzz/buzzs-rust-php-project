@@ -18,6 +18,7 @@
 use php_runtime::{ArrayKey, BinaryOp, Value, ZArray, ZStr};
 use std::collections::HashMap;
 use std::fmt;
+use std::rc::Rc;
 
 /// Why a cached image could not be decoded. Any decode error makes the
 /// cache entry unusable; the caller compiles the script instead.
@@ -102,6 +103,24 @@ impl Writer {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
+    /// Opens a part a reader may skip ([`Reader::part`]): its length is
+    /// written by [`Self::close_part`], given what this returns.
+    pub fn open_part(&mut self) -> usize {
+        self.u32(0);
+        self.buf.len()
+    }
+
+    /// Closes the part opened at `start`.
+    ///
+    /// # Errors
+    /// When the part is 4 GiB or more.
+    pub fn close_part(&mut self, start: usize) -> EResult {
+        let len = u32::try_from(self.buf.len() - start)
+            .map_err(|_| EncodeError("a part of 4 GiB or more"))?;
+        self.buf[start - 4..start].copy_from_slice(&len.to_le_bytes());
+        Ok(())
+    }
+
     /// A little-endian `u64`.
     pub fn u64(&mut self, v: u64) {
         self.buf.extend_from_slice(&v.to_le_bytes());
@@ -158,7 +177,8 @@ impl Writer {
 pub struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
-    strings: Vec<ZStr>,
+    /// Shared with the parts read later ([`Reader::over`]).
+    strings: Rc<[ZStr]>,
 }
 
 impl<'a> Reader<'a> {
@@ -171,7 +191,7 @@ impl<'a> Reader<'a> {
         let mut table = Reader {
             data: string_table,
             pos: 0,
-            strings: Vec::new(),
+            strings: Rc::from(Vec::new()),
         };
         let n = table.count()?;
         let mut strings = prealloc(n);
@@ -192,8 +212,34 @@ impl<'a> Reader<'a> {
         Ok(Reader {
             data: body,
             pos: 0,
-            strings,
+            strings: Rc::from(strings),
         })
+    }
+
+    /// A reader over a part of an image ([`Self::part`]) with that image's
+    /// strings ([`Self::strings`]).
+    #[must_use]
+    pub fn over(strings: Rc<[ZStr]>, part: &'a [u8]) -> Self {
+        Reader {
+            data: part,
+            pos: 0,
+            strings,
+        }
+    }
+
+    /// The image's strings.
+    #[must_use]
+    pub fn strings(&self) -> Rc<[ZStr]> {
+        self.strings.clone()
+    }
+
+    /// The bytes of a part ([`Writer::open_part`]), not decoded.
+    ///
+    /// # Errors
+    /// When the input is exhausted.
+    pub fn part(&mut self) -> DResult<&'a [u8]> {
+        let n = self.u32()? as usize;
+        self.take(n)
     }
 
     /// Fails unless every byte was consumed.
@@ -673,7 +719,13 @@ fn decode_array(r: &mut Reader<'_>) -> DResult<ZArray> {
     let packed = r.bool()?;
     let next_free = r.i64()?;
     let count = r.count()?;
-    let mut array = ZArray::with_capacity(count.min(PREALLOC_LIMIT));
+    let mut array = if count == 0 && !packed {
+        // An emptied hash (a literal the optimizer folded, say): it must
+        // come back as a hash, or the entry is refused below.
+        ZArray::mixed_sized(0)
+    } else {
+        ZArray::with_capacity(count.min(PREALLOC_LIMIT))
+    };
     {
         let table = array.make_mut();
         for _ in 0..count {
@@ -743,6 +795,23 @@ mod tests {
         assert_eq!(i1.as_bytes(), b"interned_name");
         assert!(i1.is_interned());
         assert_eq!(i2.as_bytes(), b"interned_name");
+    }
+
+    /// An empty hash made every image holding one undecodable: the
+    /// decoder rebuilt it as a list and refused the entry.
+    #[test]
+    fn an_empty_hash_stays_a_hash() {
+        let hash = ZArray::mixed_sized(0);
+        assert!(!hash.is_packed());
+        let Value::Array(back) = roundtrip(&Value::Array(hash)) else {
+            panic!("not an array");
+        };
+        assert!(!back.is_packed());
+        assert_eq!(back.len(), 0);
+        let Value::Array(list) = roundtrip(&Value::Array(ZArray::new())) else {
+            panic!("not an array");
+        };
+        assert!(list.is_packed());
     }
 
     #[test]

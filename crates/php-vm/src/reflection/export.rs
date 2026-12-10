@@ -920,7 +920,7 @@ pub(crate) fn function_string(
     if let (Func::User(u), true) = (&f.func, f.is_user()) {
         b.s(indent)
             .s("  @@ ")
-            .z(&u.code.filename)
+            .z(&u.code().filename)
             .s(&format!(" {} - {}\n", u.line_start, u.line_end));
     }
     let pind = format!("{indent}  ");

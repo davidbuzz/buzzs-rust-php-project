@@ -809,7 +809,7 @@ impl Vm {
                                 required: function.required,
                                 return_type: function.return_type.clone(),
                                 flags: function.flags,
-                                code: function.code.clone(),
+                                body: function.body.clone(),
                                 line_start: function.line_start,
                                 line_end: function.line_end,
                                 statics: std::cell::RefCell::new(statics),

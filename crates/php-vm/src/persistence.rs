@@ -227,7 +227,7 @@ impl ImageBuilder {
             required: original.required,
             return_type: original.return_type.clone(),
             flags: original.flags,
-            code: self.code(&original.code),
+            body: self.code(original.code()).into(),
             line_start: original.line_start,
             line_end: original.line_end,
             statics: RefCell::new(Vec::new()),
@@ -374,7 +374,7 @@ impl Vm {
                 && matches!(
                     self.functions.get(&lc),
                     Some(Func::User(u)) if u.line_start == f.line_start
-                        && u.code.filename.as_bytes() == f.code.filename.as_bytes()
+                        && u.code().filename.as_bytes() == f.code().filename.as_bytes()
                 )
         })
     }
@@ -595,7 +595,7 @@ impl Vm {
         let compiled = self
             .units
             .iter()
-            .map(|u| u.main.code.filename.clone())
+            .map(|u| u.main.code().filename.clone())
             .filter(|f| !f.as_bytes().ends_with(b"eval()'d code"));
         for script in self.included.iter().cloned().chain(compiled) {
             if !scripts.iter().any(|s| s.as_bytes() == script.as_bytes()) {
@@ -707,7 +707,7 @@ impl Vm {
         let info = PreloadInfo {
             functions: functions
                 .iter()
-                .filter(|(_, f)| from_script(&f.code.filename))
+                .filter(|(_, f)| from_script(&f.code().filename))
                 .map(|(_, f)| f.name.clone())
                 .collect(),
             // The aliases are listed by their (lowercase) table key, after

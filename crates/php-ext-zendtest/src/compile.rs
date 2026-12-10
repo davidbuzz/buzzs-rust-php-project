@@ -65,14 +65,14 @@ pub(crate) fn compile_string(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     let map: Rc<[u32]> = {
         let mut st = globals.borrow_mut();
         unit.main
-            .code
+            .code()
             .cv_names
             .iter()
             .map(|n: &ZStr| st.find_or_add(n.as_bytes()))
             .collect::<Vec<_>>()
             .into()
     };
-    let f = Frame::with_vars(unit.main.code.clone(), FrameKind::Eval, globals, Some(map));
+    let f = Frame::with_vars(unit.main.code().clone(), FrameKind::Eval, globals, Some(map));
     vm.frames.push(f);
     let base = vm.frames.len() - 1;
     let r = vm.execute(base);

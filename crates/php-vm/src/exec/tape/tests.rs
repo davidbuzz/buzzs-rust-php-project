@@ -50,8 +50,14 @@ fn op_arrays(src: &str) -> Vec<Rc<Code>> {
         ..CompileOptions::default()
     };
     let unit = compile(&program, Rc::from(src.as_bytes()), opts).expect("compile");
-    let mut all = vec![unit.main.code.clone()];
-    all.extend(unit.decls.functions.borrow().iter().map(|f| f.code.clone()));
+    let mut all = vec![unit.main.code().clone()];
+    all.extend(
+        unit.decls
+            .functions
+            .borrow()
+            .iter()
+            .map(|f| f.code().clone()),
+    );
     all
 }
 

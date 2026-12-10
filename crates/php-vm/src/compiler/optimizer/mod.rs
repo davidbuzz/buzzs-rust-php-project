@@ -625,8 +625,12 @@ pub fn optimize_unit(unit: &mut CompiledUnit, level: u32) {
         // declared function's code borrowed, uncounted (`vm::CodeHandle`),
         // so `get_mut` succeeding proves nothing about frames. This runs
         // before any frame can borrow the unit's code.
-        debug_assert!(!crate::vm::code_is_borrowed(Rc::as_ptr(&user_fn.code)));
-        if let Some(mut code) = Rc::get_mut(&mut user_fn.code).and_then(Code::data_mut) {
+        debug_assert!(!crate::vm::code_is_borrowed(Rc::as_ptr(user_fn.code())));
+        if let Some(mut code) = user_fn
+            .code_mut()
+            .and_then(Rc::get_mut)
+            .and_then(Code::data_mut)
+        {
             let ctx = OptContext {
                 is_main: true,
                 bound_cvs: &[],
@@ -1382,12 +1386,12 @@ mod tests {
             "<?php function foo() { $c = array(); $a = 1; $b = 2; $c = $a = $b; var_dump($c); }",
             DEFAULT_OPTIMIZATION_LEVEL,
         );
-        let funcs = unit.main.code.decls.functions.borrow();
+        let funcs = unit.main.code().decls.functions.borrow();
         let foo = funcs
             .iter()
             .find(|f| f.name.as_bytes() == b"foo")
             .expect("foo");
-        let code = &foo.code;
+        let code = &foo.code();
         let c = code
             .cv_names
             .iter()
@@ -1416,7 +1420,7 @@ mod tests {
             .borrow()
             .iter()
             .find(|f| pick(f))
-            .map(|f| f.code.clone())
+            .map(|f| f.code().clone())
             .expect("function")
     }
 
@@ -1553,7 +1557,7 @@ mod tests {
         let funcs = unit.decls.functions.borrow();
         let closure = funcs.iter().find(|f| f.uses().len() == 2).expect("closure");
         for u in closure.uses() {
-            let slot = closure.code.cv_names.get(u.cv as usize).expect("slot");
+            let slot = closure.code().cv_names.get(u.cv as usize).expect("slot");
             assert_eq!(slot.as_bytes(), u.name.as_bytes());
         }
     }
@@ -1567,7 +1571,7 @@ mod tests {
             "<?php $x = 1; echo $undef; echo $x;",
             DEFAULT_OPTIMIZATION_LEVEL,
         );
-        let ops = &unit.main.code.ops;
+        let ops = &unit.main.code().ops;
         let cv_echoes = ops
             .iter()
             .filter(|op| matches!(op, Op::Echo(Operand::Cv(_))))
@@ -1671,9 +1675,9 @@ mod tests {
             "<?php function t() { $x = 3; return match($x) { 1, 3 => 'a', default => 'b' }; }",
             DEFAULT_OPTIMIZATION_LEVEL,
         );
-        let funcs = unit.main.code.decls.functions.borrow();
+        let funcs = unit.main.code().decls.functions.borrow();
         let t = funcs.iter().find(|f| f.name.as_bytes() == b"t").expect("t");
-        let code = &t.code;
+        let code = &t.code();
         let mut defined = vec![false; code.num_tmps as usize + 1];
         for op in &code.ops {
             if let Some(d) = def_tmp(op) {
@@ -1707,9 +1711,9 @@ mod tests {
              $f = h(1, c: ?, b: ?); return [$f, $a, $b, in_array($s, ['b', 'c'])]; }",
             DEFAULT_OPTIMIZATION_LEVEL,
         );
-        let funcs = unit.main.code.decls.functions.borrow();
+        let funcs = unit.main.code().decls.functions.borrow();
         let t = funcs.iter().find(|f| f.name.as_bytes() == b"t").expect("t");
-        let code = &t.code;
+        let code = &t.code();
         let names: Vec<&[u8]> = code
             .ops
             .iter()
@@ -1743,9 +1747,9 @@ mod tests {
             "<?php function t() { echo 1; return 1; } function u() { (void)t(); }",
             DEFAULT_OPTIMIZATION_LEVEL,
         );
-        let funcs = unit.main.code.decls.functions.borrow();
+        let funcs = unit.main.code().decls.functions.borrow();
         let u = funcs.iter().find(|f| f.name.as_bytes() == b"u").expect("u");
-        let ops = &u.code.ops;
+        let ops = &u.code().ops;
         let call = ops
             .iter()
             .find_map(|op| match op {
@@ -1764,7 +1768,7 @@ mod tests {
     #[test]
     fn test_constant_folding() {
         let unit = compile_src("<?php echo 1 + 2 * 3;", DEFAULT_OPTIMIZATION_LEVEL);
-        let ops = &unit.main.code.ops;
+        let ops = &unit.main.code().ops;
         // There should be no Bin op remaining
         assert!(
             !ops.iter().any(|op| matches!(op, Op::Bin { .. })),
@@ -1783,7 +1787,7 @@ mod tests {
             "<?php echo 'hello '; echo 'world'; echo '!';",
             DEFAULT_OPTIMIZATION_LEVEL,
         );
-        let ops = &unit.main.code.ops;
+        let ops = &unit.main.code().ops;
         // All three string echoes should be merged into a single Echo op
         let echo_count = ops.iter().filter(|op| matches!(op, Op::Echo(_))).count();
         assert_eq!(
@@ -1791,7 +1795,7 @@ mod tests {
             "Expected 1 merged Echo op, got {echo_count}: {ops:?}"
         );
         if let Some(Op::Echo(Operand::Lit(l))) = ops.iter().find(|op| matches!(op, Op::Echo(_))) {
-            let lit = &unit.main.code.literals[*l as usize];
+            let lit = &unit.main.code().literals[*l as usize];
             assert!(
                 matches!(lit, Value::Str(s) if s.as_bytes() == b"hello world!"),
                 "Expected 'hello world!', got: {lit:?}"
@@ -1805,7 +1809,7 @@ mod tests {
             "<?php if (true) { echo 'a'; } else { echo 'b'; }",
             DEFAULT_OPTIMIZATION_LEVEL,
         );
-        let ops = &unit.main.code.ops;
+        let ops = &unit.main.code().ops;
         // There should be no JmpZ or JmpNz
         assert!(
             !ops.iter()
@@ -1950,7 +1954,7 @@ mod tests {
             "<?php echo substr('foo', 1, $foo ? 1 : 1);",
             DEFAULT_OPTIMIZATION_LEVEL,
         );
-        let ops = &unit.main.code.ops;
+        let ops = &unit.main.code().ops;
         assert!(
             matches!(
                 &ops[..],
@@ -2112,7 +2116,7 @@ mod tests {
     #[test]
     fn test_nop_removal() {
         let unit = compile_src("<?php $a = 1; echo $a;", DEFAULT_OPTIMIZATION_LEVEL);
-        let ops = &unit.main.code.ops;
+        let ops = &unit.main.code().ops;
         // NOPs should be removed
         assert!(
             !ops.iter().any(|op| matches!(op, Op::Nop)),
@@ -2126,13 +2130,13 @@ mod tests {
             "<?php echo is_null(null) ? 'yes' : 'no';",
             DEFAULT_OPTIMIZATION_LEVEL,
         );
-        let ops = &unit.main.code.ops;
+        let ops = &unit.main.code().ops;
         assert!(
             !ops.iter().any(|op| matches!(op, Op::TypeCheck { .. })),
             "Expected TypeCheck to be folded, got: {ops:?}"
         );
         if let Some(Op::Echo(Operand::Lit(l))) = ops.iter().find(|op| matches!(op, Op::Echo(_))) {
-            let lit = &unit.main.code.literals[*l as usize];
+            let lit = &unit.main.code().literals[*l as usize];
             assert!(
                 matches!(lit, Value::Str(s) if s.as_bytes() == b"yes"),
                 "Expected 'yes', got: {lit:?}"
@@ -2143,14 +2147,14 @@ mod tests {
     #[test]
     fn test_pass4_builtin_folding() {
         let unit = compile_src("<?php echo strlen('hello');", DEFAULT_OPTIMIZATION_LEVEL);
-        let ops = &unit.main.code.ops;
+        let ops = &unit.main.code().ops;
         assert!(
             !ops.iter()
                 .any(|op| matches!(op, Op::Strlen { .. } | Op::InitFCall { .. })),
             "Expected strlen call to be folded, got: {ops:?}"
         );
         if let Some(Op::Echo(Operand::Lit(l))) = ops.iter().find(|op| matches!(op, Op::Echo(_))) {
-            let lit = &unit.main.code.literals[*l as usize];
+            let lit = &unit.main.code().literals[*l as usize];
             assert!(
                 matches!(lit, Value::Str(s) if s.as_bytes() == b"5"),
                 "Expected '5', got: {lit:?}"
@@ -2164,7 +2168,7 @@ mod tests {
             "<?php function f() { $unused = 123; return 42; }",
             DEFAULT_OPTIMIZATION_LEVEL,
         );
-        let fn_code = unit.decls.functions.borrow()[0].code.clone();
+        let fn_code = unit.decls.functions.borrow()[0].code().clone();
         assert_eq!(
             fn_code.cv_names.len(),
             0,

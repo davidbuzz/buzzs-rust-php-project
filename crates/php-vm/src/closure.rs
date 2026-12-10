@@ -54,7 +54,7 @@ thread_local! {
 /// Whether `func` is user code declaring static variables (`static $x`).
 #[inline]
 fn has_statics(func: &Func) -> bool {
-    matches!(func, Func::User(u) if u.code.num_statics != 0)
+    matches!(func, Func::User(u) if u.num_statics() != 0)
 }
 
 /// The static-variable store of a new closure of `func`: `slots` in a
@@ -185,7 +185,7 @@ impl Vm {
         // holds the cached object.
         let cacheable = is_static
             && f.uses().is_empty()
-            && f.code.num_statics == 0
+            && f.num_statics() == 0
             && fr.kind() == FrameKind::Function;
         let cached = if cacheable {
             f.statics.borrow().first().cloned().flatten()
@@ -218,7 +218,7 @@ impl Vm {
         if cacheable && cached.is_none() {
             // Static variables set without a run: cleared with the code's
             // caches only when marked (`Code::was_used`).
-            f.code.mark_used();
+            f.code().mark_used();
             let mut st = f.statics.borrow_mut();
             if st.is_empty() {
                 st.push(Some(PhpRef::new(Value::Object(o.clone()))));
@@ -542,7 +542,7 @@ impl Vm {
         }
         if self.frame().statics().is_none() {
             if let Some(uf) = self.frame().ufunc().cloned() {
-                uf.code.mark_used();
+                uf.code().mark_used();
                 return put(&mut uf.statics.borrow_mut(), idx as usize, v);
             }
         }
@@ -722,7 +722,7 @@ fn same_class(a: Option<&Rc<Class>>, b: Option<&Rc<Class>>) -> bool {
 /// `ZEND_ACC_USES_THIS`: whether a user function reads `$this`.
 fn uses_this(f: &Func) -> bool {
     let Func::User(u) = f else { return false };
-    u.code.ops.iter().any(|op| {
+    u.code().ops.iter().any(|op| {
         matches!(
             op,
             Op::FetchThis { .. }
@@ -732,7 +732,7 @@ fn uses_this(f: &Func) -> bool {
                 }
         )
     }) || u
-        .code
+        .code()
         .places
         .iter()
         .any(|p| matches!(p.base, PlaceBase::This))
@@ -940,7 +940,7 @@ fn closure_debug_table(d: &ClosureData) -> HashTable {
     } else {
         t.insert(str_key("name"), Value::Str(d.func.name().clone()));
         if let Func::User(u) = &d.func {
-            t.insert(str_key("file"), Value::Str(u.code.filename.clone()));
+            t.insert(str_key("file"), Value::Str(u.code().filename.clone()));
             t.insert(str_key("line"), Value::Int(i64::from(u.line_start)));
         }
     }
@@ -949,7 +949,7 @@ fn closure_debug_table(d: &ClosureData) -> HashTable {
         if !d.fake {
             for (cv, v) in &d.vars {
                 let n = u
-                    .code
+                    .code()
                     .cv_names
                     .get(*cv as usize)
                     .cloned()
@@ -1007,7 +1007,7 @@ fn closure_debug_table(d: &ClosureData) -> HashTable {
 /// table (`op_array->static_variables`). Constant initializers are known at
 /// compile time; others start as `null`.
 fn static_var_names(u: &UserFunction) -> Vec<(u32, ZStr, Value)> {
-    u.code
+    u.code()
         .static_vars()
         .iter()
         .zip(0u32..)

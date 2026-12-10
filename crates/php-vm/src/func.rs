@@ -169,6 +169,158 @@ pub struct ClosureUse {
     pub implicit: bool,
 }
 
+/// The code of one op array of a cached unit, shared by every function
+/// that has it (a trait's method and its copies): decoded when the first
+/// of them asks for it.
+pub struct SharedCode {
+    ready: OnceCell<Rc<Code>>,
+    pending: RefCell<Option<Box<crate::bytecode_cache::PendingCode>>>,
+}
+
+impl SharedCode {
+    pub(crate) fn ready(code: Rc<Code>) -> Self {
+        SharedCode {
+            ready: OnceCell::from(code),
+            pending: RefCell::new(None),
+        }
+    }
+
+    pub(crate) fn pending(pending: crate::bytecode_cache::PendingCode) -> Self {
+        SharedCode {
+            ready: OnceCell::new(),
+            pending: RefCell::new(Some(Box::new(pending))),
+        }
+    }
+
+    /// The code, decoded now if it was not.
+    ///
+    /// # Errors
+    /// When the encoded body is malformed.
+    pub(crate) fn try_get(&self) -> crate::bytecode_cache::codec::DResult<Rc<Code>> {
+        if let Some(c) = self.ready.get() {
+            return Ok(c.clone());
+        }
+        let Some(pending) = self.pending.borrow_mut().take() else {
+            return Err(crate::bytecode_cache::codec::DecodeError(
+                "function body already found malformed",
+            ));
+        };
+        let code = pending.decode()?;
+        Ok(self.ready.get_or_init(|| code).clone())
+    }
+
+    /// The code, decoded now if it was not.
+    ///
+    /// # Panics
+    /// When the encoded body is malformed. The image's checksum was
+    /// verified when the unit was loaded, so this is a cache written by a
+    /// faulty encoder, found too late to compile the script instead.
+    fn get(&self) -> Rc<Code> {
+        match self.try_get() {
+            Ok(c) => c,
+            Err(e) => panic!("bytecode cache: {e} in a function body decoded on first use"),
+        }
+    }
+}
+
+impl fmt::Debug for SharedCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.ready.get() {
+            Some(c) => c.fmt(f),
+            None => f.write_str("SharedCode(encoded)"),
+        }
+    }
+}
+
+impl fmt::Debug for LazyCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.own.get() {
+            Some(c) => c.fmt(f),
+            None => f.write_str("LazyCode(encoded)"),
+        }
+    }
+}
+
+/// A function's code: there, or still encoded in the cached unit it was
+/// loaded from ([`SharedCode`]).
+pub struct LazyCode {
+    own: OnceCell<Rc<Code>>,
+    shared: Option<Rc<SharedCode>>,
+}
+
+impl LazyCode {
+    pub(crate) fn shared(shared: Rc<SharedCode>) -> Self {
+        match shared.ready.get() {
+            Some(c) => LazyCode::from(c.clone()),
+            None => LazyCode {
+                own: OnceCell::new(),
+                shared: Some(shared),
+            },
+        }
+    }
+
+    /// The code.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a load and a test, on every call
+    #[must_use]
+    pub fn get(&self) -> &Rc<Code> {
+        match self.own.get() {
+            Some(c) => c,
+            None => self.decode(),
+        }
+    }
+
+    /// The code's number of static variables, without decoding it.
+    fn num_statics(&self) -> u32 {
+        if let Some(c) = self.own.get() {
+            return c.num_statics;
+        }
+        let pending = self
+            .shared
+            .as_ref()
+            .and_then(|s| s.pending.borrow().as_ref().map(|p| p.num_statics()));
+        pending.unwrap_or_else(|| self.get().num_statics)
+    }
+
+    /// Whether the code is there (not waiting to be decoded).
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.own.get().is_some()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn decode(&self) -> &Rc<Code> {
+        let code = match &self.shared {
+            Some(s) => s.get(),
+            // (Not reachable: without `own` there is `shared`.)
+            None => Rc::default(),
+        };
+        self.own.get_or_init(|| code)
+    }
+}
+
+impl From<Rc<Code>> for LazyCode {
+    fn from(code: Rc<Code>) -> Self {
+        LazyCode {
+            own: OnceCell::from(code),
+            shared: None,
+        }
+    }
+}
+
+impl Clone for LazyCode {
+    fn clone(&self) -> Self {
+        match self.own.get() {
+            Some(c) => LazyCode::from(c.clone()),
+            None => LazyCode {
+                own: OnceCell::new(),
+                shared: self.shared.clone(),
+            },
+        }
+    }
+}
+
 /// A compiled user function, method or closure body.
 pub struct UserFunction {
     /// Name as declared (namespaced for functions; `{closure}` for closures).
@@ -184,8 +336,8 @@ pub struct UserFunction {
     pub return_type: Option<Box<TypeDecl>>,
     /// `ZEND_ACC_*` flags (visibility etc. for methods).
     pub flags: u32,
-    /// The code.
-    pub code: Rc<Code>,
+    /// The code ([`UserFunction::code`]).
+    pub body: LazyCode,
     /// First line.
     pub line_start: u32,
     /// Last line.
@@ -312,7 +464,7 @@ fn accessor_shape(uf: &UserFunction) -> Option<Accessor> {
     {
         return None;
     }
-    let ops = &uf.code.ops;
+    let ops = &uf.code().ops;
     // One `RECV` per parameter, into the variable of the same index.
     for i in 0..n {
         let i32 = u32::try_from(i).ok()?;
@@ -336,7 +488,7 @@ fn accessor_shape(uf: &UserFunction) -> Option<Accessor> {
     };
     // `$this->name` alone, or with one dimension.
     let this_prop = |place: u32, dims: usize| {
-        uf.code.places.get(place as usize).is_some_and(|p| {
+        uf.code().places.get(place as usize).is_some_and(|p| {
             matches!(p.base, PlaceBase::This)
                 && p.segs.len() == 1 + dims
                 && matches!(p.segs.first(), Some(Seg::Prop(Operand::Lit(_))))
@@ -535,6 +687,30 @@ impl CallShape {
     pub const TYPED: u8 = 3;
 }
 
+impl UserFunction {
+    /// The code. (A function loaded from the bytecode cache has it decoded
+    /// on the first call of this.)
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a load and a test, on every call
+    #[must_use]
+    pub fn code(&self) -> &Rc<Code> {
+        self.body.get()
+    }
+
+    /// The number of static variables (`static $x`) of the code; does not
+    /// decode a cached body.
+    #[must_use]
+    pub fn num_statics(&self) -> u32 {
+        self.body.num_statics()
+    }
+
+    /// The function's own handle of its code, to change the code in place
+    /// (`None` for code still encoded in a cached unit).
+    pub(crate) fn code_mut(&mut self) -> Option<&mut Rc<Code>> {
+        self.body.own.get_mut()
+    }
+}
+
 impl fmt::Debug for UserFunction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "UserFunction({})", self.name)
@@ -610,7 +786,7 @@ impl UserFunction {
     pub(crate) fn plain_first_op(&self, n: usize) -> usize {
         match self.call_shape.first_ops.get(n) {
             Some(c) if self.call_shape.kind.get() > CallShape::NOT_PLAIN => c.get() as usize,
-            _ => first_op_after_recv(&self.code, n) as usize,
+            _ => first_op_after_recv(self.code(), n) as usize,
         }
     }
 
@@ -666,9 +842,9 @@ impl UserFunction {
         let plain_rest = self.flags
             & (flags::DEPRECATED | flags::NODISCARD | flags::NO_BODY | flags::GENERATOR)
             == 0
-            && (self.flags & flags::CLOSURE == 0 || self.code.num_statics == 0)
-            && self.code.num_finally == 0
-            && nparams <= self.code.cv_names.len()
+            && (self.flags & flags::CLOSURE == 0 || self.code().num_statics == 0)
+            && self.code().num_finally == 0
+            && nparams <= self.code().cv_names.len()
             && self
                 .params
                 .iter()
@@ -727,7 +903,7 @@ impl UserFunction {
         }
         let n = self.params.len();
         let mut steps = Vec::new();
-        for op in self.code.ops.get(self.plain_first_op(n)..)? {
+        for op in self.code().ops.get(self.plain_first_op(n)..)? {
             match op {
                 Op::Nop => {}
                 Op::AssignObjProp {
@@ -735,7 +911,7 @@ impl UserFunction {
                     val: Operand::Cv(cv),
                     dst: None,
                 } if (*cv as usize) < n && steps.len() < FOLD_STEPS => {
-                    let p = self.code.places.get(*place as usize)?;
+                    let p = self.code().places.get(*place as usize)?;
                     if !matches!(
                         (&p.base, p.segs.as_slice()),
                         (PlaceBase::This, [Seg::Prop(Operand::Lit(_))])
@@ -761,12 +937,12 @@ impl UserFunction {
     fn compute_call_shape(&self) -> u8 {
         if self.flags & (flags::DEPRECATED | flags::NODISCARD | flags::NO_BODY | flags::GENERATOR)
             != 0
-            || self.code.num_statics != 0
+            || self.code().num_statics != 0
             // (A `foreach` is no reason: the frame's iterators are sized
             // and released by the plain call's paths as by the generic
             // one, `FrameStack::push_in_place`, `Frame::clear_for_reuse`.)
-            || self.code.num_finally != 0
-            || self.params.len() > self.code.cv_names.len()
+            || self.code().num_finally != 0
+            || self.params.len() > self.code().cv_names.len()
             // A variadic parameter too: the plain paths of the JIT and the
             // tape's whole-function calls bind every parameter from an
             // argument (a plain call passes at most one per parameter).
@@ -788,7 +964,7 @@ impl UserFunction {
             };
             slot.set(at);
             if walking {
-                match self.code.ops.get(first_op as usize) {
+                match self.code().ops.get(first_op as usize) {
                     Some(crate::opcode::Op::Recv { n: k, .. }) if *k as usize == n => first_op += 1,
                     Some(crate::opcode::Op::RecvInit { n: k, skip, .. }) if *k as usize == n => {
                         first_op = *skip;

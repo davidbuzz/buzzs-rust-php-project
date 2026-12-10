@@ -998,7 +998,7 @@ impl<'f> Compiler<'f> {
             required: 0,
             return_type: None,
             flags: 0,
-            code: crate::opcode::Code::shared(code),
+            body: crate::opcode::Code::shared(code).into(),
             line_start: 1,
             line_end: 0,
             statics: std::cell::RefCell::new(Vec::new()),

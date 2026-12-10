@@ -154,7 +154,7 @@ struct DumpTable<'a> {
 impl compiler::FunctionTable for DumpTable<'_> {
     fn find(&self, lcname: &[u8]) -> Option<compiler::FunctionInfo> {
         match self.functions.get(lcname)? {
-            crate::func::Func::User(u) if u.code.filename != *self.filename => None,
+            crate::func::Func::User(u) if u.code().filename != *self.filename => None,
             f => Some(compiler::FunctionInfo::of(f)),
         }
     }
@@ -830,13 +830,15 @@ impl Vm {
                 let msg = match existing {
                     crate::func::Func::User(u) => format!(
                         "Cannot redeclare function {}() (previously declared in {}:{})",
-                        f.name, u.code.filename, u.line_start
+                        f.name,
+                        u.code().filename,
+                        u.line_start
                     ),
                     crate::func::Func::Builtin(_) => {
                         format!("Cannot redeclare function {}()", f.name)
                     }
                 };
-                self.report_compile_error(&msg, &f.code.filename, f.line_start, false);
+                self.report_compile_error(&msg, &f.code().filename, f.line_start, false);
                 return Err(Throw::Fatal);
             }
             self.observer_declared(&lc, false);
@@ -1313,7 +1315,7 @@ impl Vm {
                     if !self.source_filter_may_rewrite(&cached_path) {
                         if let Some(hook) = PRECOMPILED_HOOK.with(std::cell::Cell::get) {
                             if let Some(unit) = hook(self, &s)? {
-                                let path = unit.main.code.filename.clone();
+                                let path = unit.main.code().filename.clone();
                                 return self.include_cached(kind, kind_name, &unit, path, dst);
                             }
                             if cached_path.as_bytes() == name {
@@ -1332,7 +1334,7 @@ impl Vm {
                 if !self.source_filter_may_rewrite(&s) {
                     if let Some(hook) = PRECOMPILED_HOOK.with(std::cell::Cell::get) {
                         if let Some(unit) = hook(self, &s)? {
-                            let path = unit.main.code.filename.clone();
+                            let path = unit.main.code().filename.clone();
                             return self.include_cached(kind, kind_name, &unit, path, dst);
                         }
                         asked = Some(name);
@@ -1895,7 +1897,7 @@ impl CompiledUnit {
     /// this request from here on (see [`CompiledUnit::clear_runtime_caches`]).
     pub(crate) fn main_code_to_run(&self) -> Rc<crate::opcode::Code> {
         self.note_seen();
-        self.main.code.clone()
+        self.main.code().clone()
     }
 
     /// Records that the unit was cleared or ran in this request; whether
@@ -2039,8 +2041,8 @@ impl ClearList {
 /// [`CompiledUnit::walk_codes`] of a function: listed when it has static
 /// variables.
 fn walk_function(f: &crate::func::UserFunction, out: &mut Vec<CodeEntry>) {
-    if f.code.num_statics > 0 {
-        out.push((Rc::as_ptr(&f.code), std::ptr::from_ref(f)));
+    if f.code().num_statics > 0 {
+        out.push((Rc::as_ptr(f.code()), std::ptr::from_ref(f)));
     }
 }
 
@@ -2050,10 +2052,10 @@ pub(crate) fn clear_function(f: &crate::func::UserFunction, keep: bool) {
     // Static variables are set only while the function runs (or through
     // `Code::mark_used`): without a run since the last clear they are
     // empty, and borrowing them would write to the function's page.
-    if f.code.was_used() {
+    if f.code().was_used() {
         f.statics.borrow_mut().clear();
     }
-    f.code.clear_caches(keep);
+    f.code().clear_caches(keep);
     for p in f.params.iter() {
         if let Some(e) = &p.default_expr {
             clear_expr(e, keep);

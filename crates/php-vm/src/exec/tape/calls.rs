@@ -753,10 +753,10 @@ fn plan_takes(uf: &UserFunction, n: usize) -> bool {
         && uf.flags & (flags::RETURN_REF | flags::GENERATOR) == 0
         && n >= uf.required as usize
         && (n <= uf.params.len() || uf.flags & flags::VARIADIC != 0)
-        && uf.code.cv_names.len() >= uf.params.len()
+        && uf.code().cv_names.len() >= uf.params.len()
         // (A variadic call's extras pass through the compiled variables
         // after the bound ones: `variadic_extras_of`.)
-        && uf.code.cv_names.len() >= n
+        && uf.code().cv_names.len() >= n
 }
 
 /// Whether `uf`'s static variables keep its calls off the plain paths (a
@@ -769,7 +769,7 @@ fn plan_takes(uf: &UserFunction, n: usize) -> bool {
 /// nothing of them.
 #[inline]
 pub(crate) fn statics_bar_plain(uf: &UserFunction) -> bool {
-    uf.code.num_statics != 0 && uf.flags & flags::CLOSURE != 0
+    uf.code().num_statics != 0 && uf.flags & flags::CLOSURE != 0
 }
 
 /// A [`PLAN_CCONST`] argument: the value the `FetchClassConst` at op
@@ -2906,8 +2906,8 @@ fn new_checked(
     let mut by_class = false;
     {
         // The callee's caches, read without a frame of it: this request's.
-        uf.code.ensure_epoch();
-        let cache = uf.code.prop_cache.try_borrow().ok()?;
+        uf.code().ensure_epoch();
+        let cache = uf.code().prop_cache.try_borrow().ok()?;
         for (step, at) in fold.iter().zip(&mut site.steps) {
             let entry = cache.get(step.place as usize)?;
             let v = args.get(step.param as usize)?;
@@ -3087,7 +3087,7 @@ fn sent_args(f: &crate::vm::Frame, inst: &Inst, args: &mut NewArgs) -> Option<()
 /// would release it), a constant expression or a required parameter
 /// declines.
 fn literal_defaults(uf: &UserFunction, given: usize, args: &mut NewArgs) -> Option<()> {
-    let code = &uf.code;
+    let code = &uf.code();
     let mut at = uf.plain_first_op(given);
     for k in given..uf.params.len() {
         let n = u32::try_from(k).ok()?;
@@ -3968,7 +3968,7 @@ fn near_limit(uf: &UserFunction) -> Option<usize> {
     if uf.flags & flags::VARIADIC != 0 {
         return Some(most.min(MAX_ARGS));
     }
-    Some(most.min(MAX_ARGS).min(uf.code.cv_names.len()))
+    Some(most.min(MAX_ARGS).min(uf.code().cv_names.len()))
 }
 
 /// Stores `v` into a handle field (`$this`, a scope, the closure) of the
@@ -4034,7 +4034,7 @@ fn ready_frame_cold(frame: &mut crate::vm::Frame, uf: &Rc<UserFunction>) {
             && frame.closure().is_none()
             && frame.calls().is_empty()
     );
-    let code = &uf.code;
+    let code = &uf.code();
     // (A released frame's iterators and finally states hold nothing:
     // `Frame::clear_for_reuse`.)
     if frame.slots.cvs().len() == code.cv_names.len()
@@ -4563,8 +4563,8 @@ fn accessor_slot(
     want: u16,
 ) -> Option<(usize, u32)> {
     // The callee's caches, read without a frame of it: this request's.
-    uf.code.ensure_epoch();
-    let cache = uf.code.prop_cache.try_borrow().ok()?;
+    uf.code().ensure_epoch();
+    let cache = uf.code().prop_cache.try_borrow().ok()?;
     let e = cache.get(place as usize)?;
     if e.class_addr != cls_addr
         || e.scope_addr != method_scope
@@ -4637,7 +4637,7 @@ fn accessor_read(
     };
     // The array a declared slot holds, for the element tests.
     let value = match acc {
-        Accessor::Lit(l) => clone_value(uf.code.literals.get(l as usize)?),
+        Accessor::Lit(l) => clone_value(uf.code().literals.get(l as usize)?),
         Accessor::Null => {
             // The implicit `return;`: null, for no return type or `void`.
             return uf
@@ -7019,7 +7019,7 @@ fn send_ref_user(vm: &mut Vm, prep: &mut Prepared, src: &ArgSrc) -> bool {
     let Callee::User(uf) = &prep.callee else {
         return false;
     };
-    if n != prep.limit || n >= MAX_ARGS || n >= uf.code.cv_names.len() {
+    if n != prep.limit || n >= MAX_ARGS || n >= uf.code().cv_names.len() {
         return false;
     }
     if !uf.params.get(n).is_some_and(|p| p.by_ref && !p.variadic) {
@@ -7077,7 +7077,7 @@ fn ref_limit(uf: &UserFunction, from: usize) -> usize {
     if uf.flags & flags::VARIADIC != 0 {
         most.min(MAX_ARGS)
     } else {
-        most.min(MAX_ARGS).min(uf.code.cv_names.len())
+        most.min(MAX_ARGS).min(uf.code().cv_names.len())
     }
 }
 
@@ -7298,7 +7298,7 @@ pub(super) fn enter(
         && !statics_bar_plain(uf)
         // (A fake closure of a function with static variables has a
         // store in the frame too: `bind_closure_vars`.)
-        && (uf.code.num_statics == 0 || frame.statics().is_none())
+        && (uf.code().num_statics == 0 || frame.statics().is_none())
         && uf.flags & (flags::RETURN_REF | flags::GENERATOR) == 0;
     // Released by `Frame::release_direct` at its return; the passed
     // argument count kept as `direct_argc`.
@@ -7329,7 +7329,7 @@ fn planned_defaults(
     n: usize,
     mut ip: usize,
 ) -> ([(u32, u32); PLAN_DEFAULTS], u8, bool) {
-    let code = &uf.code;
+    let code = &uf.code();
     let mut out = [(0, 0); PLAN_DEFAULTS];
     let mut k = 0;
     for (i, p) in uf.params.iter().enumerate().skip(n) {
@@ -7400,7 +7400,7 @@ fn bind_planned_defaults(frame: &mut crate::vm::Frame, plan: &Plan, n: usize) {
 }
 
 fn bind_literal_defaults(frame: &mut crate::vm::Frame, uf: &UserFunction, n: usize) {
-    let code = &uf.code;
+    let code = &uf.code();
     let mut ip = frame.ip();
     for (i, p) in uf.params.iter().enumerate().skip(n) {
         let (
@@ -9222,7 +9222,7 @@ impl Plan {
 fn leaf_of(plan: &Plan) -> bool {
     let ok = (|| {
         let uf = plan.uf.upgrade()?;
-        let code: &crate::opcode::Code = &uf.code;
+        let code: &crate::opcode::Code = uf.code();
         let tape = code.tape.get(code);
         if !code
             .tape

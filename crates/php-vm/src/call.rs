@@ -2407,7 +2407,7 @@ impl Vm {
                     crate::func::CallShape::UNTYPED | crate::func::CallShape::TYPED
                 ) && uf.flags & (flags::VARIADIC | flags::RETURN_REF | flags::GENERATOR) == 0;
             debug_assert!(call.inline_args[n..].iter().all(Option::is_none));
-            let code = &uf.code;
+            let code = &uf.code();
             let same_func = frame.ufn_addr() == Rc::as_ptr(uf) as usize;
             // `FrameStack::push_in_place`; nothing to ready in a frame the
             // direct return of a call of this same function released
@@ -3470,8 +3470,8 @@ impl Vm {
         // static variables the call never reads it, and a cached `static`
         // closure object sits in it.
         if !uf.is_generator()
-            && uf.code.num_statics == 0
-            && uf.code.num_finally == 0
+            && uf.code().num_statics == 0
+            && uf.code().num_finally == 0
             && named.is_empty()
             && !self.has_observers()
             && magic_name.is_none()
@@ -3492,7 +3492,7 @@ impl Vm {
             if args.capacity() > 0 {
                 self.put_arg_vec(args);
             }
-            let idx = self.frames.push_in_place(&uf.code, FrameKind::Function);
+            let idx = self.frames.push_in_place(uf.code(), FrameKind::Function);
             let f = &mut self.frames[idx];
             *f.this_mut() = this;
             *f.scope_mut() = scope;
@@ -3513,7 +3513,7 @@ impl Vm {
 
             let mut first_op = 0;
             for i in 0..passed_argc {
-                match uf.code.ops.get(first_op) {
+                match uf.code().ops.get(first_op) {
                     Some(Op::Recv { n, .. }) if *n as usize == i => first_op += 1,
                     Some(Op::RecvInit { n, skip, .. }) if *n as usize == i => {
                         first_op = *skip as usize;
@@ -3534,7 +3534,7 @@ impl Vm {
         }
 
         let is_generator = uf.is_generator();
-        let idx = self.frames.push_in_place(&uf.code, FrameKind::Function);
+        let idx = self.frames.push_in_place(uf.code(), FrameKind::Function);
         let spare_args = {
             let f = &mut self.frames[idx];
             *f.this_mut() = this;
@@ -6628,8 +6628,8 @@ impl Vm {
             || (!plain
                 && (uf.flags & flags::DEPRECATED != 0
                     || uf.is_generator()
-                    || uf.code.num_statics != 0
-                    || uf.code.num_finally != 0
+                    || uf.code().num_statics != 0
+                    || uf.code().num_finally != 0
                     || uf.params.iter().any(|p| {
                         p.variadic || (p.by_ref && p.ty.as_ref().is_some_and(|t| !t.is_mixed()))
                     })))
@@ -6700,7 +6700,7 @@ impl Vm {
         if n > uf.params.len() {
             return None;
         }
-        let idx = self.frames.push_in_place(&uf.code, FrameKind::Function);
+        let idx = self.frames.push_in_place(uf.code(), FrameKind::Function);
         let frame = &mut self.frames[idx];
         *frame.this_mut() = this.cloned();
         *frame.scope_mut() = scope.cloned();
@@ -6718,7 +6718,7 @@ impl Vm {
         }
         let mut first_op = 0;
         for i in 0..n {
-            match uf.code.ops.get(first_op) {
+            match uf.code().ops.get(first_op) {
                 Some(Op::Recv { n, .. }) if *n as usize == i => first_op += 1,
                 Some(Op::RecvInit { n, skip, .. }) if *n as usize == i => {
                     first_op = *skip as usize;
@@ -8103,8 +8103,8 @@ impl MethodCache {
 /// (the compiler's layout). A frame on a shared, mapped store (never a
 /// function frame) is left alone.
 fn init_cvs(uf: &UserFunction, f: &mut Frame) -> usize {
-    let ncv = uf.code.cv_names.len();
-    let ops = &uf.code.ops;
+    let ncv = uf.code().cv_names.len();
+    let ops = &uf.code().ops;
     let mut skipping = true;
     let mut first_op = 0;
     let (slots, args) = f.slots_args_mut();

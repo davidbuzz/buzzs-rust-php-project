@@ -89,7 +89,7 @@ fn is_top_level(func: &UserFunction, i: usize) -> bool {
     if !func.name.is_empty() {
         return false;
     }
-    !func.code.ops.iter().enumerate().any(|(at, op)| {
+    !func.code().ops.iter().enumerate().any(|(at, op)| {
         let mut crossed = false;
         crate::compiler::optimizer::for_each_label(op, |t| {
             let t = *t as usize;
@@ -117,11 +117,18 @@ fn binds_early(main: &UserFunction, i: usize, d: &ClassDecl, bound: &[Vec<u8>]) 
 /// compile time, in declaration order.
 pub(crate) fn early_bound_classes(main: &UserFunction) -> Vec<Vec<u8>> {
     let mut bound: Vec<Vec<u8>> = Vec::new();
-    for (i, op) in main.code.ops.iter().enumerate() {
+    for (i, op) in main.code().ops.iter().enumerate() {
         let Op::DeclareClass(idx) = generic(op) else {
             continue;
         };
-        let Some(d) = main.code.decls.classes.borrow().get(idx as usize).cloned() else {
+        let Some(d) = main
+            .code()
+            .decls
+            .classes
+            .borrow()
+            .get(idx as usize)
+            .cloned()
+        else {
             continue;
         };
         if binds_early(main, i, &d, &bound) {
@@ -360,9 +367,9 @@ pub(crate) fn literal_return_value(
         || f.params
             .iter()
             .any(|p| p.by_ref || p.variadic || p.ty.is_some())
-        || !f.code.static_vars().is_empty()
-        || f.code.num_statics != 0
-        || super::reduced_to_literal(&f.code)
+        || !f.code().static_vars().is_empty()
+        || f.code().num_statics != 0
+        || super::reduced_to_literal(f.code())
     {
         return None;
     }
@@ -375,7 +382,7 @@ pub(crate) fn literal_return_value(
     {
         return None;
     }
-    let mut body = f.code.ops.iter().map(generic).filter(|op| {
+    let mut body = f.code().ops.iter().map(generic).filter(|op| {
         !matches!(
             op,
             Op::Nop | Op::Recv { .. } | Op::RecvInit { .. } | Op::RecvDefault { .. }
@@ -384,7 +391,7 @@ pub(crate) fn literal_return_value(
     let v = match body.next()? {
         Op::Return {
             val: Operand::Lit(l),
-        } => f.code.literals.get(l as usize)?.clone(),
+        } => f.code().literals.get(l as usize)?.clone(),
         // A body without `return` returns nothing, which only `void`
         // accepts: any other return type (`mixed` and `?T` included) throws
         // "Return value must be of type T, none returned", and `never`
@@ -661,7 +668,7 @@ impl<'a> Lower<'a> {
         dyn_defs: &'a [u32],
         res: &'a Resolver<'a>,
     ) -> Self {
-        let oa: &'a OpArray = &func.code;
+        let oa: &'a OpArray = func.code();
         Lower {
             oa,
             ops: crate::compiler::specialise::unfuse_frameless_calls(&oa.ops),
@@ -1584,7 +1591,7 @@ impl<'a> Lower<'a> {
                 // without static variables declared in a function, else -1.
                 let cached = f.as_ref().is_some_and(|f| {
                     f.flags & crate::func::flags::STATIC != 0
-                        && f.code.num_statics == 0
+                        && f.code().num_statics == 0
                         && !self.func.name.is_empty()
                 });
                 let x = if cached { 0 } else { u32::MAX };

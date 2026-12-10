@@ -3304,7 +3304,7 @@ impl Frame {
         // owns the counted handle, outlives the borrow. `func` holds the
         // function from right below on, and `set_func`/`take_func` make
         // the code owned before `func` lets the function go.
-        let borrowed = unsafe { std::ptr::read(&raw const uf.code) };
+        let borrowed = unsafe { std::ptr::read(std::ptr::from_ref(uf.code())) };
         note_borrow(&borrowed, true);
         let old = std::mem::replace(&mut self.code, CodeHandle::new(borrowed));
         if std::mem::replace(&mut self.code_borrowed, true) {
@@ -4457,7 +4457,7 @@ impl Frame {
     /// (`reinit_same_call` of its code, the function handles) is already
     /// so. For the debug assertion of that path.
     pub(crate) fn is_released_for(&self, uf: &Rc<UserFunction>) -> bool {
-        let code = &uf.code;
+        let code = &uf.code();
         let store_empty = self.vars_store.try_borrow().is_ok_and(|vs| {
             vs.slots.iter().all(Option::is_none) && vs.index.is_none() && vs.names.owned.is_empty()
         });
@@ -4504,11 +4504,11 @@ impl Frame {
         match &self.func {
             // (The frame's own handle is one count: another holds it.)
             Some(Func::User(u)) => {
-                Rc::ptr_eq(&u.code, &self.code)
+                Rc::ptr_eq(u.code(), &self.code)
                     // (A named function's or a method's static variables
                     // live with the function, which its table holds: the
                     // pool keeps none alive. A closure's are in `statics`.)
-                    && (u.code.num_statics == 0
+                    && (u.code().num_statics == 0
                         || (u.flags & crate::func::flags::CLOSURE == 0 && self.statics.is_none()))
                     && Rc::strong_count(u) > 1
             }
@@ -4546,7 +4546,7 @@ impl Frame {
                 vs.slots.is_empty() && vs.names.shared.is_none()
             }));
         }
-        let code = &uf.code;
+        let code = &uf.code();
         self.slots.fit_tmps(code.num_tmps as usize);
         self.slots.fit_cvs(code.cv_names.len());
         fit_released(&mut self.iters, code.num_iters as usize, || None);
@@ -6373,7 +6373,7 @@ mod tests {
             required: 0,
             return_type: None,
             flags: 0,
-            code,
+            body: code.into(),
             line_start: 1,
             line_end: 1,
             statics: std::cell::RefCell::new(Vec::new()),
