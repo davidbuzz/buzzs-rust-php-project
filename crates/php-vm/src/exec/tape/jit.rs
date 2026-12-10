@@ -7619,13 +7619,7 @@ fn plan_call(st: &St, code: &crate::opcode::Code, init: usize) -> Option<CallPla
         if data.class.lc_name.as_bytes() != b"closure" {
             rj!("the called variable holds no closure");
         }
-        let Ok(internal) = data.internal().try_borrow() else {
-            rj!("the closure's data is borrowed");
-        };
-        let Some(d) = internal
-            .as_ref()
-            .and_then(|x| x.downcast_ref::<crate::closure::ClosureData>())
-        else {
+        let Some(d) = crate::object::internal_ref::<crate::closure::ClosureData>(data) else {
             rj!("the closure has no data");
         };
         if d.magic_name.is_some()

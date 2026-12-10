@@ -127,9 +127,9 @@ impl Vm {
             self.closure_cls = self.classes.get(&b"closure"[..]).cloned();
         }
         let cls = self.closure_class().expect("Closure class");
-        let o = object::new_object(cls, Vec::new());
-        object::set_internal(&o, data);
-        o
+        // The data in the object's own block (`zend_closure`): one
+        // allocation, not the object, its extra part and a box.
+        object::new_native_object(cls, data, true)
     }
 
     /// Creates a closure for a declared function in the current frame.
@@ -479,11 +479,7 @@ impl Vm {
         let Some(f) = self.frames.get_mut(frame) else {
             return;
         };
-        let internal = object::data(c).internal().borrow();
-        let Some(d) = internal
-            .as_ref()
-            .and_then(|x| x.downcast_ref::<ClosureData>())
-        else {
+        let Some(d) = object::internal_ref::<ClosureData>(object::data(c)) else {
             return;
         };
         if f.this().is_none() && d.this.is_some() {

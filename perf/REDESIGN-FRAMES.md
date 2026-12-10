@@ -5398,3 +5398,22 @@ at the micro floor of 611 would be 16.5M against the 25.3M measured for
 calls and returns, 12% of the warm request, leaving it at 3.2x C. The
 gap is the per-call floor itself (611 against C's 242) and the per-object
 cost (a closure: 1,400 against about 450), not the choice of path.
+
+### Closure objects in one allocation (10 Dec 2026)
+
+A closure was an object block, its `ObjExtra` and a boxed `ClosureData`.
+It is now made by `object::new_native_object` (the data in the object's
+block, as `zend_closure`); the seven places that borrowed the boxed state
+directly read it through `object::internal_ref`. `NativeBlock`'s drop
+tells weak references and maps first, lets the state go, and frees the
+handle last, as `zend_objects_store_del` does (two php-src tests pin the
+two orders: `partial_application/variation_nocall_002.phpt` and
+`gh8962.phpt`).
+
+Micro (`shapes/clos.php`): 3,087 -> 2,710 per iteration. Laravel: N=2
+291.6M -> 290.3M, N=3 368.0M -> 366.4M; the warm request 76.4M -> 76.1M
+(-0.4%). Less than the micro promised (3,400 closures a request): most
+of Laravel's closures capture variables or `$this`, whose cost is the
+captures, not the block. Checks: 12,886 php-src tests (Zend, reflection,
+spl, standard, date, intl, tests), php-vm 756, php-cli suite 2,593.
+Clippy was not run on this change.

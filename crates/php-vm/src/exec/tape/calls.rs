@@ -4150,17 +4150,17 @@ pub(crate) fn push_callback_from_native(
         return None;
     }
     // The closure's data, borrowed once for the test and the binding.
-    let internal = closure.map(|c| crate::object::data(c).internal().borrow());
-    let cdata = match &internal {
-        Some(r) => match r
-            .as_ref()
-            .and_then(|x| x.downcast_ref::<crate::closure::ClosureData>())
-        {
-            Some(d) if d.magic_name.is_none() => Some(d),
-            _ => return None,
-        },
+    let internal = match closure {
+        Some(c) => {
+            match crate::object::internal_ref::<crate::closure::ClosureData>(crate::object::data(c))
+            {
+                Some(d) if d.magic_name.is_none() => Some(d),
+                _ => return None,
+            }
+        }
         None => None,
     };
+    let cdata = internal.as_deref();
     vm.frames.ensure_pooled(&vm.empty_code, &vm.empty_vars);
     let frame = vm.frames.pooled_mut(live)?;
     if !frame.args().is_empty() {
@@ -6547,10 +6547,7 @@ pub(super) fn prepare_closure(vm: &mut Vm, cv: u32) -> Option<Prepared> {
     if data.class.lc_name.as_bytes() != b"closure" {
         return None;
     }
-    let internal = data.internal().try_borrow().ok()?;
-    let d = internal
-        .as_ref()
-        .and_then(|x| x.downcast_ref::<crate::closure::ClosureData>())?;
+    let d = crate::object::internal_ref::<crate::closure::ClosureData>(data)?;
     let Func::User(uf) = &d.func else {
         return None;
     };
@@ -6570,7 +6567,7 @@ pub(super) fn prepare_closure(vm: &mut Vm, cv: u32) -> Option<Prepared> {
     // A closure without `use`s (or a fake one, which `enter` would not
     // bind from) spares `enter` the second look at its data.
     let binds = !d.fake && !d.vars.is_empty();
-    drop(internal);
+    drop(d);
     Some(Prepared {
         limit,
         callee: Callee::User(uf),
@@ -8184,10 +8181,8 @@ fn bind_closure_vars(frame: &mut crate::vm::Frame) {
     let Some(c) = closure.as_ref() else {
         return;
     };
-    let internal = crate::object::data(c).internal().borrow();
-    let Some(d) = internal
-        .as_ref()
-        .and_then(|x| x.downcast_ref::<crate::closure::ClosureData>())
+    let Some(d) =
+        crate::object::internal_ref::<crate::closure::ClosureData>(crate::object::data(c))
     else {
         return;
     };
@@ -8823,10 +8818,7 @@ fn user_call_object(
     let data = crate::object::data(o);
     let calls_len = caller.calls().len();
     if data.class.lc_name.as_bytes() == b"closure" {
-        let internal = data.internal().try_borrow().ok()?;
-        let d = internal
-            .as_ref()
-            .and_then(|x| x.downcast_ref::<crate::closure::ClosureData>())?;
+        let d = crate::object::internal_ref::<crate::closure::ClosureData>(data)?;
         let Func::User(uf) = &d.func else {
             return None;
         };
@@ -8839,7 +8831,7 @@ fn user_call_object(
         frame.scope_mut().clone_from(&d.scope);
         frame.called_mut().clone_from(&d.called);
         *frame.closure_mut() = if d.fake { None } else { Some(o.clone()) };
-        drop(internal);
+        drop(d);
         return Some(Prepared {
             limit: uf.params.len().min(MAX_ARGS),
             callee: Callee::User(uf),

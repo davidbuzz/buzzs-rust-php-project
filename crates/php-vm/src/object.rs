@@ -898,6 +898,16 @@ impl<T: 'static> Drop for NativeBlock<T> {
                 crate::gc::root_native_state(s);
             }
         }
+        // `zend_objects_store_del`: the weak references and maps are told
+        // first (`zend_object_std_dtor`: a `WeakMap` entry keyed by this
+        // object is destroyed before an object only the state kept
+        // alive), then the state is let go, and the handle is freed last
+        // (so it is the next one reused, before those of the objects the
+        // state held).
+        if flags & oflags::WEAKLY_REF != 0 {
+            crate::weakref::object_freed(self.data.handle.get());
+            self.data.flags.set(flags & !oflags::WEAKLY_REF);
+        }
         drop(state);
         free_object(&mut self.data, &mut [], cell);
     }
@@ -2147,6 +2157,24 @@ pub fn internal<T: 'static, R>(o: &Obj, f: impl FnOnce(&mut T) -> R) -> Option<R
     }
     let mut b = d.internal().borrow_mut();
     b.as_mut().and_then(|x| x.downcast_mut::<T>()).map(f)
+}
+
+/// An object's internal state of type `T`, borrowed: the inline state of
+/// a [`new_native_object`] or the boxed one. `None` when there is none of
+/// that type or it is mutably borrowed.
+pub(crate) fn internal_ref<T: 'static>(d: &ObjectData) -> Option<std::cell::Ref<'_, T>> {
+    if d.flags.get() & oflags::INLINE_NATIVE != 0 {
+        // SAFETY: as in `internal`.
+        let ops = unsafe { &*d.slots.first.get().as_ptr().cast::<InlineNativeOps>() };
+        if ops.type_id == TypeId::of::<T>() {
+            let block = unsafe { &*ptr::from_ref(d).cast::<NativeBlock<T>>() };
+            return std::cell::Ref::filter_map(block.state.try_borrow().ok()?, Option::as_ref).ok();
+        }
+    }
+    std::cell::Ref::filter_map(d.internal().try_borrow().ok()?, |x| {
+        x.as_ref().and_then(|b| b.downcast_ref::<T>())
+    })
+    .ok()
 }
 
 /// Sets an object's internal state.
