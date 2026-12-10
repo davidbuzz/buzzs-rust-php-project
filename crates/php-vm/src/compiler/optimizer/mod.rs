@@ -1185,6 +1185,15 @@ pub(crate) fn add_or_find_literal(literals: &mut Vec<Value>, val: Value) -> u32 
     if let Some(i) = found {
         return i as u32;
     }
+    // A large table grows by an eighth, not to twice its size: the compiler
+    // left it without room, and doubling it for the few literals a pass
+    // adds put the old table and one twice as large side by side at the
+    // optimizer's high-water mark (5 MB + 11 MB for the 334,000 literals of
+    // Zend/tests/runtime_compile_time_binary_operands.phpt's include, which
+    // then did not compile within the 128M it compiles in under php-src).
+    if literals.len() == literals.capacity() && literals.len() > LITERAL_SCAN_MAX {
+        literals.reserve_exact(literals.len() / 8);
+    }
     let idx = literals.len() as u32;
     literals.push(val);
     idx
@@ -1303,6 +1312,12 @@ mod tests {
         assert_eq!(add_or_find_literal(&mut a, s("z")), 506);
         assert_eq!(add_or_find_literal(&mut a, Value::Int(3)), 507);
         assert_eq!(a.len(), 508);
+        // Grown by an eighth when it is full.
+        a.shrink_to_fit();
+        let full = a.len();
+        assert_eq!(add_or_find_literal(&mut a, s("w")) as usize, full);
+        assert!(a.capacity() >= full + full / 8 && a.capacity() < full + full / 4);
+        a.pop();
         // Another table of the same size.
         let mut b: Vec<Value> = (1000..1508).map(Value::Int).collect();
         assert_eq!(add_or_find_literal(&mut b, Value::Int(7)), 508);
