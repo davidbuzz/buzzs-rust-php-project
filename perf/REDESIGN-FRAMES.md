@@ -5230,3 +5230,31 @@ signatures for the variance checks) is also most of each function's eager
 part, so that is needed work too. The cache load is at its floor for this
 image format; a further cut would need an image that is used in place
 (C's shared memory layout) instead of decoded.
+
+## Cached Laravel after lazy bodies: where the instructions are (10 Dec 2026)
+
+`artisan route:list` from the file cache, callgrind, self cost grouped by
+function name (`--auto=no`; with auto-annotation on, a binary with debug
+sources has its lines counted twice — the "C 163M" quoted above was that
+sum; valgrind's own count for C is 127.9M).
+
+| group | ours | C |
+|---|---|---|
+| dynamic linking at process start | 6.2M | 29.0M |
+| cache load and decode | 34.1M | 33.4M (23M of it the checksum) |
+| executor (dispatch, calls, returns, op helpers) | 63.1M | 10.3M |
+| allocation | 22.0M | 15.6M |
+| strings and interning | 16.8M | 4.4M |
+| class declare and link | 13.8M | 4.3M |
+| builtins and extensions | 13.5M | 2.3M |
+| memcpy, memset, memcmp | 11.6M | 2.6M |
+| hash tables | 3.2M | 5.3M |
+| everything else | 32.1M | 20.6M |
+| total | 216.4M | 127.9M |
+
+The cache load is now level with C. Without process start the run is 210M
+against 99M, and half of that gap is the executor group: 63M against 10M.
+It is a long tail, not one function: `run_tape` 8.7M, `return_plain` 4.7M,
+`Vm::run` 6.6M, `step_ext` 3.6M, `push_simple_ucall` 3.5M, then some
+hundred entries under 2M each. (The names are grouped by pattern, so the
+boundary between "executor" and "builtins" is rough on both sides.)
