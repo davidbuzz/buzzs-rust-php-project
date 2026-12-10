@@ -5360,3 +5360,41 @@ So three shapes cover most of what is off the fast paths: typed
 parameters in a plan (4,500), a closure or a nested call computed between
 the sends (5,300), and a temporary receiver (about 4,800 across both
 tables, overlapping the other two).
+
+### What each shape costs, and typed parameters tried (10 Dec 2026)
+
+`perf/bench/laravel/shapes/*.php N`: a loop of `$o->m(arg)` where `m`
+calls a leaf method; instructions per iteration (two user calls), JIT off:
+
+| argument or receiver | ours | C | ours over the plain case | C over its plain case |
+|---|---|---|---|---|
+| a variable | 1,060 | 345 | | |
+| typed parameters and return (`string`) | 1,557 | 395 | +497 | +50 |
+| a closure made in the argument | 3,087 | 887 | +2,027 | +542 |
+| a nested call as the argument | 2,011 | 511 | +951 | +166 |
+| receiver `(clone $o)` | 1,736 | 708 | +676 | +363 |
+
+Where the differences are (profile diffs against the plain case):
+
+- typed: the type test itself is 27 instructions a call
+  (`param_accepts`). The rest is the leaf callee losing its light frame
+  (`light_settle` bars typed plans: a real frame and `return_plain`
+  instead, +230) and `call_general` instead of `call_simple_method`
+  (+200 for the two calls).
+- closure argument: about 560 for the unplanned call (`step_ext` sends,
+  `init_method_call_in`, `push_simple_ucall`) and about 1,400 for making
+  and freeing the closure object: three allocations (object block, its
+  extra box, the closure data), GC registration of the native state,
+  `make_closure` through `run_vm_op`.
+
+Tried: typed plans on the simple shapes (`simple_shape` without the
+`!typed` test, a `typed_args_pass` after `simple_args_pass`). Micro 1,557
+-> 1,508; the warm Laravel request 76.43M -> 76.68M: nothing. Laravel's
+typed calls are not leaves, and `call_general` with its test in the loop
+is about as cheap as a simple shape plus a separate type pass. Reverted.
+
+Upper bound of the whole shape programme on this workload: 27,000 calls
+at the micro floor of 611 would be 16.5M against the 25.3M measured for
+calls and returns, 12% of the warm request, leaving it at 3.2x C. The
+gap is the per-call floor itself (611 against C's 242) and the per-object
+cost (a closure: 1,400 against about 450), not the choice of path.
