@@ -9351,6 +9351,123 @@ pub(super) unsafe fn light_call(
     true
 }
 
+/// [`light_call`] as the handler chain (`super::chain`) makes it, for the
+/// common case: a plain function's leaf whose arguments are numbers, bools
+/// or nulls, read through the caller's slot bases (no frame lookup, no
+/// undo: a scalar owns nothing). `false` with nothing changed for any
+/// other call, which [`light_call`] then looks at.
+///
+/// # Safety
+/// As [`light_call`]; `ccvs`, `ctmps` and `clits` are the slot bases and
+/// literals of `caller`, the frame the site of `plan` runs in.
+#[inline(always)]
+#[allow(clippy::inline_always)] // called once, from the chain's call helper
+pub(super) unsafe fn chain_call(
+    vm: &Vm,
+    caller: *mut crate::vm::Frame,
+    plan: &Plan,
+    ccvs: *const Option<Value>,
+    ctmps: *mut Value,
+    clits: *const Value,
+    slots: *mut Value,
+) -> bool {
+    if plan.leaf.get() != 1 || !matches!(plan.kind, PlanKind::Function) || vm.observer.enabled {
+        return false;
+    }
+    let n = plan.n as usize;
+    let (_, _, _, ncv, ntmp) = plan.leaf_at.get();
+    let (ncv, ntmp) = (ncv as usize, ntmp as usize);
+    if n > ncv {
+        return false;
+    }
+    let cvs = slots.cast::<Option<Value>>();
+    // SAFETY: the plan's indexes are the caller's slots and literals
+    // (`plan_sends`); the light slots are free and sized for the callee.
+    unsafe {
+        for i in 0..n {
+            let idx = plan.idx[i] as usize;
+            let v: &Value = match plan.kinds[i] {
+                PLAN_CV => match &*ccvs.add(idx) {
+                    Some(v) => v,
+                    None => return false,
+                },
+                PLAN_TMP => &*ctmps.add(idx),
+                _ => &*clits.add(idx),
+            };
+            if !super::is_scalar(v) {
+                return false;
+            }
+            // (A scalar's 16 bytes; what an earlier round wrote owns
+            // nothing, so a later decline leaves free slots as they may be.)
+            std::ptr::write(cvs.add(i), Some(std::ptr::read(v)));
+        }
+        // A temporary passed is consumed.
+        for i in 0..n {
+            if plan.kinds[i] == PLAN_TMP {
+                std::ptr::write(ctmps.add(plan.idx[i] as usize), Value::Null);
+            }
+        }
+        for i in n..ncv {
+            std::ptr::write(cvs.add(i), None);
+        }
+        for i in 0..ntmp {
+            std::ptr::write(slots.add(ncv + i), Value::Null);
+        }
+        (*caller).set_ip(plan.done);
+    }
+    true
+}
+
+/// [`light_return`] as the handler chain makes it, for the common case:
+/// a temporary's scalar returned from a light frame that holds scalars
+/// only, into the caller's result temporary `ctmps[plan.dst]` (or
+/// nowhere). `false` with nothing changed for any other return, which
+/// [`light_return`] then looks at.
+///
+/// # Safety
+/// As [`light_return`]; `ctmps` is the caller's temporaries.
+#[inline(always)]
+#[allow(clippy::inline_always)] // called once, from the chain's return helper
+pub(super) unsafe fn chain_return(
+    plan: &Plan,
+    slots: *mut Value,
+    ctmps: *mut Value,
+    val: Operand,
+) -> bool {
+    let Operand::Tmp(t) = val else {
+        return false;
+    };
+    let (_, _, _, ncv, ntmp) = plan.leaf_at.get();
+    let (ncv, ntmp) = (ncv as usize, ntmp as usize);
+    // SAFETY: the light frame's slots (see `light_call`); `plan.dst` is a
+    // temporary of the caller.
+    unsafe {
+        let cvs = slots.cast::<Option<Value>>();
+        for i in 0..ncv {
+            if !(*cvs.add(i)).as_ref().is_none_or(super::is_scalar) {
+                return false;
+            }
+        }
+        let tmps = slots.add(ncv);
+        for i in 0..ntmp {
+            if !super::is_scalar(&*tmps.add(i)) {
+                return false;
+            }
+        }
+        if t as usize >= ntmp {
+            return false;
+        }
+        if let Some(d) = plan.dst {
+            let d = ctmps.add(d as usize);
+            if !super::is_scalar(&*d) {
+                return false;
+            }
+            std::ptr::write(d, std::ptr::read(tmps.add(t as usize)));
+        }
+    }
+    true
+}
+
 /// The receiver of a light method call ([`light_call`]): the object in
 /// variable `obj`, or the caller's `$this` (`Operand::Unused`). `None`
 /// for anything else.

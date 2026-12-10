@@ -2511,6 +2511,9 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
     // switch (two lookups of the top frame per switch cost ~13
     // instructions each).
     let mut reload = false;
+    // The call site the handler chain (`chain`) just declined: the core's
+    // call arm makes that call.
+    let mut chain_declined: *const Inst = std::ptr::null();
     // The plain return just tried in the loop declined: not tried again.
     let mut ret_declined = false;
     'frames: loop {
@@ -2673,6 +2676,47 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                         // SAFETY: as above; `j` is this tape's live context.
                         unsafe { run_core::<true>(st, std::ptr::from_ref(j), p) }
                     }
+                    // The kernel's handler form (`chain`): from a planned
+                    // call site, the call, the callee and its return as
+                    // handlers that jump to one another, until one hands
+                    // an instruction back to the core.
+                    // SAFETY: `p` points into the tape.
+                    None if chain::enabled()
+                        && prep.is_none()
+                        && p != chain_declined
+                        && chain::starts_at(unsafe { &*p }) =>
+                    {
+                        let mut hs =
+                            chain::Hs::new(std::ptr::from_mut(vm), st.f, code, tbase, poll);
+                        // SAFETY: as for the core below: the frame is
+                        // usable for this tape, no call is being prepared
+                        // and no light frame runs.
+                        match unsafe { chain::run(&mut hs, p, st.cvs, st.tmps) } {
+                            chain::FRAME => {
+                                // As after an entered call below.
+                                fresh = true;
+                                switched = SWITCHED;
+                                if unsafe { crate::interrupt::safe_point_due_at(poll) } {
+                                    return (0, LEFT);
+                                }
+                                reload = true;
+                                continue 'frames;
+                            }
+                            chain::POLL => Out {
+                                ip: hs.ip,
+                                at: hs.at,
+                                why: WHY_POLL,
+                            },
+                            _ => {
+                                if hs.ip == p {
+                                    chain_declined = p;
+                                }
+                                // SAFETY: as below, from where the chain
+                                // stopped.
+                                unsafe { run_core::<false>(st, std::ptr::null(), hs.ip) }
+                            }
+                        }
+                    }
                     // SAFETY: as above; no context, so no back-edge hook.
                     None => unsafe { run_core::<false>(st, std::ptr::null(), p) },
                 };
@@ -2680,7 +2724,21 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                 #[allow(clippy::cast_sign_loss)]
                 let at = unsafe { out.ip.offset_from(tbase) } as usize;
                 let next = match out.why {
+                    // A planned call site the core stopped at: the handler
+                    // chain's, from the top of this loop.
+                    // SAFETY: `out.ip` points into the tape.
+                    WHY_CALL
+                        if jctx.is_none()
+                            && chain::enabled()
+                            && prep.is_none()
+                            && out.ip != chain_declined
+                            && chain::starts_at(unsafe { &*out.ip }) =>
+                    {
+                        p = out.ip;
+                        continue;
+                    }
                     WHY_CALL => {
+                        chain_declined = std::ptr::null();
                         // SAFETY: `out.ip` points into the tape (the
                         // instruction that stopped the core).
                         // A call site with a plan: the whole call, from
@@ -5127,6 +5185,7 @@ unsafe fn statics_static_prop_to(frame: *mut Frame, inst: &Inst) -> Br {
 }
 
 pub(crate) mod calls;
+mod chain;
 mod dims;
 pub(crate) mod jit;
 mod props;
