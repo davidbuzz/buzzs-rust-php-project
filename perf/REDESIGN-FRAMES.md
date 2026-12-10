@@ -5320,10 +5320,43 @@ Reading: the ops themselves are not the factor (56 instructions per tape
 dispatch). A third of the request is call protocol, at about 1,050
 instructions per call, against 611 for the plain call of the micro
 benchmark: Laravel's calls are not the shapes specialised for WordPress.
-One call in two leaves the tape (36,700 exits for 24,000 calls); sends and
-method-call inits run in `step_ext` or the old loop; `RecvInit` (default
+(The 36,700 `Exit`s are mostly returns, not calls leaving the tape: see
+the census below.) Sends and method-call inits run in `step_ext` or the
+old loop; `RecvInit` (default
 values), typed parameters (`param_accepts`), `new`, static calls and
 closure creation (3,400 per request) are all on the general path. So the
 next lever on this workload is the one that paid on WordPress, widened to
 these shapes — a census of `call_general` by plan shape on this script —
 before any change of execution model.
+
+### Laravel's calls by shape (10 Dec 2026)
+
+Census of the warm request (throwaway counters, kept as
+`target/tmp/census-calls.patch` in the worktree): about 27,000 user calls.
+
+| path | calls | |
+|---|---|---|
+| planned, simple shape | 9,600 | method 5,750, static 3,200, function 440, static with places 190 |
+| planned, `call_general` | 6,500 | typed parameters 4,500 (1,360 of them on a temporary receiver), temporary receiver untyped 840, getter 1,130, place argument on a method 400 |
+| not planned (`push_simple_ucall`) | 10,200 | below |
+| `push_user_call` | 650 | |
+
+The unplanned 10,200 by what stands between the init and the call:
+
+| what | calls |
+|---|---|
+| a closure made as an argument (`->each(function ...)`) | 3,275 (2,300 on a temporary receiver) |
+| a nested call as an argument | 2,000 |
+| place arguments only, static call or `new` | 1,245 + 600 + ~450 |
+| literal or no arguments only | ~1,600 |
+| other computed arguments (array literals, concatenation, `??`) | ~1,000 |
+| `new` in all | 1,170; argument unpacking 86 |
+
+By init kind: method on a temporary 2,650, static 2,570, method on a
+variable 1,420, method on `$this` 1,180, `new` 1,170, function 1,050,
+dynamic 180.
+
+So three shapes cover most of what is off the fast paths: typed
+parameters in a plan (4,500), a closure or a nested call computed between
+the sends (5,300), and a temporary receiver (about 4,800 across both
+tables, overlapping the other two).
