@@ -5210,3 +5210,12 @@ and the string table (14M: every string of a unit is made a `ZStr` at
 load). The next cuts in the same direction would be a lazy string table
 and classes decoded at first link — both larger changes than this one,
 because class tables are graph data.
+
+Tried next and dropped (10 Dec 2026): a lazy string table (each string
+made a `ZStr` when first read). `artisan route:list` from the file cache
+216.4M -> 220.8M, worse: the allocation count did not move, so nearly
+every string of a unit is read by the eager part (names, types, class
+tables) anyway, and the index, the copy of the table and the per-read test
+are pure cost. The string table is needed work, not a lever. What remains
+is the class and function-header decode, which only pays if classes are
+decoded at first link.
