@@ -1112,15 +1112,19 @@ const LITERAL_SCAN_MAX: usize = 64;
 /// table of many thousands of literals (a generated file) is not searched
 /// from its start for every one added. It is a hint only: every hit is
 /// checked against the table, and a table it does not describe (another
-/// one, or one changed behind it) at worst gets a literal a second time,
-/// which is what `zend_optimizer_add_literal()` does every time.
+/// one, or one changed behind it) or two literals with one hash at worst
+/// give a literal a second time, which is what
+/// `zend_optimizer_add_literal()` does every time. It is the engine's
+/// memory, not the script's (`php_memlimit::persistent`): php-src's
+/// optimizer has no such table to charge to `memory_limit`.
 #[derive(Default)]
 struct LiteralIndex {
     /// Address of the table's storage when it was indexed.
     at: usize,
     /// How many of its literals are indexed.
     len: usize,
-    by_hash: std::collections::HashMap<u64, Vec<u32>>,
+    /// The first literal with each hash.
+    by_hash: std::collections::HashMap<u64, u32>,
 }
 
 thread_local! {
@@ -1147,46 +1151,39 @@ impl LiteralIndex {
     /// table (or its storage moved), else the literals added since.
     fn sync(&mut self, literals: &[Value]) {
         let at = literals.as_ptr() as usize;
-        if at != self.at || literals.len() < self.len {
-            self.by_hash.clear();
-            self.at = at;
-            self.len = 0;
-        }
-        for (i, v) in literals.iter().enumerate().skip(self.len) {
-            if let (Some(h), Ok(i)) = (literal_hash(v), u32::try_from(i)) {
-                self.by_hash.entry(h).or_default().push(i);
+        php_memlimit::persistent(|| {
+            if at != self.at || literals.len() < self.len {
+                // Not kept at the size a huge table left it.
+                self.by_hash = std::collections::HashMap::new();
+                self.at = at;
+                self.len = 0;
             }
-        }
+            for (i, v) in literals.iter().enumerate().skip(self.len) {
+                if let (Some(h), Ok(i)) = (literal_hash(v), u32::try_from(i)) {
+                    self.by_hash.entry(h).or_insert(i);
+                }
+            }
+        });
         self.len = literals.len();
     }
 }
 
 pub(crate) fn add_or_find_literal(literals: &mut Vec<Value>, val: Value) -> u32 {
-    if literals.len() <= LITERAL_SCAN_MAX {
-        for (i, existing) in literals.iter().enumerate() {
-            if literals_equal(existing, &val) {
-                return i as u32;
-            }
-        }
-        let idx = literals.len() as u32;
-        literals.push(val);
-        return idx;
-    }
-    let found = literal_hash(&val).and_then(|h| {
-        LITERAL_INDEX.with_borrow_mut(|ix| {
-            ix.sync(literals);
-            // In table order: the first equal literal, as the search gives.
-            ix.by_hash.get(&h).and_then(|c| {
-                c.iter().copied().find(|&i| {
-                    literals
-                        .get(i as usize)
-                        .is_some_and(|e| literals_equal(e, &val))
-                })
+    let found = if literals.len() <= LITERAL_SCAN_MAX {
+        literals.iter().position(|e| literals_equal(e, &val))
+    } else {
+        literal_hash(&val).and_then(|h| {
+            LITERAL_INDEX.with_borrow_mut(|ix| {
+                ix.sync(literals);
+                // The first literal with the hash: the first equal one, as
+                // the search gives.
+                let i = *ix.by_hash.get(&h)? as usize;
+                literals_equal(literals.get(i)?, &val).then_some(i)
             })
         })
-    });
+    };
     if let Some(i) = found {
-        return i;
+        return i as u32;
     }
     let idx = literals.len() as u32;
     literals.push(val);
@@ -1302,6 +1299,7 @@ mod tests {
         a.push(s("y"));
         a[3] = s("z");
         assert_eq!(add_or_find_literal(&mut a, s("y")), 505);
+        assert_eq!(add_or_find_literal(&mut a, s("z")), 506);
         assert_eq!(add_or_find_literal(&mut a, s("z")), 506);
         assert_eq!(add_or_find_literal(&mut a, Value::Int(3)), 507);
         assert_eq!(a.len(), 508);
