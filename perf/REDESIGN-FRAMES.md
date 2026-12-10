@@ -5258,3 +5258,33 @@ It is a long tail, not one function: `run_tape` 8.7M, `return_plain` 4.7M,
 `Vm::run` 6.6M, `step_ext` 3.6M, `push_simple_ucall` 3.5M, then some
 hundred entries under 2M each. (The names are grouped by pattern, so the
 boundary between "executor" and "builtins" is rough on both sides.)
+
+### Cold and warm: the request itself is 3.6x C (10 Dec 2026)
+
+The "strings and interning" group above is not a topic of its own: 6M of
+it is interning the 30,572 strings of the loaded units (cache load), 5M is
+method-table lookups of `build_class` and the variance checks (class
+link), the rest is scattered. No lever there.
+
+What separates load from execution: `perf/bench/laravel/route_list_n.php N`
+boots the application and runs `route:list` N times in one process (same
+output each time). Instructions, file cache, callgrind:
+
+| | N=1 | N=2 | N=3 | one warm request |
+|---|---|---|---|---|
+| ours | 216.8M | 291.6M | 368.0M | ~75.6M |
+| C | 128.1M | 147.9M | 169.4M | ~20.6M |
+
+So the first request is 141M of loading on our side against 107M on C's
+(29M of C's being dynamic linking), a ratio of 1.3, and the request
+proper is 75.6M against 20.6M, a ratio of 3.6. That is the same picture
+as WordPress (2,168M against 731M): about 23,000 user calls per request
+at ~3,250 instructions each, against ~900 in C. The warm request's
+largest entries are `run_tape` 10.1M, `return_plain` 5.2M, `Vm::run`
+2.7M, `push_simple_ucall` 2.6M, `step_ext` 2.4M, `run_call` 2.2M and a
+tail of 32M in entries under 0.35M; C's whole executor is about 6M.
+
+Consequence: for a deployed Laravel (a server process, classes loaded
+once), the load work done today is a one-time cost and the request is
+where the factor is. It is the execution-model gap recorded under
+"Last mechanical candidates", not something a cache change reaches.
