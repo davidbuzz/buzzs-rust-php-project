@@ -462,7 +462,12 @@ pub(crate) fn attribute_flags(vm: &mut Vm, c: &Rc<Class>) -> VmResult<Option<i64
     let Some((_, e)) = marker.args.first() else {
         return Ok(Some(target::ALL));
     };
-    let v = vm.eval_const_expr(e, Some(c))?;
+    // The usual declaration is read off its code: evaluating it ran a
+    // frame for each `newInstance()` (1.5% of a warm Laravel request).
+    let v = match plain_flags(e) {
+        Some(i) => Value::Int(i),
+        None => vm.eval_const_expr(e, Some(c))?,
+    };
     match v {
         Value::Int(i) => {
             if i & !(target::ALL | target::IS_REPEATABLE) != 0 {
@@ -478,6 +483,73 @@ pub(crate) fn attribute_flags(vm: &mut Vm, c: &Rc<Class>) -> VmResult<Option<i64
             ),
         )),
     }
+}
+
+/// The value of an `Attribute` flags argument made only of integers and
+/// `Attribute::TARGET_*`/`Attribute::IS_REPEATABLE` joined by `|`, without
+/// running it: constants of an internal class, the same for every request
+/// and scope. `None` for any other expression (it is evaluated).
+fn plain_flags(e: &ConstExpr) -> Option<i64> {
+    use crate::opcode::{BinKind, ClassSpec, Op, Operand};
+    let code = match e {
+        ConstExpr::Value(Value::Int(i)) => return Some(*i),
+        ConstExpr::Value(_) => return None,
+        ConstExpr::Code(code) => code,
+    };
+    // An expression of up to eight operators; its temporaries by number.
+    let mut tmps = [None::<i64>; 8];
+    let read = |tmps: &[Option<i64>; 8], o: &Operand| match *o {
+        Operand::Tmp(t) | Operand::TmpKeep(t) => *tmps.get(t as usize)?,
+        Operand::Lit(l) => match code.literals.get(l as usize)? {
+            Value::Int(i) => Some(*i),
+            _ => None,
+        },
+        _ => None,
+    };
+    for op in &code.ops {
+        match op {
+            Op::FetchClassConst {
+                class: ClassSpec::Named(class),
+                name: Operand::Lit(name),
+                dst,
+            } => {
+                let (Value::Str(class), Value::Str(name)) = (
+                    code.literals.get(*class as usize)?,
+                    code.literals.get(*name as usize)?,
+                ) else {
+                    return None;
+                };
+                if !class.as_bytes().eq_ignore_ascii_case(b"Attribute") {
+                    return None;
+                }
+                let v = match name.as_bytes() {
+                    b"TARGET_CLASS" => target::CLASS,
+                    b"TARGET_FUNCTION" => target::FUNCTION,
+                    b"TARGET_METHOD" => target::METHOD,
+                    b"TARGET_PROPERTY" => target::PROPERTY,
+                    b"TARGET_CLASS_CONSTANT" => target::CLASS_CONSTANT,
+                    b"TARGET_PARAMETER" => target::PARAMETER,
+                    b"TARGET_CONSTANT" => target::CONSTANT,
+                    b"TARGET_ALL" => target::ALL,
+                    b"IS_REPEATABLE" => target::IS_REPEATABLE,
+                    _ => return None,
+                };
+                *tmps.get_mut(*dst as usize)? = Some(v);
+            }
+            Op::Bin {
+                op: BinKind::Arith(php_runtime::BinaryOp::BitOr),
+                a,
+                b,
+                dst,
+            } => {
+                let v = read(&tmps, a)? | read(&tmps, b)?;
+                *tmps.get_mut(*dst as usize)? = Some(v);
+            }
+            Op::Return { val } => return read(&tmps, val),
+            _ => return None,
+        }
+    }
+    None
 }
 
 fn ra_new_instance(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {

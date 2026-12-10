@@ -30,6 +30,7 @@ mod php_cli_tests {
     mod array_to_list_references;
     mod assign_op_failed_value;
     mod attribute_argument_text;
+    mod attribute_flags_plain;
     mod builtin_constant_defaults;
     mod builtin_named_skips;
     mod call_plans;

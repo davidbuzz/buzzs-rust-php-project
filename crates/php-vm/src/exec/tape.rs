@@ -2534,6 +2534,8 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
     // The call site the handler chain (`chain`) just declined: the core's
     // call arm makes that call.
     let mut chain_declined: *const Inst = std::ptr::null();
+    // (Read once: the switch is a `OnceLock`, tested at every call otherwise.)
+    let chain_on = chain::enabled();
     // The plain return just tried in the loop declined: not tried again.
     let mut ret_declined = false;
     'frames: loop {
@@ -2682,63 +2684,68 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                     prep: std::ptr::from_mut(&mut prep),
                     tbase,
                 };
+                // The kernel's handler form (`chain`): from a planned
+                // call site, the call, the callee and its return as
+                // handlers that jump to one another, until one hands
+                // an instruction back to the core, which is entered at
+                // one place only (a second call of it doubled this
+                // function's frame in a debug build: deep recursion).
+                let mut chained = None;
+                // SAFETY: `p` points into the tape.
+                if chain_on
+                    && jctx.is_none()
+                    && prep.is_none()
+                    && p != chain_declined
+                    && unsafe { chain::starts_at(code, &*p) }
+                {
+                    let mut hs = chain::Hs::new(std::ptr::from_mut(vm), st.f, code, tbase, poll);
+                    // SAFETY: as for the core below: the frame is
+                    // usable for this tape, no call is being prepared
+                    // and no light frame runs.
+                    match unsafe { chain::run(&mut hs, p, st.cvs, st.tmps) } {
+                        chain::FRAME => {
+                            // As after an entered call below.
+                            fresh = true;
+                            switched = SWITCHED;
+                            if unsafe { crate::interrupt::safe_point_due_at(poll) } {
+                                return (0, LEFT);
+                            }
+                            reload = true;
+                            continue 'frames;
+                        }
+                        chain::POLL => {
+                            chained = Some(Out {
+                                ip: hs.ip,
+                                at: hs.at,
+                                why: WHY_POLL,
+                            });
+                        }
+                        _ => {
+                            if hs.ip == p {
+                                chain_declined = p;
+                            }
+                            // The core goes on from where the chain stopped.
+                            p = hs.ip;
+                        }
+                    }
+                }
                 // SAFETY: the frame is `usable` for this tape (tested
                 // above; a hot op that attaches a symbol table sends the
                 // frame back through that test below), and `p` points into
                 // the tape.  The `JIT` parameter picks the instantation:
                 // with a dead (or absent) context the back-edge hook is
                 // compiled out of the loop entirely.
-                let out = match &jctx {
-                    Some(j) => {
+                let out = match (chained, &jctx) {
+                    (Some(out), _) => out,
+                    (None, Some(j)) => {
                         // For the rows of a compiled loop that read through
                         // the global scope (`jit::JitCtx::set_vm`).
                         j.set_vm(std::ptr::from_mut(vm));
                         // SAFETY: as above; `j` is this tape's live context.
                         unsafe { run_core::<true>(st, std::ptr::from_ref(j), p) }
                     }
-                    // The kernel's handler form (`chain`): from a planned
-                    // call site, the call, the callee and its return as
-                    // handlers that jump to one another, until one hands
-                    // an instruction back to the core.
-                    // SAFETY: `p` points into the tape.
-                    None if chain::enabled()
-                        && prep.is_none()
-                        && p != chain_declined
-                        && unsafe { chain::starts_at(code, &*p) } =>
-                    {
-                        let mut hs =
-                            chain::Hs::new(std::ptr::from_mut(vm), st.f, code, tbase, poll);
-                        // SAFETY: as for the core below: the frame is
-                        // usable for this tape, no call is being prepared
-                        // and no light frame runs.
-                        match unsafe { chain::run(&mut hs, p, st.cvs, st.tmps) } {
-                            chain::FRAME => {
-                                // As after an entered call below.
-                                fresh = true;
-                                switched = SWITCHED;
-                                if unsafe { crate::interrupt::safe_point_due_at(poll) } {
-                                    return (0, LEFT);
-                                }
-                                reload = true;
-                                continue 'frames;
-                            }
-                            chain::POLL => Out {
-                                ip: hs.ip,
-                                at: hs.at,
-                                why: WHY_POLL,
-                            },
-                            _ => {
-                                if hs.ip == p {
-                                    chain_declined = p;
-                                }
-                                // SAFETY: as below, from where the chain
-                                // stopped.
-                                unsafe { run_core::<false>(st, std::ptr::null(), hs.ip) }
-                            }
-                        }
-                    }
                     // SAFETY: as above; no context, so no back-edge hook.
-                    None => unsafe { run_core::<false>(st, std::ptr::null(), p) },
+                    (None, None) => unsafe { run_core::<false>(st, std::ptr::null(), p) },
                 };
                 // SAFETY: both point into the tape.
                 #[allow(clippy::cast_sign_loss)]
@@ -2749,7 +2756,7 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                     // SAFETY: `out.ip` points into the tape.
                     WHY_CALL
                         if jctx.is_none()
-                            && chain::enabled()
+                            && chain_on
                             && prep.is_none()
                             && out.ip != chain_declined
                             && unsafe { chain::starts_at(code, &*out.ip) } =>
