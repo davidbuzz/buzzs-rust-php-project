@@ -1,0 +1,15 @@
+150
+50 50 40
+
+Warning: Undefined variable $missing in t.php on line 5
+
+Warning: Undefined variable $missing in t.php on line 5
+278
+1
+0
+DivisionByZeroError: Modulo by zero
+#0 t.php(32): A->div(9, 0)
+#1 t.php(47): run()
+#2 {main}
+float(8.5)
+8A 2B 8A 2B 

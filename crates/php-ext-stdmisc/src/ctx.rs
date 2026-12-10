@@ -67,9 +67,7 @@ impl<T> RtExt<T> for RtResult<T> {
 /// The class scope of the calling PHP code (the innermost non-builtin
 /// frame).
 pub(crate) fn calling_scope(vm: &Vm) -> Option<Rc<Class>> {
-    vm.frames
-        .iter()
-        .rev()
+    vm.walk_frames()
         .find(|f| f.kind() != FrameKind::Builtin)
         .and_then(|f| f.scope().cloned())
 }
@@ -201,7 +199,7 @@ impl QueryContext for VmQuery<'_> {
                 }
             }
         }
-        if let Some(t) = data(obj).dynamic.borrow().as_deref() {
+        if let Some(t) = data(obj).dynamic().borrow().as_deref() {
             for (k, v) in t {
                 out.push((k.clone(), v.clone()));
             }

@@ -26,7 +26,7 @@ use crate::exec::spec::{
     assign_dim_cv_in, assign_dims_cv_in, assign_op_dim_cv_in, assign_op_dims_cv_in, cast_string_in,
     concat_cv_in, concat_in, fe_fetch_array_in, fetch_dim_cv_in, fetch_dim_is_miss_in,
     fetch_dims_cv_in, fetch_dims_is_miss_in, in_array_in, incdec_dim_cv_in, isset_cv_dims_in,
-    isset_dim_cv_in, key_exists_in, put_tmp, rope_in,
+    isset_dim_cv_in, isset_tmp_dims_in, key_exists_in, put_tmp, rope_in,
 };
 use crate::opcode::{
     BinKind, CastKind, FetchMode, IncDecKind, Op, OpArray, Operand, PlaceBase, Seg,
@@ -401,6 +401,19 @@ pub(super) fn lower(code: &OpArray, i: usize) -> Option<Inst> {
         // `a`, the result's slot in `c`.
         Op::Isset { place, dst } | Op::Empty { place, dst } => {
             let p = code.places.get(place as usize)?;
+            // `isset(self::MAP[$k])`, `empty(f()['k'])`: the elements of a
+            // temporary (`spec::isset_tmp_dims_in`), the place in `b`.
+            if matches!(p.base, PlaceBase::Value(_)) {
+                if p.segs.is_empty() || !p.segs.iter().all(|s| matches!(s, Seg::Dim(_))) {
+                    return None;
+                }
+                return Some(Inst {
+                    b: place_idx(code, place)?,
+                    c: dst_off(code, dst)?,
+                    e: u8::from(matches!(code.ops[i], Op::Empty { .. })),
+                    ..plain(TOp::IssetTmpDims)
+                });
+            }
             let PlaceBase::Cv(cv) = p.base else {
                 return None;
             };
@@ -715,6 +728,22 @@ pub(super) unsafe fn fetch_dim_int(frame: *mut Frame, inst: &Inst) -> Br {
     unsafe { fetch_int_any(frame, inst) }
 }
 
+/// [`fetch_dim_int`]'s fast path alone, as a trace's row calls it
+/// (`jit::plan_dim`, for a variable that holds a string): `true` once the
+/// element (a string's byte, or an array's scalar or string) is in the
+/// folded variable, `false`, nothing changed, for anything else (the
+/// interpreter then runs the row).
+///
+/// # Safety
+/// As [`fetch_dim`], for a `TOp::FetchDimIC` row with a folded variable.
+pub(super) unsafe fn fetch_dim_int_row(frame: *mut Frame, inst: &Inst) -> bool {
+    // SAFETY: the caller's contract; `frame` is the current frame.
+    let f = unsafe { &mut *frame };
+    int_dim(f, inst)
+        .and_then(|i| fetch_packed_into_cv(f, inst, i))
+        .is_some()
+}
+
 /// `TOp::FetchDimIT`: the offset, then [`fetch_packed_into_tmp`], else
 /// the wider read ([`fetch_int_any`]), as [`fetch_dim_int`].
 ///
@@ -763,6 +792,13 @@ pub(super) unsafe fn fetch_dim_key(frame: *mut Frame, inst: &Inst) -> Br {
     if inst.e != 0 && inst.d == NO_TO && dim_kind(inst) == KIND_LIT {
         // SAFETY: the caller's contract, passed on.
         return unsafe { fetch_dim_is(frame, inst) };
+    }
+    // `$v = $cv[$key]`: the folded read's own path at once (the lean head
+    // and the reference path below decline it on their first test, a call
+    // each).
+    if inst.d != NO_TO {
+        // SAFETY: the caller's contract, passed on.
+        return unsafe { fetch_dim_to(frame, inst) };
     }
     // SAFETY: the caller's contract; `frame` is the current frame.
     if fetch_str_lean(unsafe { &mut *frame }, inst) {
@@ -923,7 +959,7 @@ fn fetch_ref_lean(f: &mut Frame, inst: &Inst) -> Option<Br> {
             Some(i) => arr.lean_get_int(i),
             None => arr.lean_find(key, key.hash_now()),
         };
-        elem_copy(el?)?
+        elem_copy_deref(el?)?
     };
     let br = store_into_tmp(f, inst.p, v)?;
     release_key(f, kind, inst.b);
@@ -966,14 +1002,26 @@ fn fetch_to_lean(f: &mut Frame, inst: &Inst) -> Option<Br> {
     let kind = dim_kind(inst);
     let v = {
         let key = key_str(f, kind, inst.b)?;
-        let Value::Array(arr) = f.slots.cvs().get(inst.a as usize)?.get()? else {
-            return None;
+        // The array the variable holds, or the one a reference it holds
+        // refers to (`global $x`, a by-reference parameter), read under a
+        // shared borrow that ends with this block, before the store.
+        let held;
+        let arr = match f.slots.cvs().get(inst.a as usize)?.get()? {
+            Value::Array(arr) => arr,
+            Value::Reference(r) => {
+                held = r.try_borrow()?;
+                match &*held {
+                    Value::Array(arr) => arr,
+                    _ => return None,
+                }
+            }
+            _ => return None,
         };
         let el = match ArrayKey::small_int(key.as_bytes()) {
             Some(i) => arr.lean_get_int(i),
             None => arr.lean_find(key, key.hash_now()),
         };
-        elem_copy(el?)?
+        elem_copy_deref(el?)?
     };
     let br = store_plain_into(f, inst.d, v)?;
     release_key(f, kind, inst.b);
@@ -1211,6 +1259,32 @@ pub(super) fn fetch_packed_two(f: &mut Frame, inst: &Inst) -> Option<Br> {
     }
 }
 
+/// [`fetch_packed_two`] into the row's temporary for a place of two
+/// offsets that are the compiled variables `ci` and `ck` (the trace's
+/// helper knows them from its plan): the same reads and the same result,
+/// without decoding the place. `None`, nothing changed, where that would
+/// decline.
+#[inline(always)]
+#[allow(clippy::inline_always)] // the head of the trace's helper
+pub(super) fn fetch_two_cv_ints(f: &mut Frame, inst: &Inst, ci: u32, ck: u32) -> Option<Br> {
+    let v = {
+        let cvs = f.slots.cvs();
+        let (Value::Int(i), Value::Int(k)) =
+            (cvs.get(ci as usize)?.get()?, cvs.get(ck as usize)?.get()?)
+        else {
+            return None;
+        };
+        let Value::Array(arr) = cvs.get(inst.a as usize)?.get()? else {
+            return None;
+        };
+        let Value::Array(row) = arr.get_packed(*i)? else {
+            return None;
+        };
+        plain_copy(row.get_packed(*k)?)?
+    };
+    store_into_tmp(f, inst.p, v)
+}
+
 /// The int an offset operand of a place holds directly (a temporary keeps
 /// it, as in [`int_dim`]).
 #[inline(always)]
@@ -1271,14 +1345,26 @@ pub(super) fn int_elem(arr: &ZArray, i: i64) -> Option<&Value> {
 #[inline(always)]
 #[allow(clippy::inline_always)] // part of the second step's body
 fn elem_copy(v: &Value) -> Option<Value> {
-    Some(match v {
-        Value::Int(x) => Value::Int(*x),
-        Value::Float(x) => Value::Float(*x),
-        Value::Bool(b) => Value::Bool(*b),
-        Value::Null => Value::Null,
-        Value::Reference(_) => return None,
-        v => v.clone(),
-    })
+    if matches!(v, Value::Reference(_)) {
+        return None;
+    }
+    Some(v.clone())
+}
+
+/// [`elem_copy`] after `ZVAL_DEREF` (`ZEND_FETCH_DIM_R`'s
+/// `ZVAL_COPY_DEREF`): an element that is a reference (an array built
+/// with `&`, `$GLOBALS`-like tables) gives a copy of the value it refers
+/// to. `None` when that value is borrowed for a write.
+#[inline(always)]
+#[allow(clippy::inline_always)] // part of the second step's body
+fn elem_copy_deref(v: &Value) -> Option<Value> {
+    match v {
+        Value::Reference(r) => {
+            let inner = r.try_borrow()?;
+            elem_copy(&inner)
+        }
+        v => elem_copy(v),
+    }
 }
 
 /// The store of the paths that read into a temporary: `v` into the
@@ -1436,14 +1522,26 @@ fn int_dim(f: &Frame, inst: &Inst) -> Option<i64> {
 #[inline(always)]
 #[allow(clippy::inline_always)] // part of the fast paths' heads
 fn plain_copy(v: &Value) -> Option<Value> {
-    Some(match v {
-        Value::Int(x) => Value::Int(*x),
-        Value::Float(x) => Value::Float(*x),
-        Value::Bool(b) => Value::Bool(*b),
-        Value::Null => Value::Null,
-        Value::Str(s) => Value::Str(s.clone()),
-        _ => return None,
-    })
+    if matches!(
+        v,
+        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Str(_)
+    ) {
+        Some(v.clone())
+    } else {
+        None
+    }
+}
+
+/// A copy of a scalar, a string, an array or an object (a reference count
+/// up); `None` for a reference or a resource.
+#[inline(always)]
+#[allow(clippy::inline_always)] // part of `assign_packed`'s head
+fn element_copy(v: &Value) -> Option<Value> {
+    if v.is_plain() || matches!(v, Value::Array(_) | Value::Object(_)) {
+        Some(v.clone())
+    } else {
+        None
+    }
 }
 
 /// The commonest `$cv[$i] = $v` and `$cv[] = $v` ([`TOp::AssignDimIC`]), as
@@ -1452,9 +1550,10 @@ fn plain_copy(v: &Value) -> Option<Value> {
 /// int offset (as [`fetch_packed_into_cv`]) of an existing element of a
 /// packed table that is a scalar or a string, or the next one
 /// (`HashTable::assign_packed_int`), or an append to any table
-/// (`HashTable::push`), and a value that is a scalar or a string
-/// (`ZEND_ASSIGN_DIM` + `OP_DATA` on these operands: copied from a
-/// variable or a literal, moved out of a consumed temporary). An old
+/// (`HashTable::push`), and a value that is a scalar or a string, or an
+/// array or an object not from a literal (`ZEND_ASSIGN_DIM` + `OP_DATA`
+/// on these operands: copied from a variable or a literal, moved out of a
+/// consumed temporary). An old
 /// string element is released; no possible garbage collection root is.
 /// `None`, nothing changed (a moved value is put back), for anything else:
 /// the general path runs.
@@ -1473,13 +1572,15 @@ fn assign_packed(f: &mut Frame, inst: &Inst, i: Option<i64>) -> Option<()> {
         return None;
     }
     let vk = val_kind(inst);
+    // An array or an object is written as the general path's
+    // `dim_value_in` takes it: nothing is released but a plain element.
     let v = match vk {
-        KIND_CV => plain_copy(f.slots.cvs().get(inst.p)?.get()?)?,
+        KIND_CV => element_copy(f.slots.cvs().get(inst.p)?.get()?)?,
         KIND_LIT => plain_copy(f.code().literals.get(inst.p)?)?,
-        KIND_TMPKEEP => plain_copy(f.slots.tmps().get(inst.p)?)?,
+        KIND_TMPKEEP => element_copy(f.slots.tmps().get(inst.p)?)?,
         KIND_TMP => {
             let t = f.slots.tmps_mut().get_mut(inst.p)?;
-            if !t.is_plain() {
+            if !(t.is_plain() || matches!(t, Value::Array(_) | Value::Object(_))) {
                 return None;
             }
             std::mem::take(t)
@@ -1627,8 +1728,20 @@ pub(super) unsafe fn isset_dim_lean(frame: *mut Frame, inst: &Inst) -> bool {
 #[inline(always)]
 #[allow(clippy::inline_always)] // the body of `isset_dim_lean`
 fn isset_lean(f: &Frame, inst: &Inst) -> Option<bool> {
-    let Some(Value::Array(arr)) = f.slots.cvs().get(inst.a as usize).and_then(CvSlot::get) else {
-        return None;
+    // The array the variable holds, or the one a reference it holds
+    // refers to (`global $x`, a by-reference parameter): `isset` only
+    // reads it, and nothing runs while the reference is borrowed.
+    let held;
+    let arr = match f.slots.cvs().get(inst.a as usize).and_then(CvSlot::get)? {
+        Value::Array(arr) => arr,
+        Value::Reference(r) => {
+            held = r.try_borrow()?;
+            match &*held {
+                Value::Array(arr) => arr,
+                _ => return None,
+            }
+        }
+        _ => return None,
     };
     let kind = dim_kind(inst);
     let key = match kind {
@@ -1677,6 +1790,28 @@ pub(super) unsafe fn isset_dims(frame: *mut Frame, inst: &Inst) -> bool {
     // SAFETY: as in `fetch_dim`.
     let f = unsafe { &mut *frame };
     let Some(r) = isset_cv_dims_in(f, inst.a, inst.b, inst.e != 0) else {
+        return false;
+    };
+    let Some(slot) = f.slots.tmps_mut().get_mut((inst.c >> SLOT_SHIFT) as usize) else {
+        return false;
+    };
+    put_tmp(slot, Value::Bool(r));
+    true
+}
+
+/// `TOp::IssetTmpDims`: `isset($tmp[d1]...[dn])` / `empty(...)` of the
+/// place in `b` (`spec::isset_tmp_dims_in`: the base and the consumed
+/// offsets released), the result into the slot in `c`. Before, the op had
+/// no row and left the tape for `hot::step_ext`, which runs the same
+/// function. Declines, nothing changed, what that declines.
+///
+/// # Safety
+/// As [`fetch_dim`].
+#[inline(never)]
+pub(super) unsafe fn isset_tmp_dims(frame: *mut Frame, inst: &Inst) -> bool {
+    // SAFETY: as in `fetch_dim`.
+    let f = unsafe { &mut *frame };
+    let Some(r) = isset_tmp_dims_in(f, inst.b, inst.e != 0) else {
         return false;
     };
     let Some(slot) = f.slots.tmps_mut().get_mut((inst.c >> SLOT_SHIFT) as usize) else {
@@ -2036,7 +2171,7 @@ fn assign_key(f: &mut Frame, inst: &Inst) -> Option<()> {
     // One more handle of the key: the array's variable is written while it
     // is used.
     let key = key_str(f, kind, inst.b)?.clone();
-    let v = plain_value(f, inst)?;
+    let v = assign_value(f, inst)?;
     let written = match f
         .slots
         .cvs_mut()
@@ -2115,6 +2250,34 @@ fn plain_value(f: &mut Frame, inst: &Inst) -> Option<Value> {
         KIND_TMP => {
             let t = f.slots.tmps_mut().get_mut(inst.p)?;
             if !t.is_plain() {
+                return None;
+            }
+            Some(std::mem::take(t))
+        }
+        _ => None,
+    }
+}
+
+/// The value operand of a write that [`assign_key`] stores: anything but
+/// a reference (`ZEND_ASSIGN_DIM`'s `OP_DATA`, whose reference the general
+/// path dereferences). A counted value gets one more handle
+/// (`ZVAL_COPY`), or is moved out of a consumed temporary (which
+/// [`give_back`] restores when the write does not happen). An array given
+/// as its own element's value is then shared, which the store declines
+/// (`get_mut_unshared`): the general path separates it.
+#[inline(always)]
+#[allow(clippy::inline_always)] // part of `assign_key`
+fn assign_value(f: &mut Frame, inst: &Inst) -> Option<Value> {
+    fn copy(v: &Value) -> Option<Value> {
+        (!matches!(v, Value::Reference(_))).then(|| v.clone())
+    }
+    match val_kind(inst) {
+        KIND_CV => copy(f.slots.cvs().get(inst.p)?.get()?),
+        KIND_LIT => copy(f.code().literals.get(inst.p)?),
+        KIND_TMPKEEP => copy(f.slots.tmps().get(inst.p)?),
+        KIND_TMP => {
+            let t = f.slots.tmps_mut().get_mut(inst.p)?;
+            if matches!(t, Value::Reference(_)) {
                 return None;
             }
             Some(std::mem::take(t))
@@ -2924,21 +3087,12 @@ fn literal_first(f: &mut Frame, arr: u32) -> Option<bool> {
     }
 }
 
-/// A copy of `v` without a call into `Value::clone` for the commonest
-/// elements: a scalar's bits, a string's or an array's handle (one count
-/// up); objects, resources and references take the general clone.
+/// A copy of `v` (`Value::clone`: the 16 bytes and one test for a count
+/// to raise).
 #[inline(always)]
 #[allow(clippy::inline_always)] // a tag test in each element's handler
 fn copied(v: &Value) -> Value {
-    match v {
-        Value::Null => Value::Null,
-        Value::Bool(b) => Value::Bool(*b),
-        Value::Int(i) => Value::Int(*i),
-        Value::Float(x) => Value::Float(*x),
-        Value::Str(s) => Value::Str(s.clone()),
-        Value::Array(a) => Value::Array(a.clone()),
-        _ => v.clone(),
-    }
+    v.clone()
 }
 
 /// The element's value (operand kind in `k`, index in `p`): a variable's
@@ -3139,157 +3293,24 @@ pub(super) unsafe fn fe_fetch(frame: *mut Frame, inst: &Inst) -> Br {
 }
 
 /// `TOp::FeFetchV`: a `foreach`'s step with the assignment of the value to
-/// its variable ([`fe_fetch_into`]).
+/// its variable ([`fe_fetch_into`]): the plain step (a list of scalars
+/// among its cases) and the counted one in this body, after one lookup of
+/// the iterator each, then the general step out of line. (A packed step
+/// of its own ahead of them, with the rest out of line, made the common
+/// step over a hash or over objects pay two calls and two lookups.)
 ///
 /// # Safety
 /// As [`fetch_dim`].
 #[inline(never)]
 pub(super) unsafe fn fe_fetch_v(frame: *mut Frame, inst: &Inst) -> Br {
     // SAFETY: as in `fetch_dim`.
-    if fe_step_packed(unsafe { &mut *frame }, inst) {
-        return Br::Fall;
-    }
-    // SAFETY: the caller's contract, passed on; the packed step's borrow
-    // of the frame has ended.
-    unsafe { fe_fetch_v_rest(frame, inst) }
-}
-
-/// [`fe_fetch_v`] past its packed step: the plain and counted steps, then
-/// the general one. Out of line, so that their saved registers are not
-/// the packed step's.
-///
-/// # Safety
-/// As [`fetch_dim`].
-#[inline(never)]
-unsafe fn fe_fetch_v_rest(frame: *mut Frame, inst: &Inst) -> Br {
-    // SAFETY: as in `fetch_dim`.
     let f = unsafe { &mut *frame };
-    // The counted step in the same body: past the plain step's decline its
-    // tests are the same loads, and no second prologue or call is paid.
     if fe_step_plain(f, inst, false) || fe_step_counted(f, inst, false) {
         return Br::Fall;
     }
     // SAFETY: the caller's contract, passed on; the lean paths' borrow of
     // the frame has ended.
     unsafe { fe_fetch_v_any(frame, inst) }
-}
-
-/// [`fe_step_packed`] with the key: `foreach ($list as $k => $v)` over a
-/// list of scalars, the position stored as the key (a list's key is its
-/// position), both loop variables holding nothing or a scalar.
-#[inline(always)]
-#[allow(clippy::inline_always)] // once, the hot half of `fe_fetch_kv`
-fn fe_step_packed_kv(f: &mut Frame, inst: &Inst) -> bool {
-    #[inline(always)]
-    #[allow(clippy::inline_always)] // a tag test
-    fn scalar(v: &Value) -> bool {
-        matches!(
-            v,
-            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-        )
-    }
-    if f.symtab_attached() {
-        return false;
-    }
-    let (slots, iters) = f.slots_iters_mut();
-    // The table first: a hash (the commonest `foreach` with a key) leaves
-    // at once for the plain step, with the loop variables untouched.
-    let Some(Some(ForeachIter::Array { arr, pos })) = iters.get_mut(inst.a as usize) else {
-        return false;
-    };
-    if !arr.is_packed() {
-        return false;
-    }
-    let Some((to, key_to)) = two_slots_mut(slots.cvs_mut(), inst.b as usize, inst.d as usize)
-    else {
-        return false;
-    };
-    let (to, key_to) = (to.as_mut(), key_to.as_mut());
-    if to.as_ref().is_some_and(|old| !scalar(old))
-        || key_to.as_ref().is_some_and(|old| !scalar(old))
-    {
-        return false;
-    }
-    let at = *pos;
-    let Some(v) = arr.get_packed(i64::from(at)) else {
-        return false;
-    };
-    if !scalar(v) {
-        return false;
-    }
-    *pos = at + 1;
-    // SAFETY: as in `fe_step_packed`: a scalar copied by its bytes over a
-    // variable that owns nothing.
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            std::ptr::from_ref(v).cast::<u8>(),
-            std::ptr::from_mut(to).cast::<u8>(),
-            std::mem::size_of::<Value>(),
-        );
-    }
-    // (The old key owns nothing: a scalar or nothing.)
-    std::mem::forget(key_to.replace(Value::Int(i64::from(at))));
-    true
-}
-
-/// The step of a `foreach ($list as $v)` over a list of scalars
-/// (`ZEND_FE_FETCH_R` of a packed array, `ZEND_HASH_FOREACH`'s packed
-/// branch): the scalar at exactly the iterator's position copied into a
-/// loop variable that holds nothing or a scalar, so that nothing is
-/// released. Anything else (a hole, the end, an element or a variable
-/// that owns something, a table that is no list) is left to
-/// [`fe_step_plain`] and the steps after it, with nothing changed.
-#[inline(always)]
-#[allow(clippy::inline_always)] // once, the hot half of `fe_fetch_v`
-fn fe_step_packed(f: &mut Frame, inst: &Inst) -> bool {
-    #[inline(always)]
-    #[allow(clippy::inline_always)] // a tag test
-    fn scalar(v: &Value) -> bool {
-        matches!(
-            v,
-            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-        )
-    }
-    if f.symtab_attached() {
-        return false;
-    }
-    let (slots, iters) = f.slots_iters_mut();
-    // The table first: a hash leaves at once for the plain step.
-    let Some(Some(ForeachIter::Array { arr, pos })) = iters.get_mut(inst.a as usize) else {
-        return false;
-    };
-    if !arr.is_packed() {
-        return false;
-    }
-    let Some(to) = slots.cvs_mut().get_mut(inst.b as usize) else {
-        return false;
-    };
-    let to = to.as_mut();
-    if to.as_ref().is_some_and(|old| !scalar(old)) {
-        return false;
-    }
-    let at = *pos;
-    let Some(v) = arr.get_packed(i64::from(at)) else {
-        return false;
-    };
-    if !scalar(v) {
-        return false;
-    }
-    *pos = at + 1;
-    // SAFETY: as in `fe_step_plain`'s scalar case: `v` is a scalar in the
-    // iterator's table and `to` a variable of the frame holding nothing or
-    // a scalar, so neither owns anything; both are valid for a value's 16
-    // bytes and distinct, and a `Some` has its value's layout (the trace
-    // JIT's `value_layout` test pins it). The old bytes are overwritten
-    // without a release: they own nothing.
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            std::ptr::from_ref(v).cast::<u8>(),
-            std::ptr::from_mut(to).cast::<u8>(),
-            std::mem::size_of::<Value>(),
-        );
-    }
-    true
 }
 
 /// [`fe_fetch_v`] past its lean path.
@@ -3312,10 +3333,6 @@ unsafe fn fe_fetch_v_any(frame: *mut Frame, inst: &Inst) -> Br {
 /// As [`fetch_dim`].
 #[inline(never)]
 pub(super) unsafe fn fe_fetch_kv(frame: *mut Frame, inst: &Inst) -> Br {
-    // SAFETY: as in `fetch_dim`.
-    if fe_step_packed_kv(unsafe { &mut *frame }, inst) {
-        return Br::Fall;
-    }
     // SAFETY: as in `fetch_dim`.
     // (Not the counted step here as in `fe_fetch_v`: with the key's
     // stores it needs six more saved registers, which the plain step,
@@ -3370,6 +3387,15 @@ fn fe_at_end(f: &Frame, iter: u32) -> bool {
 #[inline(always)]
 #[allow(clippy::inline_always)] // the head of the two handlers
 fn fe_step_plain(f: &mut Frame, inst: &Inst, with_key: bool) -> bool {
+    /// Whether a value owns nothing (null, a boolean or a number).
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a tag test
+    fn scalar(v: &Value) -> bool {
+        matches!(
+            v,
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+        )
+    }
     /// Whether a loop variable holds nothing or a plain value: what the
     /// step replaces with no more than the release of a string.
     #[inline(always)]
@@ -3397,7 +3423,7 @@ fn fe_step_plain(f: &mut Frame, inst: &Inst, with_key: bool) -> bool {
         return false;
     }
     let (slots, iters) = f.slots_iters_mut();
-    let (to, key_to) = if with_key {
+    let (to, mut key_to) = if with_key {
         let Some((to, key_to)) = two_slots_mut(slots.cvs_mut(), inst.b as usize, inst.d as usize)
         else {
             return false;
@@ -3409,13 +3435,59 @@ fn fe_step_plain(f: &mut Frame, inst: &Inst, with_key: bool) -> bool {
         };
         (to.as_mut(), None)
     };
-    if !plain_cell(to.as_ref()) || key_to.as_ref().is_some_and(|k| !plain_cell(k.as_ref())) {
-        return false;
-    }
     let Some(Some(ForeachIter::Array { arr, pos })) = iters.get_mut(inst.a as usize) else {
         return false;
     };
     let at = *pos;
+    // `foreach ($list as $k => $v)` over a list of scalars, both variables
+    // holding nothing or a scalar: the value copied by its bytes, the
+    // position stored as the key (a list's key is its position), nothing
+    // to release. Taken here, after the one iterator lookup: tried ahead
+    // of this function, its own lookup cost every step over a hash ~12
+    // instructions (Zend/bench.php hash2).
+    // `foreach ($list as $v)` likewise: the scalar copied by its bytes over
+    // a variable that owns nothing.
+    if key_to.is_none() && arr.is_packed() && to.as_ref().is_none_or(scalar) {
+        if let Some(v) = arr.get_packed(i64::from(at)).filter(|v| scalar(v)) {
+            *pos = at + 1;
+            // SAFETY: `v` is a scalar in the iterator's table and `to` a
+            // variable of the frame holding nothing or a scalar, so neither
+            // owns anything; both are valid for a value's 16 bytes and
+            // distinct, and a `Some` has its value's layout (the trace
+            // JIT's `value_layout` test pins it). The old bytes are
+            // overwritten without a release: they own nothing.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    std::ptr::from_ref(v).cast::<u8>(),
+                    std::ptr::from_mut(to).cast::<u8>(),
+                    std::mem::size_of::<Value>(),
+                );
+            }
+            return true;
+        }
+    }
+    if let Some(key_to) = key_to.as_deref_mut() {
+        if arr.is_packed() && to.as_ref().is_none_or(scalar) && key_to.as_ref().is_none_or(scalar) {
+            if let Some(v) = arr.get_packed(i64::from(at)).filter(|v| scalar(v)) {
+                *pos = at + 1;
+                // SAFETY: as in the value-only case above: a scalar copied by its
+                // bytes over a variable that owns nothing.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        std::ptr::from_ref(v).cast::<u8>(),
+                        std::ptr::from_mut(to).cast::<u8>(),
+                        std::mem::size_of::<Value>(),
+                    );
+                }
+                // (The old key owns nothing: a scalar or nothing.)
+                std::mem::forget(key_to.replace(Value::Int(i64::from(at))));
+                return true;
+            }
+        }
+    }
+    if !plain_cell(to.as_ref()) || key_to.as_ref().is_some_and(|k| !plain_cell(k.as_ref())) {
+        return false;
+    }
     let Some((v, key)) = arr.entry_at(at) else {
         return false;
     };
@@ -3606,10 +3678,6 @@ fn fe_fetch_into(f: &mut Frame, inst: &Inst, with_key: bool) -> Br {
 #[allow(clippy::inline_always)] // part of `fe_fetch_into`
 fn copy_deref(v: &Value) -> Value {
     match v {
-        Value::Int(x) => Value::Int(*x),
-        Value::Float(x) => Value::Float(*x),
-        Value::Bool(b) => Value::Bool(*b),
-        Value::Null => Value::Null,
         Value::Reference(r) => r.get(),
         v => v.clone(),
     }

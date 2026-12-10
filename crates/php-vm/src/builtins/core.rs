@@ -40,7 +40,7 @@ fn func_get_args(vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
     if let Some(args) = plain_frame_args(&vm.frames[idx]) {
         return Ok(Value::Array(args));
     }
-    Ok(Value::Array(vm.frame_args(idx)))
+    Ok(Value::Array(vm.frame_args(vm.chain_base() + idx)))
 }
 
 /// `func_get_args()` of a user function's frame whose variables are only
@@ -116,7 +116,7 @@ fn func_get_arg(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     if n < 0 {
         return Err(value_error(vm, a, 1, "must be greater than or equal to 0"));
     }
-    let args = vm.frame_args(idx);
+    let args = vm.frame_args(vm.chain_base() + idx);
     match args.get(&ArrayKey::Int(n)) {
         Some(v) => Ok(v.clone()),
         None => Err(value_error(
@@ -227,9 +227,7 @@ fn constant_class(vm: &mut Vm, name: &[u8], silent: bool) -> VmResult<Option<Rc<
     }
     if name.eq_ignore_ascii_case(b"static") {
         let called = vm
-            .frames
-            .iter()
-            .rev()
+            .walk_frames()
             .find(|f| f.kind() != FrameKind::Builtin)
             .and_then(|f| match f.this_ref() {
                 Some(t) => Some(object::class_of(t).clone()),
@@ -333,15 +331,24 @@ fn constant_fn(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     }
 }
 
+/// The frames below the running builtin's, newest first, past the
+/// internal frames without a scope that php-src's scope lookups pass over
+/// (`zend_get_executed_scope`, `zend_get_called_scope`: a fiber's bottom
+/// `zend_fiber_function` frame, an unscoped internal caller) and past our
+/// invisible constant-expression frames. `None` when nothing is left.
+fn scoped_caller(vm: &Vm) -> Option<&crate::vm::Frame> {
+    vm.walk_frames().skip(1).find(|f| match f.kind() {
+        FrameKind::ConstExpr => false,
+        FrameKind::Builtin => f.scope().is_some() || f.this().is_some() || f.called().is_some(),
+        _ => true,
+    })
+}
+
 fn get_class(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     match a.get(0) {
         Some(Value::Object(o)) => Ok(Value::Str(object::class_of(&o).name.clone())),
         Some(_) => Ok(Value::Bool(false)),
-        None => match vm
-            .frames
-            .get(vm.frames.len().wrapping_sub(2))
-            .and_then(|f| f.scope().cloned())
-        {
+        None => match scoped_caller(vm).and_then(|f| f.scope().cloned()) {
             Some(c) => {
                 vm.deprecated("Calling get_class() without arguments is deprecated")?;
                 Ok(Value::Str(c.name.clone()))
@@ -379,9 +386,7 @@ fn get_parent_class(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
         }
         None => {
             vm.deprecated("Calling get_parent_class() without arguments is deprecated")?;
-            vm.frames
-                .get(vm.frames.len().wrapping_sub(2))
-                .and_then(|f| f.scope().cloned())
+            scoped_caller(vm).and_then(|f| f.scope().cloned())
         }
     };
     Ok(match cls.and_then(|c| c.parent.clone()) {
@@ -391,10 +396,11 @@ fn get_parent_class(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
 }
 
 fn get_called_class(vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
-    let c = vm
-        .frames
-        .get(vm.frames.len().wrapping_sub(2))
-        .and_then(|f| f.called().cloned());
+    let c = scoped_caller(vm).and_then(|f| {
+        f.called()
+            .cloned()
+            .or_else(|| f.this().map(|o| Rc::clone(object::class_of(o))))
+    });
     match c {
         Some(c) => Ok(Value::Str(c.name.clone())),
         None => Err(vm.make_throw(
@@ -565,7 +571,7 @@ fn get_object_vars(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     // without a table.
     if object::class_of(&o).props.is_empty()
         && object::data(&o)
-            .dynamic
+            .dynamic()
             .borrow()
             .as_ref()
             .is_none_or(|t| t.is_empty())
@@ -612,7 +618,7 @@ fn get_object_vars(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
         };
         t.push(Some(pi.slot), ArrayKey::from_zstr(name), v);
     }
-    if let Some(dyn_t) = object::data(&o).dynamic.borrow().as_ref() {
+    if let Some(dyn_t) = object::data(&o).dynamic().borrow().as_ref() {
         let declared = !cls.props.is_empty();
         for (k, v) in dyn_t.iter() {
             let key = match k {
@@ -1008,7 +1014,7 @@ fn property_exists(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
                 return Ok(Value::Bool(true));
             }
         }
-        let d = object::data(o).dynamic.borrow();
+        let d = object::data(o).dynamic().borrow();
         if d.as_ref()
             .is_some_and(|t| t.contains_key(&ArrayKey::Str(p.clone())))
         {
@@ -1426,8 +1432,8 @@ fn debug_print_backtrace(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     let opts = i(a, 0);
     let limit = usize::try_from(i(a, 1).max(0)).unwrap_or(0);
     let t = vm.backtrace(true, opts & 2 != 0, false, limit);
-    let s = vm.trace_to_string(&t, false);
-    vm.echo(s.as_bytes());
+    let s = vm.trace_to_bytes(&t, false);
+    vm.echo(&s);
     Ok(Value::Null)
 }
 
@@ -1702,6 +1708,9 @@ fn ret_null(_vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
 
 fn memory_get_usage(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     vm.frames.drop_pool(&vm.empty_vars);
+    for s in &mut vm.resumers {
+        s.drop_pool(&vm.empty_vars);
+    }
     // The call protocol's buffer pools, like the frame pool: a buffer that
     // moved into a long-lived frame is replaced by a fresh one on the next
     // call, so a reading must not depend on which calls came before.
@@ -1873,7 +1882,7 @@ fn fsc_forward_called_scope(vm: &Vm, mut call: PendingCall) -> PendingCall {
         return call;
     };
     let mut called = None;
-    for f in vm.frames.iter().rev() {
+    for f in vm.walk_frames() {
         if let Some(o) = f.this_ref() {
             called = Some(object::class_of(o).clone());
             break;
@@ -1987,8 +1996,7 @@ fn get_defined_vars(vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
     // The frame's CV of the same name mirrors its slot (php-src's slot is
     // `IS_INDIRECT`), so a reference held by both counts once.
     let mut out = HashTable::new();
-    for (name, slot) in vars.names.iter().zip(&vars.slots) {
-        let Some(v) = slot else { continue };
+    for (name, v) in vars.defined() {
         let v = match v {
             Value::Reference(r) => {
                 let mirrored = frame
@@ -2038,12 +2046,7 @@ fn compact(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
                     }
                     None => {
                         if n.as_bytes() == b"this" {
-                            if let Some(t) = vm
-                                .frames
-                                .iter()
-                                .rev()
-                                .nth(1)
-                                .and_then(|f| f.this().cloned())
+                            if let Some(t) = vm.walk_frames().nth(1).and_then(|f| f.this().cloned())
                             {
                                 out.insert(ArrayKey::Str(n.clone()), Value::Object(t));
                                 return Ok(());
@@ -2696,7 +2699,7 @@ pub(crate) fn register(vm: &mut Vm) {
     reg(vm, "get_called_class(): string", get_called_class);
     reg(
         vm,
-        "get_parent_class($object_or_class = UNKNOWN): string|false",
+        "get_parent_class(@unchecked object|string $object_or_class = UNKNOWN): string|false",
         get_parent_class,
     );
     reg(
@@ -2820,7 +2823,7 @@ pub(crate) fn register(vm: &mut Vm) {
     reg(vm, "ini_get(string $option): string|false", ini_get);
     reg(
         vm,
-        "ini_set(string $option, mixed $value): string|false",
+        "ini_set(string $option, @unchecked string|int|float|bool|null $value): string|false",
         ini_set,
     );
     alias(vm, "ini_alter", "ini_set");
@@ -2833,7 +2836,7 @@ pub(crate) fn register(vm: &mut Vm) {
     reg(vm, "get_include_path(): string|false", get_include_path);
     reg(
         vm,
-        "debug_backtrace(int $options = 1, int $limit = 0): array",
+        "debug_backtrace(int $options = DEBUG_BACKTRACE_PROVIDE_OBJECT, int $limit = 0): array",
         debug_backtrace,
     );
     reg(
@@ -2940,7 +2943,7 @@ pub(crate) fn register(vm: &mut Vm) {
     reg(vm, "compact($var_name, ...$var_names): array", compact);
     reg(
         vm,
-        "extract(@prefer-ref array &$array, int $flags = 0, string $prefix = \"\"): int",
+        "extract(@prefer-ref array &$array, int $flags = EXTR_OVERWRITE, string $prefix = \"\"): int",
         extract,
     );
     reg(vm, "spl_autoload_register(?callable $callback = null, bool $throw = true, bool $prepend = false): bool", spl_autoload_register);

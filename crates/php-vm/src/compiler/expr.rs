@@ -256,7 +256,7 @@ impl Compiler<'_> {
         Ok(match &e.kind {
             ExprKind::Int(i) => self.lit(Value::Int(*i)),
             ExprKind::Float(f) => self.lit(Value::Float(*f)),
-            ExprKind::String(s) => self.lit(Value::Str(ZStr::from(s.as_slice()))),
+            ExprKind::String(s) => self.lit_bytes(s.as_slice()),
             ExprKind::Interpolated(parts) => self.compile_rope(parts)?,
             ExprKind::ShellExec(parts) => {
                 let r = self.compile_rope(parts)?;
@@ -358,7 +358,7 @@ impl Compiler<'_> {
                         || n.kind != ast::NameKind::Unqualified
                     {
                         let r = self.resolve_class_name(n);
-                        return Ok(self.lit(Value::Str(ZStr::from(r))));
+                        return Ok(self.lit_bytes(r));
                     }
                     // `zend_try_compile_const_expr_resolve_class_name()`
                     // checks `X::class` even in constant expressions.
@@ -394,7 +394,7 @@ impl Compiler<'_> {
                     self.emit(Op::FetchThis { dst: t });
                     Operand::Tmp(t)
                 } else if is_superglobal(&id.name) {
-                    let n = self.lit(Value::Str(ZStr::from(id.name.as_ref())));
+                    let n = self.lit_bytes(id.name.as_ref());
                     self.fetch_place(
                         Place {
                             base: PlaceBase::Global(n),
@@ -846,7 +846,7 @@ impl Compiler<'_> {
         for (i, p) in parts.iter().enumerate() {
             match p {
                 InterpPart::Literal(s, _) => {
-                    ops.push(self.lit(Value::Str(ZStr::from(s.as_slice()))));
+                    ops.push(self.lit_bytes(s.as_slice()));
                 }
                 InterpPart::Expr { expr, .. } => {
                     let v = self.compile_expr(expr)?;
@@ -1047,7 +1047,7 @@ impl Compiler<'_> {
             }
             MagicConst::Property => self.hook_prop.clone().unwrap_or_default(),
         };
-        self.lit(Value::Str(ZStr::from(s)))
+        self.lit_bytes(s)
     }
 
     fn innermost_named_fn(&self) -> (Vec<u8>, bool) {
@@ -1067,7 +1067,7 @@ impl Compiler<'_> {
         Ok(match n {
             MemberName::Ident(id) => {
                 self.f().line = id.span.line;
-                self.lit(Value::Str(ZStr::from(id.name.as_ref())))
+                self.lit_bytes(id.name.as_ref())
             }
             MemberName::Expr(e) => self.compile_expr(e)?,
         })
@@ -1186,7 +1186,7 @@ impl Compiler<'_> {
                         segs: Vec::new(),
                     }
                 } else if is_superglobal(&id.name) {
-                    let n = self.lit(Value::Str(ZStr::from(id.name.as_ref())));
+                    let n = self.lit_bytes(id.name.as_ref());
                     Place {
                         base: PlaceBase::Global(n),
                         segs: Vec::new(),
@@ -1313,7 +1313,7 @@ impl Compiler<'_> {
                             "Array to string conversion".to_string(),
                             e.span.line,
                         ));
-                        self.lit(Value::Str(ZStr::from("Array")))
+                        self.lit_bytes("Array")
                     }
                     _ => self.member_name(name)?,
                 };
@@ -1328,7 +1328,7 @@ impl Compiler<'_> {
             ExprKind::StaticProp { class, name, .. } => {
                 let spec = self.chain_class_spec(class)?;
                 let n = match name {
-                    VarName::Name(id) => self.lit(Value::Str(ZStr::from(id.name.as_ref()))),
+                    VarName::Name(id) => self.lit_bytes(id.name.as_ref()),
                     VarName::Expr(ex) => self.compile_expr(ex)?,
                 };
                 Place {
@@ -1355,7 +1355,14 @@ impl Compiler<'_> {
     fn take_place_lines(&mut self, p: &Place) -> Vec<u32> {
         match self.f().place_lines.take() {
             Some((q, lines)) if q == *p && lines.len() == p.segs.len() => lines,
-            _ => vec![0; p.segs.len()],
+            _ => {
+                // Room for the segment the caller adds next (a push into
+                // `vec![0; 0]` took `grow_one`'s out-of-line path, ~110
+                // instructions, for each place compiled).
+                let mut v = Vec::with_capacity(p.segs.len() + 2);
+                v.resize(p.segs.len(), 0);
+                v
+            }
         }
     }
 
@@ -1434,13 +1441,61 @@ impl Compiler<'_> {
         if let ExprKind::Var(VarName::Name(id)) = &inner.kind {
             self.note_cv_write(&id.name);
         }
-        if !std::ptr::eq(inner, e) && self.is_opcode_builtin_call(inner) {
+        self.check_write_container(e)?;
+        self.compile_place(e, false)
+    }
+
+    /// The container a write reaches (`zend_delayed_compile_var` in write
+    /// mode, down the dims and properties of `e`): a variable, a static
+    /// property or a call. The result of an opcode builtin, `clone` or a
+    /// first-class callable, and any other temporary, is a compile error.
+    pub(crate) fn check_write_container(&self, e: &Expr) -> CResult<()> {
+        // `zend_mark_const_object_fetch`: a constant or class constant that
+        // is the object of a property, through any dims (`O->p = 1`,
+        // `OA[0]->p[] = 1`, GH-10497), is fetched as a container.
+        let mut inner = e;
+        let mut const_object = false;
+        loop {
+            match &inner.kind {
+                ExprKind::Dim { base: next, .. } => inner = &**next,
+                ExprKind::Prop { object: next, .. } => {
+                    const_object = true;
+                    inner = &**next;
+                }
+                _ => break,
+            }
+        }
+        if std::ptr::eq(inner, e) {
+            return Ok(());
+        }
+        if self.is_opcode_builtin_call(inner) {
             return self.err(
                 "Cannot use result of built-in function in write context",
                 e.span.line,
             );
         }
-        self.compile_place(e, false)
+        // `zend_compile_var_inner` in write mode: a variable, a static
+        // property, a call, a pipe or `=&`; anything else (`(new A)->p = 1`,
+        // `($a ?? $b)->p = 1`, `A::C[0] = 1`, `($x = $o)->p = 1`, which
+        // php-src master compiles to an invalid opcode) is a temporary.
+        let container = match inner.kind {
+            ExprKind::Var(_)
+            | ExprKind::StaticProp { .. }
+            | ExprKind::Call { .. }
+            | ExprKind::MethodCall { .. }
+            | ExprKind::StaticCall { .. }
+            | ExprKind::Pipe { .. }
+            | ExprKind::AssignRef { .. } => true,
+            ExprKind::Const(_) | ExprKind::ClassConst { .. } => const_object,
+            _ => false,
+        };
+        if !container {
+            return self.err(
+                "Cannot use temporary expression in write context",
+                e.span.line,
+            );
+        }
+        Ok(())
     }
 
     /// Whether `e` calls a builtin that `zend_try_compile_special_func_ex`
@@ -1453,6 +1508,15 @@ impl Compiler<'_> {
     /// [`Compiler::in_array_set`]). `chr()` and `ord()` are only folded in
     /// read context, so they never qualify.
     fn is_opcode_builtin_call(&self, e: &Expr) -> bool {
+        // A first-class callable (`ZEND_CALLABLE_CONVERT`, a TMP result).
+        if let ExprKind::Call { args, .. }
+        | ExprKind::MethodCall { args, .. }
+        | ExprKind::StaticCall { args, .. } = &e.kind
+        {
+            if args.is_first_class_callable() {
+                return true;
+            }
+        }
         let ExprKind::Call { callee, args } = &e.kind else {
             return false;
         };
@@ -1482,6 +1546,8 @@ impl Compiler<'_> {
             | b"is_resource" | b"is_scalar" | b"boolval" | b"intval" | b"floatval"
             | b"doubleval" | b"strval" | b"gettype" | b"count" | b"sizeof" => argc == 1,
             b"get_class" => argc <= 1,
+            // `clone $x` / `clone($x)` (`ZEND_CLONE`).
+            b"clone" => argc == 1,
             b"get_called_class" => argc == 0,
             b"array_key_exists" => argc == 2,
             b"defined" => {
@@ -2055,6 +2121,7 @@ impl Compiler<'_> {
         // offset expressions and calls run before the source's.
         let target_place = self.compile_write_place(target)?;
         let src = if is_ref_expr(value) {
+            self.check_write_container(value)?;
             let p = self.compile_place(value, false)?;
             let pid = self.place(p);
             let t = self.tmp();
@@ -2396,7 +2463,16 @@ impl Compiler<'_> {
                         fbc = self.known_fbc(n);
                         frameless = fbc.is_none() && self.frameless_ns_call(n, args);
                     }
+                    let early = match fbc.as_ref() {
+                        Some(f) if pipe.is_none() && !partial => self.early_call_args(args, f)?,
+                        _ => Vec::new(),
+                    };
+                    self.f().line = line;
                     self.emit_init_fcall(n);
+                    if !early.is_empty() {
+                        self.compile_args_with(args, fbc.as_ref(), None, &early)?;
+                        return Ok(self.emit_do_call(line, need));
+                    }
                 } else if let Callee::Expr(ex) = &**callee {
                     let c = self.compile_chain(ex)?;
                     self.f().line = line;
@@ -2690,7 +2766,7 @@ impl Compiler<'_> {
                                     && function.return_type.is_none()
                                     && function.flags & flags::RETURN_REF == 0
                                     && matches!(
-                                        function.code.ops.first(),
+                                        function.code().ops.first(),
                                         Some(Op::Return {
                                             val: Operand::Lit(_)
                                         })
@@ -2748,6 +2824,91 @@ impl Compiler<'_> {
             return Some(info.clone());
         }
         self.functions?.find(&lc)
+    }
+
+    /// The leading arguments of a call to the known function `fbc` computed
+    /// before its `InitFCall`, when one of them is itself a call, a closure
+    /// or an array literal
+    /// (`array_merge(f($x), $y)`, `f2(f1($x), $y)`): the outer call then
+    /// starts with its arguments at hand, so the tape makes it as a
+    /// prepared call rather than the generic way (one prepared call at a
+    /// time). Nothing a program can see changes: a function known at
+    /// compile time is defined when the call runs (internal, declared
+    /// before the compilation, or bound with this file; a reused file
+    /// checks its recorded lookups), so its `InitFCall` cannot throw; a
+    /// pending call shows in no backtrace, and deprecations and argument
+    /// count errors come when it is made. The arguments still run in their
+    /// order, each read for a by-value parameter into a temporary when it
+    /// would have been sent (a variable is copied, as the call before the
+    /// send could change it). Empty (compile the call as written) when no
+    /// argument is a call, one up to the last call is named, unpacked, by
+    /// reference or of another shape, or opcache dumps the opcodes.
+    fn early_call_args(
+        &mut self,
+        args: &ArgList,
+        fbc: &super::FunctionInfo,
+    ) -> CResult<Vec<Operand>> {
+        // What keeps the outer call from staying prepared when compiled
+        // between its start and its `DoCall`: a call, and ops the tape
+        // runs with the VM (`InitArray`, `MakeClosure`).
+        fn is_call(e: &Expr) -> bool {
+            match &e.kind {
+                ExprKind::Call { .. }
+                | ExprKind::MethodCall { .. }
+                | ExprKind::StaticCall { .. }
+                | ExprKind::New { .. }
+                | ExprKind::Closure(_)
+                | ExprKind::ArrowFn(_) => true,
+                ExprKind::Array { syntax, .. } => *syntax != ast::ArraySyntax::List,
+                _ => false,
+            }
+        }
+        if self.opts.dumped {
+            return Ok(Vec::new());
+        }
+        fn positional(a: &ast::Arg) -> Option<&Expr> {
+            match &a.kind {
+                ArgKind::Positional(e) => Some(e),
+                _ => None,
+            }
+        }
+        let Some(k) = args
+            .args
+            .iter()
+            .rposition(|a| positional(a).is_some_and(is_call))
+        else {
+            return Ok(Vec::new());
+        };
+        let fits = args.args[..=k].iter().enumerate().all(|(i, a)| {
+            !fbc.sends_by_ref(i)
+                && positional(a).is_some_and(|e| {
+                    is_call(e)
+                        || read_arg(e)
+                        || matches!(
+                            &e.kind,
+                            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::String(_)
+                        )
+                        || matches!(&e.kind, ExprKind::Var(VarName::Name(n)) if &*n.name != b"this")
+                })
+        });
+        if !fits {
+            return Ok(Vec::new());
+        }
+        let mut early = Vec::with_capacity(k + 1);
+        for a in &args.args[..=k] {
+            let Some(e) = positional(a) else {
+                return Ok(Vec::new());
+            };
+            self.f().line = a.span.line;
+            let mut v = self.compile_expr(e)?;
+            if matches!(v, Operand::Cv(_)) {
+                let t = self.tmp();
+                self.emit(Op::Move { src: v, dst: t });
+                v = Operand::Tmp(t);
+            }
+            early.push(v);
+        }
+        Ok(early)
     }
 
     /// php-src master's frameless branch of a namespaced call
@@ -2820,12 +2981,30 @@ impl Compiler<'_> {
         &mut self,
         args: &ArgList,
         fbc: Option<&super::FunctionInfo>,
+        pipe: Option<Operand>,
+    ) -> CResult<()> {
+        self.compile_args_with(args, fbc, pipe, &[])
+    }
+
+    /// [`Self::compile_args_piped`], the first `early.len()` arguments
+    /// already computed ([`Self::early_call_args`]): sent as those values.
+    fn compile_args_with(
+        &mut self,
+        args: &ArgList,
+        fbc: Option<&super::FunctionInfo>,
         mut pipe: Option<Operand>,
+        early: &[Operand],
     ) -> CResult<()> {
         let mut seen_named = false;
         let mut seen_unpack = false;
         for (i, a) in args.args.iter().enumerate() {
             self.f().line = a.span.line;
+            if let Some(&v) = early.get(i) {
+                self.emit(Op::Send {
+                    src: ArgSrc::Val(v),
+                });
+                continue;
+            }
             match &a.kind {
                 ArgKind::Positional(ex) => {
                     if seen_named {
@@ -3073,7 +3252,7 @@ impl Compiler<'_> {
             key: Some(Operand::Tmp(key)),
             val: Operand::Tmp(ret),
         });
-        self.emit(Op::Jmp(fetch_at));
+        self.emit_back_jump(Op::Jmp(fetch_at));
         self.patch_here(reset);
         self.patch_here(fetch);
         self.emit(Op::FeFree { iter });
@@ -3404,7 +3583,7 @@ impl Compiler<'_> {
                         );
                     }
                     let msg = php_parser::export::assert_message(&args.args[0]);
-                    let l = self.lit(Value::Str(ZStr::from(msg)));
+                    let l = self.lit_bytes(msg);
                     if matches!(args.args[0].kind, ArgKind::Named { .. }) {
                         let name = self.lit_str(b"description");
                         self.emit(Op::SendNamed {
@@ -3847,7 +4026,7 @@ impl Compiler<'_> {
         for (n, (pos, kind)) in directives.into_iter().enumerate() {
             let end = pos + usize::from(kind == b'%');
             if end != offset {
-                parts.push(self.lit(Value::Str(ZStr::from(&format[offset..end]))));
+                parts.push(self.lit_bytes(&format[offset..end]));
             }
             offset = pos + 2;
             if kind == b'%' {
@@ -3891,7 +4070,7 @@ impl Compiler<'_> {
             parts.push(Operand::Tmp(dst));
         }
         if offset != format.len() {
-            parts.push(self.lit(Value::Str(ZStr::from(&format[offset..]))));
+            parts.push(self.lit_bytes(&format[offset..]));
         }
         let result = match parts.len() {
             0 => self.lit(Value::Str(ZStr::empty())),
@@ -3995,15 +4174,26 @@ impl Compiler<'_> {
     /// Constant folding of simple expressions, after
     /// `zend_eval_const_expr()`'s `zend_check_stack_limit()`: past the
     /// limit nothing folds and the compiler reports the overflow.
+    ///
+    /// Inline: every expression compiled passes here, and most kinds
+    /// (variables, calls, member fetches) never fold, so only the others
+    /// call the folder. The stack check runs for every kind, as before:
+    /// it is the compiler's stack limit.
+    #[inline]
     pub(crate) fn try_fold(&self, e: &Expr) -> Option<Value> {
         if !self.stack.enter(stack::FOLD_FRAME_BYTES) {
             return None;
         }
-        let r = self.try_fold_inner(e);
+        let r = if may_fold(&e.kind) {
+            self.try_fold_inner(e)
+        } else {
+            None
+        };
         self.stack.leave(stack::FOLD_FRAME_BYTES);
         r
     }
 
+    #[inline(never)]
     fn try_fold_inner(&self, e: &Expr) -> Option<Value> {
         match &e.kind {
             ExprKind::Int(i) => Some(Value::Int(*i)),
@@ -4083,7 +4273,19 @@ impl Compiler<'_> {
                                 t.insert(i, v);
                             }
                             Value::Str(s) => {
-                                t.insert(php_runtime::ArrayKey::from_zstr(&s), v);
+                                // Interned at once, as `intern_array_strings`
+                                // would make it later (php-src's keys come
+                                // from the AST's interned strings): the
+                                // literal's own block becomes the interned
+                                // one, not a copy made and freed afterwards.
+                                let key = match php_runtime::ArrayKey::from_zstr(&s) {
+                                    php_runtime::ArrayKey::Str(k) => {
+                                        drop(k);
+                                        php_runtime::ArrayKey::Str(s.into_interned())
+                                    }
+                                    int @ php_runtime::ArrayKey::Int(_) => int,
+                                };
+                                t.insert(key, v);
                             }
                             _ => return None,
                         },
@@ -4427,7 +4629,7 @@ mod match_tests {
             ..CompileOptions::default()
         };
         let unit = compile(&program, Rc::from(src.as_bytes()), opts).expect("compile");
-        let code = unit.decls.functions.borrow()[0].code.clone();
+        let code = unit.decls.functions.borrow()[0].code().clone();
         code
     }
 
@@ -4610,7 +4812,7 @@ mod special_call_tests {
             ..CompileOptions::default()
         };
         let unit = compile(&program, Rc::from(src.as_bytes()), opts).expect("compile");
-        let found = unit.decls.functions.borrow()[0].code.ops.clone();
+        let found = unit.decls.functions.borrow()[0].code().ops.to_vec();
         found
     }
 
@@ -4660,7 +4862,7 @@ mod special_call_tests {
             ..CompileOptions::default()
         };
         let unit = compile(&program, Rc::from(src.as_bytes()), opts).expect("compile");
-        let ops = unit.decls.functions.borrow()[0].code.ops.clone();
+        let ops = unit.decls.functions.borrow()[0].code().ops.to_vec();
         ops.iter()
             .filter_map(|op| match op {
                 Op::InitFCall { .. } => Some("InitFCall"),
@@ -4763,7 +4965,7 @@ mod pipe_tests {
             ..CompileOptions::default()
         };
         let unit = compile(&program, Rc::from(src.as_bytes()), opts).expect("compile");
-        let ops = unit.decls.functions.borrow()[0].code.ops.clone();
+        let ops = unit.decls.functions.borrow()[0].code().ops.to_vec();
         ops.iter()
             .filter_map(|op| match op {
                 Op::Move {
@@ -4943,4 +5145,22 @@ mod pipe_tests {
             assert_eq!(pipe_ops(src), *expected, "{src}");
         }
     }
+}
+
+/// The expression kinds [`Compiler::try_fold`]'s folder has an arm for;
+/// any other folds to nothing.
+fn may_fold(k: &ExprKind) -> bool {
+    matches!(
+        k,
+        ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::String(_)
+            | ExprKind::Const(_)
+            | ExprKind::Unary { .. }
+            | ExprKind::Binary { .. }
+            | ExprKind::Array { .. }
+            | ExprKind::Interpolated(_)
+            | ExprKind::ClassName(_)
+            | ExprKind::MagicConst(_)
+    )
 }

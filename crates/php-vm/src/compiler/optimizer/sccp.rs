@@ -879,8 +879,8 @@ fn names_tmp(op: &Op, places: &[Place], t: u32) -> bool {
 fn partial_array_builds(
     op_array: &mut OpArray,
     leaders: &[bool],
-) -> std::collections::HashMap<usize, u32> {
-    let mut built = std::collections::HashMap::new();
+) -> rustc_hash::FxHashMap<usize, u32> {
+    let mut built = rustc_hash::FxHashMap::default();
     for start in 0..op_array.ops.len() {
         let Op::InitArray { dst: tmp } = op_array.ops[start] else {
             continue;
@@ -959,7 +959,7 @@ fn partial_array_builds(
 /// array build goes to there ([`partial_array_builds`]) holds its known
 /// elements.
 fn take_built(
-    built: &std::collections::HashMap<usize, u32>,
+    built: &rustc_hash::FxHashMap<usize, u32>,
     at: usize,
     op: &Op,
     cur_state: &mut [CvLattice],
@@ -1341,7 +1341,7 @@ fn cvs_may_be_refs(op_array: &OpArray, ctx: &OptContext<'_>) -> bool {
         // `function () use (&$v)` turns `$v` into a reference here.
         Op::MakeClosure { idx, .. } => decls
             .get(*idx as usize)
-            .is_none_or(|f| f.uses.iter().any(|u| u.by_ref)),
+            .is_none_or(|f| f.uses().iter().any(|u| u.by_ref)),
         _ => false,
     });
     ref_op
@@ -2117,7 +2117,7 @@ pub(crate) fn run_sccp(op_array: &mut OpArray, ctx: &OptContext<'_>) -> bool {
     // skip it there: an exception leaves a block at any op, so the catch
     // sees a CV's value from the middle of the try block, and a `finally`
     // returns to the op after its `FastCall` with the values it assigned.
-    let has_hazard = refs_possible || !op_array.try_table.is_empty();
+    let has_hazard = refs_possible || !op_array.try_table().is_empty();
 
     let num_cvs = op_array.cv_names.len();
     let len = op_array.ops.len();
@@ -2197,6 +2197,8 @@ pub(crate) fn run_sccp(op_array: &mut OpArray, ctx: &OptContext<'_>) -> bool {
         let mut in_worklist = vec![false; num_blocks];
         in_worklist[0] = true;
 
+        // One buffer for every block's successors, not a vector per block.
+        let mut successors: Vec<usize> = Vec::new();
         while let Some(b) = worklist.pop_front() {
             in_worklist[b] = false;
             let b_start = block_starts[b];
@@ -2237,7 +2239,7 @@ pub(crate) fn run_sccp(op_array: &mut OpArray, ctx: &OptContext<'_>) -> bool {
             let last_idx = (b_start..b_end)
                 .rev()
                 .find(|&i| !matches!(op_array.ops[i], Op::Nop));
-            let mut successors = Vec::new();
+            successors.clear();
 
             if let Some(idx) = last_idx {
                 match &op_array.ops[idx] {
@@ -2430,7 +2432,7 @@ pub(crate) fn run_sccp(op_array: &mut OpArray, ctx: &OptContext<'_>) -> bool {
             }
 
             // Check try_table entries overlapping block b
-            for entry in &op_array.try_table {
+            for entry in op_array.try_table() {
                 let try_start = entry.try_start as usize;
                 let try_end = entry.try_end as usize;
                 if b_start < try_end && b_end > try_start {
@@ -2447,7 +2449,7 @@ pub(crate) fn run_sccp(op_array: &mut OpArray, ctx: &OptContext<'_>) -> bool {
                 }
             }
 
-            for succ in successors {
+            for succ in successors.drain(..) {
                 if succ >= num_blocks {
                     continue;
                 }
@@ -2997,7 +2999,7 @@ fn narrow_type_checks(op_array: &mut OpArray) -> bool {
     let ncv = op_array.cv_names.len();
     let len = op_array.ops.len();
     if ncv == 0
-        || !op_array.try_table.is_empty()
+        || !op_array.try_table().is_empty()
         || super::compact::has_dynamic_var_access(op_array)
         || !op_array.ops.iter().any(|op| {
             matches!(

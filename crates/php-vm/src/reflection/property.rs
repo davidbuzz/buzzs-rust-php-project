@@ -804,7 +804,7 @@ fn magic_get_readable(
     }
     if let Some(o) = obj {
         if object::data(o)
-            .lazy
+            .lazy()
             .borrow()
             .as_ref()
             .is_some_and(|l| !l.initialized)
@@ -877,7 +877,7 @@ fn rp_is_readable(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
                 .is_some_and(Option::is_none)
             {
                 if object::data(&o)
-                    .lazy
+                    .lazy()
                     .borrow()
                     .as_ref()
                     .is_some_and(|l| !l.initialized)
@@ -952,7 +952,7 @@ fn rp_is_writable(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
                 .get(pi.slot as usize)
                 .is_some_and(Option::is_none)
                 && object::data(&o)
-                    .lazy
+                    .lazy()
                     .borrow()
                     .as_ref()
                     .is_some_and(|l| !l.initialized)

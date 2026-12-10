@@ -859,7 +859,7 @@ impl Parser<'_> {
     fn parse_class_body(&mut self) -> PResult<Vec<ClassMember>> {
         self.advance(); // {
                         // (A class has a few members: no growth from empty for them.)
-        let mut members = Vec::with_capacity(8);
+        let mut members = Vec::with_capacity(32);
         while self.peek() != T::RBrace {
             members.push(self.parse_class_member()?);
         }

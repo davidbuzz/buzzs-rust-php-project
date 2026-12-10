@@ -49,6 +49,10 @@ const E_DEPRECATED: i64 = 8192;
 thread_local! {
     /// The raw `INPUT_SERVER` / `INPUT_ENV` storages (snapshots).
     static INPUTS: RefCell<Option<FilterInputs>> = const { RefCell::new(None) };
+    /// `filter.default` and its flags for this request, while they filter
+    /// (not `unsafe_raw`): a JIT `$_SERVER` / `$_ENV` is filtered as it is
+    /// created ([`jit_created`]).
+    static ACTIVE: std::cell::Cell<Option<(i64, i64)>> = const { std::cell::Cell::new(None) };
 }
 
 /// A superglobal array, if set.
@@ -76,7 +80,12 @@ fn filter_superglobal(vm: &mut Vm, name: &[u8], filter: i64, flags: i64) -> VmRe
     let Some(arr) = superglobal(vm, name) else {
         return Ok(());
     };
-    let out = filter_array(vm, &arr, filter, flags)?;
+    let only = scope(vm, name);
+    if name == b"_ENV" && only.is_some() {
+        // The SAPI imports the environment without the input filter.
+        return Ok(());
+    }
+    let out = filter_array_in(vm, &arr, filter, flags, only.as_deref())?;
     set_superglobal(vm, name, out);
     Ok(())
 }
@@ -89,8 +98,67 @@ fn filter_superglobal(vm: &mut Vm, name: &[u8], filter: i64, flags: i64) -> VmRe
 /// with the "Allowed memory size" fatal before the script runs, so the
 /// remaining values are not registered.
 fn filter_array(vm: &mut Vm, arr: &ZArray, filter: i64, flags: i64) -> VmResult<ZArray> {
+    filter_array_in(vm, arr, filter, flags, None)
+}
+
+/// The keys of `$_SERVER` / `$_ENV` the SAPI passed through the input
+/// filter (`Vm::server_input_filter_keys`); `None`: all of them.
+fn scope(vm: &Vm, name: &[u8]) -> Option<Vec<ZStr>> {
+    if name == b"_SERVER" || name == b"_ENV" {
+        vm.server_input_filter_keys.clone()
+    } else {
+        None
+    }
+}
+
+/// Whether `k` is one of `only` (no list: every key).
+fn listed(k: &php_runtime::ArrayKey, only: Option<&[ZStr]>) -> bool {
+    match (only, k) {
+        (None, _) => true,
+        (Some(keys), php_runtime::ArrayKey::Str(s)) => {
+            keys.iter().any(|x| x.as_bytes() == s.as_bytes())
+        }
+        (Some(_), php_runtime::ArrayKey::Int(_)) => false,
+    }
+}
+
+/// The entries of `arr` the SAPI registered through the input filter:
+/// `IF_G(server_array)` holds only those.
+fn raw_storage(vm: &Vm, name: &[u8], arr: Option<ZArray>) -> Option<ZArray> {
+    let only = scope(vm, name);
+    match (arr, only) {
+        (Some(arr), Some(keys)) => {
+            if name == b"_ENV" {
+                // `IF_G(env_array)` stays empty; `php_filter_get_storage`
+                // falls back to `$_ENV`, which is the raw environment.
+                return Some(arr);
+            }
+            let mut out = ZArray::new();
+            for (k, v) in arr.iter() {
+                if listed(k, Some(&keys)) {
+                    out.make_mut().insert(k.clone(), v.clone());
+                }
+            }
+            Some(out)
+        }
+        (arr, _) => arr,
+    }
+}
+
+/// [`filter_array`] on the top-level keys in `only` (all when `None`).
+fn filter_array_in(
+    vm: &mut Vm,
+    arr: &ZArray,
+    filter: i64,
+    flags: i64,
+    only: Option<&[ZStr]>,
+) -> VmResult<ZArray> {
     let mut out = ZArray::new();
     for (k, v) in arr.iter() {
+        if !listed(k, only) {
+            out.make_mut().insert(k.clone(), v.clone());
+            continue;
+        }
         let v = match v.deref() {
             Value::Str(raw) if !default_output_fits(raw.as_bytes(), filter) => Value::from(""),
             Value::Str(raw) => run(vm, |h| {
@@ -131,12 +199,13 @@ fn registered(vm: &Vm, name: &[u8]) -> Option<ZArray> {
 /// request variables first (php-cgi, `php -S`); under the CLI GET, POST and
 /// COOKIE are empty and their storages stay uninitialised.
 fn request_startup(vm: &mut Vm) {
+    ACTIVE.with(|a| a.set(None));
     let raw = FilterInputs {
         post: registered(vm, b"_POST"),
         get: registered(vm, b"_GET"),
         cookie: registered(vm, b"_COOKIE"),
-        env: superglobal(vm, b"_ENV"),
-        server: superglobal(vm, b"_SERVER"),
+        env: raw_storage(vm, b"_ENV", superglobal(vm, b"_ENV")),
+        server: raw_storage(vm, b"_SERVER", superglobal(vm, b"_SERVER")),
     };
     INPUTS.with(|i| *i.borrow_mut() = Some(raw));
     let default = vm.ini_string("filter.default").unwrap_or_default();
@@ -163,17 +232,11 @@ fn request_startup(vm: &mut Vm) {
     // filters the arrays here, so it has them created first (an armed
     // `$_REQUEST` is merged from the filtered GET/POST/COOKIE when named).
     // Only under a filter other than `unsafe_raw` (the deprecated setting).
-    if vm.ini_bool("auto_globals_jit") {
-        for name in [b"_SERVER".as_slice(), b"_ENV"] {
-            vm.is_auto_global(name);
-        }
-        INPUTS.with(|i| {
-            if let Some(inputs) = i.borrow_mut().as_mut() {
-                inputs.env = superglobal(vm, b"_ENV");
-                inputs.server = superglobal(vm, b"_SERVER");
-            }
-        });
-    }
+    // A JIT one still armed is filtered when the script creates it, its
+    // raw copy kept for `INPUT_SERVER` / `INPUT_ENV` ([`jit_created`]): it
+    // is not created here, so `$GLOBALS` holds only what the script names.
+    ACTIVE.with(|a| a.set(Some((filter, flags))));
+    vm.set_auto_global_created_hook(Some(jit_created));
     // `$_REQUEST` is built from the filtered GET/POST/COOKIE values;
     // filtering its raw copies gives the same strings.
     for name in [
@@ -186,6 +249,33 @@ fn request_startup(vm: &mut Vm) {
     ] {
         if filter_superglobal(vm, name, filter, flags).is_err() || php_memlimit::is_pending() {
             break;
+        }
+    }
+}
+
+/// The created hook for JIT auto-globals: `php_sapi_filter` runs on each
+/// variable `php_register_server_variables()` / `php_import_environment_variables()`
+/// register, keeping the raw value in `IF_G(server_array)` / `IF_G(env_array)`.
+fn jit_created(vm: &mut Vm, name: &[u8]) {
+    let Some((filter, flags)) = ACTIVE.with(std::cell::Cell::get) else {
+        return;
+    };
+    if name != b"_SERVER" && name != b"_ENV" {
+        return;
+    }
+    let raw = raw_storage(vm, name, superglobal(vm, name));
+    INPUTS.with(|i| {
+        if let Some(inputs) = i.borrow_mut().as_mut() {
+            if name == b"_SERVER" {
+                inputs.server = raw;
+            } else {
+                inputs.env = raw;
+            }
+        }
+    });
+    if let Err(t) = filter_superglobal(vm, name, filter, flags) {
+        if vm.pending_throw.is_none() {
+            vm.pending_throw = Some(t);
         }
     }
 }
@@ -216,10 +306,10 @@ fn inputs(vm: &mut Vm, input_type: i64) -> FilterInputs {
             server: None,
         });
         if inputs.env.is_none() {
-            inputs.env = superglobal(vm, b"_ENV");
+            inputs.env = raw_storage(vm, b"_ENV", superglobal(vm, b"_ENV"));
         }
         if inputs.server.is_none() {
-            inputs.server = superglobal(vm, b"_SERVER");
+            inputs.server = raw_storage(vm, b"_SERVER", superglobal(vm, b"_SERVER"));
         }
         inputs.clone()
     })

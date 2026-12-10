@@ -81,7 +81,17 @@ pub(crate) fn new_with_ctor(
     cls: Rc<Class>,
     calls: &mut Vec<crate::vm::PendingCall>,
 ) -> Option<Obj> {
-    let (func, scope) = ctor_call(&cls)?;
+    new_with_ctor_in(cls, calls, false)
+}
+
+/// [`new_with_ctor`] from code whose scope is `cls` itself when
+/// `own_scope` is set ([`ctor_call_in`]).
+pub(crate) fn new_with_ctor_in(
+    cls: Rc<Class>,
+    calls: &mut Vec<crate::vm::PendingCall>,
+    own_scope: bool,
+) -> Option<Obj> {
+    let (func, scope) = ctor_call_in(&cls, own_scope)?;
     let o = new_for_ctor(&cls)?;
     let this = o.clone();
     calls.extend(std::iter::once_with(move || crate::vm::PendingCall {
@@ -98,9 +108,15 @@ pub(crate) fn new_with_ctor(
 /// `scope`: a constructor inherited from a parent is scoped to it) when
 /// [`new_with_ctor`] applies to the class: an instantiable class (not
 /// `Generator`) without internal hooks, not a `Throwable`, whose
-/// constructor is public and not static. Nothing is created.
-#[inline]
-pub(crate) fn ctor_call(cls: &Rc<Class>) -> Option<(crate::func::Func, Rc<Class>)> {
+/// constructor is public and not static. Nothing is created. With
+/// `own_scope` (code whose scope is `cls` itself: `new self` in a method
+/// of `cls`), a private or protected constructor declared in `cls` is
+/// accessible too (`zend_std_get_constructor`: the scope is the
+/// constructor's class).
+pub(crate) fn ctor_call_in(
+    cls: &Rc<Class>,
+    own_scope: bool,
+) -> Option<(crate::func::Func, Rc<Class>)> {
     if cls.flags & NOT_INSTANTIABLE != 0
         || cls.hooks.is_some()
         || cls.internal == InternalKind::Throwable
@@ -109,10 +125,11 @@ pub(crate) fn ctor_call(cls: &Rc<Class>) -> Option<(crate::func::Func, Rc<Class>
         return None;
     }
     let ctor = cls.magic.construct.as_ref()?;
-    if ctor.visibility() != flags::PUBLIC || ctor.is_static() {
+    let declared_here = std::rc::Weak::as_ptr(&ctor.scope) == Rc::as_ptr(cls);
+    if (ctor.visibility() != flags::PUBLIC && !(own_scope && declared_here)) || ctor.is_static() {
         return None;
     }
-    let scope = if std::rc::Weak::as_ptr(&ctor.scope) == Rc::as_ptr(cls) {
+    let scope = if declared_here {
         cls.clone()
     } else {
         ctor.scope.upgrade()?
@@ -120,7 +137,7 @@ pub(crate) fn ctor_call(cls: &Rc<Class>) -> Option<(crate::func::Func, Rc<Class>
     Some((ctor.func.clone(), scope))
 }
 
-/// [`ctor_call`] without the handles, for a caller that makes no call (a
+/// [`ctor_call_in`] without the handles, for a caller that makes no call (a
 /// constructor run as stores, `exec/tape/calls.rs`): the constructor's
 /// function and the address of its declaring class (the scope its frame
 /// would have), under the same conditions.
@@ -140,7 +157,7 @@ pub(crate) fn ctor_ref(cls: &Rc<Class>) -> Option<(&crate::func::Func, usize)> {
     Some((&ctor.func, std::rc::Weak::as_ptr(&ctor.scope) as usize))
 }
 
-/// The object [`new_with_ctor`] creates for a class [`ctor_call`]
+/// The object [`new_with_ctor`] creates for a class [`ctor_call_in`]
 /// accepted: its slots copied from `default_properties_table`. `None`,
 /// having created nothing, when the defaults are not evaluated yet.
 #[inline]
@@ -201,7 +218,7 @@ impl Vm {
             }
             _ => {
                 // `is_protected_compatible_scope(prototype->ce, scope)`.
-                let ok = scope.is_some_and(|s| match self.prop_proto_class(pi) {
+                let ok = scope.is_some_and(|s| match self.prop_proto_class_from(cls, pi) {
                     Some(root) => s.is_subclass_of(&root) || root.is_subclass_of(s),
                     None => true,
                 });
@@ -217,7 +234,29 @@ impl Vm {
     /// `prop_info->prototype->ce`: the class of the topmost non-private
     /// declaration of an instance property.
     fn prop_proto_class(&self, pi: &PropInfo) -> Option<Rc<Class>> {
-        let mut root = self.class_by_name(&pi.class)?;
+        self.class_by_name(&pi.class)
+            .map(|root| Self::prop_proto_above(root, pi))
+    }
+
+    /// [`Vm::prop_proto_class`] of a property of class `cls` (`pi` from
+    /// its property table): the declaring class is `cls` or one of its
+    /// ancestors, found by walking up from `cls` instead of by name in the
+    /// class table (a lower-casing and a lookup on every miss of the
+    /// property cache); by name when the walk does not meet it.
+    fn prop_proto_class_from(&self, cls: &Rc<Class>, pi: &PropInfo) -> Option<Rc<Class>> {
+        let mut c = cls;
+        while !c.name.eq_ignore_ascii_case(pi.class.as_bytes()) {
+            match &c.parent {
+                Some(p) => c = p,
+                None => return self.prop_proto_class(pi),
+            }
+        }
+        Some(Self::prop_proto_above(c.clone(), pi))
+    }
+
+    /// The topmost class from `root` up whose declaration of `pi`'s
+    /// property is an instance property that is not private.
+    fn prop_proto_above(mut root: Rc<Class>, pi: &PropInfo) -> Rc<Class> {
         while let Some(p) = root.parent.clone() {
             if p.prop_map
                 .get(&pi.name)
@@ -228,7 +267,7 @@ impl Vm {
                 break;
             }
         }
-        Some(root)
+        root
     }
 
     fn guard_active(&self, o: &Obj, name: &ZStr, kind: u8) -> bool {
@@ -236,7 +275,7 @@ impl Vm {
             return false;
         }
         self.prop_guards.contains(o.handle(), name, kind)
-            || object::data(o).lazy.borrow().as_ref().is_some_and(|info| {
+            || object::data(o).lazy().borrow().as_ref().is_some_and(|info| {
                 info.proxy
                     && info.initialized
                     && info.instance.as_ref().is_some_and(|instance| {
@@ -246,13 +285,11 @@ impl Vm {
             // A proxy's guard covers its instance: the frames' `$this` are
             // tested for being the proxy first, which nearly none is, and
             // only then looked up in the set.
-            || self
-                .frames
-                .iter()
+            || self.walk_frames()
                 .filter_map(|f| f.this())
                 .any(|this| {
                     object::data(this)
-                        .lazy
+                        .lazy()
                         .try_borrow()
                         .ok()
                         .as_deref()
@@ -334,22 +371,20 @@ impl Vm {
     /// Whether the current code is a hook of property `pi` on `o`.
     fn in_hook(&self, pi: &PropInfo, o: &Obj) -> bool {
         let Some(f) = self
-            .frames
-            .iter()
-            .rev()
+            .walk_frames()
             .find(|f| f.kind() != crate::vm::FrameKind::Builtin)
         else {
             return false;
         };
         let Some(uf) = f.ufunc() else { return false };
-        match &uf.hook_prop {
+        match &uf.hook_prop() {
             // `zend_should_call_hook`: the hook's `$this`, or the real
             // instance of an initialized lazy proxy.
             Some(n) => {
-                *n == pi.name
+                **n == pi.name
                     && f.this().is_some_and(|t| {
                         Obj::ptr_eq(t, o)
-                            || object::data(t).lazy.borrow().as_ref().is_some_and(|i| {
+                            || object::data(t).lazy().borrow().as_ref().is_some_and(|i| {
                                 i.proxy
                                     && i.initialized
                                     && i.instance.as_ref().is_some_and(|x| Obj::ptr_eq(x, o))
@@ -365,7 +400,7 @@ impl Vm {
     /// initializes the object first, an initialized proxy forwards to its
     /// real instance.
     fn lazy_backing(&mut self, o: &Obj, pi: &PropInfo) -> VmResult<Obj> {
-        let lazy = object::data(o).lazy.borrow().as_ref().is_some_and(|i| {
+        let lazy = object::data(o).lazy().borrow().as_ref().is_some_and(|i| {
             if i.initialized {
                 i.proxy
             } else {
@@ -459,8 +494,8 @@ impl Vm {
             || cls.magic.set.is_some()
             || cls.magic.isset.is_some()
             || cls.magic.unset.is_some()
-            || data.lazy.borrow().is_some()
-            || data.dynamic.borrow().is_some()
+            || data.lazy_is_some()
+            || data.dynamic().borrow().is_some()
         {
             return None;
         }
@@ -496,7 +531,7 @@ impl Vm {
     ) -> Option<usize> {
         let data = object::data(o);
         let cls = &data.class;
-        if cls.hooks.is_some() || data.lazy.borrow().is_some() {
+        if cls.hooks.is_some() || data.lazy_is_some() {
             return None;
         }
         let pi = cls.prop_map.get(name)?;
@@ -638,10 +673,10 @@ impl Vm {
         if self.reads_through_magic(o, name, mode) {
             return self.magic_read(o, name, mode);
         }
-        if object::data(o).lazy.borrow().is_some()
+        if object::data(o).lazy_is_some()
             && !object::class_of(o).prop_map.contains_key(name)
             && !object::data(o)
-                .dynamic
+                .dynamic()
                 .borrow()
                 .as_ref()
                 .is_some_and(|table| table.contains_key(&ArrayKey::Str(name.clone())))
@@ -741,7 +776,7 @@ impl Vm {
                     return Ok(Value::Null);
                 }
                 let v = object::data(o)
-                    .dynamic
+                    .dynamic()
                     .borrow()
                     .as_ref()
                     .and_then(|t| t.get(&ArrayKey::Str(name.clone())).cloned());
@@ -772,7 +807,7 @@ impl Vm {
     fn reads_through_magic(&self, o: &Obj, name: &ZStr, mode: FetchMode) -> bool {
         let data = object::data(o);
         let cls = &data.class;
-        if cls.magic.get.is_none() || cls.hooks.is_some() || data.lazy.borrow().is_some() {
+        if cls.magic.get.is_none() || cls.hooks.is_some() || data.lazy_is_some() {
             return false;
         }
         let b = name.as_bytes();
@@ -789,7 +824,7 @@ impl Vm {
             }
         }
         if data
-            .dynamic
+            .dynamic()
             .borrow()
             .as_ref()
             .is_some_and(|table| table.contains_key(&ArrayKey::Str(name.clone())))
@@ -903,7 +938,7 @@ impl Vm {
                 .as_ref()
                 .map(Value::deref),
             PropLookup::NotFound => object::data(o)
-                .dynamic
+                .dynamic()
                 .borrow()
                 .as_ref()
                 .and_then(|t| t.get(&ArrayKey::Str(name.clone())).map(Value::deref)),
@@ -968,9 +1003,7 @@ impl Vm {
     /// (`zend_get_called_scope`).
     fn asym_error_scope(&self) -> String {
         let called = self
-            .frames
-            .iter()
-            .rev()
+            .walk_frames()
             .find(|f| f.kind() != crate::vm::FrameKind::Builtin)
             .and_then(|f| f.called().cloned().or_else(|| f.scope().cloned()));
         scope_display(called.as_ref())
@@ -1116,9 +1149,7 @@ impl Vm {
             return Ok(v);
         }
         let strict = self
-            .frames
-            .iter()
-            .rev()
+            .walk_frames()
             .find(|f| f.kind() != crate::vm::FrameKind::Builtin)
             .is_some_and(|f| f.code().strict_types);
         self.coerce_prop_with(o, pi, v, strict)
@@ -1144,8 +1175,9 @@ impl Vm {
             strict,
             internal_arg: None,
         };
-        let ty = ty.clone();
-        if self.verify_type(&ty, &mut v, &ctx)? {
+        // (The declaration itself, not a copy: its lazily filled class
+        // lookups and learned class stay for the next write.)
+        if self.verify_type(ty, &mut v, &ctx)? {
             return Ok(v);
         }
         let tyname = ty.display(None, None, None);
@@ -1462,7 +1494,7 @@ impl Vm {
                 }
                 let key = ArrayKey::Str(name.clone());
                 let exists = object::data(o)
-                    .dynamic
+                    .dynamic()
                     .borrow()
                     .as_ref()
                     .is_some_and(|t| t.contains_key(&key));
@@ -1479,7 +1511,7 @@ impl Vm {
                 }
                 let old = {
                     let d = object::data(o);
-                    let mut dynp = d.dynamic.borrow_mut();
+                    let mut dynp = d.dynamic_w().borrow_mut();
                     let t = dynp.get_or_insert_with(Box::default);
                     match t.get_mut(&key) {
                         Some(Value::Reference(r)) => Some(r.replace(v.clone())),
@@ -1568,7 +1600,7 @@ impl Vm {
             || name.as_bytes().first() == Some(&0)
             || cls.find_static(name.as_bytes()).is_some()
             || self.has_magic(o, name, G_GET)
-            || object::data(o).lazy.borrow().is_some()
+            || object::data(o).lazy_is_some()
         {
             return Ok(None);
         }
@@ -1581,7 +1613,7 @@ impl Vm {
         }
         let key = ArrayKey::Str(name.clone());
         let exists = object::data(o)
-            .dynamic
+            .dynamic()
             .borrow()
             .as_ref()
             .is_some_and(|t| t.contains_key(&key));
@@ -1591,7 +1623,7 @@ impl Vm {
         self.check_dynamic_creation(o, name, temps)?;
         self.undefined_property_warning(o, name)?;
         let d = object::data(o);
-        let mut dynp = d.dynamic.borrow_mut();
+        let mut dynp = d.dynamic_w().borrow_mut();
         let t = dynp.get_or_insert_with(Box::default);
         Ok(Some(t.lookup(key).deref()))
     }
@@ -1607,7 +1639,7 @@ impl Vm {
     /// Writes a dynamic property without checks (casts, internal use).
     pub(crate) fn write_dynamic_prop(&mut self, o: &Obj, name: ZStr, v: Value) {
         let d = object::data(o);
-        let mut dynp = d.dynamic.borrow_mut();
+        let mut dynp = d.dynamic_w().borrow_mut();
         dynp.get_or_insert_with(Box::default)
             .insert(ArrayKey::Str(name), v);
     }
@@ -1629,7 +1661,7 @@ impl Vm {
             && self.guard_active(&lazy_target, name, G_GET)
             && !object::class_of(&lazy_target).prop_map.contains_key(name)
             && !object::data(&lazy_target)
-                .dynamic
+                .dynamic()
                 .borrow()
                 .as_ref()
                 .is_some_and(|table| table.contains_key(&ArrayKey::Str(name.clone())))
@@ -1657,7 +1689,7 @@ impl Vm {
             }
             PropContainer::Dynamic(key) => {
                 let d = object::data(o);
-                let mut dynp = d.dynamic.borrow_mut();
+                let mut dynp = d.dynamic_w().borrow_mut();
                 let t = dynp.get_or_insert_with(Box::default);
                 Ok(t.lookup(key).make_ref())
             }
@@ -1757,7 +1789,7 @@ impl Vm {
                 }
                 let key = ArrayKey::Str(name.clone());
                 let exists = object::data(o)
-                    .dynamic
+                    .dynamic()
                     .borrow()
                     .as_ref()
                     .is_some_and(|t| t.contains_key(&key));
@@ -1926,7 +1958,7 @@ impl Vm {
         }
         let lazy_target = self.lazy_object_for_write(o, name)?;
         let o = &lazy_target;
-        if crate::place::take_nonvar_ref(self.frames.len()) {
+        if crate::place::take_nonvar_ref(self.frame_key()) {
             return self.assign_property_nonvar_ref(o, name, r.deref());
         }
         if let Some(r) = self.assign_uninit_typed_prop_ref(o, name, &r)? {
@@ -1955,7 +1987,7 @@ impl Vm {
             PropContainer::Dynamic(key) => {
                 let d = object::data(o);
                 let old = d
-                    .dynamic
+                    .dynamic_w()
                     .borrow_mut()
                     .get_or_insert_with(Box::default)
                     .insert(key, r.clone());
@@ -2005,7 +2037,7 @@ impl Vm {
         // (and its creation deprecation raised) by the fetch.
         let new_dynamic = new_dynamic.filter(|key| {
             !object::data(o)
-                .dynamic
+                .dynamic()
                 .borrow()
                 .as_ref()
                 .is_some_and(|t| t.contains_key(key))
@@ -2014,7 +2046,7 @@ impl Vm {
             return self.write_property(o, name, v);
         };
         let old = object::data(o)
-            .dynamic
+            .dynamic_w()
             .borrow_mut()
             .get_or_insert_with(Box::default)
             .insert(key, v.clone());
@@ -2128,7 +2160,7 @@ impl Vm {
                 let key = ArrayKey::Str(name.clone());
                 let old = {
                     let d = object::data(o);
-                    let mut dynp = d.dynamic.borrow_mut();
+                    let mut dynp = d.dynamic().borrow_mut();
                     dynp.as_mut().and_then(|t| t.remove(&key))
                 };
                 if old.is_some() {
@@ -2229,7 +2261,7 @@ impl Vm {
             PropLookup::NotFound => {
                 let key = ArrayKey::Str(name.clone());
                 let d = object::data(o);
-                let mut dynp = d.dynamic.borrow_mut();
+                let mut dynp = d.dynamic().borrow_mut();
                 match dynp.as_mut().and_then(|t| t.get_mut(&key)) {
                     Some(v @ Value::Array(_)) => Ok(Some(Value::Reference(v.make_ref()))),
                     Some(v) => Ok(Some(v.clone())),
@@ -2327,7 +2359,7 @@ impl Vm {
             }
             PropLookup::Inaccessible(_) => None,
             PropLookup::NotFound => object::data(o)
-                .dynamic
+                .dynamic()
                 .borrow()
                 .as_ref()
                 .and_then(|t| t.get(&ArrayKey::Str(name.clone())).map(|v| Some(v.deref()))),
@@ -2539,7 +2571,7 @@ impl Vm {
         let o = self.create_std_object_vm()?;
         if let Value::Object(obj) = &o {
             let t = a.to_proptable();
-            *object::data(obj).dynamic.borrow_mut() = Some(Box::new(t));
+            *object::data(obj).dynamic_w().borrow_mut() = Some(Box::new(t));
         }
         Ok(o)
     }
@@ -2613,7 +2645,7 @@ impl Vm {
             out.push((key, v, Some(pi.clone())));
         }
         drop(slots);
-        if let Some(t) = d.dynamic.borrow().as_ref() {
+        if let Some(t) = d.dynamic().borrow().as_ref() {
             for (k, v) in t.iter() {
                 out.push((k.clone(), Some(v.clone()), None));
             }
@@ -2632,11 +2664,11 @@ impl Vm {
         let d = object::data(o);
         if !d.class.props.is_empty()
             || d.flags.get() & (oflags::PROP_ORDER | oflags::STALE_PROPS) != 0
-            || d.lazy.borrow().is_some()
+            || d.lazy_is_some()
         {
             return None;
         }
-        let arr = match d.dynamic.borrow().as_ref() {
+        let arr = match d.dynamic().borrow().as_ref() {
             None => ZArray::new(),
             Some(t)
                 if t.iter().all(|(k, v)| {
@@ -2681,7 +2713,7 @@ impl Vm {
         // conversion of `zend_proptable_to_symtable`), except when a plain
         // dynamic property table is shared as is (GH-8655).
         let has_dynamic = object::data(o)
-            .dynamic
+            .dynamic()
             .borrow()
             .as_ref()
             .is_some_and(|t| !t.is_empty());
@@ -2803,7 +2835,9 @@ impl Vm {
         }
         let nd = object::data(&n);
         nd.copy_unset_flags(d);
-        nd.dynamic.borrow_mut().clone_from(&d.dynamic.borrow());
+        nd.dynamic_w()
+            .borrow_mut()
+            .clone_from(&d.dynamic().borrow());
         object::copy_prop_order(d, nd);
         crate::lazy::copy_stale_slots(d, nd);
         self.clone_internal(&o, &n)?;
@@ -2876,8 +2910,8 @@ pub(crate) fn clone_plain_raw(o: &Obj) -> Option<Obj> {
                 | oflags::STALE_PROPS
                 | oflags::INLINE_NATIVE)
             != 0
-        || d.lazy.borrow().is_some()
-        || d.internal.borrow().is_some()
+        || d.lazy_is_some()
+        || d.internal().borrow().is_some()
     {
         return None;
     }
@@ -2891,9 +2925,9 @@ pub(crate) fn clone_plain_raw(o: &Obj) -> Option<Obj> {
     let nd = object::data(&n);
     nd.copy_unset_flags(d);
     // The dynamic properties are copied as the general path does.
-    let src = d.dynamic.borrow();
+    let src = d.dynamic().borrow();
     if src.is_some() {
-        nd.dynamic.borrow_mut().clone_from(&src);
+        nd.dynamic_w().borrow_mut().clone_from(&src);
     }
     drop(src);
     Some(n)

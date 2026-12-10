@@ -23,12 +23,12 @@ fn first_function(src: &str) -> (Vec<Op>, Vec<String>) {
     let unit = compile_src(src);
     let f = unit.decls.functions.borrow()[0].clone();
     let cvs = f
-        .code
+        .code()
         .cv_names
         .iter()
         .map(|n| String::from_utf8_lossy(n.as_bytes()).into_owned())
         .collect();
-    (f.code.ops.clone(), cvs)
+    (f.code().ops.to_vec(), cvs)
 }
 
 /// Jump sites: (index of the jump op, its target).

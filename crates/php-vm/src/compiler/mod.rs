@@ -45,63 +45,6 @@ pub type FxMap<K, V> = HashMap<K, V, rustc_hash::FxBuildHasher>;
 /// made of them.
 const CV_SCAN: usize = 16;
 
-/// The string literals of an op array being compiled, by text, for
-/// `zend_add_literal`'s reuse of an equal string. A function has a few
-/// (Laravel and Symfony average six): the first ones are found by
-/// comparing the literal table's strings, a hash map takes over past
-/// [`LitStrs::SMALL`] (hashing each literal and growing a map per function
-/// cost ~3% of a compile).
-#[derive(Debug, Default)]
-pub(crate) struct LitStrs {
-    /// Lengths and indexes of the string literals in the literal table,
-    /// while few (the length rejects most strings without reading the
-    /// literal).
-    small: Vec<(u32, u32)>,
-    /// All of them, once there are more than [`LitStrs::SMALL`].
-    map: Option<crate::class::NameMap<u32>>,
-}
-
-impl LitStrs {
-    const SMALL: usize = 16;
-
-    /// The literal holding the string `s`.
-    fn get(&self, s: &[u8], literals: &[Value]) -> Option<u32> {
-        if let Some(m) = &self.map {
-            return m.get(s).copied();
-        }
-        let len = u32::try_from(s.len()).ok()?;
-        self.small.iter().find_map(|&(n, i)| {
-            (n == len
-                && matches!(literals.get(i as usize), Some(Value::Str(l)) if l.as_bytes() == s))
-            .then_some(i)
-        })
-    }
-
-    /// Records that literal `i` holds the string `s`.
-    fn insert(&mut self, s: &ZStr, i: u32, literals: &[Value]) {
-        if let Some(m) = &mut self.map {
-            m.insert(s.clone(), i);
-            return;
-        }
-        if self.small.len() < Self::SMALL {
-            if let Ok(len) = u32::try_from(s.len()) {
-                self.small.push((len, i));
-                return;
-            }
-        }
-        let mut m = crate::class::NameMap::default();
-        m.reserve(Self::SMALL * 2);
-        for &(_, j) in &self.small {
-            if let Some(Value::Str(l)) = literals.get(j as usize) {
-                m.insert(l.clone(), j);
-            }
-        }
-        m.insert(s.clone(), i);
-        self.map = Some(m);
-        self.small = Vec::new();
-    }
-}
-
 /// `ns\\name` (`name` alone in the global namespace), allocated once at its
 /// final size: a clone of the namespace grown by the push reallocated on
 /// every name the compiler resolved.
@@ -116,13 +59,22 @@ pub(crate) fn ns_join(ns: &[u8], name: &[u8]) -> Vec<u8> {
     v
 }
 
+/// `src` lower-cased (ASCII) into `dst`, of the same length, in one loop:
+/// a `copy_from_slice` then `make_ascii_lowercase` was a `memcpy` call
+/// for every name and a second pass over it.
+#[inline]
+pub(crate) fn lower_into(dst: &mut [u8], src: &[u8]) {
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d = s.to_ascii_lowercase();
+    }
+}
+
 /// `f` of the ASCII lower-case form of `name` (a key of the `use` import
 /// maps), lowered on the stack when it is short.
 pub(crate) fn with_lower<R>(name: &[u8], f: impl FnOnce(&[u8]) -> R) -> R {
     let mut buf = [0u8; 64];
     if let Some(dst) = buf.get_mut(..name.len()) {
-        dst.copy_from_slice(name);
-        dst.make_ascii_lowercase();
+        lower_into(dst, name);
         return f(dst);
     }
     f(&name.to_ascii_lowercase())
@@ -153,7 +105,9 @@ impl CompileError {
 }
 
 /// Result type of compiler functions.
-pub type CResult<T> = Result<T, CompileError>;
+/// The compiler's result, its error boxed as the parser's (`PResult`):
+/// `CResult<()>` and `CResult<Operand>` come back in registers.
+pub type CResult<T> = Result<T, Box<CompileError>>;
 
 /// A compiled file (or `eval` string).
 #[derive(Debug)]
@@ -179,6 +133,9 @@ pub struct CompiledUnit {
     /// `ping_auto_globals_mask` and friends). Filled by
     /// `Vm::compile_source_default`; empty for `eval` and fresh units.
     pub meta: UnitMeta,
+    /// The unit's codes, flat, for its request-start clear (built on
+    /// first use; see `CompiledUnit::clear_runtime_caches`).
+    pub clear_list: crate::include::ClearList,
 }
 
 /// The side effects of compiling a file that a cache hit has to repeat.
@@ -403,6 +360,10 @@ pub struct CompileOptions {
     /// Zend opcodes with a `zend_set_user_opcode_handler()` hook: each is
     /// preceded by an `Op::UserOpcode`.
     pub user_opcodes: Vec<&'static str>,
+    /// Compile every call in php-src's opcode order, the arguments after
+    /// the `INIT_FCALL` (`opcache.opt_debug_level` dumps print it): no
+    /// [`Compiler::early_call_args`].
+    pub dumped: bool,
     /// `opcache.optimization_level` bits (`0` = disabled).
     pub optimization_level: u32,
 }
@@ -491,9 +452,6 @@ pub(crate) struct FnCtx {
     pub ops: Vec<Op>,
     pub lines: Vec<u32>,
     pub literals: Vec<Value>,
-    /// The literal slot of each string literal, keyed by its interned
-    /// instance (looked up by bytes).
-    lit_strs: LitStrs,
     pub places: Vec<Place>,
     /// The line of each segment of the place [`Compiler::compile_place`]
     /// built last, with that place: the line the compiler was on once the
@@ -512,6 +470,10 @@ pub(crate) struct FnCtx {
     /// See [`OpArray::static_vars`].
     pub static_vars: Vec<crate::opcode::StaticVarDecl>,
     pub try_table: Vec<(TryEntry, Label)>,
+    /// A backward jump was emitted (a loop, or a `goto` to an earlier
+    /// label): the tape's first run need not scan for one
+    /// (`Tape::compiled`).
+    pub back_jump: bool,
     pub loops: Vec<LoopInfo>,
     pub finally_stack: Vec<u32>,
     pub labels: FxMap<Vec<u8>, (Label, Vec<usize>)>,
@@ -587,18 +549,28 @@ impl FnCtx {
     }
 
     pub(crate) fn new(kind: FnKind) -> Self {
+        // Sized for a usual function (a few variables and literals, a
+        // score of ops), so that they grow less often from empty: growing
+        // one step at a time was ~1% of compiling Laravel.
+        Self::with_bufs(
+            kind,
+            (
+                Vec::with_capacity(16),
+                Vec::with_capacity(16),
+                Vec::with_capacity(8),
+            ),
+        )
+    }
+
+    /// [`FnCtx::new`] building its ops, lines and literals in the given
+    /// (empty) vectors ([`Compiler::new_fn_ctx`]).
+    fn with_bufs(kind: FnKind, (ops, lines, literals): SpareBufs) -> Self {
+        debug_assert!(ops.is_empty() && lines.is_empty() && literals.is_empty());
         FnCtx {
             kind,
-            // Sized for a usual function (a few variables and literals, a
-            // score of ops), so that they grow less often from empty:
-            // growing one step at a time was ~1% of compiling Laravel.
-            ops: Vec::with_capacity(16),
-            lines: Vec::with_capacity(16),
-            literals: Vec::with_capacity(8),
-            lit_strs: LitStrs {
-                small: Vec::with_capacity(LitStrs::SMALL),
-                map: None,
-            },
+            ops,
+            lines,
+            literals,
             places: Vec::new(),
             place_lines: None,
             cv_names: Vec::with_capacity(8),
@@ -609,6 +581,7 @@ impl FnCtx {
             num_statics: 0,
             static_vars: Vec::new(),
             try_table: Vec::new(),
+            back_jump: false,
             loops: Vec::new(),
             finally_stack: Vec::new(),
             labels: FxMap::default(),
@@ -668,6 +641,13 @@ pub(crate) struct Compiler<'f> {
     /// finishing one moved it whole each time (~1.5% of a compile).
     #[allow(clippy::vec_box)] // moved by pointer, see above
     pub fns: Vec<Box<FnCtx>>,
+    /// Emptied op, line and literal vectors of finished functions, which the next
+    /// function of the file builds its own in ([`Compiler::new_fn_ctx`]):
+    /// a function's are copied out at their final length when it is
+    /// finished, where building each from a small vector grew it by
+    /// reallocation and then shrank it (`pass_two`'s `erealloc`) by
+    /// another.
+    spare_bufs: Vec<SpareBufs>,
     pub classes: Vec<ClassCtx>,
     pub hoisted_functions: Vec<u32>,
     pub hoisted_classes: Vec<u32>,
@@ -954,6 +934,7 @@ impl<'f> Compiler<'f> {
             decls: Rc::new(DeclTable::default()),
             empty_decls: Rc::new(DeclTable::default()),
             fns: Vec::new(),
+            spare_bufs: Vec::new(),
             classes: Vec::new(),
             hoisted_functions: Vec::new(),
             hoisted_classes: Vec::new(),
@@ -1013,20 +994,23 @@ impl<'f> Compiler<'f> {
         let code = c.finish_fn(f)?;
         let main = Rc::new(UserFunction {
             name: ZStr::empty(),
-            params: Vec::new(),
+            params: Rc::default(),
             required: 0,
             return_type: None,
             flags: 0,
-            code: crate::opcode::Code::shared(code),
+            body: crate::opcode::Code::shared(code).into(),
             line_start: 1,
             line_end: 0,
-            doc_comment: None,
             statics: std::cell::RefCell::new(Vec::new()),
-            uses: Vec::new(),
             class_name: None,
-            attributes: Vec::new(),
-            hook_prop: None,
             call_shape: crate::func::CallShape::default(),
+            doc_comment: None,
+            extra: crate::func::FnExtra {
+                uses: Box::default(),
+                attributes: Box::default(),
+                hook_prop: None,
+            }
+            .boxed(),
         });
         Ok(CompiledUnit {
             main,
@@ -1036,6 +1020,7 @@ impl<'f> Compiler<'f> {
             warnings: std::mem::take(&mut c.warnings),
             anon_end: c.anon_counter,
             meta: UnitMeta::default(),
+            clear_list: crate::include::ClearList::default(),
         })
     }
 }
@@ -1051,7 +1036,11 @@ impl Compiler<'_> {
     }
 
     pub(crate) fn err<T>(&self, msg: impl Into<String>, line: u32) -> CResult<T> {
-        Err(CompileError::new(msg, line, self.warnings.clone()))
+        Err(Box::new(CompileError::new(
+            msg,
+            line,
+            self.warnings.clone(),
+        )))
     }
 
     /// The `Op::UserOpcode` before an instruction implementing `opcode`,
@@ -1061,6 +1050,12 @@ impl Compiler<'_> {
             let name = self.lit_str(opcode.as_bytes());
             self.emit(Op::UserOpcode { opcode: name });
         }
+    }
+
+    /// [`Compiler::emit`] of a jump back to an earlier op (a loop's).
+    pub(crate) fn emit_back_jump(&mut self, op: Op) -> usize {
+        self.f().back_jump = true;
+        self.emit(op)
     }
 
     pub(crate) fn emit(&mut self, op: Op) -> usize {
@@ -1085,19 +1080,20 @@ impl Compiler<'_> {
         Operand::Lit(self.lit_idx(v))
     }
 
+    /// Appends `v` to the literal table (`zend_add_literal`): every
+    /// literal gets its own slot, as in php-src, which shares equal ones
+    /// only in opcache's optimizer (`zend_optimizer_compact_literals`, the
+    /// optimizer's `compact` pass here). A table of the strings already
+    /// added, to reuse their slots, cost ~1.4% of running Laravel's tests.
     pub(crate) fn lit_idx(&mut self, v: Value) -> u32 {
         let f = self.f();
         let v = match v {
             Value::Str(s) => {
-                if let Some(i) = f.lit_strs.get(s.as_bytes(), &f.literals) {
-                    return i;
-                }
                 // `zend_insert_literal` -> `zval_make_interned_string`: a
                 // literal nothing else holds becomes the interned instance
                 // itself, without a copy.
                 let s = s.into_interned();
                 let i = u32::try_from(f.literals.len()).unwrap_or(u32::MAX);
-                f.lit_strs.insert(&s, i, &f.literals);
                 f.literals.push(Value::Str(s));
                 return i;
             }
@@ -1111,12 +1107,15 @@ impl Compiler<'_> {
         u32::try_from(f.literals.len() - 1).unwrap_or(u32::MAX)
     }
 
+    /// The literal operand of a string given as bytes: interned straight
+    /// from them, without first building a string that interning would
+    /// often find already there and throw away.
+    pub(crate) fn lit_bytes(&mut self, s: impl AsRef<[u8]>) -> Operand {
+        Operand::Lit(self.lit_str(s.as_ref()))
+    }
+
     pub(crate) fn lit_str(&mut self, s: &[u8]) -> u32 {
-        let f = self.f();
-        if let Some(i) = f.lit_strs.get(s, &f.literals) {
-            return i;
-        }
-        self.lit_idx(Value::Str(ZStr::from(s)))
+        self.lit_idx(Value::Str(ZStr::intern(s)))
     }
 
     pub(crate) fn cv(&mut self, name: &[u8]) -> u32 {
@@ -1319,28 +1318,42 @@ impl Compiler<'_> {
             }
             if let Op::Jmp(t) = &mut f.ops[at] {
                 *t = target_op;
+                f.back_jump |= target_op as usize <= at;
             }
         }
+        let back_jump = f.back_jump;
         let mut try_table: Vec<(TryEntry, Label)> = std::mem::take(&mut f.try_table);
         try_table.sort_by(|a, b| b.0.try_start.cmp(&a.0.try_start));
+        let ops = take_exact(&mut f.ops);
+        let lines = take_exact(&mut f.lines);
+        let literals = take_exact(&mut f.literals);
+        if self.spare_bufs.len() < SPARE_BUFS && f.ops.capacity() <= SPARE_OPS_MAX {
+            self.spare_bufs.push((
+                std::mem::take(&mut f.ops),
+                std::mem::take(&mut f.lines),
+                std::mem::take(&mut f.literals),
+            ));
+        }
         let mut op_array = OpArray {
-            ops: f.ops,
-            lines: f.lines,
-            literals: f.literals,
+            ops,
+            lines,
+            literals,
             places: f.places,
             cv_names: f.cv_names,
             num_tmps: f.num_tmps,
             num_iters: f.num_iters,
             num_finally: f.num_finally,
             num_statics: f.num_statics,
-            static_vars: f.static_vars,
-            try_table: try_table.into_iter().map(|(e, _)| e).collect(),
-            live_tmps: f.live_tmps,
-            dropped_tmps: Vec::new(),
+            rare: crate::opcode::OpArrayRare::boxed(
+                f.static_vars,
+                try_table.into_iter().map(|(e, _)| e).collect(),
+                f.live_tmps,
+                Vec::new(),
+            ),
             filename: self.filename.clone(),
             strict_types: self.strict_types,
             decls: f.decls.unwrap_or_else(|| self.empty_decls.clone()),
-            lowered: crate::exec::tape::Lowered::default(),
+            lowered: crate::exec::tape::Lowered::compiled(back_jump),
             cv_index: std::cell::OnceCell::new(),
         };
         // Optimizer passes run when opcache.optimization_level is nonzero
@@ -1415,6 +1428,7 @@ impl Compiler<'_> {
                 known: Some(&known),
                 inline: Some(optimizer::Inliner(&inline)),
                 plain_class: Some(optimizer::ClassCheck(&plain_class)),
+                share_tmps: !self.opts.dumped,
             };
             optimizer::optimize_op_array_with(&mut op_array, level, &ctx);
             refresh_static_inits(&mut op_array);
@@ -1447,8 +1461,10 @@ impl Compiler<'_> {
         trim(&mut op_array.literals);
         trim(&mut op_array.places);
         trim(&mut op_array.cv_names);
-        trim(&mut op_array.live_tmps);
-        trim(&mut op_array.static_vars);
+        if let Some(r) = op_array.rare.as_deref_mut() {
+            trim(&mut r.live_tmps);
+            trim(&mut r.static_vars);
+        }
         // (Shared here: returned by value, the 760-byte op array was moved
         // once more on its way into the `Rc` each caller made.)
         Ok(Rc::new(op_array))
@@ -1737,7 +1753,7 @@ impl Compiler<'_> {
             };
             return Ok(ConstExpr::Value(v));
         }
-        let mut f = Box::new(FnCtx::new(FnKind::ConstExpr));
+        let mut f = self.new_fn_ctx(FnKind::ConstExpr);
         f.line = e.span.line;
         self.fns.push(f);
         let r = self.compile_expr(e);
@@ -1796,9 +1812,44 @@ impl Compiler<'_> {
     }
 }
 
-/// Gives back `v`'s spare capacity when it is at least 64 bytes.
+/// A finished function's emptied op, line and literal vectors.
+type SpareBufs = (Vec<Op>, Vec<u32>, Vec<Value>);
+
+/// How many emptied buffer sets [`Compiler::spare_bufs`] keeps (one per
+/// nesting level of functions being compiled at once is what is reused).
+const SPARE_BUFS: usize = 4;
+/// The largest op vector kept for reuse, in ops (a huge function's is
+/// given back rather than held while the rest of the file compiles).
+const SPARE_OPS_MAX: usize = 4096;
+
+/// `v`'s elements moved into a vector of exactly their number, leaving
+/// `v` empty with its capacity (a vector that is exact already is taken
+/// whole).
+fn take_exact<T>(v: &mut Vec<T>) -> Vec<T> {
+    if v.len() == v.capacity() {
+        return std::mem::take(v);
+    }
+    let mut out = Vec::with_capacity(v.len());
+    out.append(v);
+    out
+}
+
+impl Compiler<'_> {
+    /// A function context for `kind`, building in spare vectors when a
+    /// finished function left some.
+    pub(crate) fn new_fn_ctx(&mut self, kind: FnKind) -> Box<FnCtx> {
+        Box::new(match self.spare_bufs.pop() {
+            Some(bufs) => FnCtx::with_bufs(kind, bufs),
+            None => FnCtx::new(kind),
+        })
+    }
+}
+
+/// Gives back `v`'s spare capacity when it is at least 16 bytes, about
+/// where the allocator's size classes start to differ: a function with
+/// one variable kept the 64-byte `cv_names` buffer made for eight.
 fn trim<T>(v: &mut Vec<T>) {
-    if (v.capacity() - v.len()) * std::mem::size_of::<T>() >= 64 {
+    if (v.capacity() - v.len()) * std::mem::size_of::<T>() >= 16 {
         v.shrink_to_fit();
     }
 }
@@ -1884,11 +1935,60 @@ fn refresh_static_inits(op_array: &mut OpArray) {
         } = op
         {
             if let (Some(d), Some(v)) = (
-                op_array.static_vars.get_mut(*idx as usize),
+                op_array
+                    .rare
+                    .as_deref_mut()
+                    .and_then(|r| r.static_vars.get_mut(*idx as usize)),
                 op_array.literals.get(*l as usize),
             ) {
                 d.init = Some(v.clone());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod lower_into_tests {
+    /// ASCII letters lower-cased, every other byte (digits, `\`, `_`,
+    /// UTF-8 bytes of a class name) kept, as `zend_str_tolower` does.
+    #[test]
+    fn lower_into_lowers_ascii_only() {
+        let src = "App\\Ns_9\\ÉtéCLASS".as_bytes();
+        let mut buf = [0u8; 64];
+        let dst = &mut buf[..src.len()];
+        super::lower_into(dst, src);
+        assert_eq!(dst, "app\\ns_9\\Étéclass".as_bytes());
+    }
+
+    /// `trim` shrinks a vector with 16 spare bytes or more, not one with 8.
+    #[test]
+    fn trim_gives_back_sixteen_spare_bytes_or_more() {
+        let mut v: Vec<u64> = Vec::with_capacity(8);
+        v.push(1);
+        super::trim(&mut v);
+        assert_eq!(v.capacity(), 1);
+        let mut w: Vec<u64> = Vec::with_capacity(2);
+        w.push(1);
+        super::trim(&mut w);
+        assert_eq!(w.capacity(), 2);
+    }
+
+    /// A finished function's vectors are copied out at their length and
+    /// the emptied ones keep their capacity for the next function; an exact
+    /// one is taken whole.
+    #[test]
+    fn take_exact_leaves_the_capacity_behind() {
+        let mut v: Vec<u32> = Vec::with_capacity(16);
+        v.extend([1, 2, 3]);
+        let out = super::take_exact(&mut v);
+        assert_eq!(out, [1, 2, 3]);
+        assert_eq!(out.capacity(), 3);
+        assert_eq!(v, []);
+        assert_eq!(v.capacity(), 16);
+        let mut exact = vec![7u32; 4];
+        let ptr = exact.as_ptr();
+        let out = super::take_exact(&mut exact);
+        assert_eq!(out.as_ptr(), ptr);
+        assert_eq!(exact.capacity(), 0);
     }
 }

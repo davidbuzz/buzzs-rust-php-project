@@ -220,9 +220,9 @@ fn ops(src: &str, special_builtins: u32) -> Vec<Op> {
     compile(&program, Rc::from(src.as_bytes()), opts)
         .expect("compile")
         .main
-        .code
+        .code()
         .ops
-        .clone()
+        .to_vec()
 }
 
 /// The compile error of `src`, if any.
@@ -363,9 +363,11 @@ echo $f(1), "\n";
     // Coerced arguments and dynamic calls push the builtin frame. `abs()`
     // of an int or a float is answered without the handler (and without a
     // frame: `frameless_inline`), so it shows its real result, not "F";
-    // so does `substr()` once its name is in the run-time cache (`x`: the
-    // first call fills the cache, its handler run frameless).
-    assert_eq!(output, "12.5BB\n1B\nF:falsexB:false\nB\n");
+    // so would `substr()` once its name is in the call site's run-time
+    // cache, but each site here is called once: its first call fills the
+    // cache, its handler run frameless (each literal is its own, so no
+    // site finds another's entry).
+    assert_eq!(output, "12.5BB\n1B\nF:falseF:trueB:false\nB\n");
 }
 
 #[test]

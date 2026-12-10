@@ -102,9 +102,20 @@ pub(in crate::exec) fn init_dyn_method_call_in(
             },
             None => None,
         };
-        (func, scope, e.is_static, Rc::clone(cls), o.clone())
+        // A `__call()` trampoline carries the called name, as the generic
+        // op's cache hit pushes it (without it `__call()` ran as a plain
+        // method: no arguments).
+        let magic_name = e.magic.then(|| crate::call::trampoline_name(n));
+        (
+            func,
+            scope,
+            e.is_static,
+            Rc::clone(cls),
+            o.clone(),
+            magic_name,
+        )
     };
-    let (func, scope, is_static, called, o) = hit;
+    let (func, scope, is_static, called, o, magic_name) = hit;
     // The operands as the generic op reads them (`FREE_OP1` / `FREE_OP2`
     // of temporaries): the call holds its own handle of the object.
     for op in [obj, name] {
@@ -118,6 +129,7 @@ pub(in crate::exec) fn init_dyn_method_call_in(
         this: (!is_static).then_some(o),
         scope,
         called: Some(called),
+        magic_name,
         ..PendingCall::new(func)
     });
     true

@@ -148,6 +148,10 @@ pub struct OptContext<'a> {
     /// made, written or freed ([`fold_local_objects`]). `None`: only
     /// `stdClass` is known to.
     pub plain_class: Option<ClassCheck<'a>>,
+    /// Temporaries whose lifetimes do not overlap share slots after the
+    /// passes ([`compact::share_tmps`]): off where opcache dumps the ops,
+    /// which renumbers the compiler's temporaries as php-src does.
+    pub share_tmps: bool,
 }
 
 /// [`OptContext::plain_class`].
@@ -274,10 +278,7 @@ fn trial_copy(op_array: &OpArray) -> OpArray {
         num_iters: op_array.num_iters,
         num_finally: op_array.num_finally,
         num_statics: op_array.num_statics,
-        static_vars: op_array.static_vars.clone(),
-        try_table: op_array.try_table.clone(),
-        live_tmps: op_array.live_tmps.clone(),
-        dropped_tmps: op_array.dropped_tmps.clone(),
+        rare: op_array.rare.clone(),
         filename: op_array.filename.clone(),
         strict_types: op_array.strict_types,
         decls: op_array.decls.clone(),
@@ -292,7 +293,7 @@ fn trial_copy(op_array: &OpArray) -> OpArray {
 fn fold_local_objects(op_array: &mut OpArray, level: u32, ctx: &OptContext<'_>) {
     if ctx.is_main
         || ctx.has_ref_binding()
-        || !op_array.try_table.is_empty()
+        || !op_array.try_table().is_empty()
         || compact::has_dynamic_var_access(op_array)
     {
         return;
@@ -349,10 +350,7 @@ fn fold_local_objects(op_array: &mut OpArray, level: u32, ctx: &OptContext<'_>) 
     op_array.num_iters = trial.num_iters;
     op_array.num_finally = trial.num_finally;
     op_array.num_statics = trial.num_statics;
-    op_array.static_vars = trial.static_vars;
-    op_array.try_table = trial.try_table;
-    op_array.live_tmps = trial.live_tmps;
-    op_array.dropped_tmps = trial.dropped_tmps;
+    op_array.rare = trial.rare;
 }
 
 /// [`OptContext::inline`]: (name, arguments sent, result used) to the
@@ -509,6 +507,11 @@ pub fn optimize_op_array_with(op_array: &mut OpArray, level: u32, ctx: &OptConte
     if (level & (PASS_6 | PASS_8)) != 0 && (level & PASS_14) != 0 {
         fold_local_objects(op_array, level, ctx);
     }
+    // After every pass (they read a temporary as defined once), before
+    // specialisation (whose ops `compact::apply_tmp_map` does not know).
+    if ctx.share_tmps && (level & PASS_9) != 0 {
+        compact::share_tmps(op_array);
+    }
     // (The tail of the rounds' function: specialisation.)
     finish_optimized(op_array);
 }
@@ -530,6 +533,9 @@ fn optimize_rounds(op_array: &mut OpArray, level: u32, ctx: &OptContext<'_>) {
     if (level & PASS_5) != 0 {
         dce::drop_unreachable(op_array);
     }
+    // Whether the rounds stopped on a round that changed nothing: its
+    // `remove_unused_variables` then already ran on the final code.
+    let mut settled = false;
     for round in 0..8 {
         let mut changed = false;
 
@@ -570,12 +576,14 @@ fn optimize_rounds(op_array: &mut OpArray, level: u32, ctx: &OptContext<'_>) {
         }
 
         if !changed {
+            settled = true;
             break;
         }
     }
 
-    // Pass 13: Remove unused variables
-    if (level & PASS_13) != 0 {
+    // Pass 13: Remove unused variables (a no-op after a settled round, which
+    // ran it last on this same code; skipping it halved the pass's cost).
+    if (level & PASS_13) != 0 && !settled {
         compact::remove_unused_variables(op_array, ctx);
     }
 
@@ -617,8 +625,12 @@ pub fn optimize_unit(unit: &mut CompiledUnit, level: u32) {
         // declared function's code borrowed, uncounted (`vm::CodeHandle`),
         // so `get_mut` succeeding proves nothing about frames. This runs
         // before any frame can borrow the unit's code.
-        debug_assert!(!crate::vm::code_is_borrowed(Rc::as_ptr(&user_fn.code)));
-        if let Some(code) = Rc::get_mut(&mut user_fn.code).and_then(Code::data_mut) {
+        debug_assert!(!crate::vm::code_is_borrowed(Rc::as_ptr(user_fn.code())));
+        if let Some(mut code) = user_fn
+            .code_mut()
+            .and_then(Rc::get_mut)
+            .and_then(Code::data_mut)
+        {
             let ctx = OptContext {
                 is_main: true,
                 bound_cvs: &[],
@@ -629,8 +641,9 @@ pub fn optimize_unit(unit: &mut CompiledUnit, level: u32) {
                 known: None,
                 inline: None,
                 plain_class: None,
+                share_tmps: false,
             };
-            optimize_op_array_with(code, level & !PASS_13, &ctx);
+            optimize_op_array_with(&mut code, level & !PASS_13, &ctx);
         }
     }
 }
@@ -1092,11 +1105,94 @@ pub(crate) fn clear_def_tmp(op: &mut Op) -> bool {
     }
 }
 
+/// Tables up to this size are searched directly.
+const LITERAL_SCAN_MAX: usize = 64;
+
+/// An index over the literal table [`add_or_find_literal`] saw last, so a
+/// table of many thousands of literals (a generated file) is not searched
+/// from its start for every one added. It is a hint only: every hit is
+/// checked against the table, and a table it does not describe (another
+/// one, or one changed behind it) or two literals with one hash at worst
+/// give a literal a second time, which is what
+/// `zend_optimizer_add_literal()` does every time. It is the engine's
+/// memory, not the script's (`php_memlimit::persistent`): php-src's
+/// optimizer has no such table to charge to `memory_limit`.
+#[derive(Default)]
+struct LiteralIndex {
+    /// Address of the table's storage when it was indexed.
+    at: usize,
+    /// How many of its literals are indexed.
+    len: usize,
+    /// The first literal with each hash.
+    by_hash: std::collections::HashMap<u64, u32>,
+}
+
+thread_local! {
+    static LITERAL_INDEX: std::cell::RefCell<LiteralIndex> = std::cell::RefCell::default();
+}
+
+/// Hash of a literal [`literals_equal`] can match; `None` for the others.
+fn literal_hash(v: &Value) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    match v {
+        Value::Null => 0u8.hash(&mut h),
+        Value::Bool(b) => (1u8, b).hash(&mut h),
+        Value::Int(i) => (2u8, i).hash(&mut h),
+        Value::Float(f) => (3u8, f.to_bits()).hash(&mut h),
+        Value::Str(s) => (4u8, s.as_bytes()).hash(&mut h),
+        _ => return None,
+    }
+    Some(h.finish())
+}
+
+impl LiteralIndex {
+    /// Brings the index up to the table: all of it when it is another
+    /// table (or its storage moved), else the literals added since.
+    fn sync(&mut self, literals: &[Value]) {
+        let at = literals.as_ptr() as usize;
+        php_memlimit::persistent(|| {
+            if at != self.at || literals.len() < self.len {
+                // Not kept at the size a huge table left it.
+                self.by_hash = std::collections::HashMap::new();
+                self.at = at;
+                self.len = 0;
+            }
+            for (i, v) in literals.iter().enumerate().skip(self.len) {
+                if let (Some(h), Ok(i)) = (literal_hash(v), u32::try_from(i)) {
+                    self.by_hash.entry(h).or_insert(i);
+                }
+            }
+        });
+        self.len = literals.len();
+    }
+}
+
 pub(crate) fn add_or_find_literal(literals: &mut Vec<Value>, val: Value) -> u32 {
-    for (i, existing) in literals.iter().enumerate() {
-        if literals_equal(existing, &val) {
-            return i as u32;
-        }
+    let found = if literals.len() <= LITERAL_SCAN_MAX {
+        literals.iter().position(|e| literals_equal(e, &val))
+    } else {
+        literal_hash(&val).and_then(|h| {
+            LITERAL_INDEX.with_borrow_mut(|ix| {
+                ix.sync(literals);
+                // The first literal with the hash: the first equal one, as
+                // the search gives.
+                let i = *ix.by_hash.get(&h)? as usize;
+                literals_equal(literals.get(i)?, &val).then_some(i)
+            })
+        })
+    };
+    if let Some(i) = found {
+        return i as u32;
+    }
+    // A large table grows by an eighth, not to twice its size: the compiler
+    // left it without room, and doubling it for the few literals a pass
+    // adds put the old table and one twice as large side by side at the
+    // optimizer's high-water mark (5 MB + 11 MB for the 334,000 literals of
+    // Zend/tests/runtime_compile_time_binary_operands.phpt's include, which
+    // then did not compile within the 128M it compiles in under php-src).
+    if literals.len() == literals.capacity() && literals.len() > LITERAL_SCAN_MAX {
+        literals.reserve_exact(literals.len() / 8);
     }
     let idx = literals.len() as u32;
     literals.push(val);
@@ -1168,7 +1264,7 @@ pub(crate) fn count_tmp_uses(op_array: &OpArray, counts: &mut [u32]) {
         });
     }
 
-    for live in &op_array.live_tmps {
+    for live in op_array.live_tmps() {
         if let Some(c) = counts.get_mut(live.tmp as usize) {
             *c += 1;
         }
@@ -1189,6 +1285,45 @@ mod tests {
             ..CompileOptions::default()
         };
         compile(&program, Rc::from(src.as_bytes()), opts).expect("compile")
+    }
+
+    /// A large literal table is searched through its index: the first equal
+    /// literal is found, as in a small one, also in a second table and in
+    /// one that grew or changed behind the index.
+    #[test]
+    fn a_large_literal_table_finds_its_literals() {
+        let s = |t: &str| Value::Str(php_runtime::ZStr::from(t.as_bytes()));
+        let mut a: Vec<Value> = (0..500).map(Value::Int).collect();
+        a.push(s("x"));
+        a.push(s("x"));
+        assert_eq!(add_or_find_literal(&mut a, Value::Int(7)), 7);
+        assert_eq!(add_or_find_literal(&mut a, s("x")), 500);
+        assert_eq!(add_or_find_literal(&mut a, Value::Float(7.0)), 502);
+        assert_eq!(add_or_find_literal(&mut a, Value::Float(7.0)), 502);
+        assert_eq!(add_or_find_literal(&mut a, Value::Null), 503);
+        assert_eq!(add_or_find_literal(&mut a, Value::Bool(false)), 504);
+        // Added without the index: found. Replaced without it: the index
+        // is a hint, the literal is added again (harmless), and the old
+        // value's entry no longer matches.
+        a.push(s("y"));
+        a[3] = s("z");
+        assert_eq!(add_or_find_literal(&mut a, s("y")), 505);
+        assert_eq!(add_or_find_literal(&mut a, s("z")), 506);
+        assert_eq!(add_or_find_literal(&mut a, s("z")), 506);
+        assert_eq!(add_or_find_literal(&mut a, Value::Int(3)), 507);
+        assert_eq!(a.len(), 508);
+        // Grown by an eighth when it is full.
+        a.shrink_to_fit();
+        let full = a.len();
+        assert_eq!(add_or_find_literal(&mut a, s("w")) as usize, full);
+        assert!(a.capacity() >= full + full / 8 && a.capacity() < full + full / 4);
+        a.pop();
+        // Another table of the same size.
+        let mut b: Vec<Value> = (1000..1508).map(Value::Int).collect();
+        assert_eq!(add_or_find_literal(&mut b, Value::Int(7)), 508);
+        assert_eq!(add_or_find_literal(&mut b, Value::Int(1002)), 2);
+        assert_eq!(add_or_find_literal(&mut a, Value::Int(1002)), 508);
+        assert_eq!(add_or_find_literal(&mut a, Value::Int(499)), 499);
     }
 
     /// `opcache/tests/gh18050`: `in_array()` of a variable holding a known
@@ -1373,12 +1508,12 @@ mod tests {
             "<?php function foo() { $c = array(); $a = 1; $b = 2; $c = $a = $b; var_dump($c); }",
             DEFAULT_OPTIMIZATION_LEVEL,
         );
-        let funcs = unit.main.code.decls.functions.borrow();
+        let funcs = unit.main.code().decls.functions.borrow();
         let foo = funcs
             .iter()
             .find(|f| f.name.as_bytes() == b"foo")
             .expect("foo");
-        let code = &foo.code;
+        let code = &foo.code();
         let c = code
             .cv_names
             .iter()
@@ -1407,7 +1542,7 @@ mod tests {
             .borrow()
             .iter()
             .find(|f| pick(f))
-            .map(|f| f.code.clone())
+            .map(|f| f.code().clone())
             .expect("function")
     }
 
@@ -1508,7 +1643,7 @@ mod tests {
         );
         let code = find_code(&unit, named(b"foo"));
         let mut fetches = 0;
-        for op in &code.ops {
+        for op in code.ops.iter() {
             if let Op::FeFetch { val, key, .. } = op {
                 fetches += 1;
                 assert!(*val < code.num_tmps, "value tmp {val} out of range");
@@ -1528,7 +1663,7 @@ mod tests {
             "<?php $v = null; $f = function () use (&$v) { $v = 0; };",
             DEFAULT_OPTIMIZATION_LEVEL,
         );
-        let code = find_code(&unit, |f| f.uses.iter().any(|u| u.by_ref));
+        let code = find_code(&unit, |f| f.uses().iter().any(|u| u.by_ref));
         let v = cv_index(&code, b"v");
         assert_eq!(writes_of(&code, v), 1, "write removed: {:?}", code.ops);
     }
@@ -1542,9 +1677,9 @@ mod tests {
             DEFAULT_OPTIMIZATION_LEVEL,
         );
         let funcs = unit.decls.functions.borrow();
-        let closure = funcs.iter().find(|f| f.uses.len() == 2).expect("closure");
-        for u in &closure.uses {
-            let slot = closure.code.cv_names.get(u.cv as usize).expect("slot");
+        let closure = funcs.iter().find(|f| f.uses().len() == 2).expect("closure");
+        for u in closure.uses() {
+            let slot = closure.code().cv_names.get(u.cv as usize).expect("slot");
             assert_eq!(slot.as_bytes(), u.name.as_bytes());
         }
     }
@@ -1558,7 +1693,7 @@ mod tests {
             "<?php $x = 1; echo $undef; echo $x;",
             DEFAULT_OPTIMIZATION_LEVEL,
         );
-        let ops = &unit.main.code.ops;
+        let ops = &unit.main.code().ops;
         let cv_echoes = ops
             .iter()
             .filter(|op| matches!(op, Op::Echo(Operand::Cv(_))))
@@ -1662,9 +1797,9 @@ mod tests {
             "<?php function t() { $x = 3; return match($x) { 1, 3 => 'a', default => 'b' }; }",
             DEFAULT_OPTIMIZATION_LEVEL,
         );
-        let funcs = unit.main.code.decls.functions.borrow();
+        let funcs = unit.main.code().decls.functions.borrow();
         let t = funcs.iter().find(|f| f.name.as_bytes() == b"t").expect("t");
-        let code = &t.code;
+        let code = &t.code();
         let mut defined = vec![false; code.num_tmps as usize + 1];
         for op in &code.ops {
             if let Some(d) = def_tmp(op) {
@@ -1698,9 +1833,9 @@ mod tests {
              $f = h(1, c: ?, b: ?); return [$f, $a, $b, in_array($s, ['b', 'c'])]; }",
             DEFAULT_OPTIMIZATION_LEVEL,
         );
-        let funcs = unit.main.code.decls.functions.borrow();
+        let funcs = unit.main.code().decls.functions.borrow();
         let t = funcs.iter().find(|f| f.name.as_bytes() == b"t").expect("t");
-        let code = &t.code;
+        let code = &t.code();
         let names: Vec<&[u8]> = code
             .ops
             .iter()
@@ -1734,9 +1869,9 @@ mod tests {
             "<?php function t() { echo 1; return 1; } function u() { (void)t(); }",
             DEFAULT_OPTIMIZATION_LEVEL,
         );
-        let funcs = unit.main.code.decls.functions.borrow();
+        let funcs = unit.main.code().decls.functions.borrow();
         let u = funcs.iter().find(|f| f.name.as_bytes() == b"u").expect("u");
-        let ops = &u.code.ops;
+        let ops = &u.code().ops;
         let call = ops
             .iter()
             .find_map(|op| match op {
@@ -1755,7 +1890,7 @@ mod tests {
     #[test]
     fn test_constant_folding() {
         let unit = compile_src("<?php echo 1 + 2 * 3;", DEFAULT_OPTIMIZATION_LEVEL);
-        let ops = &unit.main.code.ops;
+        let ops = &unit.main.code().ops;
         // There should be no Bin op remaining
         assert!(
             !ops.iter().any(|op| matches!(op, Op::Bin { .. })),
@@ -1774,7 +1909,7 @@ mod tests {
             "<?php echo 'hello '; echo 'world'; echo '!';",
             DEFAULT_OPTIMIZATION_LEVEL,
         );
-        let ops = &unit.main.code.ops;
+        let ops = &unit.main.code().ops;
         // All three string echoes should be merged into a single Echo op
         let echo_count = ops.iter().filter(|op| matches!(op, Op::Echo(_))).count();
         assert_eq!(
@@ -1782,7 +1917,7 @@ mod tests {
             "Expected 1 merged Echo op, got {echo_count}: {ops:?}"
         );
         if let Some(Op::Echo(Operand::Lit(l))) = ops.iter().find(|op| matches!(op, Op::Echo(_))) {
-            let lit = &unit.main.code.literals[*l as usize];
+            let lit = &unit.main.code().literals[*l as usize];
             assert!(
                 matches!(lit, Value::Str(s) if s.as_bytes() == b"hello world!"),
                 "Expected 'hello world!', got: {lit:?}"
@@ -1796,7 +1931,7 @@ mod tests {
             "<?php if (true) { echo 'a'; } else { echo 'b'; }",
             DEFAULT_OPTIMIZATION_LEVEL,
         );
-        let ops = &unit.main.code.ops;
+        let ops = &unit.main.code().ops;
         // There should be no JmpZ or JmpNz
         assert!(
             !ops.iter()
@@ -1941,7 +2076,7 @@ mod tests {
             "<?php echo substr('foo', 1, $foo ? 1 : 1);",
             DEFAULT_OPTIMIZATION_LEVEL,
         );
-        let ops = &unit.main.code.ops;
+        let ops = &unit.main.code().ops;
         assert!(
             matches!(
                 &ops[..],
@@ -2103,7 +2238,7 @@ mod tests {
     #[test]
     fn test_nop_removal() {
         let unit = compile_src("<?php $a = 1; echo $a;", DEFAULT_OPTIMIZATION_LEVEL);
-        let ops = &unit.main.code.ops;
+        let ops = &unit.main.code().ops;
         // NOPs should be removed
         assert!(
             !ops.iter().any(|op| matches!(op, Op::Nop)),
@@ -2117,13 +2252,13 @@ mod tests {
             "<?php echo is_null(null) ? 'yes' : 'no';",
             DEFAULT_OPTIMIZATION_LEVEL,
         );
-        let ops = &unit.main.code.ops;
+        let ops = &unit.main.code().ops;
         assert!(
             !ops.iter().any(|op| matches!(op, Op::TypeCheck { .. })),
             "Expected TypeCheck to be folded, got: {ops:?}"
         );
         if let Some(Op::Echo(Operand::Lit(l))) = ops.iter().find(|op| matches!(op, Op::Echo(_))) {
-            let lit = &unit.main.code.literals[*l as usize];
+            let lit = &unit.main.code().literals[*l as usize];
             assert!(
                 matches!(lit, Value::Str(s) if s.as_bytes() == b"yes"),
                 "Expected 'yes', got: {lit:?}"
@@ -2134,14 +2269,14 @@ mod tests {
     #[test]
     fn test_pass4_builtin_folding() {
         let unit = compile_src("<?php echo strlen('hello');", DEFAULT_OPTIMIZATION_LEVEL);
-        let ops = &unit.main.code.ops;
+        let ops = &unit.main.code().ops;
         assert!(
             !ops.iter()
                 .any(|op| matches!(op, Op::Strlen { .. } | Op::InitFCall { .. })),
             "Expected strlen call to be folded, got: {ops:?}"
         );
         if let Some(Op::Echo(Operand::Lit(l))) = ops.iter().find(|op| matches!(op, Op::Echo(_))) {
-            let lit = &unit.main.code.literals[*l as usize];
+            let lit = &unit.main.code().literals[*l as usize];
             assert!(
                 matches!(lit, Value::Str(s) if s.as_bytes() == b"5"),
                 "Expected '5', got: {lit:?}"
@@ -2155,7 +2290,7 @@ mod tests {
             "<?php function f() { $unused = 123; return 42; }",
             DEFAULT_OPTIMIZATION_LEVEL,
         );
-        let fn_code = unit.decls.functions.borrow()[0].code.clone();
+        let fn_code = unit.decls.functions.borrow()[0].code().clone();
         assert_eq!(
             fn_code.cv_names.len(),
             0,

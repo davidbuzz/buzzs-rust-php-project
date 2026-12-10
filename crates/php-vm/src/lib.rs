@@ -64,6 +64,8 @@ pub mod vm;
 mod weakref;
 
 pub use auto_globals::{AutoGlobalCallback, AUTO_GLOBAL_NAMES};
+#[doc(hidden)]
+pub use exec::tape::set_loops_at_once;
 pub use exec::{oom_pending, set_thread_stack_hint, try_reserve_memory};
 pub use persistence::{
     publish_shared_preload, set_shared_preload, PersistentDeclarations, PreloadInfo, SharedPreload,
@@ -73,7 +75,7 @@ pub use vm::{ClassLoader, Throw, Vm, VmResult};
 use php_runtime::{InternScope, Value, ZArray, ZStr};
 use php_support::ini::{Access, IniDirective, IniRegistry, ModifyHandler};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io::Write;
 use std::rc::Rc;
 
@@ -202,6 +204,9 @@ impl Vm {
     /// The symbol tables start with `room` for what start-up registers, so
     /// registration never rehashes them.
     pub(crate) fn new_core(opts: &VmOptions, stdout: Box<dyn Write>, room: SymbolRoom) -> Vm {
+        // A new VM: the codes' run-time caches name no class or function of
+        // its tables (`Code::ensure_epoch`).
+        crate::opcode::bump_request_epoch();
         // The units another VM of this thread kept are not this one's.
         crate::include::clear_reused_units();
         let mut config: Vec<(String, Vec<u8>)> = php_support::ini::CLI_OVERRIDES
@@ -246,6 +251,7 @@ impl Vm {
         let empty_code = opcode::Code::new(opcode::OpArray::default());
         Vm {
             frames: vm::FrameStack::new(),
+            resumers: Vec::new(),
             functions: class::NameMap::default(),
             classes: vm::Versioned::default(),
             class_order: vm::Versioned::default(),
@@ -262,9 +268,9 @@ impl Vm {
             exception_handlers: Vec::new(),
             included: Vec::new(),
             included_set: HashSet::default(),
-            script_cache: HashMap::default(),
+            script_cache: std::collections::HashMap::default(),
             autoloaders: Vec::new(),
-            autoloading: HashSet::new(),
+            autoloading: HashSet::default(),
             attribute_call_sites: Vec::new(),
             exit_status: 0,
             shutdown_functions: Vec::new(),
@@ -274,11 +280,12 @@ impl Vm {
             end_usage: 0,
             request_ending: false,
             pending_throw: None,
+            server_input_filter_keys: None,
             output_handler_threw: false,
             script_path: ZStr::empty(),
             request_info: php_sapi::RequestInfo::default(),
             argv: Vec::new(),
-            bound_decls: HashMap::new(),
+            bound_decls: crate::builtins::serial::AddrMap::default(),
             units: Vec::new(),
             precision: 14,
             serialize_precision: -1,
@@ -320,6 +327,7 @@ impl Vm {
             prop_ctx: crate::ext::PropCtx::Read,
             ini_stage: crate::ext::IniStage::Runtime,
             magic_call_name: None,
+            frameless_builtin: std::ptr::null(),
             closure_cls: None,
             startup_diagnostics: Vec::new(),
             module_diagnostics: Vec::new(),
@@ -329,6 +337,7 @@ impl Vm {
             native_stack_size: 8 << 20,
             stack_limit_ini: None,
             stack_budget: None,
+            stack_trip_depth: None,
             stack_size_inis: std::cell::Cell::new(None),
             os_thread_stack: std::cell::Cell::new(None),
             method_name_cache: Vec::new(),
@@ -336,9 +345,9 @@ impl Vm {
             refl_classes: Vec::new(),
             attr_filter_class: None,
             call_bufs: crate::vm::CallBufs::prewarmed(&empty_code),
-            output_handler_aliases: std::collections::HashMap::new(),
-            output_handler_conflicts: std::collections::HashMap::new(),
-            output_handler_hooks: std::collections::HashMap::new(),
+            output_handler_aliases: std::collections::HashMap::default(),
+            output_handler_conflicts: std::collections::HashMap::default(),
+            output_handler_hooks: std::collections::HashMap::default(),
             include_opener: None,
             including: None,
             trampoline_entry: None,
@@ -346,24 +355,27 @@ impl Vm {
             cv_scratch: None,
             global_slot_cache: [(0, 0); crate::place::GLOBAL_SLOT_CACHE],
             global_main_cv: Box::new(std::array::from_fn(|_| (0, std::rc::Weak::new(), 0))),
+            global_proof: Box::new([(0, 0, 0, 0); crate::place::GLOBAL_SLOT_CACHE]),
+            global_top_hint: std::cell::Cell::new(0),
             checked_callable: None,
             source_filter: None,
             source_filter_probe: None,
             script_encoding_provider: None,
-            parsed_sources: std::cell::RefCell::new(std::collections::HashMap::new()),
-            builtin_deprecations: std::collections::HashMap::new(),
-            builtin_attributes: std::collections::HashMap::new(),
-            builtin_doc_comments: std::collections::HashMap::new(),
+            parsed_sources: std::cell::RefCell::new(std::collections::HashMap::default()),
+            builtin_deprecations: std::collections::HashMap::default(),
+            builtin_attributes: std::collections::HashMap::default(),
+            builtin_doc_comments: std::collections::HashMap::default(),
             const_deprecation_guard: std::collections::HashSet::new(),
-            const_attributes: std::collections::HashMap::new(),
-            const_files: std::collections::HashMap::new(),
-            const_names: std::collections::HashMap::new(),
-            deprecated_constants: std::collections::HashMap::new(),
+            const_attributes: std::collections::HashMap::default(),
+            const_files: std::collections::HashMap::default(),
+            const_names: std::collections::HashMap::default(),
+            deprecated_constants: std::collections::HashMap::default(),
             const_deprecation_filter: std::cell::RefCell::new((0, Vec::new())),
             ct_constants: None,
             compile_no_builtins: false,
             pending_call_dst: None,
             tape_throw: None,
+            jit_threw: None,
             tape_base: 0,
             tape_base_value: Value::Null,
             light_slots: php_memlimit::persistent(|| {

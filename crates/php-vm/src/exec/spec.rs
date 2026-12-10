@@ -644,21 +644,34 @@ const MAX_WRITE_DIMS: usize = 4;
 /// The keys of the dimension chain `place` of frame `f` (and how many):
 /// every segment a dimension whose offset peeks as an int or a string
 /// ([`dim_key_in`]), at most [`MAX_WRITE_DIMS`] of them. All are computed
-/// before a write walk changes anything.
-fn write_keys_in(f: &Frame, place: PlaceId) -> Option<([Option<ArrayKey>; MAX_WRITE_DIMS], usize)> {
+/// before a write walk changes anything. The keys go to `keys` (all
+/// `None` on entry: [`NO_KEYS`]); the count comes back.
+#[inline]
+fn write_keys_in(
+    f: &Frame,
+    place: PlaceId,
+    keys: &mut [Option<ArrayKey>; MAX_WRITE_DIMS],
+) -> Option<usize> {
     let segs = &f.code().places.get(place as usize)?.segs;
-    if segs.len() > MAX_WRITE_DIMS {
+    let n = segs.len();
+    if n > MAX_WRITE_DIMS {
         return None;
     }
-    let mut keys: [Option<ArrayKey>; MAX_WRITE_DIMS] = Default::default();
-    for (key, seg) in keys.iter_mut().zip(segs) {
-        let Seg::Dim(dim) = seg else {
+    for (i, seg) in segs.iter().enumerate() {
+        let Seg::Dim(dim) = *seg else {
             return None;
         };
-        *key = Some(dim_key_in(f, *dim)?);
+        let key = dim_key_in(f, dim)?;
+        // `i < n <= MAX_WRITE_DIMS`; the slot is still `None`.
+        if let Some(slot) = keys.get_mut(i) {
+            *slot = Some(key);
+        }
     }
-    Some((keys, segs.len()))
+    Some(n)
 }
+
+/// A fresh key buffer for [`write_keys_in`].
+const NO_KEYS: [Option<ArrayKey>; MAX_WRITE_DIMS] = [None, None, None, None];
 
 /// Releases the consumed string temporaries among the offsets of `place`
 /// of frame `f` (see [`release_str_tmp_in`]).
@@ -702,10 +715,12 @@ fn assign_dims(
         return Err(v);
     };
     if rest.is_empty() {
-        return match tbl.get_mut(&key) {
-            Some(slot) if is_plain_value(slot) => Ok(std::mem::replace(slot, v)),
-            Some(_) => Err(v),
-            None => Ok(std::mem::replace(tbl.lookup_ex(key).0, v)),
+        // One search: a new element is a null (plain) until `v` replaces it.
+        let (slot, added) = tbl.lookup_ex(key);
+        return if added || is_plain_value(slot) {
+            Ok(std::mem::replace(slot, v))
+        } else {
+            Err(v)
         };
     }
     let (elem, _) = tbl.lookup_ex(key);
@@ -836,6 +851,7 @@ pub(super) fn cmp_simple_in(f: &mut Frame, op: BinKind, a: Operand, b: Operand) 
     let identity = match op {
         BinKind::Identical | BinKind::NotIdentical => true,
         BinKind::Equal | BinKind::NotEqual => false,
+        BinKind::Less | BinKind::LessEqual => return rel_strings_in(f, op, a, b),
         _ => return None,
     };
     let negate = matches!(op, BinKind::NotIdentical | BinKind::NotEqual);
@@ -874,6 +890,23 @@ pub(super) fn cmp_simple_in(f: &mut Frame, op: BinKind, a: Operand, b: Operand) 
     release_cmp_tmp(f, a);
     release_cmp_tmp(f, b);
     Some(same != negate)
+}
+
+/// `<` and `<=` (`>` and `>=` with their operands swapped) of two strings:
+/// `zendi_smart_strcmp`, numeric strings compared as numbers, which needs
+/// no diagnostic (`ZEND_IS_SMALLER` on two strings). `None`, nothing
+/// changed, for any other pair of operands.
+#[inline(never)]
+fn rel_strings_in(f: &mut Frame, op: BinKind, a: Operand, b: Operand) -> Option<bool> {
+    let r = {
+        let (Value::Str(s), Value::Str(t)) = (operand_simple(f, a)?, operand_simple(f, b)?) else {
+            return None;
+        };
+        php_runtime::ops::smart_strcmp(s.as_bytes(), t.as_bytes())
+    };
+    release_cmp_tmp(f, a);
+    release_cmp_tmp(f, b);
+    Some(if op == BinKind::Less { r < 0 } else { r <= 0 })
 }
 
 /// [`operand_simple`] for [`cmp_simple_in`], which also takes a consumed
@@ -1010,7 +1043,7 @@ impl Vm {
             .frame()
             .code()
             .rt_cache
-            .globals
+            .globals()
             .try_borrow()
             .ok()?
             .get(pid as usize)?;
@@ -1022,7 +1055,7 @@ impl Vm {
                 if !self.main_is_global_top() {
                     return None;
                 }
-                let main = self.frames.first()?;
+                let main = self.root_frames().first()?;
                 let slot = main.slots.cvs().get(cv as usize)?;
                 Some(slot.get().map_or_else(undefined, |v| Some(v.deref())))
             }
@@ -1068,7 +1101,7 @@ impl Vm {
             .pooled(live.checked_sub(1)?)?
             .code()
             .rt_cache
-            .globals
+            .globals()
             .try_borrow()
             .ok()?
             .get(pid as usize)?;
@@ -1085,7 +1118,14 @@ impl Vm {
                 if !self.main_is_global_top() {
                     return None;
                 }
-                fetched(self.frames.pooled(0)?.slots.cvs().get(cv as usize)?.get())?
+                fetched(
+                    self.root_frames()
+                        .pooled(0)?
+                        .slots
+                        .cvs()
+                        .get(cv as usize)?
+                        .get(),
+                )?
             }
             GlobalSlot::GlobalStore(idx) => {
                 let g = self.globals.try_borrow().ok()?;
@@ -1149,12 +1189,12 @@ impl Vm {
         let cached = f
             .code()
             .rt_cache
-            .globals
+            .globals()
             .try_borrow()
             .ok()?
             .get(idx)
             .copied();
-        let main = self.frames.first()?;
+        let main = self.root_frames().first()?;
         let cv = match cached {
             Some(GlobalSlot::GlobalCv(cv)) => cv,
             _ => {
@@ -1172,9 +1212,9 @@ impl Vm {
                     .iter()
                     .position(|n| n.as_bytes() == name.as_bytes())?;
                 let cv = u32::try_from(cv).ok()?;
-                let mut cache = f.code().rt_cache.globals.try_borrow_mut().ok()?;
+                let mut cache = f.code().rt_cache.globals().try_borrow_mut().ok()?;
                 if cache.len() <= idx {
-                    crate::rtcache::grow_slots(&mut cache, idx + 1, || GlobalSlot::Empty);
+                    crate::rtcache::grow_box(&mut cache, idx + 1, || GlobalSlot::Empty);
                 }
                 cache[idx] = GlobalSlot::GlobalCv(cv);
                 cv
@@ -1210,7 +1250,7 @@ impl Vm {
 
         // Fast path: check runtime cache first.
         let cached = if cacheable {
-            let cache = code.rt_cache.globals.borrow();
+            let cache = code.rt_cache.globals().borrow();
             cache.get(pid as usize).copied()
         } else {
             None
@@ -1225,7 +1265,7 @@ impl Vm {
                 // Resolved below, from the table.
                 GlobalSlot::GlobalCv(_) if !main_top => {}
                 GlobalSlot::GlobalCv(cv) => {
-                    let main_frame = self.frames.first()?;
+                    let main_frame = self.root_frames().first()?;
                     let slot = main_frame.slots.cvs().get(cv as usize)?;
                     return match slot.get() {
                         Some(v) => Some(v.deref()),
@@ -1275,7 +1315,7 @@ impl Vm {
 
         // Try VM's global scope first:
         let mut main_cv = false;
-        if let Some(main_frame) = self.frames.first() {
+        if let Some(main_frame) = self.root_frames().first() {
             if main_frame.kind() == FrameKind::Main {
                 let cv = main_frame
                     .code()
@@ -1290,9 +1330,9 @@ impl Vm {
                 if let Some(cv) = cv.filter(|_| main_top) {
                     let cv = cv as u32;
                     if cacheable {
-                        let mut cache = code.rt_cache.globals.borrow_mut();
+                        let mut cache = code.rt_cache.globals().borrow_mut();
                         if cache.len() <= pid as usize {
-                            crate::rtcache::grow_slots(&mut cache, pid as usize + 1, || {
+                            crate::rtcache::grow_box(&mut cache, pid as usize + 1, || {
                                 GlobalSlot::Empty
                             });
                         }
@@ -1318,9 +1358,9 @@ impl Vm {
         let idx = self.globals.borrow_mut().find(&name_bytes);
         if let Some(idx) = idx {
             if cacheable && !main_cv {
-                let mut cache = code.rt_cache.globals.borrow_mut();
+                let mut cache = code.rt_cache.globals().borrow_mut();
                 if cache.len() <= pid as usize {
-                    crate::rtcache::grow_slots(&mut cache, pid as usize + 1, || GlobalSlot::Empty);
+                    crate::rtcache::grow_box(&mut cache, pid as usize + 1, || GlobalSlot::Empty);
                 }
                 cache[pid as usize] = GlobalSlot::GlobalStore(idx);
             }
@@ -1359,7 +1399,8 @@ impl Vm {
         if p.segs.is_empty() {
             return false;
         }
-        let Some((keys, n)) = write_keys_in(f, place) else {
+        let mut keys = NO_KEYS;
+        let Some(n) = write_keys_in(f, place, &mut keys) else {
             return false;
         };
         let add = match plain_value_in(f, val) {

@@ -163,6 +163,13 @@ impl Extension for Opcache {
                 .and_then(|(_, v)| v.trim().parse::<i64>().ok())
                 .unwrap_or(default)
         };
+        // The INIs php-src reads with `atoi()` (see [`ini_atoi`]).
+        let get_atoi = |name: &str, default: i64| -> i64 {
+            ini.iter()
+                .rev()
+                .find(|(k, _)| k == name)
+                .map_or(default, |(_, v)| i64::from(php_support::atoi(v.as_bytes())))
+        };
         if !get_bool("opcache.enable", true) {
             return;
         }
@@ -192,7 +199,7 @@ impl Extension for Opcache {
             ACCEL_STARTUP_OK.store(true, Ordering::Release);
             return;
         }
-        let mut mem_mb = get_long("opcache.memory_consumption", 128);
+        let mut mem_mb = get_atoi("opcache.memory_consumption", 128);
         if mem_mb < 8 {
             mem_mb = 128;
         }
@@ -200,7 +207,7 @@ impl Extension for Opcache {
         if !(0..=32767).contains(&interned) {
             interned = 8;
         }
-        let mut files = get_long("opcache.max_accelerated_files", 16229);
+        let mut files = get_atoi("opcache.max_accelerated_files", 16229);
         if !(200..=1_000_000).contains(&files) {
             files = 16229;
         }
@@ -259,7 +266,7 @@ impl Extension for Opcache {
                 opcache_invalidate,
             )
             .function_static(
-                "opcache_jit_blacklist(object $closure): void",
+                "opcache_jit_blacklist(Closure $closure): void",
                 opcache_jit_blacklist,
             )
             .function_static(
@@ -415,11 +422,19 @@ fn startup_error_message(e: &StartupError, mem_bytes: usize) -> String {
 /// `max_wasted_percentage` as a fraction (0.01..=0.50), as
 /// `OnUpdateMaxWastedPercentage` stores it in `ZCG(accel_directives)`.
 fn max_wasted_fraction(vm: &Vm) -> f64 {
-    let raw = vm
-        .ini_string("opcache.max_wasted_percentage")
-        .and_then(|v| std::str::from_utf8(&v).ok()?.trim().parse::<f64>().ok())
-        .unwrap_or(5.0);
+    // `OnUpdateMaxWastedPercentage`: `atoi()`, then `/ 100.0`.
+    #[allow(clippy::cast_precision_loss)] // 1..=50 after the startup check
+    let raw = ini_atoi(vm, "opcache.max_wasted_percentage") as f64;
     raw / 100.0
+}
+
+/// An INI php-src's handler reads with C `atoi()`
+/// (`opcache.memory_consumption`, `opcache.max_accelerated_files`,
+/// `opcache.max_wasted_percentage`): leading digits only, so a quantity
+/// suffix is ignored (`256M` is 256 megabytes, not 256M of them).
+fn ini_atoi(vm: &Vm, name: &str) -> i64 {
+    vm.ini_string(name)
+        .map_or(0, |v| i64::from(php_support::atoi(&v)))
 }
 
 /// The startup-stage checks of opcache's INI handlers and `accel_startup`
@@ -445,7 +460,7 @@ fn check_startup_ini(vm: &mut Vm) {
     const ACCEL_FILES_PRIMES: [i64; 13] = [
         223, 463, 983, 1979, 3907, 7963, 16229, 32531, 65407, 130_987, 262_237, 524_521, 1_048_793,
     ];
-    if vm.ini_long("opcache.memory_consumption") < 8 {
+    if ini_atoi(vm, "opcache.memory_consumption") < 8 {
         warn(
             vm,
             "opcache.memory_consumption is set below the required 8MB.\n",
@@ -471,7 +486,7 @@ fn check_startup_ini(vm: &mut Vm) {
     if !(0..=MAX_INTERNED_STRINGS_BUFFER_SIZE).contains(&size) {
         vm.ini.reset_to_default("opcache.interned_strings_buffer");
     }
-    let files = vm.ini_long("opcache.max_accelerated_files");
+    let files = ini_atoi(vm, "opcache.max_accelerated_files");
     if files < MIN_ACCEL_FILES {
         warn(
             vm,
@@ -494,7 +509,7 @@ fn check_startup_ini(vm: &mut Vm) {
     if !(MIN_ACCEL_FILES..=MAX_ACCEL_FILES).contains(&files) {
         vm.ini.reset_to_default("opcache.max_accelerated_files");
     }
-    let wasted = vm.ini_long("opcache.max_wasted_percentage");
+    let wasted = ini_atoi(vm, "opcache.max_wasted_percentage");
     if wasted <= 0 || wasted > 50 {
         warn(
             vm,
@@ -584,9 +599,9 @@ fn init_startup_shm(vm: &Vm) {
         ACCEL_STARTUP_OK.store(true, Ordering::Release);
         return;
     }
-    let mem_mb = usize::try_from(vm.ini_long("opcache.memory_consumption")).unwrap_or(128);
+    let mem_mb = usize::try_from(ini_atoi(vm, "opcache.memory_consumption")).unwrap_or(128);
     let interned = usize::try_from(vm.ini_long("opcache.interned_strings_buffer")).unwrap_or(8);
-    let files = usize::try_from(vm.ini_long("opcache.max_accelerated_files")).unwrap_or(16229);
+    let files = usize::try_from(ini_atoi(vm, "opcache.max_accelerated_files")).unwrap_or(16229);
     let cfg = shm::Config {
         memory_consumption: mem_mb.saturating_mul(1024 * 1024),
         interned_strings_buffer: interned,
@@ -888,7 +903,8 @@ fn register_ini(m: &mut ModuleBuilder<'_>) {
         "opcache.memory_consumption",
         Some("128"),
         Access::SYSTEM,
-        ModifyHandler::Long,
+        // `atoi()` in php-src\'s handler: no quantity parsing (`ini_atoi`).
+        ModifyHandler::None,
     ))
     .ini(d(
         "opcache.interned_strings_buffer",
@@ -900,7 +916,8 @@ fn register_ini(m: &mut ModuleBuilder<'_>) {
         "opcache.max_accelerated_files",
         Some("16229"),
         Access::SYSTEM,
-        ModifyHandler::Long,
+        // `atoi()` in php-src\'s handler: no quantity parsing (`ini_atoi`).
+        ModifyHandler::None,
     ))
     .ini(d(
         "opcache.max_wasted_percentage",
@@ -1885,11 +1902,14 @@ fn lookup_shm_or_file_cache(
 /// serves the include without reading the file from disk.
 fn opcache_precompiled_hook(vm: &mut Vm, filename: &ZStr) -> VmResult<Option<Rc<CompiledUnit>>> {
     sync_preload_stats();
-    ensure_system_id(vm);
     let dirs = Directives::current(vm);
     if !ACCEL_STARTUP_OK.load(Ordering::Acquire) || !dirs.enable || !dirs.for_sapi {
         return Ok(None);
     }
+    // (After the check: hashing every builtin function's name cost ~1.5M
+    // instructions once per request where the cache is off, the CLI's
+    // default, and php-src finalizes it only in an enabled accelerator.)
+    ensure_system_id(vm);
     let unit = lookup_shm_or_file_cache(vm, &dirs, filename)?;
     if unit.is_none() {
         let is_hydrating = ZCG.with(|g| g.borrow().hydrate_hit.is_some());
@@ -1945,7 +1965,7 @@ fn opcache_compile_hook(
 
     let dirs = Directives::current(vm);
     if !ACCEL_STARTUP_OK.load(Ordering::Acquire) || !dirs.enable || !dirs.for_sapi {
-        return vm.compile_source_default(src, filename, false, skip_shebang);
+        return vm.compile_source_unoptimized(src, filename, skip_shebang);
     }
 
     let (accel_enabled, request_time, root_hash) = ZCG.with(|g| {
@@ -1956,7 +1976,7 @@ fn opcache_compile_hook(
 
     // Uncacheable stream wrappers bypass opcache.
     if matches!(stream_path_kind(filename.as_bytes()), Some(false)) {
-        return vm.compile_source_default(src, filename, false, skip_shebang);
+        return vm.compile_source_unoptimized(src, filename, skip_shebang);
     }
 
     let missed = ZCG.with(|g| {
@@ -2052,7 +2072,7 @@ fn opcache_compile_hook(
                 shm.count_blacklist_miss();
             }
         }
-        return vm.compile_source_default(src, filename, false, skip_shebang);
+        return vm.compile_source_unoptimized(src, filename, skip_shebang);
     }
 
     // Timestamp, file_update_protection, and max_file_size checks
@@ -2064,11 +2084,11 @@ fn opcache_compile_hook(
                 None => script_timestamp(&realpath),
             };
             let Some(mtime) = mtime else {
-                return vm.compile_source_default(src, filename, false, skip_shebang);
+                return vm.compile_source_unoptimized(src, filename, skip_shebang);
             };
             if dirs.file_update_protection > 0 && request_time - dirs.file_update_protection < mtime
             {
-                return vm.compile_source_default(src, filename, false, skip_shebang);
+                return vm.compile_source_unoptimized(src, filename, skip_shebang);
             }
             if dirs.max_file_size > 0
                 && src.len() > usize::try_from(dirs.max_file_size).unwrap_or(usize::MAX)
@@ -2078,7 +2098,7 @@ fn opcache_compile_hook(
                         shm.count_blacklist_miss();
                     }
                 }
-                return vm.compile_source_default(src, filename, false, skip_shebang);
+                return vm.compile_source_unoptimized(src, filename, skip_shebang);
             }
             mtime
         } else {
@@ -2150,7 +2170,7 @@ fn compile_for_file_cache_only(
         None => return vm.compile_source_default(src, filename, false, skip_shebang),
     };
     if dirs.file_update_protection > 0 && request_time - dirs.file_update_protection < mtime {
-        return vm.compile_source_default(src, filename, false, skip_shebang);
+        return vm.compile_source_unoptimized(src, filename, skip_shebang);
     }
     let res = vm.with_ignore_other_files(|vm| {
         vm.compile_source_default(src, filename, false, skip_shebang)
@@ -2948,7 +2968,7 @@ fn opcache_get_configuration(vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
     );
     dirs.make_mut().insert(
         ZStr::from("opcache.memory_consumption"),
-        Value::Int(vm.ini_long("opcache.memory_consumption") * 1024 * 1024),
+        Value::Int(ini_atoi(vm, "opcache.memory_consumption").saturating_mul(1024 * 1024)),
     );
     dirs.make_mut().insert(
         ZStr::from("opcache.interned_strings_buffer"),
@@ -2956,7 +2976,7 @@ fn opcache_get_configuration(vm: &mut Vm, _a: &mut Args) -> VmResult<Value> {
     );
     dirs.make_mut().insert(
         ZStr::from("opcache.max_accelerated_files"),
-        Value::Int(vm.ini_long("opcache.max_accelerated_files")),
+        Value::Int(ini_atoi(vm, "opcache.max_accelerated_files")),
     );
     dirs.make_mut().insert(
         ZStr::from("opcache.max_wasted_percentage"),

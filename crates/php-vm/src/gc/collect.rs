@@ -195,7 +195,7 @@ impl Vm {
     /// (see [`super::root_live_value`]).
     fn root_live_temporaries(&self) {
         use crate::vm::ForeachIter;
-        for f in &self.frames {
+        for f in self.walk_frames() {
             for v in f.slots.tmps() {
                 super::root_live_value(v);
             }
@@ -250,52 +250,62 @@ impl Vm {
         // The graph owns no handle: the handles taken here keep the roots
         // alive while it is used (see `graph::Unowned`), and are counted
         // in it as the pass's own.
-        let live = if full {
-            object::live_objects()
-        } else {
-            Vec::new()
-        };
-        let held = Held {
-            roots,
-            refs,
-            extra,
-            self_arrays,
-            live,
-        };
-        let (mut g, root_nodes, self_nodes) = held.graph();
-        let garbage = g.analyze();
-        // `GC_G(visited)`: the nodes `gc_mark_grey` reached in this pass.
-        let visited = g.visited();
-        with_state(|s| s.visited = visited);
-        // `gc_collect_roots`: the live (black) roots leave the buffer, which
-        // is compacted (its last roots move into the holes); the garbage
-        // roots, in their new slot order, come first in the buffer order.
-        let white_objs = with_state(|s| {
-            for &(slot, node) in &root_nodes {
-                if node.is_none_or(|n| g.live(n as usize)) {
-                    s.roots.release(slot);
+        // The graph and the live-object list are the collector's own
+        // bookkeeping, which php-src keeps in the nodes' headers: built and,
+        // when nothing is garbage, freed outside the memory limit and the
+        // peak (`php_memlimit::scratch`).
+        let scanned = php_memlimit::scratch(|| {
+            let live = if full {
+                object::live_objects()
+            } else {
+                Vec::new()
+            };
+            let held = Held {
+                roots,
+                refs,
+                extra,
+                self_arrays,
+                live,
+            };
+            let (mut g, root_nodes, self_nodes) = held.graph();
+            let garbage = g.analyze();
+            // `GC_G(visited)`: the nodes `gc_mark_grey` reached in this pass.
+            let visited = g.visited();
+            with_state(|s| s.visited = visited);
+            // `gc_collect_roots`: the live (black) roots leave the buffer,
+            // which is compacted (its last roots move into the holes); the
+            // garbage roots, in their new slot order, come first in the
+            // buffer order.
+            let white_objs = with_state(|s| {
+                for &(slot, node) in &root_nodes {
+                    if node.is_none_or(|n| g.live(n as usize)) {
+                        s.roots.release(slot);
+                    }
                 }
+                s.roots.compact();
+                s.roots.roots()
+            })
+            .unwrap_or_default();
+            drop(root_nodes);
+            if garbage == 0 {
+                drop(g);
+                drop(held);
+                return (None, garbage);
             }
-            s.roots.compact();
-            s.roots.roots()
-        })
-        .unwrap_or_default();
-        drop(root_nodes);
-        let white: Vec<(usize, u32)> = white_objs
-            .iter()
-            .filter_map(|(slot, o)| g.intern_obj(o).map(|x| (*slot, x)))
-            .collect();
-        drop(white_objs);
+            let white: Vec<(usize, u32)> = white_objs
+                .iter()
+                .filter_map(|(slot, o)| g.intern_obj(o).map(|x| (*slot, x)))
+                .collect();
+            (Some((held, g, self_nodes, white)), garbage)
+        });
         let mut res = PassResult {
-            ran: had_roots || garbage > 0,
+            ran: had_roots || scanned.1 > 0,
             counted: had_roots,
             ..PassResult::default()
         };
-        if garbage == 0 {
-            drop(g);
-            drop(held);
+        let (Some((held, mut g, self_nodes, white)), garbage) = scanned else {
             return Ok(res);
-        }
+        };
         // Nodes and leaf arrays: the ids of the destructor phase's tables.
         let n = g.ids();
         // One pass for the count (leaf arrays without a node included)
@@ -317,7 +327,7 @@ impl Vm {
                 garbage_slots += counted + leaves;
                 if let Some(d) = node.data() {
                     if d.flags.get() & oflags::PROPS_TABLE != 0
-                        || d.dynamic.try_borrow().is_ok_and(|t| t.is_some())
+                        || d.dynamic().try_borrow().is_ok_and(|t| t.is_some())
                     {
                         garbage_slots += 1;
                     }
@@ -554,12 +564,12 @@ fn clear_object(d: &ObjectData, trash: &mut Vec<Value>, states: &mut Vec<Box<dyn
     if let Ok(mut slots) = d.slots.try_borrow_mut() {
         trash.extend(slots.iter_mut().filter_map(Option::take));
     }
-    if let Ok(mut dynamic) = d.dynamic.try_borrow_mut() {
+    if let Ok(mut dynamic) = d.dynamic().try_borrow_mut() {
         if let Some(t) = dynamic.take() {
             trash.push(Value::Array(php_runtime::ZArray::from_table(*t)));
         }
     }
-    if let Ok(mut state) = d.internal.try_borrow_mut() {
+    if let Ok(mut state) = d.internal().try_borrow_mut() {
         if state.as_ref().is_some_and(|s| is_traversed(&**s)) {
             states.extend(state.take());
         }

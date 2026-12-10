@@ -54,7 +54,7 @@ thread_local! {
 /// Whether `func` is user code declaring static variables (`static $x`).
 #[inline]
 fn has_statics(func: &Func) -> bool {
-    matches!(func, Func::User(u) if u.code.num_statics != 0)
+    matches!(func, Func::User(u) if u.num_statics() != 0)
 }
 
 /// The static-variable store of a new closure of `func`: `slots` in a
@@ -127,15 +127,15 @@ impl Vm {
             self.closure_cls = self.classes.get(&b"closure"[..]).cloned();
         }
         let cls = self.closure_class().expect("Closure class");
-        let o = object::new_object(cls, Vec::new());
-        object::set_internal(&o, data);
-        o
+        // The data in the object's own block (`zend_closure`): one
+        // allocation, not the object, its extra part and a box.
+        object::new_native_object(cls, data, true)
     }
 
     /// Creates a closure for a declared function in the current frame.
     pub(crate) fn make_closure(&mut self, f: &Rc<UserFunction>) -> VmResult<Value> {
-        let mut vars = Vec::with_capacity(f.uses.len());
-        for u in &f.uses {
+        let mut vars = Vec::with_capacity(f.uses().len());
+        for u in f.uses() {
             if u.by_ref {
                 let fr = self.frame_mut();
                 let idx = u.parent_cv as usize;
@@ -184,8 +184,8 @@ impl Vm {
         // static variables never uses its function's static slots, so slot 0
         // holds the cached object.
         let cacheable = is_static
-            && f.uses.is_empty()
-            && f.code.num_statics == 0
+            && f.uses().is_empty()
+            && f.num_statics() == 0
             && fr.kind() == FrameKind::Function;
         let cached = if cacheable {
             f.statics.borrow().first().cloned().flatten()
@@ -218,7 +218,7 @@ impl Vm {
         if cacheable && cached.is_none() {
             // Static variables set without a run: cleared with the code's
             // caches only when marked (`Code::was_used`).
-            f.code.mark_used();
+            f.code().mark_used();
             let mut st = f.statics.borrow_mut();
             if st.is_empty() {
                 st.push(Some(PhpRef::new(Value::Object(o.clone()))));
@@ -479,11 +479,7 @@ impl Vm {
         let Some(f) = self.frames.get_mut(frame) else {
             return;
         };
-        let internal = object::data(c).internal.borrow();
-        let Some(d) = internal
-            .as_ref()
-            .and_then(|x| x.downcast_ref::<ClosureData>())
-        else {
+        let Some(d) = object::internal_ref::<ClosureData>(object::data(c)) else {
             return;
         };
         if f.this().is_none() && d.this.is_some() {
@@ -542,7 +538,7 @@ impl Vm {
         }
         if self.frame().statics().is_none() {
             if let Some(uf) = self.frame().ufunc().cloned() {
-                uf.code.mark_used();
+                uf.code().mark_used();
                 return put(&mut uf.statics.borrow_mut(), idx as usize, v);
             }
         }
@@ -722,7 +718,7 @@ fn same_class(a: Option<&Rc<Class>>, b: Option<&Rc<Class>>) -> bool {
 /// `ZEND_ACC_USES_THIS`: whether a user function reads `$this`.
 fn uses_this(f: &Func) -> bool {
     let Func::User(u) = f else { return false };
-    u.code.ops.iter().any(|op| {
+    u.code().ops.iter().any(|op| {
         matches!(
             op,
             Op::FetchThis { .. }
@@ -732,7 +728,7 @@ fn uses_this(f: &Func) -> bool {
                 }
         )
     }) || u
-        .code
+        .code()
         .places
         .iter()
         .any(|p| matches!(p.base, PlaceBase::This))
@@ -940,7 +936,7 @@ fn closure_debug_table(d: &ClosureData) -> HashTable {
     } else {
         t.insert(str_key("name"), Value::Str(d.func.name().clone()));
         if let Func::User(u) = &d.func {
-            t.insert(str_key("file"), Value::Str(u.code.filename.clone()));
+            t.insert(str_key("file"), Value::Str(u.code().filename.clone()));
             t.insert(str_key("line"), Value::Int(i64::from(u.line_start)));
         }
     }
@@ -949,7 +945,7 @@ fn closure_debug_table(d: &ClosureData) -> HashTable {
         if !d.fake {
             for (cv, v) in &d.vars {
                 let n = u
-                    .code
+                    .code()
                     .cv_names
                     .get(*cv as usize)
                     .cloned()
@@ -1007,8 +1003,8 @@ fn closure_debug_table(d: &ClosureData) -> HashTable {
 /// table (`op_array->static_variables`). Constant initializers are known at
 /// compile time; others start as `null`.
 fn static_var_names(u: &UserFunction) -> Vec<(u32, ZStr, Value)> {
-    u.code
-        .static_vars
+    u.code()
+        .static_vars()
         .iter()
         .zip(0u32..)
         .map(|(d, idx)| (idx, d.name.clone(), d.init.clone().unwrap_or_default()))
@@ -1048,7 +1044,7 @@ pub(crate) fn register(vm: &mut Vm) {
         // Declared `callable`, but checked by the handler (zpp `Z_PARAM_ZVAL`)
         // to report "Failed to create closure from callable".
         .method(
-            "fromCallable(mixed $callback): Closure",
+            "fromCallable(@unchecked callable $callback): Closure",
             flags::PUBLIC | flags::STATIC,
             closure_from_callable,
         )

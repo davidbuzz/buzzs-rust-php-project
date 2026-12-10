@@ -1,0 +1,26 @@
+0 10001 NULL 16
+1 10001 NULL 16
+2 10001 NULL 16
+3 10001 NULL 16
+float(3)
+int(32)
+0
+TypeError: Status::__construct(): Argument #4 ($roots) must be of type int, string given, called in t.php on line 22
+2
+7 HI
+8 8I
+11 89
+7811 1,2,3,4,5,6,7,8,9,10,11
+7 HI
+8 8I
+11 89
+7811 1,2,3,4,5,6,7,8,9,10,11
+7 HI
+8 8I
+11 89
+7811 1,2,3,4,5,6,7,8,9,10,11
+ok 0
+ok 1
+h=2
+h=3
+Too few arguments to function Thrower::__construct(), 7 passed in t.php on line 49 and exactly 8 expected

@@ -293,7 +293,7 @@ impl Vm {
             let size = self.frame().code().literals.len().max(slot + 1);
             let mut cache = self.frame().code().fcall_cache.borrow_mut();
             if cache.len() <= slot {
-                crate::rtcache::grow_slots(&mut cache, size, || None);
+                crate::rtcache::grow_box(&mut cache, size, || None);
             }
             cache[slot] = Some(crate::opcode::CachedFunc::new(&func));
         }
@@ -331,7 +331,7 @@ impl Vm {
         let size = (code.literals.len() + code.ops.len()).max(slot + 1);
         let mut cache = code.fcall_cache.borrow_mut();
         if cache.len() <= slot {
-            crate::rtcache::grow_slots(&mut cache, size, || None);
+            crate::rtcache::grow_box(&mut cache, size, || None);
         }
         cache[slot] = Some(crate::opcode::CachedFunc::new(func));
     }
@@ -359,7 +359,7 @@ impl Vm {
         let size = (code.literals.len() + code.ops.len()).max(slot + 1);
         let mut cache = code.fcall_cache.borrow_mut();
         if cache.len() <= slot {
-            crate::rtcache::grow_slots(&mut cache, size, || None);
+            crate::rtcache::grow_box(&mut cache, size, || None);
         }
         cache[slot] = Some(crate::opcode::CachedFunc::new_static(func, scope, called));
     }
@@ -710,7 +710,7 @@ impl Vm {
         let mut cache = f.code().method_cache.borrow_mut();
         if cache.len() <= slot {
             let size = f.code().ops.len().max(slot + 1);
-            crate::rtcache::grow_slots(&mut cache, size, || None);
+            crate::rtcache::grow_box(&mut cache, size, || None);
         }
         // The entry of another class this one replaces becomes the site's
         // second entry ([`method_entry_hit`]).
@@ -718,7 +718,7 @@ impl Vm {
             if old.class_addr != cls_addr {
                 let second = second_method_slot(f.code(), slot);
                 if cache.len() <= second {
-                    crate::rtcache::grow_slots(&mut cache, second + 1, || None);
+                    crate::rtcache::grow_box(&mut cache, second + 1, || None);
                 }
                 cache[second] = Some(old);
             }
@@ -837,7 +837,7 @@ impl Vm {
                 let mut cache = self.frame().code().method_cache.borrow_mut();
                 if cache.len() <= slot {
                     let size = self.frame().code().ops.len().max(slot + 1);
-                    crate::rtcache::grow_slots(&mut cache, size, || None);
+                    crate::rtcache::grow_box(&mut cache, size, || None);
                 }
                 cache[slot] = Some(entry);
                 drop(cache);
@@ -880,7 +880,7 @@ impl Vm {
             let mut cache = self.frame().code().method_cache.borrow_mut();
             if cache.len() <= slot {
                 let size = self.frame().code().ops.len().max(slot + 1);
-                crate::rtcache::grow_slots(&mut cache, size, || None);
+                crate::rtcache::grow_box(&mut cache, size, || None);
             }
             cache[slot] = Some(entry);
         }
@@ -1119,15 +1119,11 @@ impl Vm {
     ) -> VmResult<PendingCall> {
         let scope = self.scope();
         let this = self
-            .frames
-            .iter()
-            .rev()
+            .walk_frames()
             .find(|f| f.kind() != FrameKind::Builtin)
             .and_then(|f| f.this().cloned());
         let cur_called = self
-            .frames
-            .iter()
-            .rev()
+            .walk_frames()
             .find(|f| f.kind() != FrameKind::Builtin)
             .and_then(|f| f.called().cloned());
         let lc = if name.as_bytes().iter().any(u8::is_ascii_uppercase) {
@@ -1328,7 +1324,7 @@ impl Vm {
         };
         if cache.len() <= slot {
             let size = f.code().ops.len();
-            crate::rtcache::grow_slots(&mut cache, size, || None);
+            crate::rtcache::grow_box(&mut cache, size, || None);
         }
         cache[slot] = Some(entry);
     }
@@ -2384,8 +2380,7 @@ impl Vm {
             return false;
         }
         let live = self.frames.len();
-        // `push_user_call`'s stack-depth backstop is the general path's.
-        if live == 0 || live > 50_000 {
+        if live == 0 {
             return false;
         }
         let (spare_args, closure) = {
@@ -2412,7 +2407,7 @@ impl Vm {
                     crate::func::CallShape::UNTYPED | crate::func::CallShape::TYPED
                 ) && uf.flags & (flags::VARIADIC | flags::RETURN_REF | flags::GENERATOR) == 0;
             debug_assert!(call.inline_args[n..].iter().all(Option::is_none));
-            let code = &uf.code;
+            let code = &uf.code();
             let same_func = frame.ufn_addr() == Rc::as_ptr(uf) as usize;
             // `FrameStack::push_in_place`; nothing to ready in a frame the
             // direct return of a call of this same function released
@@ -2457,7 +2452,9 @@ impl Vm {
             // (`push_user_call`'s layout, as `calls::enter` leaves it);
             // every other argument has its parameter (`simple_ucall`).
             let bound = if uf.flags & flags::VARIADIC == 0 {
-                n
+                // (More arguments than parameters: the extras as a
+                // variadic call's, below.)
+                n.min(uf.params.len())
             } else {
                 n.min(uf.params.len().saturating_sub(1))
             };
@@ -2641,7 +2638,7 @@ impl Vm {
             if uf.flags & (flags::RETURN_REF | flags::GENERATOR) != 0 {
                 return None;
             }
-            let rt = uf.return_type.as_ref();
+            let rt = uf.return_type.as_deref();
             // A value its declared return type does not take as it is
             // (`return_accepts`) is left to `return_generic`: coercion
             // rules may rewrite it (int 3 returned from a `: string`
@@ -2676,14 +2673,27 @@ impl Vm {
             // unused (`Vm::op_return_raw` runs it in this frame). A
             // literal is copied (a shared, immutable value). These were
             // `return_generic`'s cases: a second run of every test above.
+            // In the frame's class context (`self`, `parent`, `static`),
+            // as `return_plain` tests it: a method returning `$this` or
+            // `new static` from a `: static` function was `return_generic`'s
+            // (~370 instructions a return).
+            let crate::vm::ReturnParts {
+                scope: in_scope,
+                called: late_bound,
+                slots,
+                code,
+                ..
+            } = frame.return_parts_mut();
+            let accepts =
+                |v: &Value| return_accepts_in(rt, v, in_scope.as_ref(), late_bound.as_ref());
             let src: Result<&mut Value, Value> = match val {
                 Operand::Cv(cv) => {
-                    let Some(slot) = frame.slots.cvs_mut().get_mut(cv as usize) else {
+                    let Some(slot) = slots.cvs_mut().get_mut(cv as usize) else {
                         return self.return_generic::<false>(val, base, ip);
                     };
                     match slot.get() {
                         Some(v) if returns_directly(v) => {
-                            if rt.is_some() && !return_accepts(rt, v) {
+                            if rt.is_some() && !accepts(v) {
                                 return self.return_generic::<false>(val, base, ip);
                             }
                             Ok(slot.as_mut().as_mut()?)
@@ -2692,20 +2702,20 @@ impl Vm {
                         // handles' own `clone`), where `Value::clone` is an
                         // out-of-line call dispatching on the tag again.
                         Some(v @ Value::Array(a)) => {
-                            if rt.is_some() && !return_accepts(rt, v) {
+                            if rt.is_some() && !accepts(v) {
                                 return self.return_generic::<false>(val, base, ip);
                             }
                             Err(Value::Array(a.clone()))
                         }
                         Some(v @ Value::Object(o)) => {
-                            if rt.is_some() && !return_accepts(rt, v) {
+                            if rt.is_some() && !accepts(v) {
                                 return self.return_generic::<false>(val, base, ip);
                             }
                             Err(Value::Object(o.clone()))
                         }
                         Some(Value::Reference(r)) => {
                             let v = r.get();
-                            if rt.is_some() && !return_accepts(rt, &v) {
+                            if rt.is_some() && !accepts(&v) {
                                 return self.return_generic::<false>(val, base, ip);
                             }
                             Err(v)
@@ -2713,20 +2723,20 @@ impl Vm {
                         _ => return self.return_generic::<false>(val, base, ip),
                     }
                 }
-                Operand::Tmp(t) => match frame.slots.tmps_mut().get_mut(t as usize) {
+                Operand::Tmp(t) => match slots.tmps_mut().get_mut(t as usize) {
                     Some(slot)
                         if !matches!(slot, Value::Reference(_))
                             && (dst.is_some() || !may_destruct(slot))
-                            && (rt.is_none() || return_accepts(rt, slot)) =>
+                            && (rt.is_none() || accepts(slot)) =>
                     {
                         Ok(slot)
                     }
                     _ => return self.return_generic::<false>(val, base, ip),
                 },
-                Operand::Lit(l) => match frame.code().literals.get(l as usize) {
+                Operand::Lit(l) => match code.literals.get(l as usize) {
                     Some(lit)
                         if !matches!(lit, Value::Reference(_))
-                            && (rt.is_none() || return_accepts(rt, lit)) =>
+                            && (rt.is_none() || accepts(lit)) =>
                     {
                         Err(clone_value(lit))
                     }
@@ -2883,7 +2893,7 @@ impl Vm {
             slots,
             code,
         } = frame.return_parts_mut();
-        let rt = crate::vm::ufn_of(func, ufn).and_then(|u| u.return_type.as_ref());
+        let rt = crate::vm::ufn_of(func, ufn).and_then(|u| u.return_type.as_deref());
         // (The scopes are read only for a declared type.)
         let takes = |v: &Value| {
             rt.is_none() || return_accepts_in(rt, v, in_scope.as_ref(), late_bound.as_ref())
@@ -2924,6 +2934,23 @@ impl Vm {
                     // Unused: the value stays in its variable, released
                     // with the frame's.
                     (Some(v), None) if !matches!(v, Value::Reference(_)) && takes(v) => {}
+                    // A variable bound by reference (`global $x; return
+                    // $x;`, a `static`, a `&` parameter): its value copied
+                    // out of the reference (`ZVAL_COPY_DEREF`), which
+                    // stays in the variable, released with the frame's.
+                    (Some(Value::Reference(r)), d) => {
+                        let Some(inner) = r.try_borrow() else {
+                            return false;
+                        };
+                        if matches!(&*inner, Value::Reference(_)) || !takes(&inner) {
+                            return false;
+                        }
+                        if let Some(d) = d {
+                            let copy = clone_value(&inner);
+                            drop(inner);
+                            std::mem::forget(std::mem::replace(d, copy));
+                        }
+                    }
                     _ => return false,
                 }
             }
@@ -2945,7 +2972,7 @@ impl Vm {
         // `SAVE_OPLINE()`: the release below may report this line.
         frame.set_ip(ip);
         frame.release_plain(caller.this());
-        self.frames.pop_cleared_top();
+        self.frames.pop_cleared_at(fidx);
         true
     }
 
@@ -3029,7 +3056,7 @@ impl Vm {
             if uf.flags & (flags::RETURN_REF | flags::GENERATOR) != 0 {
                 return None;
             }
-            let rt = uf.return_type.as_ref();
+            let rt = uf.return_type.as_deref();
             let (scope, late) = (scope.as_ref(), called.as_ref());
             // `return_accepts` is inline: the closure it replaces was an
             // out-of-line call per return.
@@ -3279,7 +3306,7 @@ impl Vm {
     /// `zend_nodiscard_function`.
     pub(crate) fn check_nodiscard_call(&mut self, call: &PendingCall) -> VmResult<()> {
         let (attrs, code) = match &call.func {
-            Func::User(uf) => (uf.attributes.clone(), crate::errors::level::USER_WARNING),
+            Func::User(uf) => (uf.attributes().to_vec(), crate::errors::level::USER_WARNING),
             Func::Builtin(b) => {
                 // Stub attributes (`zend_add_function_attribute`), keyed
                 // like `builtin_key`: lowercase `name` or `class::method`.
@@ -3362,7 +3389,7 @@ impl Vm {
             let (suffix, scope, code) = match &call.func {
                 Func::User(uf) => {
                     let scope = call.scope.clone();
-                    let suffix = self.deprecation_suffix(&uf.attributes, scope.as_ref())?;
+                    let suffix = self.deprecation_suffix(&uf.attributes(), scope.as_ref())?;
                     (suffix, scope, crate::errors::level::USER_DEPRECATED)
                 }
                 Func::Builtin(b) => {
@@ -3412,21 +3439,11 @@ impl Vm {
     /// `uf` is the user function `call.func` holds.
     pub(crate) fn push_user_call(
         &mut self,
-        mut call: PendingCall,
+        call: PendingCall,
         ret: RetTarget,
         caller_strict: bool,
         from_internal: bool,
     ) -> VmResult<()> {
-        if self.frames.len() > 50_000 {
-            // A backstop like `execute`'s nesting limit: php-src would have
-            // hit its native stack limit by now, so the error is
-            // `zend_call_stack_size_error()`'s. The error object is created
-            // before the arguments are released (object handle reuse is
-            // observable); the rest of the call goes with it, in order.
-            let e = crate::builtins::dump::stack_size_error(self);
-            self.put_arg_vec(std::mem::take(&mut call.args));
-            return Err(e);
-        }
         let PendingCall {
             func,
             this,
@@ -3453,8 +3470,8 @@ impl Vm {
         // static variables the call never reads it, and a cached `static`
         // closure object sits in it.
         if !uf.is_generator()
-            && uf.code.num_statics == 0
-            && uf.code.num_finally == 0
+            && uf.code().num_statics == 0
+            && uf.code().num_finally == 0
             && named.is_empty()
             && !self.has_observers()
             && magic_name.is_none()
@@ -3475,7 +3492,7 @@ impl Vm {
             if args.capacity() > 0 {
                 self.put_arg_vec(args);
             }
-            let idx = self.frames.push_in_place(&uf.code, FrameKind::Function);
+            let idx = self.frames.push_in_place(uf.code(), FrameKind::Function);
             let f = &mut self.frames[idx];
             *f.this_mut() = this;
             *f.scope_mut() = scope;
@@ -3496,7 +3513,7 @@ impl Vm {
 
             let mut first_op = 0;
             for i in 0..passed_argc {
-                match uf.code.ops.get(first_op) {
+                match uf.code().ops.get(first_op) {
                     Some(Op::Recv { n, .. }) if *n as usize == i => first_op += 1,
                     Some(Op::RecvInit { n, skip, .. }) if *n as usize == i => {
                         first_op = *skip as usize;
@@ -3517,7 +3534,7 @@ impl Vm {
         }
 
         let is_generator = uf.is_generator();
-        let idx = self.frames.push_in_place(&uf.code, FrameKind::Function);
+        let idx = self.frames.push_in_place(uf.code(), FrameKind::Function);
         let spare_args = {
             let f = &mut self.frames[idx];
             *f.this_mut() = this;
@@ -3618,7 +3635,8 @@ impl Vm {
             && self.frames[idx].magic_name().is_some()
             && closure.is_none()
         {
-            self.trampoline_entry = Some(idx);
+            // (A chain index: the backtrace compares it with its own.)
+            self.trampoline_entry = Some(self.chain_base() + idx);
         }
         if let Some(c) = closure {
             self.bind_closure_vars(idx, &c);
@@ -3744,7 +3762,9 @@ impl Vm {
                     return prefer && !matches!(v, Value::Reference(_));
                 }
             }
-            crate::func::accepted_param(v, table.get(i).copied().unwrap_or(last), &b, i)
+            let bits = table.get(i).copied().unwrap_or(last);
+            crate::func::accepted_param(v, bits, &b, i)
+                || (bits & crate::types::mask::CALLABLE != 0 && names_function(&self.functions, v))
         });
         if !taken {
             return None;
@@ -3877,6 +3897,20 @@ impl Vm {
         }
         let class = (b.flags & flags::FRAMELESS) >> flags::FRAMELESS_SHIFT;
         if class != 0 && crate::special::frameless_values(class, args) {
+            // A one-argument frameless function its handler need not run
+            // for (`array_map('strtoupper', ...)`: ~1,270 instructions a
+            // callback through the framed call, ~150 so): the value the
+            // frameless call op gives (`special::frameless_inline`).
+            if n == 1 {
+                let res = crate::special::frameless_inline(b.name.as_bytes(), class, args.first());
+                if let Some(res) = res {
+                    if let Err(e) = self.check_interrupt() {
+                        return Some(Err(e));
+                    }
+                    args[0] = Value::Null;
+                    return Some(Ok(res));
+                }
+            }
             return None;
         }
         let table = b.accepts();
@@ -3955,6 +3989,9 @@ impl Vm {
         args.func = Some(Rc::clone(b));
         crate::callstats::note_native(b.name.as_bytes());
         let mut r = (b.handler)(self, &mut args);
+        if php_memlimit::is_pending() {
+            r = self.oom_after_builtin(r);
+        }
         if r.is_ok() {
             if let Err(e) = self.check_interrupt() {
                 r = Err(e);
@@ -4109,6 +4146,9 @@ impl Vm {
         hargs.func = Some(Rc::clone(b));
         crate::callstats::note_native(b.name.as_bytes());
         let mut r = (b.handler)(self, &mut hargs);
+        if php_memlimit::is_pending() {
+            r = self.oom_after_builtin(r);
+        }
         if r.is_ok() {
             if let Err(e) = self.check_interrupt() {
                 r = Err(e);
@@ -4849,8 +4889,39 @@ impl Vm {
                             );
                             return self.builtin_arg_error(depth, e);
                         }
-                        values.push(self.builtin_default(b, i).unwrap_or_default());
-                        passed.push(false);
+                        // `zend_handle_undef_args()`: a parameter a named
+                        // argument skips gets its arginfo default and counts
+                        // as passed (`fputcsv(..., eol: ...)` has an
+                        // `$escape`); one without a known default cannot be
+                        // skipped. A default the function applies itself
+                        // (an enum case, `X::class`) stays unpassed.
+                        let d = self.builtin_default(b, i);
+                        if d.is_none() {
+                            if let Some(p) = b.params.get(i).filter(|p| {
+                                p.default_text
+                                    .as_deref()
+                                    .is_none_or(|t| t.trim() == "UNKNOWN")
+                            }) {
+                                let pname = p.name.to_string_lossy();
+                                let shown = fname(self);
+                                // A parameter declared without a default is a
+                                // required one (`zend_missing_arg_error`).
+                                let msg = if p.default_text.is_none()
+                                    || p.promote & crate::opcode::SELF_COUNTED != 0
+                                {
+                                    format!("{shown}(): Argument #{} (${pname}) not passed", i + 1)
+                                } else {
+                                    format!(
+                                        "{shown}(): Argument #{} (${pname}) must be passed explicitly, because the default value is not known",
+                                        i + 1
+                                    )
+                                };
+                                let e = self.make_throw("ArgumentCountError", &msg);
+                                return self.builtin_arg_error(depth, e);
+                            }
+                        }
+                        passed.push(d.is_some());
+                        values.push(d.unwrap_or_default());
                     }
                 }
             }
@@ -4942,6 +5013,9 @@ impl Vm {
         let mut r = (b.handler)(self, &mut args);
         r = self.flush_typed_arg_writes(r);
         self.observer_internal(depth - 1, Some(&r));
+        if php_memlimit::is_pending() {
+            r = self.oom_after_builtin(r);
+        }
         // Blocking builtins (sleep, stream reads) return to a pending
         // interrupt.
         if r.is_ok() {
@@ -4991,6 +5065,26 @@ impl Vm {
         r
     }
 
+    /// A `memory_limit` violation the builtin just ran into, raised while
+    /// its frame is still the current one: `ZEND_VM_FCALL_INTERRUPT_CHECK(call)`
+    /// after the handler (`zend_fcall_interrupt` ->
+    /// `zend_handle_delayed_oom`), so the fatal error's trace starts with
+    /// the builtin and its arguments (`#0 t.php(2): str_repeat('x', 100)`).
+    #[cold]
+    #[inline(never)]
+    fn oom_after_builtin(&mut self, r: VmResult<Value>) -> VmResult<Value> {
+        // Outside a script (request start-up parses the input through
+        // natives, with no frame below theirs), the violation stays
+        // pending for the VM to raise where the request fails.
+        if !self.executor_active || self.frames.len() < 2 {
+            return r;
+        }
+        match self.raise_pending_oom() {
+            Ok(()) => r,
+            Err(e) => Err(e),
+        }
+    }
+
     /// The zpp of builtin argument `i` (`v`) whose value does not already
     /// have an accepted type: callable checks, weak-mode coercion and the
     /// `TypeError`. Out of line: the common call has accepted types only.
@@ -5014,6 +5108,9 @@ impl Vm {
             &b.params[nparams - 1]
         };
         let Some(ty) = &p.ty else { return Ok(()) };
+        // `@zpp-object`: parsed as `object`, whatever classes arginfo names.
+        let widened = p.zpp_object_type();
+        let ty = widened.as_ref().unwrap_or(ty);
         let ctx = TypeCtx {
             scope: call.scope.as_ref(),
             called: call.called.as_ref(),
@@ -5195,6 +5292,14 @@ impl Vm {
             let Some(cls) = self.find_class(&text.as_bytes()[..p]) else {
                 return DefaultResolution::Varying(None);
             };
+            // An enum case (`round()`'s `RoundingMode::HalfAwayFromZero`)
+            // is an object, made the first time it is read: the function
+            // applies such a default itself, as php-src's leaves an
+            // omitted argument unset, so that no case object (and object
+            // number) is made for a call that does not name one.
+            if cls.is_enum() {
+                return DefaultResolution::Absent;
+            }
             let v = self
                 .class_constant(&cls, &ZStr::from(&text.as_bytes()[p + 2..]))
                 .ok();
@@ -5373,7 +5478,7 @@ impl Vm {
             n + 1,
             given_type(v)
         );
-        let through_call_user_func = self.frames.iter().rev().nth(1).is_some_and(|caller| {
+        let through_call_user_func = self.walk_frames().nth(1).is_some_and(|caller| {
             caller.builtin_name().is_none()
                 && caller.func_ref().as_ref().is_some_and(|func| {
                     let name = func.name();
@@ -5395,9 +5500,7 @@ impl Vm {
             && self.frames.len() >= 2
         {
             let caller = self
-                .frames
-                .iter()
-                .rev()
+                .walk_frames()
                 .skip(1)
                 .find(|f| f.kind() != FrameKind::Builtin);
             if let Some(caller) = caller {
@@ -5551,7 +5654,8 @@ impl Vm {
     /// file and line, so argument errors report it as the caller.
     #[cold]
     fn attribute_caller_site(&self) -> Option<(ZStr, u32)> {
-        let caller = self.frames.len().checked_sub(2)?;
+        // (A chain index, as the sites record.)
+        let caller = self.chain_len().checked_sub(2)?;
         self.attribute_call_sites
             .iter()
             .rev()
@@ -5581,12 +5685,10 @@ impl Vm {
         let exact = uf.required as usize == declared;
         let mut msg = format!("Too few arguments to function {fname}(), {passed} passed");
         let caller = self
-            .frames
-            .iter()
-            .rev()
+            .walk_frames()
             .skip(1)
             .find(|caller| caller.kind() != FrameKind::Builtin);
-        let through_call_user_func = self.frames.iter().rev().nth(1).is_some_and(|caller| {
+        let through_call_user_func = self.walk_frames().nth(1).is_some_and(|caller| {
             caller.builtin_name().is_none()
                 && caller.func_ref().as_ref().is_some_and(|func| {
                     let name = func.name();
@@ -5747,7 +5849,7 @@ impl Vm {
         let Some(uf) = self.frame().ufunc().cloned() else {
             return Ok(v.unwrap_or_default());
         };
-        let Some(rt) = uf.return_type.as_ref() else {
+        let Some(rt) = uf.return_type.as_deref() else {
             return Ok(v.unwrap_or_default());
         };
         if uf.is_generator() {
@@ -6187,6 +6289,42 @@ impl Vm {
         }
     }
 
+    /// The [`PlainClosure`] form of a call template that resolved to a
+    /// plain user function (`"f"`, `[$obj, "m"]`, `"C::m"` from
+    /// [`Vm::prepare_call_value`] or [`Vm::resolve_callable`]): what
+    /// [`Vm::call_plain`] calls, as for a closure of such a function.
+    /// `None` for anything [`Vm::call_prepared`] treats specially: a
+    /// builtin, `__call`, a partial application, bound or named arguments,
+    /// a constructor, strict or dynamic calls.
+    ///
+    /// [`Vm::resolve_callable`]: crate::Vm::resolve_callable
+    #[must_use]
+    pub fn plain_of_prepared(call: &PendingCall) -> Option<PlainClosure> {
+        let Func::User(uf) = &call.func else {
+            return None;
+        };
+        if call.magic_name.is_some()
+            || call.pfa.is_some()
+            || call.has_named
+            || call.is_ctor
+            || call.strict
+            || call.dynamic
+            || call.inline_count != 0
+            || !call.args.is_empty()
+            || !call.named.is_empty()
+            || uf.call_shape() <= crate::func::CallShape::NOT_PLAIN
+        {
+            return None;
+        }
+        Some(PlainClosure {
+            uf: Rc::clone(uf),
+            this: call.this.clone(),
+            scope: call.scope.clone(),
+            called: call.called.clone(),
+            closure: call.closure.clone(),
+        })
+    }
+
     /// [`Vm::call_prepared`] of a [`PlainClosure`].
     pub fn call_plain(&mut self, call: &PlainClosure, args: &mut [Value]) -> VmResult<Value> {
         // (The pending call's inline buffer holds six; more take the
@@ -6487,12 +6625,11 @@ impl Vm {
         if self.has_observers()
             || n < uf.required as usize
             || (n > uf.params.len() && !plain)
-            || self.frames.len() > 50_000
             || (!plain
                 && (uf.flags & flags::DEPRECATED != 0
                     || uf.is_generator()
-                    || uf.code.num_statics != 0
-                    || uf.code.num_finally != 0
+                    || uf.code().num_statics != 0
+                    || uf.code().num_finally != 0
                     || uf.params.iter().any(|p| {
                         p.variadic || (p.by_ref && p.ty.as_ref().is_some_and(|t| !t.is_mixed()))
                     })))
@@ -6563,7 +6700,7 @@ impl Vm {
         if n > uf.params.len() {
             return None;
         }
-        let idx = self.frames.push_in_place(&uf.code, FrameKind::Function);
+        let idx = self.frames.push_in_place(uf.code(), FrameKind::Function);
         let frame = &mut self.frames[idx];
         *frame.this_mut() = this.cloned();
         *frame.scope_mut() = scope.cloned();
@@ -6581,7 +6718,7 @@ impl Vm {
         }
         let mut first_op = 0;
         for i in 0..n {
-            match uf.code.ops.get(first_op) {
+            match uf.code().ops.get(first_op) {
                 Some(Op::Recv { n, .. }) if *n as usize == i => first_op += 1,
                 Some(Op::RecvInit { n, skip, .. }) if *n as usize == i => {
                     first_op = *skip as usize;
@@ -6992,9 +7129,9 @@ pub(crate) fn trampoline_name(name: &ZStr) -> ZStr {
 fn simple_ucall(uf: &UserFunction, call: &PendingCall, n: usize) -> bool {
     use crate::func::CallShape;
     let shape = uf.call_shape();
-    // `n <= params.len() <= cv_names.len()` (the shape),
-    // so every argument has its compiled variable, and a trailing variadic
-    // parameter gets none (its `RECV_VARIADIC` collects nothing).
+    // `params.len() <= cv_names.len()` (the shape): every argument up to
+    // the parameters has its compiled variable, a trailing variadic
+    // parameter gets none (its `RECV_VARIADIC` collects the extras).
     if !call.args.is_empty()
         || !call.named.is_empty()
         || call.magic_name.is_some()
@@ -7011,9 +7148,10 @@ fn simple_ucall(uf: &UserFunction, call: &PendingCall, n: usize) -> bool {
         return near_plain(uf, n)
             && (!uf.near_typed() || near_args_accepted(uf, &call.inline_args[..n]));
     }
-    if n > uf.params.len() {
-        return false;
-    }
+    // More arguments than parameters (`func_get_args()` functions): the
+    // extras go to the frame's argument buffer after an empty entry per
+    // parameter (`push_simple_ucall`, the layout `push_user_call` gives
+    // them), released after the compiled variables at the return.
     if shape == CallShape::TYPED {
         // A plain loop: the `Iterator::all` chain it replaces was an
         // out-of-line `try_fold` call per check.
@@ -7083,15 +7221,8 @@ fn variadic_extras(args: &mut Vec<Option<Value>>, extra: &mut [Option<Value>]) {
 }
 
 /// Whether a value is returned as it is from a function with return type
-/// `rt` (`verify_return`'s fast path, [`Vm::return_simple`]): no class
-/// context, so an object is accepted only by a class the type names.
-#[inline(always)]
-#[allow(clippy::inline_always)] // once per return, in three places
-fn return_accepts(rt: Option<&crate::types::TypeDecl>, v: &Value) -> bool {
-    return_accepts_in(rt, v, None, None)
-}
-
-/// [`return_accepts`] in the returning frame's class context: `scope` is
+/// `rt` (`verify_return`'s fast path, [`Vm::return_simple`]), in the
+/// returning frame's class context: `scope` is
 /// its class (`self`, `parent`) and `called` its called class (`static`).
 /// An object is accepted, as `zend_check_type_slow` accepts it, when its
 /// class is `called` or extends or implements it (`: static`), or is an
@@ -7196,18 +7327,12 @@ pub(crate) fn same_callable(a: &Value, b: &Value) -> bool {
     }
 }
 
-/// `v.clone()` with the scalar cases inline: the derived `Clone` of
-/// [`Value`] is an out-of-line call even for an integer.
+/// `v.clone()` (`ZVAL_COPY`, inline: the 16 bytes and one test for a
+/// count to raise).
 #[inline(always)]
 #[allow(clippy::inline_always)] // an argument or result per call
 pub(crate) fn clone_value(v: &Value) -> Value {
-    match v {
-        Value::Null => Value::Null,
-        Value::Bool(b) => Value::Bool(*b),
-        Value::Int(i) => Value::Int(*i),
-        Value::Float(f) => Value::Float(*f),
-        _ => v.clone(),
-    }
+    v.clone()
 }
 
 /// The arguments of a returning native call, about to be dropped
@@ -7355,13 +7480,7 @@ fn push_closure_user_call_in(calls: &mut Vec<PendingCall>, o: &Obj) -> bool {
     if data.class.lc_name.as_bytes() != b"closure" {
         return false;
     }
-    let Ok(internal) = data.internal.try_borrow() else {
-        return false;
-    };
-    let Some(d) = internal
-        .as_ref()
-        .and_then(|x| x.downcast_ref::<crate::closure::ClosureData>())
-    else {
+    let Some(d) = object::internal_ref::<crate::closure::ClosureData>(data) else {
         return false;
     };
     if !matches!(&d.func, Func::User(_)) {
@@ -7978,12 +8097,12 @@ impl MethodCache {
 /// (the compiler's layout). A frame on a shared, mapped store (never a
 /// function frame) is left alone.
 fn init_cvs(uf: &UserFunction, f: &mut Frame) -> usize {
-    let ncv = uf.code.cv_names.len();
-    let ops = &uf.code.ops;
+    let ncv = uf.code().cv_names.len();
+    let ops = &uf.code().ops;
     let mut skipping = true;
     let mut first_op = 0;
     let (slots, args) = f.slots_args_mut();
-    for (i, (arg, p)) in args.iter_mut().zip(&uf.params).enumerate() {
+    for (i, (arg, p)) in args.iter_mut().zip(uf.params.iter()).enumerate() {
         if p.variadic || i == ncv {
             break;
         }
@@ -8049,7 +8168,18 @@ enum DefaultResolution {
 
 /// Finds `::` in a callable string.
 pub(crate) fn find_double_colon(s: &[u8]) -> Option<usize> {
-    s.windows(2).position(|w| w == b"::")
+    // A search for the first `:` (one byte test each), then the byte after
+    // it: the two-byte window compare cost ~6 instructions a byte on every
+    // callback name `call_user_func` and the hooks resolve.
+    let mut from = 0;
+    while let Some(p) = s.get(from..)?.iter().position(|&b| b == b':') {
+        let at = from + p;
+        if s.get(at + 1) == Some(&b':') {
+            return Some(at);
+        }
+        from = at + 1;
+    }
+    None
 }
 
 /// Whether a user function's parameter of type `ty` takes `v` as it is
@@ -8375,17 +8505,19 @@ impl Vm {
         let f = self.frame();
         match cb {
             Value::Str(s) => {
-                let name = s.as_bytes();
-                if let Some(p) = find_double_colon(name) {
-                    self.remember_user_call_static(&name[..p], &name[p + 2..], call);
-                    return;
-                }
-                let name = name.strip_prefix(b"\\").unwrap_or(name);
+                let full = s.as_bytes();
+                let name = full.strip_prefix(b"\\").unwrap_or(full);
+                // A function found by its own name first: such a name has
+                // no `::` (a method's call has a called class), so the
+                // scan for one is only made for the others.
                 if call.this.is_some()
                     || call.scope.is_some()
                     || call.called.is_some()
                     || !call.func.name().as_bytes().eq_ignore_ascii_case(name)
                 {
+                    if let Some(p) = find_double_colon(full) {
+                        self.remember_user_call_static(&full[..p], &full[p + 2..], call);
+                    }
                     return;
                 }
                 let code = &f.code();
@@ -8393,7 +8525,7 @@ impl Vm {
                 let mut cache = code.fcall_cache.borrow_mut();
                 if cache.len() <= slot {
                     let size = (code.literals.len() + code.ops.len()).max(slot + 1);
-                    crate::rtcache::grow_slots(&mut cache, size, || None);
+                    crate::rtcache::grow_box(&mut cache, size, || None);
                 }
                 cache[slot] = Some(crate::opcode::CachedFunc::new(&call.func));
             }
@@ -8448,7 +8580,7 @@ impl Vm {
                 };
                 if cache.len() <= slot {
                     let size = f.code().ops.len().max(slot + 1);
-                    crate::rtcache::grow_slots(&mut cache, size, || None);
+                    crate::rtcache::grow_box(&mut cache, size, || None);
                 }
                 cache[slot] = Some(entry);
             }
@@ -8502,7 +8634,7 @@ impl Vm {
         };
         if cache.len() <= slot {
             let size = f.code().ops.len().max(slot + 1);
-            crate::rtcache::grow_slots(&mut cache, size, || None);
+            crate::rtcache::grow_box(&mut cache, size, || None);
         }
         cache[slot] = Some(entry);
     }
@@ -9082,6 +9214,9 @@ mod fast_builtin_tests {
     /// Expectations from `/usr/bin/php8.5 -n` (`var_dump` of each call).
     #[test]
     fn float_math_matches_the_handlers() {
+        extern "C" {
+            fn asinh(x: f64) -> f64;
+        }
         assert_eq!(float("sqrt", Value::Int(2)), 1.414_213_562_373_095_1);
         assert!(float("sqrt", Value::Int(-1)).is_nan());
         let z = float("sqrt", Value::Float(-0.0));
@@ -9096,9 +9231,13 @@ mod fast_builtin_tests {
         assert_eq!(float("floor", Value::Int(7)), 7.0);
         let c = float("ceil", Value::Float(-0.5));
         assert!(c == 0.0 && c.is_sign_negative());
+        // The handler's result is the C library's (Rust's `f64::asinh`
+        // misses by a bit here; glibc releases differ in the last bit too).
+        // SAFETY: a pure C math function of a double.
+        let libm = unsafe { asinh(0.044_318_560_479_840_056) };
         assert_eq!(
             float("asinh", Value::Float(0.044_318_560_479_840_056)),
-            0.044_304_065_350_020_95
+            libm
         );
         assert_eq!(
             float("deg2rad", Value::Int(90)),
@@ -9512,5 +9651,59 @@ end
 dtor a
 "###;
         assert_eq!(run(src), expected);
+    }
+}
+
+#[cfg(test)]
+mod double_colon_tests {
+    use super::find_double_colon;
+
+    #[test]
+    fn finds_the_first_double_colon() {
+        assert_eq!(find_double_colon(b""), None);
+        assert_eq!(find_double_colon(b":"), None);
+        assert_eq!(find_double_colon(b"a:b:c"), None);
+        assert_eq!(find_double_colon(b"::"), Some(0));
+        assert_eq!(find_double_colon(b"A::b"), Some(1));
+        assert_eq!(find_double_colon(b"a:b::c::d"), Some(3));
+        assert_eq!(find_double_colon(b"abc:"), None);
+        assert_eq!(find_double_colon(b":::"), Some(0));
+    }
+}
+
+/// Whether `v` is a callable `zend_is_callable` resolves without the
+/// calling scope, autoload or a deprecation, so a builtin call can take it
+/// without the generic call's argument check (`array_map('trim', $a)`,
+/// `array_map([$obj, 'm'], $a)`): a lowercase name of a declared function
+/// (no leading backslash), or `[$object, 'method']` of a public method of
+/// the object's class (any case, no `::` in it; not a `Closure`).
+pub(crate) fn names_function(functions: &crate::class::NameMap<Func>, v: &Value) -> bool {
+    match v {
+        Value::Str(s) => {
+            let name = s.as_bytes();
+            name.first().is_some_and(|c| *c != b'\\')
+                && !name.iter().any(u8::is_ascii_uppercase)
+                && functions.get(name).is_some()
+        }
+        Value::Array(a) => {
+            if a.len() != 2 {
+                return false;
+            }
+            let (Some(Value::Object(o)), Some(Value::Str(m))) =
+                (a.get(&ArrayKey::Int(0)), a.get(&ArrayKey::Int(1)))
+            else {
+                return false;
+            };
+            let name = m.as_bytes();
+            let class = crate::object::class_of(o);
+            !name.is_empty()
+                && !name.contains(&b':')
+                && !crate::typecheck::is_closure_class(class)
+                && class.find_method(name).is_some_and(|me| {
+                    me.flags & crate::func::flags::PUBLIC != 0
+                        && me.flags & crate::func::flags::ABSTRACT == 0
+                })
+        }
+        _ => false,
     }
 }

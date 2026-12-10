@@ -218,7 +218,7 @@ fn std_property_count(obj: &Obj) -> usize {
             })
             .count()
     };
-    declared + d.dynamic.borrow().as_deref().map_or(0, HashTable::len)
+    declared + d.dynamic().borrow().as_deref().map_or(0, HashTable::len)
 }
 
 /// Records the table handed out for `obj`.
@@ -289,7 +289,7 @@ fn build_properties(obj: &Obj) -> ZArray {
             }
         }
     }
-    if let Some(dynp) = d.dynamic.borrow().as_deref() {
+    if let Some(dynp) = d.dynamic().borrow().as_deref() {
         for (k, v) in dynp {
             t.push(None, k.clone(), property_value(v));
         }
@@ -371,9 +371,9 @@ pub fn set_std_properties(obj: &Obj, props: &ZArray) {
         }
     }
     drop(slots);
-    let had_dynamic = d.dynamic.borrow().is_some();
+    let had_dynamic = d.dynamic().borrow().is_some();
     if had_dynamic || !dynamic.is_empty() {
-        *d.dynamic.borrow_mut() = Some(Box::new(dynamic));
+        *d.dynamic_w().borrow_mut() = Some(Box::new(dynamic));
     }
     if prop_order(d).is_some() || reordered(&current, props) {
         let order = (!is_default_order(&cls, &order)).then(|| PropOrder::from_keys(order));
@@ -450,7 +450,7 @@ fn set_std_properties_checked(vm: &mut Vm, obj: &Obj, props: &ZArray) -> VmResul
         }) {
             d.slots.borrow_mut()[pi.slot as usize] = Some(value.clone());
         } else {
-            d.dynamic
+            d.dynamic_w()
                 .borrow_mut()
                 .get_or_insert_with(Box::default)
                 .insert(key.clone(), value.clone());
@@ -491,7 +491,7 @@ pub fn has_accessible_property(obj: &Obj, name: &ZStr, scope: Option<&Rc<Class>>
         }
     }
     drop(slots);
-    d.dynamic
+    d.dynamic()
         .borrow()
         .as_ref()
         .is_some_and(|t| t.get_str(name.as_bytes()).is_some())
@@ -817,9 +817,7 @@ impl SplHost for VmHost<'_> {
     fn std_has_property(&mut self, obj: &Obj, name: &ZStr) -> bool {
         let scope = self
             .vm
-            .frames
-            .iter()
-            .rev()
+            .walk_frames()
             .find(|f| f.kind() != FrameKind::Builtin)
             .and_then(|f| f.scope().cloned());
         has_accessible_property(obj, name, scope.as_ref())

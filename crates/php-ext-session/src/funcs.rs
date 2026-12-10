@@ -52,9 +52,9 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     )
     .function_static("session_commit(): bool", session_commit)
     .function_static(
-        "session_set_save_handler($open, $close = UNKNOWN, $read = UNKNOWN, \
-             $write = UNKNOWN, $destroy = UNKNOWN, $gc = UNKNOWN, $create_sid = UNKNOWN, \
-             $validate_sid = UNKNOWN, $update_timestamp = UNKNOWN): bool",
+        "session_set_save_handler($open, $close = UNKNOWN, @unchecked callable $read = UNKNOWN, \
+             @unchecked callable $write = UNKNOWN, @unchecked callable $destroy = UNKNOWN, @unchecked callable $gc = UNKNOWN, @unchecked ?callable $create_sid = null, \
+             @unchecked ?callable $validate_sid = null, @unchecked ?callable $update_timestamp = null): bool",
         session_set_save_handler,
     )
     .function_static(

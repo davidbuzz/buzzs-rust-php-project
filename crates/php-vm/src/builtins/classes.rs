@@ -27,7 +27,7 @@ fn attribute_construct(_vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
 fn incomplete_msg(o: &Obj, what: &str) -> String {
     let d = crate::object::data(o);
     let name = d
-        .dynamic
+        .dynamic()
         .borrow()
         .as_ref()
         .and_then(|t| {

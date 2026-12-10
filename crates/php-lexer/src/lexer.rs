@@ -150,9 +150,13 @@ fn keyword(label: &[u8]) -> Option<TokenKind> {
     if !(2..=KEYWORD_MAX_LEN).contains(&len) || !KEYWORD_FIRST[usize::from(label[0])] {
         return None;
     }
+    // Lower-cased while copied, byte by byte: a `copy_from_slice` of the
+    // label's variable length was a `memcpy` call (~15 instructions) for
+    // every label that may be a keyword.
     let mut buf = [0u8; KEYWORD_MAX_LEN];
-    buf[..len].copy_from_slice(label);
-    buf.make_ascii_lowercase();
+    for (d, &s) in buf.iter_mut().zip(label) {
+        *d = s.to_ascii_lowercase();
+    }
     // Matches the first `$n` bytes of `buf` against `$n`-byte keywords.
     macro_rules! arms {
         ($n:literal: $($kw:literal => $kind:ident),+ $(,)?) => {{
@@ -206,6 +210,28 @@ fn keyword(label: &[u8]) -> Option<TokenKind> {
 #[allow(clippy::inline_always)] // several times per token
 fn at(src: &[u8], i: usize) -> u8 {
     src.get(i).copied().unwrap_or(0)
+}
+
+/// The position of the first byte at or after `p` that is not a space:
+/// indentation is skipped eight bytes at a time (each byte of a word
+/// equal to `' '` XORs to zero; the lowest non-zero byte is the first
+/// other one).
+#[inline]
+fn skip_spaces(src: &[u8], mut p: usize) -> usize {
+    while let Some(chunk) = src.get(p..p + 8) {
+        let Ok(w) = <[u8; 8]>::try_from(chunk) else {
+            break;
+        };
+        let x = u64::from_le_bytes(w) ^ 0x2020_2020_2020_2020;
+        if x != 0 {
+            return p + (x.trailing_zeros() / 8) as usize;
+        }
+        p += 8;
+    }
+    while at(src, p) == b' ' {
+        p += 1;
+    }
+    p
 }
 
 /// The end (just past the `/`) of the first `*/` whose `*` is at or after
@@ -307,7 +333,9 @@ impl<'a> Lexer<'a> {
             state,
             state_stack: Vec::new(),
             heredoc_stack: Vec::new(),
-            nesting: Vec::new(),
+            // Room for a class, a method, its blocks and brackets: most files
+            // nest deeper than the four a first push would allot.
+            nesting: Vec::with_capacity(16),
             opts,
             value: None,
             error: None,
@@ -429,6 +457,13 @@ impl<'a> Lexer<'a> {
     /// Takes the semantic value of the last token (parser mode only).
     pub fn take_value(&mut self) -> Option<TokenValue> {
         self.value.take()
+    }
+
+    /// Whether the last token has a value for [`Lexer::take_value`].
+    #[inline]
+    #[must_use]
+    pub fn has_value(&self) -> bool {
+        self.value.is_some()
     }
 
     /// The scanner error that produced the last `T_ERROR` token (parser mode).
@@ -610,8 +645,12 @@ impl<'a> Lexer<'a> {
                 self.line += 1;
                 self.increment_line = false;
             }
-            self.value = None;
-            if self.parser_mode() {
+            // (Tested first: both are almost always empty already, and
+            // an assignment runs their drop glue every token.)
+            if self.value.is_some() {
+                self.value = None;
+            }
+            if self.error.is_some() && self.parser_mode() {
                 self.error = None;
             }
             if self.skip_trivia && self.state == State::InScripting {
@@ -675,10 +714,11 @@ impl<'a> Lexer<'a> {
         let mut p = self.pos;
         while p < len {
             match src[p] {
-                b' ' | b'\t' => p += 1,
+                b' ' => p = skip_spaces(src, p + 1),
+                b'\t' => p += 1,
                 b'\n' => {
                     self.line += 1;
-                    p += 1;
+                    p = skip_spaces(src, p + 1);
                 }
                 b'\r' => {
                     // A lone `\r` is a line break (see `count_newlines`).
@@ -2518,5 +2558,23 @@ mod label_tests {
         // Non-ASCII bytes are never folded.
         assert_eq!(keyword(b"\xc9cho"), None);
         assert_eq!(keyword(b"ech\xcf"), None);
+    }
+}
+
+#[cfg(test)]
+mod skip_spaces_tests {
+    use super::skip_spaces;
+
+    #[test]
+    fn stops_at_the_first_other_byte_in_any_word_position() {
+        for n in 0..20 {
+            let mut src = vec![b' '; n];
+            src.push(b'x');
+            src.extend_from_slice(b"   ");
+            assert_eq!(skip_spaces(&src, 0), n, "{n} spaces");
+            assert_eq!(skip_spaces(&src, n + 1), src.len(), "trailing spaces");
+        }
+        assert_eq!(skip_spaces(b"  \t ", 0), 2);
+        assert_eq!(skip_spaces(b"", 0), 0);
     }
 }

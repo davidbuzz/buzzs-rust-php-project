@@ -60,6 +60,13 @@ use std::rc::Rc;
 /// first ops of [`UserFunction::plain_first_op`].
 const MAX_ARGS: usize = 6;
 
+/// The most arguments a constructor's prepared call takes
+/// ([`new_object`]): its arguments go into the frame's compiled variables
+/// one by one (`send_in`), and only a call given back
+/// ([`materialize`]) needs them elsewhere, in the argument vector past
+/// [`MAX_ARGS`] (PHPUnit's `GarbageCollectorStatus` takes 12).
+const MAX_CTOR_ARGS: usize = 16;
+
 /// The `e` of a `CallInit` instruction whose call is of a by-reference
 /// leaf function done in place ([`in_place_site`], [`in_place_now`]).
 pub(super) const CALL_IN_PLACE: u8 = 1;
@@ -70,7 +77,11 @@ pub(super) const CALL_IN_PLACE: u8 = 1;
 /// call.)
 pub(super) fn lower(code: &OpArray, i: usize) -> Option<Inst> {
     let mut inst = lower_call(code, i)?;
-    if inst.op == TOp::CallInit && inst.k != CALL_QUICK && inst.k != CALL_NEW {
+    if inst.op == TOp::CallInit
+        && inst.k != CALL_QUICK
+        && inst.k != CALL_NEW
+        && inst.k != CALL_DIRECT1
+    {
         if in_place_site(code, i) {
             inst.e = CALL_IN_PLACE;
         } else if direct_site(code, i) {
@@ -95,6 +106,14 @@ fn lower_call(code: &OpArray, i: usize) -> Option<Inst> {
                 ..plain(TOp::CallInit)
             })
         }
+        // A builtin with a direct function called with one computed
+        // argument (`array_keys($this->map)`, `strtolower($a['k'])`): the
+        // argument's ops run on the tape, its `Send` makes the call
+        // ([`prepare_direct1`], [`direct1_send`]).
+        Op::InitFCall { .. } if direct1_call(code, i) => Some(Inst {
+            k: CALL_DIRECT1,
+            ..plain(TOp::CallInit)
+        }),
         // `new C` with nothing to evaluate before its constructor call
         // (`skip`: the op after that call): the class literal in `a`, the
         // result temporary in `b` and the jump to `skip` in `c`, for the
@@ -236,10 +255,22 @@ fn lower_call(code: &OpArray, i: usize) -> Option<Inst> {
             if direct_src(code, src)
                 && call_start_at(code, i).is_some_and(|s| {
                     preparable(&code.ops[s])
-                        && (matches!(code.ops[s], Op::New { .. }) || stays_prepared(code, s))
+                        && (matches!(code.ops[s], Op::New { .. })
+                            || stays_prepared(code, s)
+                            // A direct builtin's call ([`direct1_call`]):
+                            // its argument ops may run with the VM; the
+                            // prepared call holds nothing meanwhile.
+                            || direct1_call(code, s))
                 }) =>
         {
-            Some(plain(TOp::CallSend))
+            // A direct builtin's argument is marked as its `InitFCall` is
+            // ([`CALL_DIRECT1`]): the core makes such calls in place
+            // (`tape::direct_in_core`).
+            let direct = call_start_at(code, i).is_some_and(|s| direct1_call(code, s));
+            Some(Inst {
+                k: if direct { CALL_DIRECT1 } else { 0 },
+                ..plain(TOp::CallSend)
+            })
         }
         _ => None,
     }
@@ -417,6 +448,9 @@ pub(super) const CALL_NEW: u8 = 2;
 /// The mark of a `CallInit` instruction whose call site may have a call
 /// plan ([`Plan`], [`call_plain`]).
 pub(super) const CALL_PLAN: u8 = 3;
+/// The `k` of a `CallInit` instruction of a direct builtin's call with one
+/// computed argument ([`direct1_call`]).
+pub(super) const CALL_DIRECT1: u8 = 4;
 
 /// The most arguments a call plan passes.
 const PLAN_ARGS: usize = 6;
@@ -547,10 +581,69 @@ pub(super) struct Plan {
     getter: u32,
     /// The address of the getter's class scope (its frame's scope).
     getter_scope: usize,
+    /// The simple shape the call has, if any ([`Shape`]): what
+    /// [`call_planned`] tests for it settled once, when the plan is made.
+    shape: Shape,
 }
 
 /// [`Plan::getter`] of a callee that is no getter.
 const NO_GETTER: u32 = u32::MAX;
+
+/// The shape of a planned call ([`Plan::shape`]): the simple ones have
+/// arguments that are all compiled variables, literals or places (or
+/// none), no declared parameter type or getter (a variadic call's extras
+/// go to the argument buffer, as in `call_planned`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    /// Any other call: [`call_general`].
+    General,
+    /// A function's: [`call_simple`].
+    Function,
+    /// A method's on a variable or `$this`, the method with a scope:
+    /// [`call_simple_method`].
+    Method,
+    /// `Name::name()`, `self::`, `parent::`, `static::`:
+    /// [`call_simple_static`].
+    Static,
+    /// [`Shape::Function`] with arguments read from places too.
+    FunctionFetch,
+    /// [`Shape::Static`] with arguments read from places too.
+    StaticFetch,
+}
+
+/// The [`Shape`] of `plan`, worked out when it is made.
+fn simple_shape(plan: &Plan) -> Shape {
+    let kinds = &plan.kinds[..plan.n as usize];
+    // (A variadic call's extras, `bound < n`, go to the argument buffer
+    // after the copy, as in `call_planned`.)
+    let plain_args = !plan.typed
+        && plan.getter == NO_GETTER
+        && kinds
+            .iter()
+            .all(|&k| k == PLAN_CV || k == PLAN_LIT || k == PLAN_PLACE);
+    if !plain_args {
+        return Shape::General;
+    }
+    // Places read on their specialised paths (`Frame::send_place_hit`):
+    // functions and static calls only.
+    if kinds.contains(&PLAN_PLACE) {
+        return match plan.kind {
+            PlanKind::Function => Shape::FunctionFetch,
+            PlanKind::Static | PlanKind::Relative(_) => Shape::StaticFetch,
+            PlanKind::Method(_) => Shape::General,
+        };
+    }
+    match plan.kind {
+        PlanKind::Function => Shape::Function,
+        PlanKind::Method(Operand::Cv(_) | Operand::Unused)
+            if !plan.is_static && plan.method_scope.is_some() =>
+        {
+            Shape::Method
+        }
+        PlanKind::Static | PlanKind::Relative(_) => Shape::Static,
+        PlanKind::Method(_) => Shape::General,
+    }
+}
 
 /// What [`plan_store`] is told about a site's callee.
 struct PlanCallee {
@@ -660,10 +753,10 @@ fn plan_takes(uf: &UserFunction, n: usize) -> bool {
         && uf.flags & (flags::RETURN_REF | flags::GENERATOR) == 0
         && n >= uf.required as usize
         && (n <= uf.params.len() || uf.flags & flags::VARIADIC != 0)
-        && uf.code.cv_names.len() >= uf.params.len()
+        && uf.code().cv_names.len() >= uf.params.len()
         // (A variadic call's extras pass through the compiled variables
         // after the bound ones: `variadic_extras_of`.)
-        && uf.code.cv_names.len() >= n
+        && uf.code().cv_names.len() >= n
 }
 
 /// Whether `uf`'s static variables keep its calls off the plain paths (a
@@ -676,7 +769,7 @@ fn plan_takes(uf: &UserFunction, n: usize) -> bool {
 /// nothing of them.
 #[inline]
 pub(crate) fn statics_bar_plain(uf: &UserFunction) -> bool {
-    uf.code.num_statics != 0 && uf.flags & flags::CLOSURE != 0
+    uf.code().num_statics != 0 && uf.flags & flags::CLOSURE != 0
 }
 
 /// A [`PLAN_CCONST`] argument: the value the `FetchClassConst` at op
@@ -726,14 +819,35 @@ fn plan_slot(code: &crate::opcode::Code, site: usize) -> Option<&PlanSlot> {
     code.tape.plans.get()?.get(site)
 }
 
-/// Whether plan site `site` has a plan: tested in line where the core
-/// loop's call exit is handled, so that a site without one (an
-/// accessor's, a builtin's) pays three loads and not a call.
+/// Plan site `site`'s plan, when it has one, read without the slot's
+/// borrow count: for the handler chain (`super::chain`), whose call is
+/// made and returned from before anything stores or clears a plan.
+///
+/// # Safety
+/// No plan of `code` is being stored or cleared (`plan_store`,
+/// `Tape::clear_plans`): neither runs while a handler does.
+#[inline(always)]
+#[allow(clippy::inline_always)] // three loads
+pub(super) unsafe fn plan_peek(code: &crate::opcode::Code, site: usize) -> Option<&Plan> {
+    let slot = plan_slot(code, site)?;
+    // SAFETY: the caller's contract: no `borrow_mut` of the slot is live.
+    unsafe { (*slot.as_ptr()).as_ref()?.as_deref() }
+}
+
+/// Plan site `site`'s plan, borrowed, when it has one: tested in line
+/// where the core loop's call exit is handled, so that a site without one
+/// (an accessor's, a builtin's) pays three loads and not a call, and
+/// handed to [`call_plain`] with its borrow, which is held while the frame
+/// is set up only: no PHP code runs in between (a nested call of the same
+/// site finds the slot borrowed and is made the usual way).
 #[inline(always)]
 #[allow(clippy::inline_always)] // one test per call exit
-pub(super) fn has_plan(code: &crate::opcode::Code, site: usize) -> bool {
-    plan_slot(code, site)
-        .is_some_and(|slot| slot.try_borrow().is_ok_and(|p| matches!(*p, Some(Some(_)))))
+pub(super) fn planned(
+    code: &crate::opcode::Code,
+    site: usize,
+) -> Option<std::cell::Ref<'_, Box<Plan>>> {
+    let plan = plan_slot(code, site)?.try_borrow().ok()?;
+    std::cell::Ref::filter_map(plan, |p| p.as_ref().and_then(Option::as_ref)).ok()
 }
 
 /// Whether plan site `site` has not been looked at for a plan yet.
@@ -790,11 +904,19 @@ fn plan_store(code: &crate::opcode::Code, at: usize, site: usize, callee: Option
         {
             return;
         }
-        if native > super::jit::NATIVE_REFUSED {
-            set_plan(slot, None);
-            return;
-        }
     }
+    // A function that runs as machine code (`jit::native_call`) is called
+    // there from the plan ([`call_native_whole`]): leaf state
+    // [`LEAF_NATIVE`], which takes `call_plain`'s leaf branch, so the
+    // other calls pay no test for it. (It had no plan: its calls took the
+    // prepared path, `compiled`, ~750 instructions a call around a body
+    // of a few dozen.)
+    let native_whole = callee.as_ref().is_some_and(|c| {
+        c.uf.call_shape.native.get() > super::jit::NATIVE_REFUSED
+            && n == c.uf.params.len()
+            && n <= super::jit::NATIVE_MAX_ARGS
+            && c.uf.flags & flags::VARIADIC == 0
+    });
     let Some(c) = callee.filter(|c| plan_takes(&c.uf, n)) else {
         set_plan(slot, None);
         return;
@@ -829,6 +951,7 @@ fn plan_store(code: &crate::opcode::Code, at: usize, site: usize, callee: Option
         called: None,
         getter: NO_GETTER,
         getter_scope: 0,
+        shape: Shape::General,
     };
     plan.uf = Rc::downgrade(&c.uf);
     plan.uf_addr = Rc::as_ptr(&c.uf) as usize;
@@ -867,8 +990,40 @@ fn plan_store(code: &crate::opcode::Code, at: usize, site: usize, callee: Option
     }
     plan.method_scope = c.method_scope;
     plan.called = c.called;
+    plan.shape = simple_shape(&plan);
+    if native_whole {
+        plan.leaf.set(LEAF_NATIVE);
+    }
     // (Kept out of `memory_get_usage()`, like the other run-time caches.)
     set_plan(slot, Some(php_memlimit::persistent(|| Box::new(plan))));
+}
+
+/// The function the `InitFCall` at `at` calls, as its function cache holds
+/// it (`init_ns_fcall_in`'s lookup for a namespaced name with a global
+/// fallback); `None` before the site's first call resolved it.
+pub(super) fn fcall_callee(code: &crate::opcode::Code, at: usize) -> Option<Func> {
+    let Some(&Op::InitFCall { name, fallback, .. }) = code.ops.get(at) else {
+        return None;
+    };
+    let cache = code.fcall_cache.try_borrow().ok()?;
+    let by_name = || {
+        cache
+            .get(name as usize)
+            .and_then(Option::as_ref)
+            .and_then(crate::opcode::CachedFunc::get)
+    };
+    match fallback {
+        None => by_name(),
+        // As `init_ns_fcall_in` looks it up: the site's own slot (a
+        // resolved global fallback), else the namespaced name's.
+        Some(_) => match cache
+            .get(code.literals.len() + at + 1)
+            .and_then(Option::as_ref)
+        {
+            Some(entry) => entry.get(),
+            None => by_name(),
+        },
+    }
 }
 
 /// Works out the plan of the function call site at `at` once its
@@ -877,30 +1032,7 @@ fn plan_store(code: &crate::opcode::Code, at: usize, site: usize, callee: Option
 #[cold]
 #[inline(never)]
 pub(super) fn plan_build_fcall(code: &crate::opcode::Code, at: usize, site: usize) {
-    let Some(&Op::InitFCall { name, fallback, .. }) = code.ops.get(at) else {
-        return;
-    };
-    let func = {
-        let cache = code.fcall_cache.borrow();
-        let by_name = || {
-            cache
-                .get(name as usize)
-                .and_then(Option::as_ref)
-                .and_then(crate::opcode::CachedFunc::get)
-        };
-        match fallback {
-            None => by_name(),
-            // As `init_ns_fcall_in` looks it up: the site's own slot (a
-            // resolved global fallback), else the namespaced name's.
-            Some(_) => match cache
-                .get(code.literals.len() + at + 1)
-                .and_then(Option::as_ref)
-            {
-                Some(entry) => entry.get(),
-                None => by_name(),
-            },
-        }
-    };
+    let func = fcall_callee(code, at);
     match func {
         Some(Func::User(uf)) => plan_store(
             code,
@@ -1124,31 +1256,535 @@ fn plan_static_handles(plan: &Plan, caller: &crate::vm::Frame) -> Option<PlanHan
 /// class is not the plan's, or an argument is not a defined value its
 /// parameter takes as it is: the call is then made the usual way.
 #[inline(never)]
-pub(super) fn call_plain(vm: &mut Vm, code: &crate::opcode::Code, at: usize, site: usize) -> bool {
-    let Some(slot) = plan_slot(code, site) else {
-        return false;
-    };
-    // Borrowed while the frame is set up only: no PHP code runs in between
-    // (a nested call of the same site finds the slot borrowed and is made
-    // the usual way).
-    let Ok(plan) = slot.try_borrow() else {
-        return false;
-    };
-    let Some(Some(plan)) = &*plan else {
-        return false;
-    };
+pub(super) fn call_plain(vm: &mut Vm, code: &crate::opcode::Code, at: usize, plan: &Plan) -> bool {
     // A leaf callee runs on a light frame to its return
     // (`super::light_run`); the call counts as entered: the tape takes up
     // the current frame, the caller after the call (or the real frame made
     // for what the light frame could not run).
+    //
+    // Only tests and tail calls here, so that this function saves no
+    // registers: with the general path inlined, its prologue and epilogue
+    // cost every planned call 16 instructions.
+    if plan.leaf.get() != 2 {
+        return call_leaf(vm, code, at, plan);
+    }
+    call_nonleaf(vm, code, at, plan)
+}
+
+/// [`call_plain`] of a plan whose callee may be a leaf: on a light frame
+/// when it is one, else as any other call.
+#[inline(never)]
+fn call_leaf(vm: &mut Vm, code: &OpArray, at: usize, plan: &Plan) -> bool {
+    match plan.leaf.get() {
+        LEAF_NATIVE => {
+            return call_native_whole(vm, code, plan) || call_nonleaf(vm, code, at, plan);
+        }
+        LEAF_BODY => return call_body(vm, code, at, plan),
+        _ => {}
+    }
     // SAFETY: no light frame runs (a leaf makes no call).
-    if plan.leaf.get() != 2 && unsafe { super::light_run(vm, code, plan) } != super::LIGHT_NONE {
+    if unsafe { super::light_run(vm, code, plan) } != super::LIGHT_NONE {
         return true;
     }
+    call_nonleaf(vm, code, at, plan)
+}
+
+/// [`Plan::leaf`] of a call whose callee runs as machine code
+/// ([`call_native_whole`]).
+const LEAF_NATIVE: u8 = 3;
+/// [`Plan::leaf`] of a call, not a light leaf, made while body traces are
+/// on (`BUZZS_JIT_BODY=1`): [`call_body`].
+const LEAF_BODY: u8 = 4;
+
+/// The [`Plan::leaf`] of a call that is no light leaf: [`LEAF_BODY`]
+/// while body traces are on, else 2.
+fn not_light() -> u8 {
+    if super::jit::body_on() {
+        LEAF_BODY
+    } else {
+        2
+    }
+}
+
+/// [`call_plain`] of a [`LEAF_BODY`] plan: the frame readied as for any
+/// other call, then the callee's body trace run on it at once and
+/// returned from in place (`jit::body_direct`, which also counts the
+/// entries and compiles the body once hot), the caller resumed after the
+/// call. A body that leaves early leaves its frame's `ip` where it left,
+/// and the tape takes the frame up there. The planned call bypasses the
+/// frame-switch hook that enters bodies (`take_up`), so without this a
+/// body ran on about one call in ten; the leaf branch carries it, so
+/// other calls pay no test. A callee whose body is refused turns the plan
+/// back into an ordinary one.
+#[inline(never)]
+fn call_body(vm: &mut Vm, code: &OpArray, at: usize, plan: &Plan) -> bool {
+    let before = vm.frames.len();
+    if !call_nonleaf(vm, code, at, plan) {
+        return false;
+    }
+    if vm.frames.len() != before + 1 {
+        return true;
+    }
+    let ip0 = vm.frames.last().map_or(0, crate::vm::Frame::ip);
+    if !super::jit::body_direct(vm, before) {
+        // A refused body, or a call that enters the callee past the
+        // body's head (a defaulted parameter's initialiser to run first),
+        // where no body is ever entered: an ordinary plan from now on.
+        let settled = vm.frames.last().is_some_and(|f| {
+            let t = &f.code().tape;
+            let head = t.body_head.get() as usize;
+            t.body_fn.get() == super::jit::BODY_REFUSED
+                || (head != 0 && f.ip() == ip0 && ip0 + 1 != head)
+        });
+        if settled {
+            plan.leaf.set(2);
+        }
+    }
+    true
+}
+
+/// The planned call `plan` of a function compiled whole
+/// (`jit::native_call`), made from the caller's operands: each argument a
+/// variable, literal or temporary holding an int or a float, the result
+/// stored in the `DoCall`'s temporary and the caller resumed after it; no
+/// frame is readied. What [`compiled`] does for the prepared call, without
+/// the preparation. `false`, nothing changed, for anything else (another
+/// argument, an observer, the native code declining): the call is then
+/// made the usual way, on the interpreted body.
+#[inline(never)]
+fn call_native_whole(vm: &mut Vm, code: &OpArray, plan: &Plan) -> bool {
+    if vm.observer.enabled {
+        return false;
+    }
+    // The call must still be the plan's, as for a light frame: a site in
+    // code several classes share (an inherited or trait method's
+    // `static::name()`, a method call on another receiver) planned for one
+    // class's callee ran that callee's machine code for every class.
+    match vm.frames.last() {
+        Some(caller) if matches!(plan.kind, PlanKind::Relative(_)) => {
+            if plan_static_handles(plan, caller).is_none() {
+                return false;
+            }
+        }
+        Some(caller) if leaf_plan_holds(caller, plan) => {}
+        _ => return false,
+    }
+    let Some(uf) = plan.uf.upgrade() else {
+        return false;
+    };
+    let n = plan.n as usize;
+    if n > super::jit::NATIVE_MAX_ARGS {
+        return false;
+    }
+    let mut args = [0i64; super::jit::NATIVE_MAX_ARGS];
+    let mut sig = 0u8;
+    {
+        let Some(caller) = vm.frames.last() else {
+            return false;
+        };
+        for k in 0..n {
+            let i = plan.idx[k] as usize;
+            let v = match plan.kinds[k] {
+                PLAN_CV => caller.slots.cvs().get(i).and_then(crate::vm::CvSlot::get),
+                PLAN_LIT => code.literals.get(i),
+                PLAN_TMP => caller.slots.tmps().get(i),
+                _ => None,
+            };
+            match v {
+                Some(Value::Int(x)) => args[k] = *x,
+                Some(Value::Float(f)) => {
+                    args[k] = i64::from_ne_bytes(f.to_bits().to_ne_bytes());
+                    sig |= 1 << k;
+                }
+                _ => return false,
+            }
+        }
+    }
+    let Some(r) = super::jit::native_call(&uf, &args[..n], sig) else {
+        return false;
+    };
+    let Some(caller) = vm.frames.last_mut() else {
+        return false;
+    };
+    // The sent temporaries are consumed (numbers: nothing to release).
+    for k in 0..n {
+        if plan.kinds[k] == PLAN_TMP {
+            if let Some(t) = caller.slots.tmps_mut().get_mut(plan.idx[k] as usize) {
+                *t = Value::Null;
+            }
+        }
+    }
+    caller.set_ip(plan.done);
+    if let Some(slot) = plan
+        .dst
+        .and_then(|d| caller.slots.tmps_mut().get_mut(d as usize))
+    {
+        crate::exec::spec::put_tmp(slot, r);
+    }
+    true
+}
+
+/// [`call_plain`] of a plan made on a real frame: the simple shapes, else
+/// [`call_general`].
+#[inline(always)]
+#[allow(clippy::inline_always)] // tests and tail calls, twice
+fn call_nonleaf(vm: &mut Vm, code: &OpArray, at: usize, plan: &Plan) -> bool {
+    match plan.shape {
+        Shape::Function => call_simple_plain(vm, code, plan),
+        Shape::FunctionFetch => call_simple_fetching(vm, code, plan),
+        Shape::Method => call_simple_method(vm, code, at, plan),
+        Shape::Static => call_simple_static_plain(vm, code, plan),
+        Shape::StaticFetch => call_simple_static_fetching(vm, code, plan),
+        Shape::General => call_general(vm, code, at, plan),
+    }
+}
+
+/// [`call_plain`] of any other plan ([`call_planned`]).
+#[inline(never)]
+fn call_general(vm: &mut Vm, code: &OpArray, at: usize, plan: &Plan) -> bool {
     if plan.fetches {
         return call_plain_fetching(vm, code, at, plan);
     }
     call_planned(vm, code, at, plan, None)
+}
+
+/// Whether the arguments of a simple plan ([`Plan::shape`] `Function`,
+/// [`Plan::shape`] `Method`) pass as they are: every variable defined and
+/// no reference (a literal always passes).
+#[inline(always)]
+#[allow(clippy::inline_always)] // a loop over a few arguments, twice
+fn simple_args_pass(src: &[crate::vm::CvSlot], plan: &Plan) -> bool {
+    let n = plan.n as usize;
+    // (All variables, the common case, without the kind test per
+    // argument: it cost a two-argument call ~20 instructions.)
+    if plan.all_cv {
+        for &i in &plan.idx[..n] {
+            match src.get(i as usize).and_then(crate::vm::CvSlot::get) {
+                Some(Value::Reference(_)) | None => return false,
+                Some(_) => {}
+            }
+        }
+        return true;
+    }
+    for (&k, &i) in plan.kinds[..n].iter().zip(&plan.idx[..n]) {
+        if k == PLAN_CV {
+            match src.get(i as usize).and_then(crate::vm::CvSlot::get) {
+                Some(Value::Reference(_)) | None => return false,
+                Some(_) => {}
+            }
+        }
+    }
+    true
+}
+
+/// The places a fetching simple plan passes ([`Shape::FunctionFetch`],
+/// [`Shape::StaticFetch`]) read into `buf` on their specialised paths, as
+/// `call_planned` reads them. `false` when one is not read that way or is
+/// a reference: the call is then made the usual way.
+#[inline(always)]
+#[allow(clippy::inline_always)] // once in each fetching shape
+fn simple_args_fetch(
+    caller: &mut crate::vm::Frame,
+    plan: &Plan,
+    buf: &mut [Value; PLAN_ARGS],
+) -> bool {
+    let n = plan.n as usize;
+    for (a, (&k, &i)) in plan.kinds[..n].iter().zip(&plan.idx[..n]).enumerate() {
+        if k == PLAN_PLACE {
+            match caller.send_place_hit(i) {
+                Some(v) if !matches!(v, Value::Reference(_)) => buf[a] = v,
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+/// The arguments of a simple plan copied into the readied frame's
+/// variables `dst`: from the caller's variables `src` or literals `lits`.
+#[inline(always)]
+#[allow(clippy::inline_always)] // a loop over a few arguments, twice
+fn simple_args_copy(
+    dst: &mut [crate::vm::CvSlot],
+    src: &[crate::vm::CvSlot],
+    lits: &[Value],
+    plan: &Plan,
+    mut fetched: Option<&mut [Value; PLAN_ARGS]>,
+) {
+    let n = plan.n as usize;
+    if plan.all_cv {
+        for (slot, &i) in dst.iter_mut().zip(&plan.idx[..n]) {
+            let Some(v) = src.get(i as usize).and_then(crate::vm::CvSlot::get) else {
+                continue;
+            };
+            let slot = slot.as_mut();
+            debug_assert!(slot.is_none(), "a readied frame's variables are undefined");
+            // SAFETY: as below.
+            unsafe { std::ptr::write(slot, Some(clone_value(v))) };
+        }
+        return;
+    }
+    for (a, ((slot, &k), &i)) in dst
+        .iter_mut()
+        .zip(&plan.kinds[..n])
+        .zip(&plan.idx[..n])
+        .enumerate()
+    {
+        if k == PLAN_PLACE {
+            // Read by `simple_args_fetch`: moved in.
+            if let Some(buf) = fetched.as_deref_mut() {
+                let slot = slot.as_mut();
+                debug_assert!(slot.is_none(), "a readied frame's variables are undefined");
+                // SAFETY: as below.
+                unsafe { std::ptr::write(slot, Some(std::mem::take(&mut buf[a]))) };
+            }
+            continue;
+        }
+        let v = if k == PLAN_CV {
+            src.get(i as usize).and_then(crate::vm::CvSlot::get)
+        } else {
+            lits.get(i as usize)
+        };
+        let Some(v) = v else {
+            continue;
+        };
+        let slot = slot.as_mut();
+        debug_assert!(slot.is_none(), "a readied frame's variables are undefined");
+        // SAFETY: the slot of a readied frame is `None`, which owns
+        // nothing: writing over it forgets nothing.
+        unsafe { std::ptr::write(slot, Some(clone_value(v))) };
+    }
+}
+
+/// [`call_planned`] of a [`Plan::shape`] `Static` plan: the handles of
+/// [`plan_static_handles`] (the class the spec resolves to and the calling
+/// scope must be the plan's), the arguments copied as for
+/// [`call_simple`]. `false`, nothing changed, when the call cannot be made
+/// this way.
+#[inline(never)]
+fn call_simple_static_plain(vm: &mut Vm, code: &OpArray, plan: &Plan) -> bool {
+    call_simple_static(vm, code, plan, None)
+}
+
+/// [`call_simple_static_plain`] of a plan with arguments read from places.
+#[inline(never)]
+fn call_simple_static_fetching(vm: &mut Vm, code: &OpArray, plan: &Plan) -> bool {
+    let mut fetched: [Value; PLAN_ARGS] = std::array::from_fn(|_| Value::Null);
+    call_simple_static(vm, code, plan, Some(&mut fetched))
+}
+
+/// [`call_simple_static_fetching`]'s and the plain shape's call: `fetched`, the
+/// buffer the places are read into, only for the fetching shape (a
+/// buffer of its own in the plain one cost it ~80 instructions).
+#[inline(always)]
+#[allow(clippy::inline_always)] // two instantiations, one of them `None`
+fn call_simple_static(
+    vm: &mut Vm,
+    code: &OpArray,
+    plan: &Plan,
+    mut fetched: Option<&mut [Value; PLAN_ARGS]>,
+) -> bool {
+    let live = vm.frames.len();
+    if vm.observer.enabled || live == 0 {
+        return false;
+    }
+    vm.frames.ensure_pooled(&vm.empty_code, &vm.empty_vars);
+    let (callers, pool) = vm.frames.split_pooled_mut(live);
+    let (Some(caller), Some(frame)) = (
+        callers.last_mut().map(|f| &mut **f),
+        pool.first_mut().map(|f| &mut **f),
+    ) else {
+        return false;
+    };
+    let Some((this, scope, late_bound)) = plan_static_handles(plan, caller) else {
+        return false;
+    };
+    // Places read first (`call_planned`'s order: a read may release a
+    // consumed temporary), into the fetching shapes' buffer.
+    if let Some(buf) = fetched.as_deref_mut() {
+        if !simple_args_fetch(caller, plan, buf) {
+            return false;
+        }
+    }
+    let src = caller.slots.cvs();
+    if !simple_args_pass(src, plan) {
+        return false;
+    }
+    if frame.released_direct() && frame.ufn_addr() == plan.uf_addr {
+        frame.set_released_direct(false);
+    } else {
+        let Some(uf) = plan.uf.upgrade() else {
+            return false;
+        };
+        ready_frame_slow(frame, &uf);
+    }
+    simple_args_copy(frame.slots.cvs_mut(), src, &code.literals, plan, fetched);
+    fill(frame.this_mut(), this);
+    fill(frame.scope_mut(), scope);
+    fill(frame.called_mut(), late_bound);
+    frame.set_ret(plan.dst.map_or(RetTarget::Discard, RetTarget::Tmp));
+    frame.set_ip(plan.first_op);
+    if plan.defaults {
+        bind_planned_defaults(frame, plan, plan.n as usize);
+    }
+    frame.set_entered(false, code.strict_types, false, true, u32::from(plan.n));
+    if plan.bound < plan.n {
+        variadic_extras_of(plan, frame);
+    }
+    caller.set_ip(plan.done);
+    vm.frames.enter_pooled(live);
+    true
+}
+
+/// [`call_planned`] of a [`Plan::shape`] `Method` plan: the receiver (a
+/// variable or `$this`) of the plan's class, called from its scope, each
+/// argument a compiled variable copied into the callee's, `$this` set
+/// with the scopes borrowed. A receiver of another class goes to
+/// [`call_planned`], which knows the plan's other classes. `false`,
+/// nothing changed, when the call cannot be made this way.
+#[inline(never)]
+fn call_simple_method(vm: &mut Vm, code: &OpArray, at: usize, plan: &Plan) -> bool {
+    let live = vm.frames.len();
+    if vm.observer.enabled || live == 0 {
+        return false;
+    }
+    let PlanKind::Method(obj) = plan.kind else {
+        return false;
+    };
+    let Some(ms) = &plan.method_scope else {
+        return false;
+    };
+    vm.frames.ensure_pooled(&vm.empty_code, &vm.empty_vars);
+    let (callers, pool) = vm.frames.split_pooled_mut(live);
+    let (Some(caller), Some(frame)) = (
+        callers.last_mut().map(|f| &mut **f),
+        pool.first_mut().map(|f| &mut **f),
+    ) else {
+        return false;
+    };
+    let src = caller.slots.cvs();
+    let o = match obj {
+        Operand::Cv(cv) => match src.get(cv as usize).and_then(crate::vm::CvSlot::get) {
+            Some(Value::Object(o)) => o,
+            _ => return false,
+        },
+        _ => match caller.this() {
+            Some(o) => o,
+            None => return false,
+        },
+    };
+    let cls = crate::object::class_of(o);
+    if plan.class_addr != Rc::as_ptr(cls) as usize {
+        return call_planned(vm, code, at, plan, None);
+    }
+    let scope_addr = caller.scope().map_or(0, |s| Rc::as_ptr(s) as usize);
+    if plan.scope_addr != scope_addr || cls.hooks.as_ref().and_then(|h| h.get_method).is_some() {
+        return false;
+    }
+    if !simple_args_pass(src, plan) {
+        return false;
+    }
+    if frame.released_direct() && frame.ufn_addr() == plan.uf_addr {
+        frame.set_released_direct(false);
+    } else {
+        let Some(uf) = plan.uf.upgrade() else {
+            return false;
+        };
+        ready_frame_slow(frame, &uf);
+    }
+    simple_args_copy(frame.slots.cvs_mut(), src, &code.literals, plan, None);
+    let cls_ptr: *const crate::class::Class = Rc::as_ptr(cls);
+    let this = o.clone();
+    fill(frame.this_mut(), Some(this));
+    // SAFETY: as in `call_planned`: `$this` was just set, an object of the
+    // plan's class, whose method's scope is that class or an ancestor,
+    // all alive while `$this` is held; the readied frame held neither.
+    unsafe { frame.set_borrowed_scopes(ms.as_ptr(), cls_ptr) };
+    frame.set_ret(plan.dst.map_or(RetTarget::Discard, RetTarget::Tmp));
+    frame.set_ip(plan.first_op);
+    if plan.defaults {
+        bind_planned_defaults(frame, plan, plan.n as usize);
+    }
+    frame.set_entered(false, code.strict_types, false, true, u32::from(plan.n));
+    if plan.bound < plan.n {
+        variadic_extras_of(plan, frame);
+    }
+    caller.set_ip(plan.done);
+    vm.frames.enter_pooled(live);
+    true
+}
+
+/// [`call_planned`] of a [`Plan::shape`] `Function` plan: a function, each argument
+/// a compiled variable of the caller copied into the callee's, nothing
+/// else to test or set. `false`, nothing changed, when an argument is
+/// undefined or a reference, or the frame cannot be readied.
+#[inline(never)]
+fn call_simple_plain(vm: &mut Vm, code: &OpArray, plan: &Plan) -> bool {
+    call_simple(vm, code, plan, None)
+}
+
+/// [`call_simple_plain`] of a plan with arguments read from places.
+#[inline(never)]
+fn call_simple_fetching(vm: &mut Vm, code: &OpArray, plan: &Plan) -> bool {
+    let mut fetched: [Value; PLAN_ARGS] = std::array::from_fn(|_| Value::Null);
+    call_simple(vm, code, plan, Some(&mut fetched))
+}
+
+/// [`call_simple_fetching`]'s and the plain shape's call: `fetched`, the
+/// buffer the places are read into, only for the fetching shape (a
+/// buffer of its own in the plain one cost it ~80 instructions).
+#[inline(always)]
+#[allow(clippy::inline_always)] // two instantiations, one of them `None`
+fn call_simple(
+    vm: &mut Vm,
+    code: &OpArray,
+    plan: &Plan,
+    mut fetched: Option<&mut [Value; PLAN_ARGS]>,
+) -> bool {
+    let live = vm.frames.len();
+    if vm.observer.enabled || live == 0 {
+        return false;
+    }
+    vm.frames.ensure_pooled(&vm.empty_code, &vm.empty_vars);
+    let (callers, pool) = vm.frames.split_pooled_mut(live);
+    let (Some(caller), Some(frame)) = (
+        callers.last_mut().map(|f| &mut **f),
+        pool.first_mut().map(|f| &mut **f),
+    ) else {
+        return false;
+    };
+    // Places read first (`call_planned`'s order: a read may release a
+    // consumed temporary), into the fetching shapes' buffer.
+    if let Some(buf) = fetched.as_deref_mut() {
+        if !simple_args_fetch(caller, plan, buf) {
+            return false;
+        }
+    }
+    let src = caller.slots.cvs();
+    if !simple_args_pass(src, plan) {
+        return false;
+    }
+    if frame.released_direct() && frame.ufn_addr() == plan.uf_addr {
+        frame.set_released_direct(false);
+    } else {
+        let Some(uf) = plan.uf.upgrade() else {
+            return false;
+        };
+        ready_frame_slow(frame, &uf);
+    }
+    simple_args_copy(frame.slots.cvs_mut(), src, &code.literals, plan, fetched);
+    frame.set_ret(plan.dst.map_or(RetTarget::Discard, RetTarget::Tmp));
+    frame.set_ip(plan.first_op);
+    if plan.defaults {
+        bind_planned_defaults(frame, plan, plan.n as usize);
+    }
+    frame.set_entered(false, code.strict_types, false, true, u32::from(plan.n));
+    if plan.bound < plan.n {
+        variadic_extras_of(plan, frame);
+    }
+    caller.set_ip(plan.done);
+    vm.frames.enter_pooled(live);
+    true
 }
 
 /// A getter plan's call without a frame: the receiver is of the plan's
@@ -1239,7 +1875,7 @@ fn call_planned(
     mut fetched: Option<&mut [Value; PLAN_ARGS]>,
 ) -> bool {
     let live = vm.frames.len();
-    if vm.observer.enabled || live == 0 || live > 50_000 {
+    if vm.observer.enabled || live == 0 {
         return false;
     }
     if plan.getter != NO_GETTER && getter_call(vm, plan) {
@@ -1486,14 +2122,11 @@ fn call_planned(
         fill(frame.called_mut(), called);
     }
     frame.set_ret(plan.dst.map_or(RetTarget::Discard, RetTarget::Tmp));
-    frame.set_caller_strict(code.strict_types);
-    frame.set_direct_argc(u32::from(plan.n));
     frame.set_ip(plan.first_op);
     if plan.defaults {
         bind_planned_defaults(frame, plan, n);
     }
-    frame.set_direct(true);
-    frame.set_plain(true);
+    frame.set_entered(false, code.strict_types, false, true, u32::from(plan.n));
     // A variadic call's extras, put into the compiled variables after the
     // bound ones by the loop above, go to the argument buffer.
     if plan.bound < plan.n {
@@ -2267,7 +2900,7 @@ fn new_checked(
     };
     site.params.fill(u32::MAX);
     if uf.call_shape() == CallShape::TYPED {
-        for (mask, p) in site.params.iter_mut().zip(&uf.params) {
+        for (mask, p) in site.params.iter_mut().zip(uf.params.iter()) {
             if let Some(ty) = p.ty.as_ref().filter(|ty| !ty.is_mixed()) {
                 *mask = ty.mask;
                 site.typed = true;
@@ -2287,7 +2920,9 @@ fn new_checked(
     // accepted last: the entry would not answer for it.
     let mut by_class = false;
     {
-        let cache = uf.code.prop_cache.try_borrow().ok()?;
+        // The callee's caches, read without a frame of it: this request's.
+        uf.code().ensure_epoch();
+        let cache = uf.code().prop_cache.try_borrow().ok()?;
         for (step, at) in fold.iter().zip(&mut site.steps) {
             let entry = cache.get(step.place as usize)?;
             let v = args.get(step.param as usize)?;
@@ -2365,7 +3000,7 @@ fn new_checked(
                             })
                         })
                         .unwrap_or(u32::MAX);
-                    crate::rtcache::grow_slots(&mut sites, site_no(inst) + 1, NewSite::default);
+                    crate::rtcache::grow_box(&mut sites, site_no(inst) + 1, NewSite::default);
                     if let Some(slot) = sites.get_mut(site_no(inst)) {
                         *slot = site;
                     }
@@ -2387,7 +3022,7 @@ fn refuse_site(f: &crate::vm::Frame, inst: &Inst, cls: &Rc<crate::class::Class>)
     let no = site_no(inst);
     if no < NEW_SITES {
         if let Ok(mut sites) = f.code().tape.new_sites.try_borrow_mut() {
-            crate::rtcache::grow_slots(&mut sites, no + 1, NewSite::default);
+            crate::rtcache::grow_box(&mut sites, no + 1, NewSite::default);
             if let Some(slot) = sites.get_mut(no) {
                 *slot = NewSite {
                     class: Rc::downgrade(cls),
@@ -2467,7 +3102,7 @@ fn sent_args(f: &crate::vm::Frame, inst: &Inst, args: &mut NewArgs) -> Option<()
 /// would release it), a constant expression or a required parameter
 /// declines.
 fn literal_defaults(uf: &UserFunction, given: usize, args: &mut NewArgs) -> Option<()> {
-    let code = &uf.code;
+    let code = &uf.code();
     let mut at = uf.plain_first_op(given);
     for k in given..uf.params.len() {
         let n = u32::try_from(k).ok()?;
@@ -2567,10 +3202,6 @@ fn cv_arg(f: &crate::vm::Frame, cv: u32) -> Option<Value> {
             .get(cv as usize)
             .and_then(crate::vm::CvSlot::get)?
         {
-            Value::Null => Value::Null,
-            Value::Bool(b) => Value::Bool(*b),
-            Value::Int(i) => Value::Int(*i),
-            Value::Float(x) => Value::Float(*x),
             Value::Reference(r) => r.get(),
             v => v.clone(),
         },
@@ -2594,13 +3225,23 @@ fn quick_call(code: &OpArray, i: usize) -> Option<(u8, u32)> {
         return None;
     };
     let quick = crate::special::quick_id(lc.as_bytes())?;
+    one_computed_arg(code, i).then_some(quick)
+}
+
+/// Whether the call `InitFCall` at `i` started passes one argument, a
+/// temporary its own ops compute (no other call among them), sent right
+/// before the `DoCall`.
+fn one_computed_arg(code: &OpArray, i: usize) -> bool {
     let mut j = i + 1;
     loop {
-        match code.ops.get(j)? {
+        let Some(op) = code.ops.get(j) else {
+            return false;
+        };
+        match op {
             Op::Send {
                 src: ArgSrc::Val(Operand::Tmp(_)) | ArgSrc::CallResult(Operand::Tmp(_)),
             } => {
-                return matches!(code.ops.get(j + 1)?, Op::DoCall { .. }).then_some(quick);
+                return matches!(code.ops.get(j + 1), Some(Op::DoCall { .. }));
             }
             // Another argument, or another call: not this shape.
             Op::Send { .. }
@@ -2619,10 +3260,273 @@ fn quick_call(code: &OpArray, i: usize) -> Option<(u8, u32)> {
             | Op::InitMethodCall { .. }
             | Op::InitStaticCall { .. }
             | Op::InitParentHook { .. }
-            | Op::New { .. } => return None,
+            | Op::New { .. } => return false,
             _ => j += 1,
         }
     }
+}
+
+/// Whether `InitFCall` at `i` calls a builtin with a direct function by
+/// its name (no namespace fallback) with one computed argument
+/// ([`one_computed_arg`]), and is no quick call.
+fn direct1_call(code: &OpArray, i: usize) -> bool {
+    let Some(Op::InitFCall {
+        name,
+        fallback: None,
+        ..
+    }) = code.ops.get(i)
+    else {
+        return false;
+    };
+    let Some(Value::Str(lc)) = code.literals.get(*name as usize) else {
+        return false;
+    };
+    crate::special::quick_id(lc.as_bytes()).is_none()
+        && crate::special::leaf_id(lc.as_bytes()) >= crate::direct::BASE
+        && direct_args_shape(code, i)
+}
+
+/// Ops scanned at most for a [`direct1_call`]'s arguments.
+const DIRECT_SCAN: usize = 64;
+
+/// Whether the call `InitFCall` at `i` started passes at most
+/// [`LEAF_ARGS`] arguments, each a literal or a temporary (computed by
+/// its own ops, no other call among them; at least one), with a `Send`
+/// right before the `DoCall`. A variable only comes after the last
+/// computed one, with nothing but `Send`s of literals and variables
+/// between it and the `DoCall`: an argument computed after it may run
+/// code (`__get`) that changes it, and the call reads its arguments at its
+/// last `Send`.
+fn direct_args_shape(code: &OpArray, i: usize) -> bool {
+    let mut sends = 0;
+    let mut tmps = 0;
+    // A variable was sent: only `Send`s of literals and variables follow.
+    let mut tail = false;
+    for j in i + 1..(i + 1 + DIRECT_SCAN).min(code.ops.len()) {
+        let op = &code.ops[j];
+        if tail && !matches!(op, Op::Send { .. } | Op::DoCall { .. }) {
+            return false;
+        }
+        match op {
+            Op::Send {
+                src: ArgSrc::Val(Operand::Tmp(_)) | ArgSrc::CallResult(Operand::Tmp(_)),
+            } => {
+                if tail {
+                    return false;
+                }
+                sends += 1;
+                tmps += 1;
+            }
+            Op::Send {
+                src: ArgSrc::Val(Operand::Lit(_)),
+            } => sends += 1,
+            Op::Send { src } if tmps > 0 && direct_var(code, src).is_some() => {
+                sends += 1;
+                tail = true;
+            }
+            Op::DoCall { .. } => {
+                return tmps > 0
+                    && sends <= LEAF_ARGS
+                    && matches!(code.ops.get(j - 1), Some(Op::Send { .. }));
+            }
+            Op::Send { .. }
+            | Op::SendNamed { .. }
+            | Op::SendUnpack { .. }
+            | Op::SendPlaceholder { .. }
+            | Op::CallableConvert { .. }
+            | Op::CallablePartial { .. }
+            | Op::FramelessICall(_)
+            | Op::InitFCall { .. }
+            | Op::InitDynCall { .. }
+            | Op::InitUserCall { .. }
+            | Op::SendUser { .. }
+            | Op::SendArray { .. }
+            | Op::InitMethodCall { .. }
+            | Op::InitStaticCall { .. }
+            | Op::InitParentHook { .. }
+            | Op::New { .. } => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Prepares the call [`direct1_call`] marked at `at` (`n` of its arguments
+/// already counted) when the site's cache
+/// holds a builtin with a direct function that takes its first argument
+/// by value: nothing is readied ([`Callee::Direct`]); the argument's
+/// `Send` makes the call ([`direct1_send`]), or the call becomes the
+/// generic pending call ([`materialize`]).
+#[inline]
+pub(super) fn prepare_direct1(vm: &mut Vm, name: u32, at: usize, n: usize) -> Option<Prepared> {
+    if vm.observer.enabled {
+        return None;
+    }
+    let caller = vm.frames.last()?;
+    let id = {
+        let cache = caller.code().fcall_cache.try_borrow().ok()?;
+        let entry = cache.get(name as usize)?.as_ref()?;
+        let crate::opcode::CachedFuncKind::Builtin(b) = &entry.func else {
+            return None;
+        };
+        let id = b.leaf_id();
+        if id < crate::direct::BASE
+            || b.flags & (flags::DEPRECATED | flags::NODISCARD) != 0
+            || b.plain_call_known().0 != PlainCall::Named
+            || b.sends_ref_within(LEAF_ARGS)
+        {
+            return None;
+        }
+        id
+    };
+    Some(Prepared {
+        callee: Callee::Direct(id, u32::try_from(at).ok()?),
+        n,
+        limit: LEAF_ARGS,
+        calls_len: caller.calls().len(),
+        fcall: true,
+        by_name: true,
+        closure: false,
+        binds: false,
+        ctor: false,
+    })
+}
+
+/// [`prepare_direct1`], and the literal arguments right after the
+/// `InitFCall` at `at` counted at once (`implode(', ', $a)`'s glue): a
+/// literal reads the same whenever it is read, and each of their `Send`s
+/// left the core only to be counted ([`direct_send`]); [`materialize`]
+/// sends them from the ops as it sends counted ones. At least one `Send`
+/// is left before the `DoCall` (the one that makes the call). Returns the
+/// prepared call and the op to continue at, past the counted `Send`s.
+pub(super) fn prepare_direct1_at(
+    vm: &mut Vm,
+    name: u32,
+    ops: &[Op],
+    at: usize,
+    prep: &mut Option<Prepared>,
+) -> Option<usize> {
+    let mut k = 0;
+    while k + 1 < LEAF_ARGS
+        && matches!(
+            ops.get(at + 1 + k),
+            Some(Op::Send {
+                src: ArgSrc::Val(Operand::Lit(_))
+            })
+        )
+        && !matches!(ops.get(at + 2 + k), Some(Op::DoCall { .. }))
+    {
+        k += 1;
+    }
+    // Made where it is kept: returned and moved twice, the call's fields
+    // were copied ~20 instructions a call.
+    *prep = Some(prepare_direct1(vm, name, at, k)?);
+    Some(at + 1 + k)
+}
+
+/// A `Send` (at `at`) of a call [`prepare_direct1`] prepared: one before
+/// the last is only counted (`n`; a literal or a temporary, read at the
+/// last). The last one, right before the `DoCall`, calls the direct
+/// function of leaf class `id` on the arguments, as [`direct_now`] does:
+/// the temporaries are consumed, the result stored in the `DoCall`'s
+/// temporary and the caller's resume point saved; it returns the
+/// `DoCall`'s index with `done_flag`. `None`, nothing changed, when the
+/// function does not answer these arguments: the call becomes the pending
+/// call with the counted arguments sent ([`materialize`]) and the generic
+/// `Send` and `DoCall` run.
+pub(super) fn direct_send(
+    vm: &mut Vm,
+    prep: &mut Prepared,
+    id: u16,
+    ops: &[Op],
+    at: usize,
+    done_flag: usize,
+) -> Option<usize> {
+    let Callee::Direct(_, init) = prep.callee else {
+        return None;
+    };
+    let init = init as usize;
+    // The arguments after this one up to the `DoCall` that are literals or
+    // variables are taken with it: nothing runs before the call, so a
+    // variable is read now as its `Send` would read it, and the call is
+    // made at once, where each such `Send` left the core to be counted
+    // (`implode(', ', $a)`'s first, `number_format($x, 2)`'s last).
+    let (at, taken) = {
+        let caller = vm.frames.last()?;
+        let mut last = at;
+        while let Some(Op::Send { src }) = ops.get(last + 1) {
+            let plain = matches!(src, ArgSrc::Val(Operand::Lit(_)))
+                || (direct_var(caller.code(), src).is_some()
+                    && direct_var_value(caller, src).is_some());
+            if !plain {
+                break;
+            }
+            last += 1;
+        }
+        // (Not counted into `prep.n`, which `materialize` sends if the
+        // call declines: their own `Send`s run then.)
+        if last > at && matches!(ops.get(last + 1), Some(Op::DoCall { .. })) {
+            (last, last - at)
+        } else {
+            (at, 0)
+        }
+    };
+    let Some(&Op::DoCall { dst }) = ops.get(at + 1) else {
+        if prep.n + 1 >= LEAF_ARGS {
+            return None;
+        }
+        // A variable counted now is read at the last `Send` (nothing runs
+        // in between: `direct_args_shape`), or sent by `materialize`
+        // (`call::send_in`): it must be one both read as this `Send` would.
+        if let Some(Op::Send { src }) = ops.get(at) {
+            let caller = vm.frames.last()?;
+            if direct_var(caller.code(), src).is_some() && direct_var_value(caller, src).is_none() {
+                return None;
+            }
+        }
+        prep.n += 1;
+        return Some(at + 1);
+    };
+    let mut tmps: [Option<u32>; LEAF_ARGS] = [None; LEAF_ARGS];
+    let v = {
+        let caller = vm.frames.last()?;
+        let mut sent: [&Value; LEAF_ARGS] = [&Value::Null; LEAF_ARGS];
+        let mut n = 0;
+        for op in ops.get(init + 1..=at)? {
+            let Op::Send { src } = op else {
+                continue;
+            };
+            if n >= LEAF_ARGS {
+                return None;
+            }
+            sent[n] = match *src {
+                ArgSrc::Val(Operand::Lit(l)) => caller.code().literals.get(l as usize)?,
+                ArgSrc::Val(Operand::Tmp(t)) | ArgSrc::CallResult(Operand::Tmp(t)) => {
+                    tmps[n] = Some(t);
+                    let arg = caller.slots.tmps().get(t as usize)?;
+                    if matches!(arg, Value::Reference(_)) {
+                        return None;
+                    }
+                    arg
+                }
+                ref src => direct_var_value(caller, src)?,
+            };
+            n += 1;
+        }
+        if n != prep.n + 1 + taken {
+            return None;
+        }
+        crate::direct::eval(vm, id, &sent[..n])?
+    };
+    let caller = vm.frames.last_mut()?;
+    for t in tmps.iter().flatten() {
+        if let Some(slot) = caller.slots.tmps_mut().get_mut(*t as usize) {
+            drop(std::mem::take(slot));
+        }
+    }
+    caller.set_ip(at + 2);
+    vm.put_call_result(dst, v);
+    Some((at + 1) | done_flag)
 }
 
 /// Whether a call started by `op` may be prepared ([`prepare`],
@@ -2742,6 +3646,31 @@ pub(crate) fn place_cv(code: &OpArray, pid: u32) -> Option<u32> {
     }
 }
 
+/// The variable a `Send` of a [`direct1_call`] passes by value: a
+/// compiled variable, or a place that is one.
+fn direct_var(code: &OpArray, src: &ArgSrc) -> Option<u32> {
+    match *src {
+        ArgSrc::Val(Operand::Cv(cv)) => Some(cv),
+        ArgSrc::Place(pid) => place_cv(code, pid),
+        _ => None,
+    }
+}
+
+/// The value of the variable [`direct_var`] finds in `src`, when the frame
+/// has no attached symbol table and it is defined and no reference (the
+/// generic `Send` warns of an undefined one, and passes a reference's
+/// value).
+fn direct_var_value<'f>(caller: &'f crate::vm::Frame, src: &ArgSrc) -> Option<&'f Value> {
+    if caller.symtab_attached() {
+        return None;
+    }
+    let cv = direct_var(caller.code(), src)?;
+    match caller.slots.cvs().get(cv as usize)?.get()? {
+        Value::Reference(_) => None,
+        v => Some(v),
+    }
+}
+
 /// What a prepared call calls.
 enum Callee {
     /// A user function, method or closure: its frame is readied, and the
@@ -2755,6 +3684,10 @@ enum Callee {
     /// its `InitFCall`. Nothing is readied: the `Send` computes the result
     /// ([`quick_send`]), or the call becomes the generic pending call.
     Quick(u8, u32),
+    /// A builtin with a direct function and one computed argument
+    /// ([`prepare_direct1`]): its leaf class and the index of its
+    /// `InitFCall`; readied as a quick call is.
+    Direct(u16, u32),
 }
 
 /// A call prepared by [`prepare`]: the function, how many arguments
@@ -2803,7 +3736,7 @@ pub(super) fn prepare(vm: &mut Vm, name: u32) -> Option<Prepared> {
     }
     let live = vm.frames.len();
     // `push_user_call`'s stack-depth backstop is the generic path's.
-    if live == 0 || live > 50_000 {
+    if live == 0 {
         return None;
     }
     vm.frames.ensure_pooled(&vm.empty_code, &vm.empty_vars);
@@ -2869,7 +3802,7 @@ pub(super) fn prepare_ns(vm: &mut Vm, name: u32, site: usize) -> Option<Prepared
         return None;
     }
     let live = vm.frames.len();
-    if live == 0 || live > 50_000 {
+    if live == 0 {
         return None;
     }
     vm.frames.ensure_pooled(&vm.empty_code, &vm.empty_vars);
@@ -3050,7 +3983,7 @@ fn near_limit(uf: &UserFunction) -> Option<usize> {
     if uf.flags & flags::VARIADIC != 0 {
         return Some(most.min(MAX_ARGS));
     }
-    Some(most.min(MAX_ARGS).min(uf.code.cv_names.len()))
+    Some(most.min(MAX_ARGS).min(uf.code().cv_names.len()))
 }
 
 /// Stores `v` into a handle field (`$this`, a scope, the closure) of the
@@ -3116,7 +4049,7 @@ fn ready_frame_cold(frame: &mut crate::vm::Frame, uf: &Rc<UserFunction>) {
             && frame.closure().is_none()
             && frame.calls().is_empty()
     );
-    let code = &uf.code;
+    let code = &uf.code();
     // (A released frame's iterators and finally states hold nothing:
     // `Frame::clear_for_reuse`.)
     if frame.slots.cvs().len() == code.cv_names.len()
@@ -3161,7 +4094,7 @@ pub(crate) fn push_method_from_native(
     args: &mut [Value],
 ) -> Option<usize> {
     let live = vm.frames.len();
-    if live == 0 || live > 50_000 {
+    if live == 0 {
         return None;
     }
     vm.frames.ensure_pooled(&vm.empty_code, &vm.empty_vars);
@@ -3184,21 +4117,20 @@ pub(crate) fn push_method_from_native(
         }
     }
     frame.set_ret(RetTarget::Discard);
-    frame.set_caller_strict(false);
-    frame.set_called_from_internal(true);
-    frame.set_is_ctor(false);
-    #[allow(clippy::cast_possible_truncation)] // at most the parameter count
-    {
-        frame.set_direct_argc(n as u32);
-    }
     frame.set_ip(uf.plain_first_op(n));
     if n < uf.params.len() {
         bind_literal_defaults(frame, uf, n);
     }
-    frame.set_direct(true);
     // A plain declaration (the caller's test): its return, the nested
     // execution's end, is the short one (`Vm::return_plain` at the base).
-    frame.set_plain(uf.flags & flags::RETURN_REF == 0);
+    #[allow(clippy::cast_possible_truncation)] // at most the parameter count
+    frame.set_entered(
+        false,
+        false,
+        true,
+        uf.flags & flags::RETURN_REF == 0,
+        n as u32,
+    );
     vm.frames.enter_pooled(live);
     Some(live)
 }
@@ -3229,21 +4161,21 @@ pub(crate) fn push_callback_from_native(
     args: &mut [Value],
 ) -> Option<usize> {
     let live = vm.frames.len();
-    if live == 0 || live > 50_000 {
+    if live == 0 {
         return None;
     }
     // The closure's data, borrowed once for the test and the binding.
-    let internal = closure.map(|c| crate::object::data(c).internal.borrow());
-    let cdata = match &internal {
-        Some(r) => match r
-            .as_ref()
-            .and_then(|x| x.downcast_ref::<crate::closure::ClosureData>())
-        {
-            Some(d) if d.magic_name.is_none() => Some(d),
-            _ => return None,
-        },
+    let internal = match closure {
+        Some(c) => {
+            match crate::object::internal_ref::<crate::closure::ClosureData>(crate::object::data(c))
+            {
+                Some(d) if d.magic_name.is_none() => Some(d),
+                _ => return None,
+            }
+        }
         None => None,
     };
+    let cdata = internal.as_deref();
     vm.frames.ensure_pooled(&vm.empty_code, &vm.empty_vars);
     let frame = vm.frames.pooled_mut(live)?;
     if !frame.args().is_empty() {
@@ -3332,7 +4264,7 @@ pub(super) fn prepare_method(
         return None;
     }
     let live = vm.frames.len();
-    if live == 0 || live > 50_000 {
+    if live == 0 {
         return None;
     }
     vm.frames.ensure_pooled(&vm.empty_code, &vm.empty_vars);
@@ -3645,7 +4577,9 @@ fn accessor_slot(
     method_scope: usize,
     want: u16,
 ) -> Option<(usize, u32)> {
-    let cache = uf.code.prop_cache.try_borrow().ok()?;
+    // The callee's caches, read without a frame of it: this request's.
+    uf.code().ensure_epoch();
+    let cache = uf.code().prop_cache.try_borrow().ok()?;
     let e = cache.get(place as usize)?;
     if e.class_addr != cls_addr
         || e.scope_addr != method_scope
@@ -3718,12 +4652,12 @@ fn accessor_read(
     };
     // The array a declared slot holds, for the element tests.
     let value = match acc {
-        Accessor::Lit(l) => clone_value(uf.code.literals.get(l as usize)?),
+        Accessor::Lit(l) => clone_value(uf.code().literals.get(l as usize)?),
         Accessor::Null => {
             // The implicit `return;`: null, for no return type or `void`.
             return uf
                 .return_type
-                .as_ref()
+                .as_deref()
                 .is_none_or(crate::types::TypeDecl::is_void)
                 .then_some(Value::Null);
         }
@@ -3766,7 +4700,7 @@ fn accessor_read(
                 }
             } else if !uf
                 .return_type
-                .as_ref()
+                .as_deref()
                 .is_none_or(crate::types::TypeDecl::is_void)
             {
                 return None;
@@ -3861,7 +4795,7 @@ pub(super) fn in_place_now(
     done_flag: usize,
 ) -> Option<usize> {
     let live = vm.frames.len();
-    if vm.observer.enabled || live == 0 || live > 50_000 {
+    if vm.observer.enabled || live == 0 {
         return None;
     }
     let b = match &vm
@@ -3968,6 +4902,14 @@ pub(super) fn direct_now(
                 }
                 _ => return None,
             };
+            // A variable holding a reference (a by-reference parameter,
+            // `$a = &$b`) is sent as the value it refers to: the framed
+            // call dereferences it. Passed as it is, `array_fill(0, 1, $a)`
+            // stored the reference itself, and `$a = array_fill(0, 1, $a)`
+            // made an array holding itself.
+            if matches!(sent[n], Value::Reference(_)) {
+                return None;
+            }
             n += 1;
         };
         crate::callstats::note_native(b.name.as_bytes());
@@ -4051,7 +4993,7 @@ pub(super) fn generic_now(
         return None;
     }
     let live = vm.frames.len();
-    if live == 0 || live > 50_000 {
+    if live == 0 {
         return None;
     }
     vm.frames.ensure_pooled(&vm.empty_code, &vm.empty_vars);
@@ -4102,7 +5044,10 @@ pub(super) fn generic_now(
                     let v = generic_arg(caller, src)?;
                     if let Some(last) = last {
                         let bits = table.get(n).copied().unwrap_or(last);
-                        if !crate::func::accepted_param(v, bits, &b, n) {
+                        if !crate::func::accepted_param(v, bits, &b, n)
+                            && !(bits & crate::types::mask::CALLABLE != 0
+                                && crate::call::names_function(&vm.functions, v))
+                        {
                             return None;
                         }
                     }
@@ -4254,8 +5199,14 @@ pub(super) fn leaf_now(
         };
         n += 1;
     };
-    // A direct function is evaluated here, from the sent values.
+    // A direct function is evaluated here, from the sent values. A
+    // variable holding a reference is the value it refers to (the framed
+    // call dereferences it): passed as it is, `$a = array_fill(0, 1, $a)`
+    // on a by-reference `$a` made an array holding itself.
     if id >= crate::direct::BASE {
+        if sent[..n].iter().any(|v| matches!(v, Value::Reference(_))) {
+            return None;
+        }
         crate::callstats::note_native(b.name.as_bytes());
         let v = crate::direct::eval(vm, id, &sent[..n])?;
         let done = at + 1 + n;
@@ -5263,6 +6214,9 @@ fn accessor_call(
                 Some(acc) => accessor_other(caller, sends, &uf, acc, o, od, cls_addr, scope),
                 None => None,
             };
+            if value.is_some() {
+                accessor_counted(&uf);
+            }
             drop(uf);
             return match value {
                 Some(value) => accessor_done(vm, obj, dst, at + 2 + n, value),
@@ -5282,6 +6236,9 @@ fn accessor_call(
         };
         if !settled {
             crate::call::mark_method_site(caller.code(), at, accessor.is_some());
+        }
+        if let ((Func::User(uf), _, false), Some(_)) = (&entry, accessor) {
+            accessor_counted(uf);
         }
         let value = match &entry {
             (Func::User(uf), scope, false) => accessor.and_then(|acc| {
@@ -5303,6 +6260,22 @@ fn accessor_call(
     match found {
         Ok(value) => accessor_done(vm, obj, dst, at + 2 + n, value),
         Err(entry) => MethodNow::Resolved(entry),
+    }
+}
+
+/// A call [`accessor_call`] makes without a frame counts towards the JIT's
+/// decision on compiling the method whole, as a call of a non-int
+/// argument does ([`not_int_argument`]): such a call never reaches
+/// `jit::native_call`, which counts the others, and while the method is
+/// undecided its call sites get no plan (`plan_store`). Uncounted, a
+/// method called only this way stayed undecided for good, and each of
+/// its calls paid the plan's attempt and the accessor's scan (`mcall`
+/// micro with the JIT on: 1,287 instructions a call, 500 with it off).
+/// Whether a method runs as machine code is not observable.
+#[inline]
+fn accessor_counted(uf: &Rc<UserFunction>) {
+    if uf.call_shape.native.get() == 0 {
+        not_int_argument(uf);
     }
 }
 
@@ -5362,7 +6335,7 @@ pub(super) fn prepare_static(vm: &mut Vm, at: usize) -> Option<Prepared> {
         return None;
     }
     let live = vm.frames.len();
-    if live == 0 || live > 50_000 {
+    if live == 0 {
         return None;
     }
     vm.frames.ensure_pooled(&vm.empty_code, &vm.empty_vars);
@@ -5485,7 +6458,7 @@ pub(super) fn prepare_relative_static(
         return None;
     }
     let live = vm.frames.len();
-    if live == 0 || live > 50_000 {
+    if live == 0 {
         return None;
     }
     vm.frames.ensure_pooled(&vm.empty_code, &vm.empty_vars);
@@ -5557,7 +6530,7 @@ pub(super) fn prepare_closure(vm: &mut Vm, cv: u32) -> Option<Prepared> {
         return None;
     }
     let live = vm.frames.len();
-    if live == 0 || live > 50_000 {
+    if live == 0 {
         return None;
     }
     vm.frames.ensure_pooled(&vm.empty_code, &vm.empty_vars);
@@ -5589,10 +6562,7 @@ pub(super) fn prepare_closure(vm: &mut Vm, cv: u32) -> Option<Prepared> {
     if data.class.lc_name.as_bytes() != b"closure" {
         return None;
     }
-    let internal = data.internal.try_borrow().ok()?;
-    let d = internal
-        .as_ref()
-        .and_then(|x| x.downcast_ref::<crate::closure::ClosureData>())?;
+    let d = crate::object::internal_ref::<crate::closure::ClosureData>(data)?;
     let Func::User(uf) = &d.func else {
         return None;
     };
@@ -5612,7 +6582,7 @@ pub(super) fn prepare_closure(vm: &mut Vm, cv: u32) -> Option<Prepared> {
     // A closure without `use`s (or a fake one, which `enter` would not
     // bind from) spares `enter` the second look at its data.
     let binds = !d.fake && !d.vars.is_empty();
-    drop(internal);
+    drop(d);
     Some(Prepared {
         limit,
         callee: Callee::User(uf),
@@ -5647,6 +6617,24 @@ pub(super) enum NewDone {
 /// as `$this`); any other constructor, the generic pending call. `None`,
 /// having changed nothing, when none of that applies (the generic `New`).
 pub(super) fn new_object(vm: &mut Vm, lit: u32, dst: u32, skip: u32) -> Option<NewDone> {
+    new_object_of(vm, Some(lit), dst, skip)
+}
+
+/// [`new_object`] of `Op::New { class: SelfClass, .. }`: the class is the
+/// calling frame's scope (`Vm::resolve_class_spec`; on the tape the
+/// caller is the innermost user frame), whose own private or protected
+/// constructor is accessible to it (`Identifier::quoted()`'s
+/// `new self($value, true)`). `None`, having changed nothing, without a
+/// scope or for what [`new_object`] leaves to the generic `New`.
+pub(super) fn new_self_object(vm: &mut Vm, dst: u32, skip: u32) -> Option<NewDone> {
+    new_object_of(vm, None, dst, skip)
+}
+
+/// [`new_object`] (`lit`: the class literal's cache slot) and
+/// [`new_self_object`] (`None`).
+#[inline(always)]
+#[allow(clippy::inline_always)] // two thin entry points
+fn new_object_of(vm: &mut Vm, lit: Option<u32>, dst: u32, skip: u32) -> Option<NewDone> {
     let live = vm.frames.len();
     if live == 0 {
         return None;
@@ -5658,13 +6646,16 @@ pub(super) fn new_object(vm: &mut Vm, lit: u32, dst: u32, skip: u32) -> Option<N
     if dst as usize >= caller.slots.tmps().len() {
         return None;
     }
-    let cls = caller
-        .code()
-        .class_cache
-        .try_borrow()
-        .ok()?
-        .get(lit as usize)
-        .and_then(std::rc::Weak::upgrade)?;
+    let cls = match lit {
+        Some(lit) => caller
+            .code()
+            .class_cache
+            .try_borrow()
+            .ok()?
+            .get(lit as usize)
+            .and_then(std::rc::Weak::upgrade)?,
+        None => caller.scope()?.clone(),
+    };
     if cls.magic.construct.is_none() {
         // Without a `skip` target (arguments being evaluated), the generic
         // op starts the placeholder call that evaluates them.
@@ -5675,16 +6666,20 @@ pub(super) fn new_object(vm: &mut Vm, lit: u32, dst: u32, skip: u32) -> Option<N
         crate::exec::spec::put_tmp(&mut caller.slots.tmps_mut()[dst as usize], Value::Object(o));
         return Some(NewDone::Skip(skip as usize));
     }
-    let direct = match (crate::props::ctor_call(&cls), pool) {
+    // The calling code's scope is the class (`new self`, or `new C` in a
+    // method of `C`): its own private or protected constructor is
+    // accessible.
+    let own_scope = lit.is_none() || caller.scope().is_some_and(|s| Rc::ptr_eq(s, &cls));
+    let direct = match (crate::props::ctor_call_in(&cls, own_scope), pool) {
         (Some((Func::User(uf), scope)), Some(frame))
-            if !observed && live <= 50_000 && uf.call_shape() != CallShape::NOT_PLAIN =>
+            if !observed && uf.call_shape() != CallShape::NOT_PLAIN =>
         {
             Some((uf, scope, frame))
         }
         _ => None,
     };
     let Some((uf, scope, frame)) = direct else {
-        let o = crate::props::new_with_ctor(cls, caller.calls_mut())?;
+        let o = crate::props::new_with_ctor_in(cls, caller.calls_mut(), own_scope)?;
         crate::exec::spec::put_tmp(&mut caller.slots.tmps_mut()[dst as usize], Value::Object(o));
         return Some(NewDone::Pending);
     };
@@ -5695,7 +6690,7 @@ pub(super) fn new_object(vm: &mut Vm, lit: u32, dst: u32, skip: u32) -> Option<N
     fill(frame.called_mut(), Some(cls));
     crate::exec::spec::put_tmp(&mut caller.slots.tmps_mut()[dst as usize], Value::Object(o));
     Some(NewDone::Prepared(Prepared {
-        limit: uf.params.len().min(MAX_ARGS),
+        limit: uf.params.len().min(MAX_CTOR_ARGS),
         callee: Callee::User(uf),
         n: 0,
         calls_len: caller.calls().len(),
@@ -5847,7 +6842,7 @@ fn send_in(
         // slot.
         Callee::Native(..) => frame.args_mut().push(Some(v)),
         // (Its `Send` is `quick_send`'s.)
-        Callee::Quick(..) => return false,
+        Callee::Quick(..) | Callee::Direct(..) => return false,
     }
     prep.n = n + 1;
     true
@@ -5954,15 +6949,8 @@ fn push_some(args: &mut Vec<Option<Value>>, v: Option<Value>) -> bool {
 #[allow(clippy::inline_always)] // once per argument
 fn push_copy(args: &mut Vec<Option<Value>>, v: &Value) {
     match v {
-        Value::Null => args.push(Some(Value::Null)),
-        Value::Bool(b) => args.push(Some(Value::Bool(*b))),
-        Value::Int(i) => args.push(Some(Value::Int(*i))),
-        Value::Float(f) => args.push(Some(Value::Float(*f))),
-        Value::Str(s) => args.push(Some(Value::Str(s.clone()))),
-        Value::Array(a) => args.push(Some(Value::Array(a.clone()))),
-        Value::Object(o) => args.push(Some(Value::Object(o.clone()))),
         Value::Reference(r) => args.push(Some(r.get())),
-        v => args.push(Some(clone_value(v))),
+        v => args.push(Some(v.clone())),
     }
 }
 
@@ -6008,7 +6996,7 @@ fn place_arg(
             }
         }
         Callee::Native(..) => {}
-        Callee::Quick(..) => return None,
+        Callee::Quick(..) | Callee::Direct(..) => return None,
     }
     caller.send_place_hit(pid)
 }
@@ -6021,7 +7009,7 @@ pub(super) fn send_ref(vm: &mut Vm, prep: &mut Prepared, src: &ArgSrc) -> bool {
     match prep.callee {
         Callee::User(_) => send_ref_user(vm, prep, src),
         Callee::Native(..) => send_ref_native(vm, prep, src),
-        Callee::Quick(..) => false,
+        Callee::Quick(..) | Callee::Direct(..) => false,
     }
 }
 
@@ -6043,7 +7031,7 @@ fn send_ref_user(vm: &mut Vm, prep: &mut Prepared, src: &ArgSrc) -> bool {
     let Callee::User(uf) = &prep.callee else {
         return false;
     };
-    if n != prep.limit || n >= MAX_ARGS || n >= uf.code.cv_names.len() {
+    if n != prep.limit || n >= MAX_ARGS || n >= uf.code().cv_names.len() {
         return false;
     }
     if !uf.params.get(n).is_some_and(|p| p.by_ref && !p.variadic) {
@@ -6101,7 +7089,7 @@ fn ref_limit(uf: &UserFunction, from: usize) -> usize {
     if uf.flags & flags::VARIADIC != 0 {
         most.min(MAX_ARGS)
     } else {
-        most.min(MAX_ARGS).min(uf.code.cv_names.len())
+        most.min(MAX_ARGS).min(uf.code().cv_names.len())
     }
 }
 
@@ -6213,11 +7201,9 @@ fn send_prefer_ref_value(vm: &mut Vm, prep: &mut Prepared, src: &ArgSrc) -> bool
 /// dereferenced; `None` when it is undefined (`ZEND_SEND_VAR`'s
 /// `ZVAL_COPY_DEREF`).
 ///
-/// A scalar is copied inline; anything that owns a count (a string, an
-/// array, an object) or sits behind a reference is copied by
-/// [`cv_value_counted`]. Out of line as a whole, an int argument cost ~33
-/// instructions here: the call, the tag dispatch of the copy and the
-/// value returned through memory.
+/// Inline: out of line, an int argument cost ~33 instructions here (the
+/// call, the tag dispatch of the copy and the value returned through
+/// memory).
 #[inline(always)]
 #[allow(clippy::inline_always)] // twice in `send`, once per argument
 fn cv_value(frame: &crate::vm::Frame, cv: u32) -> Option<Value> {
@@ -6227,27 +7213,9 @@ fn cv_value(frame: &crate::vm::Frame, cv: u32) -> Option<Value> {
         .get(cv as usize)
         .and_then(crate::vm::CvSlot::get)?;
     Some(match v {
-        Value::Null => Value::Null,
-        Value::Bool(b) => Value::Bool(*b),
-        Value::Int(i) => Value::Int(*i),
-        Value::Float(f) => Value::Float(*f),
-        _ => cv_value_counted(v),
-    })
-}
-
-/// [`cv_value`] of a value that is not a scalar, out of line: a string's,
-/// an array's or an object's handle counted in line (`Z_TRY_ADDREF`),
-/// where `Value::clone` was a further out-of-line call dispatching on the
-/// tag again (~36 instructions an argument).
-#[inline(never)]
-fn cv_value_counted(v: &Value) -> Value {
-    match v {
         Value::Reference(r) => r.get(),
-        Value::Str(s) => Value::Str(s.clone()),
-        Value::Array(a) => Value::Array(a.clone()),
-        Value::Object(o) => Value::Object(o.clone()),
-        v => clone_value(v),
-    }
+        v => v.clone(),
+    })
 }
 
 /// `ZEND_DO_UCALL` of the prepared call (result to `dst`; the caller
@@ -6300,9 +7268,7 @@ pub(super) fn enter(
         }
     }
     frame.set_ret(dst.map_or(RetTarget::Discard, RetTarget::Tmp));
-    frame.set_caller_strict(caller.code().strict_types);
-    frame.set_called_from_internal(false);
-    frame.set_is_ctor(prep.ctor);
+    let strict = caller.code().strict_types;
     // The passed-argument count (`ZEND_CALL_NUM_ARGS`): each argument is
     // already in its compiled variable, so the buffer stays empty and the
     // count is kept instead (`Frame::num_args`).
@@ -6324,10 +7290,6 @@ pub(super) fn enter(
     } else if !frame.args().is_empty() {
         frame.args_mut().clear();
     }
-    #[allow(clippy::cast_possible_truncation)] // at most `MAX_ARGS`
-    {
-        frame.set_direct_argc(n as u32);
-    }
     // The `RECV`s of the passed arguments have nothing left to do.
     frame.set_ip(uf.plain_first_op(n));
     if n < uf.params.len() {
@@ -6338,21 +7300,22 @@ pub(super) fn enter(
     if prep.binds {
         bind_closure_vars(frame);
     }
-    // Released by `Frame::release_direct` at its return.
-    frame.set_direct(true);
     // A plain declaration, a closure's too (its object and bound
     // variables are released by `Frame::release_plain`): its return is
     // the short one (`Vm::return_plain`), whatever started the call.
     // A variadic one too (near-plain, as its preparation required): its
     // extra arguments are released after the compiled variables.
-    frame.set_plain(
-        (matches!(shape, CallShape::UNTYPED | CallShape::TYPED) || uf.flags & flags::VARIADIC != 0)
-            && !statics_bar_plain(uf)
-            // (A fake closure of a function with static variables has a
-            // store in the frame too: `bind_closure_vars`.)
-            && (uf.code.num_statics == 0 || frame.statics().is_none())
-            && uf.flags & (flags::RETURN_REF | flags::GENERATOR) == 0,
-    );
+    let plain = (matches!(shape, CallShape::UNTYPED | CallShape::TYPED)
+        || uf.flags & flags::VARIADIC != 0)
+        && !statics_bar_plain(uf)
+        // (A fake closure of a function with static variables has a
+        // store in the frame too: `bind_closure_vars`.)
+        && (uf.code().num_statics == 0 || frame.statics().is_none())
+        && uf.flags & (flags::RETURN_REF | flags::GENERATOR) == 0;
+    // Released by `Frame::release_direct` at its return; the passed
+    // argument count kept as `direct_argc`.
+    #[allow(clippy::cast_possible_truncation)] // at most `MAX_ARGS`
+    frame.set_entered(prep.ctor, strict, false, plain, n as u32);
     caller.set_ip(caller_ip);
     vm.frames.enter_pooled(live);
     Ok(())
@@ -6378,7 +7341,7 @@ fn planned_defaults(
     n: usize,
     mut ip: usize,
 ) -> ([(u32, u32); PLAN_DEFAULTS], u8, bool) {
-    let code = &uf.code;
+    let code = &uf.code();
     let mut out = [(0, 0); PLAN_DEFAULTS];
     let mut k = 0;
     for (i, p) in uf.params.iter().enumerate().skip(n) {
@@ -6449,7 +7412,7 @@ fn bind_planned_defaults(frame: &mut crate::vm::Frame, plan: &Plan, n: usize) {
 }
 
 fn bind_literal_defaults(frame: &mut crate::vm::Frame, uf: &UserFunction, n: usize) {
-    let code = &uf.code;
+    let code = &uf.code();
     let mut ip = frame.ip();
     for (i, p) in uf.params.iter().enumerate().skip(n) {
         let (
@@ -6630,6 +7593,14 @@ impl Prepared {
     pub(super) fn quick_id(&self) -> Option<u8> {
         match self.callee {
             Callee::Quick(id, _) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// The leaf class of a [`Callee::Direct`] call.
+    pub(super) fn direct1_id(&self) -> Option<u16> {
+        match self.callee {
+            Callee::Direct(id, _) => Some(id),
             _ => None,
         }
     }
@@ -7225,10 +8196,8 @@ fn bind_closure_vars(frame: &mut crate::vm::Frame) {
     let Some(c) = closure.as_ref() else {
         return;
     };
-    let internal = crate::object::data(c).internal.borrow();
-    let Some(d) = internal
-        .as_ref()
-        .and_then(|x| x.downcast_ref::<crate::closure::ClosureData>())
+    let Some(d) =
+        crate::object::internal_ref::<crate::closure::ClosureData>(crate::object::data(c))
     else {
         return;
     };
@@ -7252,7 +8221,7 @@ pub(super) fn materialize(vm: &mut Vm, prep: Prepared) {
     // was cleared while the argument was computed: the builtin is still
     // there). Nothing newer is pending: a call started since would have
     // materialized this one first.
-    if let Callee::Quick(_, init_at) = prep.callee {
+    if let Callee::Quick(_, init_at) | Callee::Direct(_, init_at) = prep.callee {
         let Some(caller) = vm.frames.last_mut() else {
             return;
         };
@@ -7264,6 +8233,26 @@ pub(super) fn materialize(vm: &mut Vm, prep: Prepared) {
             let made = vm.op_init_fcall(name, None, display);
             debug_assert!(made.is_ok(), "a builtin's call site resolves");
         }
+        // A direct call's arguments counted so far (`direct_send`): sent
+        // now, as the generic `Send`s would have sent them.
+        if prep.n > 0 {
+            if let Some(caller) = vm.frames.last_mut() {
+                let code = caller.code().clone();
+                let sends = code
+                    .ops
+                    .iter()
+                    .skip(init_at as usize + 1)
+                    .filter_map(|op| match op {
+                        Op::Send { src } => Some(src),
+                        _ => None,
+                    })
+                    .take(prep.n);
+                for src in sends {
+                    let sent = crate::call::send_in(caller, src);
+                    debug_assert!(sent, "a direct call's literal or temporary is sent");
+                }
+            }
+        }
         return;
     }
     let live = vm.frames.len();
@@ -7273,7 +8262,7 @@ pub(super) fn materialize(vm: &mut Vm, prep: Prepared) {
     let uf = match prep.callee {
         Callee::User(uf) => uf,
         // (Returned above.)
-        Callee::Quick(..) => return,
+        Callee::Quick(..) | Callee::Direct(..) => return,
         Callee::Native(b, _) => {
             // `InitFCall` (or `InitMethodCall`) and the `Send`s of the
             // generic protocol: a direct call (a method's: with `$this`
@@ -7310,6 +8299,21 @@ pub(super) fn materialize(vm: &mut Vm, prep: Prepared) {
         ..PendingCall::new(Func::User(uf))
     };
     let in_cvs = prep.n.min(frame.slots.cvs().len());
+    if prep.n > call.inline_args.len() {
+        // More than the inline buffer holds (a constructor's,
+        // [`MAX_CTOR_ARGS`]): all in the argument vector, as the generic
+        // `Send`s leave them (`Vm::op_send_val`).
+        call.args.reserve(prep.n);
+        for slot in &mut frame.slots.cvs_mut()[..in_cvs] {
+            call.args.push(slot.as_mut().take());
+        }
+        let extra = prep.n - in_cvs;
+        call.args.extend(frame.args_mut().drain(..).take(extra));
+        let at = prep.calls_len.min(caller.calls().len());
+        caller.calls_mut().insert(at, call);
+        frame.release_unentered(&vm.empty_code);
+        return;
+    }
     for (arg, slot) in call
         .inline_args
         .iter_mut()
@@ -7360,7 +8364,7 @@ pub(super) fn prepare_user_call(vm: &mut Vm, callee: Operand, at: usize) -> Opti
         return None;
     }
     let live = vm.frames.len();
-    if live == 0 || live > 50_000 {
+    if live == 0 {
         return None;
     }
     vm.frames.ensure_pooled(&vm.empty_code, &vm.empty_vars);
@@ -7431,7 +8435,12 @@ pub(super) fn user_call_quick(vm: &mut Vm, callee: Operand, at: usize) -> Option
         (cb.clone(), call)
     };
     vm.frame_mut().set_ip(at + 1);
-    vm.remember_user_call(&cb, &call);
+    // A site that already remembers a function (a hook list's, which sees
+    // another callback on nearly every call) keeps it: rewriting the entry
+    // on every miss costs more than the hits it would win.
+    if !(matches!(cb, Value::Str(_)) && user_call_site_filled(vm, at)) {
+        vm.remember_user_call(&cb, &call);
+    }
     // `FREE_OP2` of a temporary callback (the call holds what it needs:
     // the function, or the method and its object).
     if let Operand::Tmp(t) = callee {
@@ -7454,14 +8463,26 @@ fn lower_into<'b>(buf: &'b mut [u8; 64], name: &[u8]) -> Option<&'b [u8]> {
     Some(lc)
 }
 
+/// Whether the `ZEND_INIT_USER_CALL` at `at` of the current frame already
+/// remembers a function in its cache slot (`Vm::remember_user_call`).
+fn user_call_site_filled(vm: &Vm, at: usize) -> bool {
+    let Some(f) = vm.frames.last() else {
+        return false;
+    };
+    let code = f.code();
+    let slot = code.literals.len() + at;
+    code.fcall_cache
+        .try_borrow()
+        .is_ok_and(|c| c.get(slot).is_some_and(Option::is_some))
+}
+
 /// [`user_call_quick`] of a function named by a string: the function the
 /// function table holds under its lowercase name, without a leading `\`
 /// (`zend_is_callable`'s first lookup).
 fn quick_function(functions: &crate::class::NameMap<Func>, name: &[u8]) -> Option<PendingCall> {
+    // (A name with `::` names no function: the lookup misses, and the
+    // generic resolution takes it.)
     let name = name.strip_prefix(b"\\").unwrap_or(name);
-    if name.windows(2).any(|w| w == b"::") {
-        return None;
-    }
     let mut buf = [0u8; 64];
     let func = functions.get(lower_into(&mut buf, name)?)?.clone();
     let mut call = PendingCall::new(func);
@@ -7481,10 +8502,8 @@ fn quick_method(f: &crate::vm::Frame, a: &php_runtime::ZArray) -> Option<Pending
     else {
         return None;
     };
+    // (A name with `::` names no method: the lookup below misses.)
     let name = m.as_bytes();
-    if name.windows(2).any(|w| w == b"::") {
-        return None;
-    }
     let cls = crate::object::class_of(o);
     if cls.hooks.as_ref().is_some_and(|h| h.get_method.is_some()) {
         return None;
@@ -7540,7 +8559,7 @@ pub(super) fn prepare_pending(vm: &mut Vm, call: PendingCall) -> Result<Prepared
         return Err(call);
     }
     let live = vm.frames.len();
-    if live == 0 || live > 50_000 {
+    if live == 0 {
         return Err(call);
     }
     vm.frames.ensure_pooled(&vm.empty_code, &vm.empty_vars);
@@ -7814,10 +8833,7 @@ fn user_call_object(
     let data = crate::object::data(o);
     let calls_len = caller.calls().len();
     if data.class.lc_name.as_bytes() == b"closure" {
-        let internal = data.internal.try_borrow().ok()?;
-        let d = internal
-            .as_ref()
-            .and_then(|x| x.downcast_ref::<crate::closure::ClosureData>())?;
+        let d = crate::object::internal_ref::<crate::closure::ClosureData>(data)?;
         let Func::User(uf) = &d.func else {
             return None;
         };
@@ -7830,7 +8846,7 @@ fn user_call_object(
         frame.scope_mut().clone_from(&d.scope);
         frame.called_mut().clone_from(&d.called);
         *frame.closure_mut() = if d.fake { None } else { Some(o.clone()) };
-        drop(internal);
+        drop(d);
         return Some(Prepared {
             limit: uf.params.len().min(MAX_ARGS),
             callee: Callee::User(uf),
@@ -7923,7 +8939,7 @@ pub(super) fn send_array(vm: &mut Vm, prep: &mut Prepared, src: Operand) -> bool
         let fits = match &prep.callee {
             Callee::User(uf) => n >= uf.required as usize && n <= prep.limit,
             Callee::Native(..) => n <= prep.limit,
-            Callee::Quick(..) => false,
+            Callee::Quick(..) | Callee::Direct(..) => false,
         };
         if !fits {
             return false;
@@ -7951,7 +8967,7 @@ pub(super) fn send_array(vm: &mut Vm, prep: &mut Prepared, src: Operand) -> bool
                     frame.args_mut().push(Some(clone_value(v)));
                 }
             }
-            Callee::Quick(..) => return false,
+            Callee::Quick(..) | Callee::Direct(..) => return false,
         }
         n
     };
@@ -8015,7 +9031,7 @@ pub(super) fn send_array_slice(
         let fits = match &prep.callee {
             Callee::User(uf) => n >= uf.required as usize && n <= prep.limit,
             Callee::Native(..) => n <= prep.limit,
-            Callee::Quick(..) => false,
+            Callee::Quick(..) | Callee::Direct(..) => false,
         };
         if !fits || ht.iter().skip(start).take(n).any(|(_, v)| v.is_reference()) {
             return false;
@@ -8037,7 +9053,7 @@ pub(super) fn send_array_slice(
                     frame.args_mut().push(Some(clone_value(v)));
                 }
             }
-            Callee::Quick(..) => return false,
+            Callee::Quick(..) | Callee::Direct(..) => return false,
         }
         n
     };
@@ -8198,6 +9214,11 @@ impl Plan {
         self.first_op
     }
 
+    /// Whether the callee is known to be a leaf that runs on a light frame.
+    pub(super) fn light(&self) -> bool {
+        self.leaf.get() == 1
+    }
+
     /// The caller's op after the call.
     pub(super) fn done(&self) -> usize {
         self.done
@@ -8213,7 +9234,7 @@ impl Plan {
 fn leaf_of(plan: &Plan) -> bool {
     let ok = (|| {
         let uf = plan.uf.upgrade()?;
-        let code: &crate::opcode::Code = &uf.code;
+        let code: &crate::opcode::Code = uf.code();
         let tape = code.tape.get(code);
         if !code
             .tape
@@ -8243,7 +9264,7 @@ fn leaf_of(plan: &Plan) -> bool {
         Some(())
     })()
     .is_some();
-    plan.leaf.set(if ok { 1 } else { 2 });
+    plan.leaf.set(if ok { 1 } else { not_light() });
     ok
 }
 
@@ -8256,16 +9277,19 @@ fn leaf_of(plan: &Plan) -> bool {
 fn light_settle(plan: &Plan) -> bool {
     match plan.leaf.get() {
         1 => return true,
-        2 => return false,
+        2 | LEAF_NATIVE | LEAF_BODY => return false,
         _ => {}
     }
-    if !matches!(plan.kind, PlanKind::Function)
+    if !matches!(
+        plan.kind,
+        PlanKind::Function | PlanKind::Static | PlanKind::Method(Operand::Cv(_) | Operand::Unused)
+    ) || plan.getter != NO_GETTER
         || plan.typed
         || plan.defaults
         || plan.fetches
         || plan.bound != plan.n
     {
-        plan.leaf.set(2);
+        plan.leaf.set(not_light());
         return false;
     }
     leaf_of(plan)
@@ -8275,12 +9299,14 @@ fn light_settle(plan: &Plan) -> bool {
 /// made on a light frame: the callee's compiled variables and temporaries
 /// in `slots` (`run_tape`'s buffer: variables first, then temporaries), its
 /// arguments copied or moved there, and nothing else readied, pushed or
-/// written but the caller's resume point. A plain function whose body is a
-/// leaf ([`leaf_of`]) only. `None`, nothing changed, for any other call.
+/// written but the caller's resume point. A plain function, static method
+/// (`C::name()`) or method of a variable's object or `$this` whose body is
+/// a leaf ([`leaf_of`]) only. `None`, nothing changed, for any other call.
 ///
 /// # Safety
 /// `slots` points to [`LIGHT_SLOTS`] writable slots not in use.
-#[inline(never)]
+#[inline(always)]
+#[allow(clippy::inline_always)] // called once, from `light_run`
 pub(super) unsafe fn light_call(
     vm: &mut Vm,
     code: &OpArray,
@@ -8298,6 +9324,9 @@ pub(super) unsafe fn light_call(
     let Some(caller) = vm.frames.last_mut() else {
         return false;
     };
+    if !leaf_plan_holds(caller, plan) {
+        return false;
+    }
     let n = plan.n as usize;
     let (_, _, _, ncv, ntmp) = plan.leaf_at.get();
     let (ncv, ntmp) = (ncv as usize, ntmp as usize);
@@ -8342,6 +9371,181 @@ pub(super) unsafe fn light_call(
     true
 }
 
+/// [`light_call`] as the handler chain (`super::chain`) makes it, for the
+/// common case: a plain function's leaf whose arguments are numbers, bools
+/// or nulls, read through the caller's slot bases (no frame lookup, no
+/// undo: a scalar owns nothing). `false` with nothing changed for any
+/// other call, which [`light_call`] then looks at.
+///
+/// # Safety
+/// As [`light_call`]; `ccvs`, `ctmps` and `clits` are the slot bases and
+/// literals of `caller`, the frame the site of `plan` runs in.
+#[inline(always)]
+#[allow(clippy::inline_always)] // called once, from the chain's call helper
+pub(super) unsafe fn chain_call(
+    vm: &Vm,
+    caller: *mut crate::vm::Frame,
+    plan: &Plan,
+    ccvs: *const Option<Value>,
+    ctmps: *mut Value,
+    clits: *const Value,
+    slots: *mut Value,
+) -> bool {
+    if plan.leaf.get() != 1 || !matches!(plan.kind, PlanKind::Function) || vm.observer.enabled {
+        return false;
+    }
+    let n = plan.n as usize;
+    let (_, _, _, ncv, ntmp) = plan.leaf_at.get();
+    let (ncv, ntmp) = (ncv as usize, ntmp as usize);
+    if n > ncv {
+        return false;
+    }
+    let cvs = slots.cast::<Option<Value>>();
+    // SAFETY: the plan's indexes are the caller's slots and literals
+    // (`plan_sends`); the light slots are free and sized for the callee.
+    unsafe {
+        for i in 0..n {
+            let idx = plan.idx[i] as usize;
+            let v: &Value = match plan.kinds[i] {
+                PLAN_CV => match &*ccvs.add(idx) {
+                    Some(v) => v,
+                    None => return false,
+                },
+                PLAN_TMP => &*ctmps.add(idx),
+                _ => &*clits.add(idx),
+            };
+            if !super::is_scalar(v) {
+                return false;
+            }
+            // (A scalar's 16 bytes; what an earlier round wrote owns
+            // nothing, so a later decline leaves free slots as they may be.)
+            std::ptr::write(cvs.add(i), Some(std::ptr::read(v)));
+        }
+        // A temporary passed is consumed.
+        for i in 0..n {
+            if plan.kinds[i] == PLAN_TMP {
+                std::ptr::write(ctmps.add(plan.idx[i] as usize), Value::Null);
+            }
+        }
+        for i in n..ncv {
+            std::ptr::write(cvs.add(i), None);
+        }
+        for i in 0..ntmp {
+            std::ptr::write(slots.add(ncv + i), Value::Null);
+        }
+        (*caller).set_ip(plan.done);
+    }
+    true
+}
+
+/// [`light_return`] as the handler chain makes it, for the common case:
+/// the scalar in the temporary at byte offset `ret` returned from a light
+/// frame that holds scalars only, into the caller's result temporary
+/// `ctmps[plan.dst]` (or nowhere). `false` with nothing changed for any other return, which
+/// [`light_return`] then looks at.
+///
+/// # Safety
+/// As [`light_return`]; `ctmps` is the caller's temporaries.
+#[inline(always)]
+#[allow(clippy::inline_always)] // called once, from the chain's return helper
+pub(super) unsafe fn chain_return(
+    plan: &Plan,
+    slots: *mut Value,
+    ctmps: *mut Value,
+    ret: usize,
+) -> bool {
+    let (_, _, _, ncv, ntmp) = plan.leaf_at.get();
+    let (ncv, ntmp) = (ncv as usize, ntmp as usize);
+    // SAFETY: the light frame's slots (see `light_call`); `plan.dst` is a
+    // temporary of the caller.
+    unsafe {
+        let cvs = slots.cast::<Option<Value>>();
+        for i in 0..ncv {
+            if !(*cvs.add(i)).as_ref().is_none_or(super::is_scalar) {
+                return false;
+            }
+        }
+        let tmps = slots.add(ncv);
+        for i in 0..ntmp {
+            if !super::is_scalar(&*tmps.add(i)) {
+                return false;
+            }
+        }
+        if let Some(d) = plan.dst {
+            let d = ctmps.add(d as usize);
+            if !super::is_scalar(&*d) {
+                return false;
+            }
+            // `ret`: the returned temporary's byte offset (`lower`'s, of
+            // the callee's `Return`).
+            std::ptr::write(d, std::ptr::read(tmps.byte_add(ret)));
+        }
+    }
+    true
+}
+
+/// The receiver of a light method call ([`light_call`]): the object in
+/// variable `obj`, or the caller's `$this` (`Operand::Unused`). `None`
+/// for anything else.
+#[inline(always)]
+#[allow(clippy::inline_always)] // part of `light_call`
+/// Whether the planned call `plan` still calls the plan's function from
+/// `caller` without a frame of its own (a light frame, or a body compiled
+/// whole): the class and the method's scope of `C::name()` still there, as
+/// `plan_static_handles` finds them (a leaf's body reads neither; a real
+/// frame made for it gets them, `light_materialize`), the receiver of
+/// `$obj->name()` of the plan's class. `self::`/`parent::`/`static::`
+/// calls are never made so (their class depends on the caller's).
+fn leaf_plan_holds(caller: &crate::vm::Frame, plan: &Plan) -> bool {
+    match &plan.kind {
+        PlanKind::Function => {}
+        PlanKind::Static => {
+            if plan
+                .method_scope
+                .as_ref()
+                .is_some_and(|w| w.strong_count() == 0)
+                || plan.called.as_ref().is_some_and(|w| w.strong_count() == 0)
+            {
+                return false;
+            }
+        }
+        // `$obj->name()` / `$this->name()`: an object of the plan's class
+        // itself, called from the plan's scope, as `call_planned` tests it
+        // (a class only `plan_takes_class` takes is the planned call's).
+        PlanKind::Method(obj) => {
+            let Some(o) = light_receiver(caller, *obj) else {
+                return false;
+            };
+            let cls = crate::object::class_of(o);
+            let scope_addr = caller.scope().map_or(0, |s| Rc::as_ptr(s) as usize);
+            if plan.scope_addr != scope_addr
+                || plan.class_addr != Rc::as_ptr(cls) as usize
+                || cls.hooks.as_ref().and_then(|h| h.get_method).is_some()
+            {
+                return false;
+            }
+        }
+        PlanKind::Relative(_) => return false,
+    }
+    true
+}
+
+fn light_receiver(caller: &crate::vm::Frame, obj: Operand) -> Option<&Obj> {
+    match obj {
+        Operand::Cv(cv) => match caller
+            .slots
+            .cvs()
+            .get(cv as usize)
+            .and_then(crate::vm::CvSlot::get)
+        {
+            Some(Value::Object(o)) => Some(o),
+            _ => None,
+        },
+        Operand::Unused => caller.this(),
+        _ => None,
+    }
+}
+
 /// Undoes the first `k` argument writes of [`light_call`] when a later
 /// argument declines: a moved temporary goes back to the caller's slot, a
 /// copy is dropped.
@@ -8377,7 +9581,8 @@ unsafe fn light_undo(
 ///
 /// # Safety
 /// `slots` holds the light frame of `l`.
-#[inline(never)]
+#[inline(always)]
+#[allow(clippy::inline_always)] // called once, from `light_run`
 pub(super) unsafe fn light_return(
     vm: &mut Vm,
     plan: &Plan,
@@ -8489,11 +9694,43 @@ pub(super) unsafe fn light_materialize(vm: &mut Vm, plan: &Plan, slots: *mut Val
     let live = vm.frames.len();
     vm.frames.ensure_pooled(&vm.empty_code, &vm.empty_vars);
     let strict = vm.frames.last().is_some_and(|f| f.code().strict_types);
+    // A method's `$this`, from the caller as `light_call` found it (a
+    // leaf's body changes nothing of the caller's).
+    let this = match &plan.kind {
+        PlanKind::Method(obj) => vm
+            .frames
+            .last()
+            .and_then(|c| light_receiver(c, *obj))
+            .cloned(),
+        _ => None,
+    };
     let frame = vm.frames.pooled_at_mut(live);
     if frame.released_direct() && frame.ufn_addr() == plan.uf_addr {
         frame.set_released_direct(false);
     } else if let Some(uf) = plan.uf.upgrade() {
         ready_frame_slow(frame, &uf);
+    }
+    // A method's `$this`, scope and called class, as `call_planned` fills
+    // them when it takes handles.
+    if let Some(o) = this {
+        let called = Rc::clone(crate::object::class_of(&o));
+        fill(frame.this_mut(), Some(o));
+        fill(
+            frame.scope_mut(),
+            plan.method_scope.as_ref().and_then(std::rc::Weak::upgrade),
+        );
+        fill(frame.called_mut(), Some(called));
+    }
+    // A static method's scope and called class (`plan_static_handles`).
+    if matches!(plan.kind, PlanKind::Static) {
+        fill(
+            frame.scope_mut(),
+            plan.method_scope.as_ref().and_then(std::rc::Weak::upgrade),
+        );
+        fill(
+            frame.called_mut(),
+            plan.called.as_ref().and_then(std::rc::Weak::upgrade),
+        );
     }
     // SAFETY: the light frame's slots, each moved out once.
     unsafe {
@@ -8514,10 +9751,7 @@ pub(super) unsafe fn light_materialize(vm: &mut Vm, plan: &Plan, slots: *mut Val
         }
     }
     frame.set_ret(plan.dst.map_or(RetTarget::Discard, RetTarget::Tmp));
-    frame.set_caller_strict(strict);
-    frame.set_direct_argc(u32::from(plan.n));
     frame.set_ip(ip);
-    frame.set_direct(true);
-    frame.set_plain(true);
+    frame.set_entered(false, strict, false, true, u32::from(plan.n));
     vm.frames.enter_pooled(live);
 }

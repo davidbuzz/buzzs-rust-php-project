@@ -135,6 +135,13 @@ const F_CONTENT: u32 = F_VALID_UTF8 | F_LOWER;
 /// The size class of a block allocated with room to grow; 0 = exact.
 const CAP_SHIFT: u32 = 24;
 
+/// `ZEND_MM_MAX_LARGE_SIZE`: blocks above it are php-src's huge blocks.
+const HUGE_BLOCK: usize = 2 << 20;
+
+/// From this size on, [`ZStrBuilder::reserve_exact`] gets a page-rounded
+/// block rather than a size class.
+const EXACT_RESERVE_MIN: usize = 256 << 10;
+
 /// `ZSTR_MAX_LEN`, kept below `isize::MAX` for `Layout`.
 const MAX_LEN: usize = isize::MAX as usize - 4096;
 
@@ -1927,7 +1934,18 @@ unsafe fn grow_block(p: *mut u8, size: usize, new_len: usize) -> *mut u8 {
         too_long();
     }
     let need = HDR + new_len + 1;
-    let k = class_for(need.max(size + size / 2));
+    // Past php-src's huge-block threshold (`ZEND_MM_MAX_LARGE_SIZE`, 2 MiB)
+    // `zend_string_extend()` gets a page-rounded block of the exact size
+    // (grown in place by `zend_mm_realloc_huge`), which `memory_get_usage()`
+    // and `memory_limit` count: the class that fits, without the room for
+    // further appends that a smaller string gets. The classes are
+    // geometric (four per doubling), so repeated appends still grow the
+    // block by about a fifth at a time.
+    let k = if need > HUGE_BLOCK {
+        class_for(need)
+    } else {
+        class_for(need.max(size + size / 2))
+    };
     let new_size = class_size(k);
     // SAFETY: `p` was allocated with `size`; the new block is `new_size`.
     unsafe {
@@ -2194,12 +2212,56 @@ impl PartialEq<&str> for ZStr {
 
 /// The bytes, as a `[u8]` hashes them: a map keyed by `ZStr` can then be
 /// looked up with `&[u8]` ([`Borrow`](std::borrow::Borrow)).
+/// Feeds the string's own hash ([`ZStr::hash_value`], `ZSTR_HASH`: cached
+/// in a block, a multiplication for an in-word string) instead of its
+/// bytes. A map keyed by `ZStr` that is also searched by `&[u8]` (through
+/// `Borrow<[u8]>`) must hash with [`ZStrBuildHasher`], which gives a byte
+/// slice the same value ([`hash_of`]); any other hasher sees different
+/// values for a string and its bytes.
 impl Hash for ZStr {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.as_bytes().hash(state);
+        state.write_u64(self.hash_value());
     }
 }
+
+/// The hasher of maps keyed by [`ZStr`] (php-src's tables, hashed with the
+/// strings' own `ZSTR_HASH`): a `ZStr` key costs a load of its cached
+/// hash, a `&[u8]` probe [`hash_of`] its bytes, and both agree. Meant for
+/// keys that are one string (`ZStr`, `[u8]`, `str`): a slice's length
+/// prefix is ignored, so composite keys would hash poorly.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct ZStrHasher(u64);
+
+impl Hasher for ZStrHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        // The hash's top bit is always set: fold low bits into the top
+        // seven, which hashbrown keeps as the entry's tag.
+        self.0 ^ (self.0 << 57)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        self.0 = self.0.rotate_left(29) ^ hash_of(bytes);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, v: u64) {
+        self.0 = self.0.rotate_left(29) ^ v;
+    }
+
+    /// A slice's length prefix: part of its hash already.
+    #[inline]
+    fn write_usize(&mut self, _len: usize) {}
+
+    /// `str`'s terminator byte (`0xff`): likewise.
+    #[inline]
+    fn write_u8(&mut self, _b: u8) {}
+}
+
+/// [`ZStrHasher`]'s builder, for `HashMap<ZStr, V, ZStrBuildHasher>`.
+pub type ZStrBuildHasher = std::hash::BuildHasherDefault<ZStrHasher>;
 
 impl std::borrow::Borrow<[u8]> for ZStr {
     #[inline(always)]
@@ -2530,16 +2592,20 @@ impl Table {
         slots[i] = e;
     }
 
+    /// Grows fourfold: an application's compile interns tens of thousands of
+    /// names, and each growth rehashes every entry (doubling took four
+    /// growths on Laravel's test run, fourfold two, to the same final size).
     #[cold]
     fn grow(&mut self) {
-        let cap = (self.slots.len() * 2).max(1024);
-        let mut slots = vec![
-            Entry {
-                hash: 0,
-                block: ptr::null_mut()
-            };
-            cap
-        ];
+        let cap = (self.slots.len() * 4).max(8192);
+        let mut slots: Vec<Entry> = Vec::with_capacity(cap);
+        // SAFETY: an all-zero `Entry` (hash 0, null block) is the empty
+        // slot, and `cap` entries were just reserved; one memset instead of
+        // a store per slot.
+        unsafe {
+            ptr::write_bytes(slots.as_mut_ptr(), 0, cap);
+            slots.set_len(cap);
+        }
         for e in &self.slots {
             if !e.block.is_null() {
                 Self::place(&mut slots, *e);
@@ -3324,6 +3390,13 @@ impl ZStrBuilder {
 
     #[inline(never)]
     fn grow(&mut self, extra: usize) {
+        self.grow_by(extra, true);
+    }
+
+    /// Moves the bytes to a block with room for `extra` more: half as large
+    /// again as the current one when `amortised`, else the smallest that
+    /// fits.
+    fn grow_by(&mut self, extra: usize, amortised: bool) {
         let Some(need) = self.len.checked_add(extra) else {
             too_long()
         };
@@ -3335,8 +3408,22 @@ impl ZStrBuilder {
         } else {
             HDR + self.cap + 1
         };
-        let k = class_for((HDR + need + 1).max(old + old / 2).max(64));
-        let size = class_size(k);
+        let want = if amortised {
+            (HDR + need + 1).max(old + old / 2)
+        } else {
+            HDR + need + 1
+        };
+        // A large exact reservation gets the page-rounded size php-src's
+        // large and huge blocks have (`zend_mm_alloc_pages`/`_huge`), not
+        // the next size class: the room for later appends would show in
+        // `memory_get_usage()` and the peak. `finish` trims such a block,
+        // which is no size class, to exact (from 256 KiB on, where that
+        // shrink is cheap beside the bytes written).
+        let size = if !amortised && want > EXACT_RESERVE_MIN {
+            want.next_multiple_of(4096)
+        } else {
+            class_size(class_for(want.max(64)))
+        };
         // SAFETY: a first block is allocated, a later one moved; the header
         // is written when the string is finished.
         unsafe {
@@ -3351,6 +3438,44 @@ impl ZStrBuilder {
             };
         }
         self.cap = size - HDR - 1;
+    }
+
+    /// The bytes the current block holds without growing.
+    #[inline(always)]
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.cap
+    }
+
+    /// Room for `additional` more bytes, grown as appending grows it.
+    pub fn reserve(&mut self, additional: usize) {
+        if additional > self.cap - self.len {
+            self.grow_by(additional, true);
+        }
+    }
+
+    /// Room for `additional` more bytes in the smallest block that has it
+    /// (`smart_str_alloc` with a caller-chosen size).
+    pub fn reserve_exact(&mut self, additional: usize) {
+        if additional > self.cap - self.len {
+            self.grow_by(additional, false);
+        }
+    }
+
+    /// Drops the bytes from `len` on (`ZSTR_LEN(buf->s) = len`).
+    #[inline]
+    pub fn truncate(&mut self, len: usize) {
+        if len < self.len {
+            self.len = len;
+        }
+    }
+
+    /// Removes and returns the last byte.
+    #[inline]
+    pub fn pop(&mut self) -> Option<u8> {
+        let last = self.as_bytes().last().copied()?;
+        self.len -= 1;
+        Some(last)
     }
 
     /// `smart_str_appendl`.
@@ -3386,6 +3511,18 @@ impl ZStrBuilder {
     /// more than half of it is unused.
     #[must_use]
     pub fn finish(self) -> ZStr {
+        self.finish_with(false)
+    }
+
+    /// `smart_str_extract` after `smart_str_trim_to_size`: the block is cut
+    /// to the string's exact size, so the room it grew into is neither
+    /// kept nor counted by `memory_get_usage()`.
+    #[must_use]
+    pub fn finish_trimmed(self) -> ZStr {
+        self.finish_with(true)
+    }
+
+    fn finish_with(self, trim: bool) -> ZStr {
         let me = ManuallyDrop::new(self);
         let (p, len) = (me.block, me.len);
         if p.is_null() {
@@ -3404,7 +3541,10 @@ impl ZStrBuilder {
                 return ZStr::from_bits(bits);
             }
             let exact = exact_size(len);
-            let (p, size) = if exact * 2 < size {
+            // A block that is no size class (an exact huge reservation)
+            // cannot record its capacity: it is trimmed to the exact size.
+            let classless = size > EXACT_RESERVE_MIN && class_size(class_for(size)) != size;
+            let (p, size) = if exact * 2 < size || ((trim || classless) && exact < size) {
                 let q = alloc::realloc(p, Layout::from_size_align_unchecked(size, 8), exact);
                 if q.is_null() {
                     out_of_memory(exact);
@@ -4118,6 +4258,36 @@ mod tests {
     }
 
     #[test]
+    fn builder_reserve_truncate_and_trimmed_finish() {
+        for n in [100, 5000, 3 << 20] {
+            let mut b = ZStrBuilder::new();
+            b.reserve(10);
+            b.push_bytes(b"xy");
+            assert_eq!(b.pop(), Some(b'y'));
+            b.reserve_exact(n);
+            assert!(b.capacity() >= n + 1);
+            b.push_bytes(&vec![b'a'; n]);
+            b.push_bytes(b",,");
+            b.truncate(n + 1);
+            let s = b.finish_trimmed();
+            assert_eq!(s.len(), n + 1);
+            assert_eq!(&s.as_bytes()[..2], b"xa");
+            // SAFETY: a counted string's block.
+            let size = unsafe { block_size(s.0.as_ptr()) };
+            assert_eq!(size, exact_size(n + 1), "{n}");
+        }
+    }
+
+    #[test]
+    fn large_appends_keep_no_spare_half() {
+        let mut s = ZStr::from(&vec![b'a'; 3 << 20][..]);
+        s.append_str(&ZStr::from("b"));
+        // SAFETY: a counted string's block.
+        let size = unsafe { block_size(s.0.as_ptr()) };
+        assert!(size < (3 << 20) + (3 << 20) / 4, "{size}");
+    }
+
+    #[test]
     fn class_sizes() {
         let mut prev = 32;
         for k in 1..200u32 {
@@ -4147,6 +4317,27 @@ mod tests {
         }
         assert_eq!(m[&ZStr::intern("a key that is long enough")], 2);
         assert_eq!(m[&ZStr::new("bb")], 1);
+        // Probed by bytes and by strings of every kind under the map
+        // hasher meant for it.
+        let mut z: HashMap<ZStr, usize, super::ZStrBuildHasher> = HashMap::default();
+        let keys = [
+            "",
+            "a",
+            "bb",
+            "exactly8",
+            "a key that is long enough",
+            "Ünïcode",
+        ];
+        for (i, k) in keys.iter().enumerate() {
+            z.insert(ZStr::new(k), i);
+        }
+        for (i, k) in keys.iter().enumerate() {
+            assert_eq!(z.get(k.as_bytes()), Some(&i), "{k}");
+            assert_eq!(z.get(&ZStr::intern(k)), Some(&i), "{k}");
+            let mut owned = ZStr::new(k);
+            owned.append_str(&ZStr::new(""));
+            assert_eq!(z.get(&owned), Some(&i), "{k}");
+        }
         let set: BTreeSet<ZStr> = ["b", "a", "ab"].iter().map(ZStr::new).collect();
         let order: Vec<_> = set.iter().map(ZStr::to_string_lossy).collect();
         assert_eq!(order, ["a", "ab", "b"]);

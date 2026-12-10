@@ -53,7 +53,7 @@ const HT_MAX_SIZE: i64 = 0x4000_0000;
 /// insert, one per value unserialized. Nothing iterates these in an order
 /// that shows.
 #[derive(Default, Clone, Copy)]
-struct AddrHasher(u64);
+pub(crate) struct AddrHasher(u64);
 
 impl std::hash::Hasher for AddrHasher {
     #[allow(clippy::cast_possible_truncation)] // folds the 128-bit product
@@ -78,7 +78,7 @@ impl std::hash::Hasher for AddrHasher {
 }
 
 type AddrSet = HashSet<usize, std::hash::BuildHasherDefault<AddrHasher>>;
-type AddrMap<V> = HashMap<usize, V, std::hash::BuildHasherDefault<AddrHasher>>;
+pub(crate) type AddrMap<V> = HashMap<usize, V, std::hash::BuildHasherDefault<AddrHasher>>;
 
 #[derive(Default)]
 struct SerData {
@@ -334,7 +334,7 @@ fn put_class_header(buf: &mut Vec<u8>, name: &[u8]) {
 /// The class name an incomplete object stands for (`php_lookup_class_name`).
 fn incomplete_name(o: &Obj) -> Option<ZStr> {
     let d = object::data(o);
-    let dynp = d.dynamic.borrow();
+    let dynp = d.dynamic().borrow();
     match dynp.as_ref()?.get(&ArrayKey::Str(ZStr::from(MAGIC_MEMBER))) {
         Some(Value::Str(s)) => Some(s.clone()),
         Some(Value::Reference(r)) => match r.get() {
@@ -632,7 +632,7 @@ impl Serializer<'_> {
 fn serialize_table(vm: &mut Vm, o: &Obj) -> VmResult<ZArray> {
     const SKIP_INITIALIZATION_ON_SERIALIZE: i64 = 8;
     let skip = object::data(o)
-        .lazy
+        .lazy()
         .borrow()
         .as_ref()
         .is_some_and(|i| !i.initialized && i.options & SKIP_INITIALIZATION_ON_SERIALIZE != 0);
@@ -1004,13 +1004,15 @@ impl Unserializer<'_> {
                     self.cur.pos = start + 2;
                     return Ok(None);
                 }
-                let (bytes, end) = if tag == b'S' {
+                // (An `s:` payload is used where it lies: only `S:` needs a
+                // copy of its own, unescaped.)
+                let (bytes, end): (std::borrow::Cow<'_, [u8]>, usize) = if tag == b'S' {
                     match unescape(self.cur.data, body, len) {
-                        Some(x) => x,
+                        Some((v, end)) => (v.into(), end),
                         None => return Ok(None),
                     }
                 } else {
-                    (self.cur.data[body..body + len].to_vec(), body + len)
+                    (self.cur.data[body..body + len].into(), body + len)
                 };
                 if self.cur.at(end) != b'"' {
                     self.cur.pos = end;
@@ -1032,7 +1034,7 @@ impl Unserializer<'_> {
                         .first()
                         .map_or_else(ZStr::empty, |&c| ZStr::from_byte(c))
                 } else {
-                    ZStr::from(bytes)
+                    ZStr::from(&*bytes)
                 };
                 Ok(Some(Value::Str(s)))
             }
@@ -1452,7 +1454,7 @@ impl Unserializer<'_> {
                     }
                 }
                 Target::Dynamic(k) => match object::data(o)
-                    .dynamic
+                    .dynamic()
                     .borrow()
                     .as_ref()
                     .and_then(|t| t.get(&ArrayKey::Str(k.clone())).cloned())
@@ -1544,7 +1546,7 @@ impl Unserializer<'_> {
                 }
                 Target::Dynamic(k) => {
                     let d = object::data(o);
-                    let mut dynp = d.dynamic.borrow_mut();
+                    let mut dynp = d.dynamic_w().borrow_mut();
                     let t = dynp.get_or_insert_with(Box::default);
                     let key = ArrayKey::Str(k.clone());
                     let old = t.get(&key).cloned();
@@ -1622,7 +1624,7 @@ impl Unserializer<'_> {
             }
         }
         let exists = object::data(o)
-            .dynamic
+            .dynamic()
             .borrow()
             .as_ref()
             .is_some_and(|t| t.get(&ArrayKey::Str(key.clone())).is_some());
@@ -1963,12 +1965,12 @@ impl Unwrapper {
                 d.slots.borrow_mut()[i] = Some(v);
             }
         }
-        let dynp = d.dynamic.borrow_mut().take();
+        let dynp = d.dynamic().borrow_mut().take();
         if let Some(mut t) = dynp {
             for (_, e) in t.iter_mut() {
                 self.value(e);
             }
-            *d.dynamic.borrow_mut() = Some(t);
+            *d.dynamic_w().borrow_mut() = Some(t);
         }
     }
 }
@@ -2226,7 +2228,11 @@ fn apply_options(vm: &mut Vm, d: &UnserRc, opts: &ZArray, func: &str) -> VmResul
 
 /// The deepest array nesting [`PlainParser`] takes.
 const PLAIN_MAX_DEPTH: u32 = 64;
-const PLAIN_MAX_LEN: usize = 256 * 1024;
+/// The longest text [`PlainParser`] takes. The `oom_unserialize_*`
+/// tests' payloads (megabytes) stay with `Unserializer`, whose `var_hash`
+/// memory counts as php-src's does; MediaWiki's localisation message
+/// list (~300 KB) is below it.
+const PLAIN_MAX_LEN: usize = 1024 * 1024;
 
 /// Parses data made only of `N;`, `b:`, `i:`, `d:`, `s:` and `a:` with
 /// well-formed, in-range payloads and no duplicate keys, straight into
@@ -2410,6 +2416,12 @@ impl<'a> PlainParser<'a> {
             let key = self.key()?;
             let v = self.value(depth + 1)?;
             if t.insert(key, v).is_some() {
+                return None;
+            }
+            // Over `memory_limit`: given up at once (what was built is
+            // freed), so that `Unserializer` reports the fatal error where
+            // php-src does, before the allocations reach the hard limit.
+            if php_memlimit::is_pending() {
                 return None;
             }
         }

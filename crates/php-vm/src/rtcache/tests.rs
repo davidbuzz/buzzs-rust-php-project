@@ -592,11 +592,11 @@ fn clear_empties_used_caches_only() {
     assert!(c.is_empty());
     c.clear();
     assert!(c.is_empty());
-    put(&c.defined, 2, DefinedSlot::Found);
+    put(c.defined(), 2, DefinedSlot::Found);
     assert!(!c.is_empty());
     c.clear();
     assert!(c.is_empty());
-    put(&c.globals, 0, GlobalSlot::GlobalStore(3));
+    put(c.globals(), 0, GlobalSlot::GlobalStore(3));
     assert!(!c.is_empty());
     c.clear();
     assert!(c.is_empty());

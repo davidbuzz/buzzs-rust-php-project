@@ -68,8 +68,8 @@ pub fn set_shared_preload(hooks: SharedPreload) {
 /// The preloaded declarations of the running request, by lowercase name.
 struct Preloaded {
     info: Rc<PreloadInfo>,
-    functions: HashSet<ZStr>,
-    classes: HashSet<ZStr>,
+    functions: HashSet<ZStr, php_runtime::ZStrBuildHasher>,
+    classes: HashSet<ZStr, php_runtime::ZStrBuildHasher>,
 }
 
 thread_local! {
@@ -80,7 +80,7 @@ thread_local! {
     static PRELOADED: RefCell<Option<Preloaded>> = const { RefCell::new(None) };
     /// While `install_persistent_declarations` runs: the image's classes
     /// not declared yet, by lowercase name.
-    static INSTALLING: RefCell<HashMap<ZStr, Rc<ClassDecl>>> = RefCell::new(HashMap::new());
+    static INSTALLING: RefCell<HashMap<ZStr, Rc<ClassDecl>, php_runtime::ZStrBuildHasher>> = RefCell::new(HashMap::default());
 }
 
 /// The name of a class as `%s` prints it: an anonymous class's name ends
@@ -113,8 +113,8 @@ pub struct PersistentDeclarations {
     pub(crate) install_order: Vec<u32>,
     pub(crate) aliases: Vec<(ZStr, ZStr)>,
     pub(crate) units: Vec<Rc<CompiledUnit>>,
-    pub(crate) halt_offsets: HashMap<ZStr, i64>,
-    pub(crate) parsed_sources: HashMap<ZStr, Rc<php_parser::Program>>,
+    pub(crate) halt_offsets: HashMap<ZStr, i64, php_runtime::ZStrBuildHasher>,
+    pub(crate) parsed_sources: HashMap<ZStr, Rc<php_parser::Program>, php_runtime::ZStrBuildHasher>,
     pub(crate) info: Rc<PreloadInfo>,
 }
 
@@ -196,19 +196,16 @@ impl ImageBuilder {
             return code.clone();
         }
         let code = crate::opcode::Code::new(OpArray {
-            ops: original.ops.clone(),
+            ops: original.ops.to_vec(),
             lines: original.lines.clone(),
-            literals: original.literals.clone(),
+            literals: original.literals.to_vec(),
             places: original.places.clone(),
             cv_names: original.cv_names.clone(),
             num_tmps: original.num_tmps,
             num_iters: original.num_iters,
             num_finally: original.num_finally,
             num_statics: original.num_statics,
-            static_vars: original.static_vars.clone(),
-            try_table: original.try_table.clone(),
-            live_tmps: original.live_tmps.clone(),
-            dropped_tmps: original.dropped_tmps.clone(),
+            rare: original.rare.clone(),
             filename: original.filename.clone(),
             strict_types: original.strict_types,
             decls: self.table(&original.decls),
@@ -226,20 +223,23 @@ impl ImageBuilder {
         }
         let function = Rc::new(UserFunction {
             name: original.name.clone(),
-            params: self.params(&original.params),
+            params: Rc::from(self.params(&original.params)),
             required: original.required,
             return_type: original.return_type.clone(),
             flags: original.flags,
-            code: self.code(&original.code),
+            body: self.code(original.code()).into(),
             line_start: original.line_start,
             line_end: original.line_end,
-            doc_comment: original.doc_comment.clone(),
             statics: RefCell::new(Vec::new()),
-            uses: original.uses.clone(),
             class_name: original.class_name.clone(),
-            attributes: self.attributes(&original.attributes),
-            hook_prop: original.hook_prop.clone(),
             call_shape: crate::func::CallShape::default(),
+            doc_comment: original.doc_comment().cloned(),
+            extra: crate::func::FnExtra {
+                uses: original.uses().into(),
+                attributes: self.attributes(original.attributes()).into_boxed_slice(),
+                hook_prop: original.hook_prop().cloned(),
+            }
+            .boxed(),
         });
         self.functions.insert(key, function.clone());
         function
@@ -292,6 +292,7 @@ impl ImageBuilder {
             warnings: original.warnings.clone(),
             anon_end: original.anon_end,
             meta: original.meta.clone(),
+            clear_list: crate::include::ClearList::default(),
         })
     }
 
@@ -373,7 +374,7 @@ impl Vm {
                 && matches!(
                     self.functions.get(&lc),
                     Some(Func::User(u)) if u.line_start == f.line_start
-                        && u.code.filename.as_bytes() == f.code.filename.as_bytes()
+                        && u.code().filename.as_bytes() == f.code().filename.as_bytes()
                 )
         })
     }
@@ -594,7 +595,7 @@ impl Vm {
         let compiled = self
             .units
             .iter()
-            .map(|u| u.main.code.filename.clone())
+            .map(|u| u.main.code().filename.clone())
             .filter(|f| !f.as_bytes().ends_with(b"eval()'d code"));
         for script in self.included.iter().cloned().chain(compiled) {
             if !scripts.iter().any(|s| s.as_bytes() == script.as_bytes()) {
@@ -706,7 +707,7 @@ impl Vm {
         let info = PreloadInfo {
             functions: functions
                 .iter()
-                .filter(|(_, f)| from_script(&f.code.filename))
+                .filter(|(_, f)| from_script(&f.code().filename))
                 .map(|(_, f)| f.name.clone())
                 .collect(),
             // The aliases are listed by their (lowercase) table key, after
@@ -759,15 +760,10 @@ impl Vm {
         &mut self,
         persistent: &PersistentDeclarations,
     ) -> VmResult<()> {
-        let mut image = ImageBuilder::default();
-        let functions: Vec<_> = persistent
-            .functions
-            .iter()
-            .map(|(name, f)| (name.clone(), image.function(f)))
-            .collect();
-        let classes: Vec<_> = persistent.classes.iter().map(|c| image.class(c)).collect();
-        let units: Vec<_> = persistent.units.iter().map(|u| image.unit(u)).collect();
-        image.finish();
+        let image = installed_image(persistent);
+        let functions = image.functions.clone();
+        let classes = image.classes.clone();
+        let units = image.units.clone();
         // The startup VM was built like this one, so the image also holds
         // what extensions compile from PHP source while the VM is
         // constructed (e.g. `enum RoundingMode`). This VM already declared
@@ -820,7 +816,8 @@ impl Vm {
             }
             let at = start.min(vm.class_order.len());
             let installed = vm.class_order.split_off(at);
-            let mut left: HashSet<ZStr> = installed.iter().cloned().collect();
+            let mut left: HashSet<ZStr, php_runtime::ZStrBuildHasher> =
+                installed.iter().cloned().collect();
             for class in &classes {
                 let lc = class.name.to_ascii_lowercase();
                 if left.remove(&lc) {
@@ -839,7 +836,12 @@ impl Vm {
         linked?;
         for (alias, name) in &persistent.aliases {
             if let Some(class) = self.classes.get(name).cloned() {
-                self.classes.entry(alias.clone()).or_insert(class);
+                if self.classes.get(alias).is_none() {
+                    self.classes.entry(alias.clone()).or_insert(class);
+                    // Listed by `get_declared_classes()` under its key,
+                    // after the preloaded classes (as php-src's table).
+                    self.class_order.push(alias.clone());
+                }
             }
         }
         self.units.extend(units);
@@ -849,7 +851,7 @@ impl Vm {
         self.parsed_sources
             .borrow_mut()
             .extend(persistent.parsed_sources.clone());
-        let lower = |names: &[ZStr]| -> HashSet<ZStr> {
+        let lower = |names: &[ZStr]| -> HashSet<ZStr, php_runtime::ZStrBuildHasher> {
             names.iter().map(ZStr::to_ascii_lowercase).collect()
         };
         let preloaded = Preloaded {
@@ -860,6 +862,64 @@ impl Vm {
         PRELOADED.with(|p| *p.borrow_mut() = Some(preloaded));
         Ok(())
     }
+}
+
+/// The declarations [`Vm::install_persistent_declarations`] installs: a
+/// copy of the startup image, made once per thread and handed to every
+/// request of it afterwards (as opcache's shared preloaded code), its run-
+/// time caches and function statics emptied first, as a cached script's
+/// are. Holding the class declarations keeps their links
+/// (`classlink`) for the next request, so the classes are not linked again.
+struct InstalledImage {
+    functions: Vec<(ZStr, Rc<UserFunction>)>,
+    classes: Vec<Rc<ClassDecl>>,
+    units: Vec<Rc<CompiledUnit>>,
+}
+
+thread_local! {
+    /// This thread's [`InstalledImage`], with the identity of the
+    /// declarations it was made from (their `info`, held so that it is not
+    /// freed and its address reused by other declarations).
+    static INSTALLED_IMAGE: RefCell<Option<(Rc<PreloadInfo>, Rc<InstalledImage>)>> =
+        const { RefCell::new(None) };
+}
+
+fn installed_image(persistent: &PersistentDeclarations) -> Rc<InstalledImage> {
+    let cached = INSTALLED_IMAGE.with(|i| {
+        i.borrow()
+            .as_ref()
+            .filter(|(info, _)| Rc::ptr_eq(info, &persistent.info))
+            .map(|(_, image)| image.clone())
+    });
+    if let Some(image) = cached {
+        for unit in &image.units {
+            unit.clear_runtime_caches();
+        }
+        for (_, f) in &image.functions {
+            crate::include::clear_function(f, false);
+        }
+        return image;
+    }
+    let mut builder = ImageBuilder::default();
+    let functions: Vec<_> = persistent
+        .functions
+        .iter()
+        .map(|(name, f)| (name.clone(), builder.function(f)))
+        .collect();
+    let classes: Vec<_> = persistent
+        .classes
+        .iter()
+        .map(|c| builder.class(c))
+        .collect();
+    let units: Vec<_> = persistent.units.iter().map(|u| builder.unit(u)).collect();
+    builder.finish();
+    let image = Rc::new(InstalledImage {
+        functions,
+        classes,
+        units,
+    });
+    INSTALLED_IMAGE.with(|i| *i.borrow_mut() = Some((persistent.info.clone(), image.clone())));
+    image
 }
 
 /// `preload_sort_classes()` (ext/opcache/ZendAccelerator.c), which

@@ -369,7 +369,7 @@ fn dump_entry(out: &mut Vec<u8>, e: &Entry, res: &Resolver<'_>, debug: i64, main
         Lower::new(&e.func, e.scope.clone(), &e.dyn_defs, res).run();
     passes::resolve_labels(&mut lines, &first_z);
     // No SSA for code with try/catch or indirect variable access.
-    if !e.func.code.try_table.is_empty() || !passes::dfa_allowed(&lines) {
+    if !e.func.code().try_table().is_empty() || !passes::dfa_allowed(&lines) {
         return;
     }
     let shape = shape_of(e);
@@ -385,7 +385,7 @@ fn dump_entry(out: &mut Vec<u8>, e: &Entry, res: &Resolver<'_>, debug: i64, main
     let (mut pre, _) = passes::remove_nops(pre_raw);
     let (mut post, _) = passes::remove_nops(lines);
     let tmps = number(&mut pre, &mut post);
-    let ncv = e.func.code.cv_names.len();
+    let ncv = e.func.code().cv_names.len();
     let f = Func {
         e,
         res,
@@ -449,24 +449,26 @@ fn dump_entry(out: &mut Vec<u8>, e: &Entry, res: &Resolver<'_>, debug: i64, main
 fn shape_of(e: &Entry) -> passes::FuncShape {
     passes::FuncShape {
         is_main: e.is_main,
-        ncv: e.func.code.cv_names.len(),
+        ncv: e.func.code().cv_names.len(),
         params: e
             .func
             .params
             .iter()
-            .map(|p| passes::decl_type(p.ty.as_ref()))
+            .map(|p| passes::decl_type(p.ty.as_deref()))
             .collect(),
         by_ref: e.func.params.iter().map(|p| p.by_ref).collect(),
-        bound: e.func.uses.iter().map(|u| (u.cv, u.by_ref)).collect(),
+        bound: e.func.uses().iter().map(|u| (u.cv, u.by_ref)).collect(),
         ret: e
             .func
             .return_type
-            .as_ref()
+            .as_deref()
             .filter(|_| e.func.flags & flags::RETURN_REF == 0)
             .map(passes::pure_type),
-        ret_classes: passes::ret_classes(e.func.return_type.as_ref(), e.scope.as_deref(), &|_| {
-            false
-        }),
+        ret_classes: passes::ret_classes(
+            e.func.return_type.as_deref(),
+            e.scope.as_deref(),
+            &|_| false,
+        ),
         scope: e.scope.clone(),
     }
 }
@@ -2475,7 +2477,7 @@ fn op_type(
             else {
                 return (t::UNKNOWN, None);
             };
-            let (mut ty, mut ce) = convert_type(f.res, p.ty.as_ref());
+            let (mut ty, mut ce) = convert_type(f.res, p.ty.as_deref());
             if p.by_ref {
                 ty |= t::REF;
                 ce = None;
@@ -2956,7 +2958,7 @@ fn write_range(out: &mut Vec<u8>, r: &Range) {
 fn write_var(out: &mut Vec<u8>, f: &Func<'_, '_>, kind: u8, v: usize) {
     if v < f.ncv {
         out.extend_from_slice(format!("CV{v}($").as_bytes());
-        if let Some(n) = f.e.func.code.cv_names.get(v) {
+        if let Some(n) = f.e.func.code().cv_names.get(v) {
             out.extend_from_slice(n.as_bytes());
         }
         out.push(b')');
@@ -3241,7 +3243,7 @@ fn write_op_array(
     }
     let _ = write!(s, ")\n     ; ({msg})\n     ; ");
     out.extend_from_slice(s.as_bytes());
-    out.extend_from_slice(e.func.code.filename.as_bytes());
+    out.extend_from_slice(e.func.code().filename.as_bytes());
     let (start, end) = if e.is_main {
         (1, main_line_end)
     } else {

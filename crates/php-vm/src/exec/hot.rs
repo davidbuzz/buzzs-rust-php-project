@@ -204,6 +204,14 @@ pub(super) const THREW: usize = usize::MAX - 2;
 /// released and popped, and the value is in `Vm::tape_base_value`.
 pub(super) const BASE_RETURNED: usize = usize::MAX - 3;
 
+/// The second half of [`super::tape::run_tape`]'s result when the frame it
+/// was to run (the one it was entered in, or one a call or return switched
+/// to) has no tape yet (`Tape::ready`): nothing ran in that frame, and the
+/// op at the returned `ip` is still to run, by `Vm::run`'s own fast paths
+/// ([`step`]) first. (Taken for a declined op, it went to the generic
+/// handler: every second hot op of an untaped op array did.)
+pub(super) const UNTAPED: usize = usize::MAX - 4;
+
 /// Whether `op` is a call or a return [`super::tape::run_tape`] makes itself when its
 /// fast path applies (`Vm::push_simple_ucall`, `Vm::return_simple`).
 #[inline(always)]
@@ -1509,18 +1517,11 @@ fn sync_cv_cold(f: &Frame, cv: u32) {
     }
 }
 
-/// A copy of `v`: a scalar inline, anything else through `Value::clone`
-/// (out of line).
+/// A copy of `v` (`Value::clone`, inline).
 #[inline(always)]
 #[allow(clippy::inline_always)]
 fn scalar_copy(v: &Value) -> Value {
-    match v {
-        Value::Int(i) => Value::Int(*i),
-        Value::Float(x) => Value::Float(*x),
-        Value::Bool(b) => Value::Bool(*b),
-        Value::Null => Value::Null,
-        other => other.clone(),
-    }
+    v.clone()
 }
 
 /// Stores `v` into temporary `t` of `f` ([`put_tmp`]); an out-of-range
@@ -1895,14 +1896,20 @@ pub(super) fn jump_of(x: Num, y: Num, mask: u8) -> bool {
     (mask & num_outcome(x, y, identity)) != 0
 }
 
-/// `Vm::equality_fast` on frame `f`: `==`, `!=`, `===`, `!==` decided
-/// without conversions (out of line); `None` at once for other operators.
+/// `Vm::equality_fast` on frame `f`: `==`, `!=`, `===`, `!==` (and `<`,
+/// `<=` of two strings) decided without conversions (out of line); `None`
+/// at once for other operators.
 #[inline(always)]
 #[allow(clippy::inline_always)]
 fn equality(f: &mut Frame, op: BinKind, a: Operand, b: Operand) -> Option<bool> {
     if matches!(
         op,
-        BinKind::Equal | BinKind::NotEqual | BinKind::Identical | BinKind::NotIdentical
+        BinKind::Equal
+            | BinKind::NotEqual
+            | BinKind::Identical
+            | BinKind::NotIdentical
+            | BinKind::Less
+            | BinKind::LessEqual
     ) {
         cmp_simple_in(f, op, a, b)
     } else {

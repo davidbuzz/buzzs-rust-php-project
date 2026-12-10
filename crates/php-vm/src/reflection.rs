@@ -144,7 +144,7 @@ impl FnRef {
                         name: ZStr::from("arguments"),
                         by_ref: false,
                         variadic: true,
-                        ty: Some(TypeDecl::mixed()),
+                        ty: Some(Box::new(TypeDecl::mixed())),
                         has_default: false,
                         default_text: None,
                         promote: 0,
@@ -291,7 +291,10 @@ pub(crate) enum Refl {
     Const { class: Rc<Class>, c: Rc<ClassConst> },
     /// `ReflectionType` subclasses.
     Type {
-        ty: TypeDecl,
+        /// Shared: most reflection objects are methods and properties, and
+        /// an inline `TypeDecl` (three vectors) made every object's state
+        /// twice their size; [`refl`] clones the state for each getter.
+        ty: Rc<TypeDecl>,
         scope: Option<Rc<Class>>,
         legacy: bool,
     },
@@ -625,4 +628,21 @@ pub(crate) fn register(vm: &mut Vm) {
     misc::register_fiber(vm);
     constant::register_constant(vm);
     misc::register_hook_type(vm);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Refl;
+
+    /// Every reflection object holds a `Refl`: its size is the size of the
+    /// largest variant, so a big one (an inline `TypeDecl` made it 104 bytes)
+    /// costs each `ReflectionMethod` and `ReflectionProperty`.
+    #[test]
+    fn refl_state_stays_small() {
+        assert!(
+            std::mem::size_of::<Refl>() <= 56,
+            "{}",
+            std::mem::size_of::<Refl>()
+        );
+    }
 }

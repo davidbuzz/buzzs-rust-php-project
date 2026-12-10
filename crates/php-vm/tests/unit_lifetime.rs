@@ -42,7 +42,24 @@ fn eval_with_declarations_is_retained() {
          eval('class UnitLifetimeC {}');\n\
          if (unit_lifetime_f() + $g() !== 5 || !class_exists('UnitLifetimeC')) { exit(1); }\n",
     );
-    assert_eq!(retained, 3);
+    // The closure's unit is not kept: the closure holds its function.
+    assert_eq!(retained, 2);
+}
+
+/// A unit whose only declarations are closures is freed once run, also
+/// when a closure made from it is still alive and called afterwards; one
+/// declaring a named function inside a closure is kept.
+#[test]
+fn eval_with_only_closures_is_not_retained() {
+    let retained = retained_units(
+        "<?php\n\
+         $keep = [];\n\
+         for ($i = 0; $i < 20; $i++) { $keep[] = eval('return function ($n) { static $c = 0; return $n + ++$c + ' . $i . '; };'); }\n\
+         $sum = 0; foreach ($keep as $f) { $sum += $f(1) + $f(1); }\n\
+         $g = eval('return function () { if (!function_exists(\"unit_lifetime_h\")) { function unit_lifetime_h() { return 7; } } return unit_lifetime_h(); };');\n\
+         if ($sum !== 20 * 5 + 2 * 190 || $g() !== 7) { exit(1); }\n",
+    );
+    assert_eq!(retained, 1);
 }
 
 /// Literals of `eval()`'d units that are released go with them: the intern

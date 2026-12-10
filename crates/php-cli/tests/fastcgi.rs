@@ -850,12 +850,32 @@ fn an_abort_request_stops_a_quiet_script() {
 
 /// A web server that closes the connection without `FCGI_ABORT_REQUEST`
 /// (nginx, `HAProxy` without keep-conn): the script stops although it
-/// writes nothing.
+/// writes nothing. On a Unix socket, where a closed connection shows as
+/// such (`POLLHUP`); over TCP it looks like a web server that only stopped
+/// sending until a write fails (see the next test).
 #[test]
 fn a_closed_connection_stops_a_quiet_script() {
     let dir = TempDir::new("fcgi-abort-close");
-    let (server, addr, script, log) = quiet_server(&dir);
-    let mut s = TcpStream::connect(&addr).unwrap();
+    let script = dir.0.join("quiet.php");
+    std::fs::write(&script, QUIET_SCRIPT).unwrap();
+    let log = dir.0.join("quiet.log");
+    let socket = dir.0.join("cgi.sock");
+    let mut child = Command::new(PHP_CGI)
+        .args(["-n", "-b"])
+        .arg(&socket)
+        .env_remove("PHP_FCGI_CHILDREN")
+        .env_remove("PHP_FCGI_MAX_REQUESTS")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for(&mut child, "php-cgi -b", || {
+        UnixStream::connect(&socket).is_ok()
+    })
+    .unwrap();
+    let server = Proc(child);
+    let mut s = UnixStream::connect(&socket).unwrap();
     s.write_all(&quiet_request(1, &script, &log, "")).unwrap();
     std::thread::sleep(Duration::from_millis(300));
     let started = Instant::now();
@@ -863,6 +883,32 @@ fn a_closed_connection_stops_a_quiet_script() {
     let (text, took) = wait_for_shutdown(&log, started);
     assert_eq!(text, "shutdown:1;", "no `completed`");
     assert!(took < Duration::from_secs(2), "the abort took {took:?}");
+    drop(server);
+}
+
+/// A web server that shuts down its sending side once the request is
+/// sent (php-src's FPM tests do) still reads the answer: the request is
+/// not aborted, as in php-src, which never looks.
+#[test]
+fn a_half_closed_connection_is_served() {
+    let dir = TempDir::new("fcgi-half-close");
+    let (server, addr, script, log) = quiet_server(&dir);
+    let mut s = TcpStream::connect(&addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    s.write_all(&quiet_request(1, &script, &log, "quick=1"))
+        .unwrap();
+    s.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut out = String::new();
+    while let Some((kind, _, content)) = read_record(&mut s) {
+        match kind {
+            STDOUT => out.push_str(&String::from_utf8_lossy(&content)),
+            END_REQUEST => break,
+            _ => {}
+        }
+    }
+    assert!(out.ends_with("done"), "served: {out:?}");
+    let (text, _) = wait_for_shutdown(&log, Instant::now());
+    assert_eq!(text, "completed;shutdown:0;");
     drop(server);
 }
 
@@ -899,4 +945,44 @@ fn a_second_request_on_the_connection_is_refused() {
         "completed;shutdown:0;"
     );
     drop(server);
+}
+
+/// `opcache.preload` under `php-cgi -b`: the preload script runs once at
+/// startup and what it declared is every request's, also after the
+/// worker VM's reset between requests (php-src keeps it persistent).
+#[test]
+fn preloaded_declarations_reach_every_fastcgi_request() {
+    let dir = TempDir::new("fcgi-preload");
+    std::fs::write(
+        dir.0.join("preload.php"),
+        "<?php\nfunction preloaded_sum($a, $b) { return $a + $b; }\nclass PreA { const X = 5; }\n",
+    )
+    .unwrap();
+    let script = dir.0.join("r.php");
+    std::fs::write(&script, "<?php echo PreA::X, ' ', preloaded_sum(1, 1);").unwrap();
+    let socket = dir.0.join("cgi.sock");
+    let preload = format!("opcache.preload={}", dir.0.join("preload.php").display());
+    let mut child = Command::new(PHP_CGI)
+        .args(["-n", "-d", "opcache.enable=1", "-d", &preload, "-b"])
+        .arg(&socket)
+        .env_remove("PHP_FCGI_CHILDREN")
+        .env_remove("PHP_FCGI_MAX_REQUESTS")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for(&mut child, "php-cgi -b", || {
+        UnixStream::connect(&socket).is_ok()
+    })
+    .unwrap();
+    let _proc = Proc(child);
+    let script = script.to_str().unwrap();
+    for _ in 0..3 {
+        let mut s = UnixStream::connect(&socket).unwrap();
+        let params = [("SCRIPT_FILENAME", script), ("REQUEST_METHOD", "GET")];
+        let r = fcgi(&mut s, 1, false, &params, b"");
+        assert!(r.ended, "{r:?}");
+        assert_eq!(r.body(), "5 2");
+    }
 }

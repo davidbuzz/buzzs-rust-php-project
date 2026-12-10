@@ -1324,9 +1324,9 @@ mod tests {
         compile(&program, Rc::from(src.as_bytes()), opts)
             .expect("compile")
             .main
-            .code
+            .code()
             .ops
-            .clone()
+            .to_vec()
     }
 
     fn hooked_ops(src: &str) -> Vec<Op> {
@@ -1340,9 +1340,9 @@ mod tests {
         compile(&program, Rc::from(src.as_bytes()), opts)
             .expect("compile")
             .main
-            .code
+            .code()
             .ops
-            .clone()
+            .to_vec()
     }
 
     /// `ZEND_FRAMELESS_ICALL_n`: a call of a builtin with a frameless

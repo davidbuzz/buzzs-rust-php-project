@@ -51,6 +51,9 @@ pub(crate) fn drop_unreachable(op_array: &mut OpArray) -> bool {
     let mut reachable = vec![false; num_blocks];
     let mut worklist = vec![0];
     reachable[0] = true;
+    // One buffer for every block's successors (a vector per block was
+    // ~400k allocations for a WordPress page).
+    let mut successors: Vec<usize> = Vec::new();
     loop {
         while let Some(b) = worklist.pop() {
             let b_start = block_starts[b];
@@ -60,7 +63,7 @@ pub(crate) fn drop_unreachable(op_array: &mut OpArray) -> bool {
             let last_idx = (b_start..b_end)
                 .rev()
                 .find(|&i| !matches!(op_array.ops[i], Op::Nop));
-            let mut successors = Vec::new();
+            successors.clear();
 
             if let Some(idx) = last_idx {
                 let op = &op_array.ops[idx];
@@ -155,7 +158,7 @@ pub(crate) fn drop_unreachable(op_array: &mut OpArray) -> bool {
                 successors.push(b + 1);
             }
 
-            for succ in successors {
+            for succ in successors.drain(..) {
                 if succ < num_blocks && !reachable[succ] {
                     reachable[succ] = true;
                     worklist.push(succ);
@@ -169,8 +172,8 @@ pub(crate) fn drop_unreachable(op_array: &mut OpArray) -> bool {
         // the finally block and the end of a live try block are live.
         let block_at = |at: u32| inst_to_block[(at as usize).min(len)];
         let mut more = false;
-        for j in 0..op_array.try_table.len() {
-            let entry = op_array.try_table[j].clone();
+        for j in 0..op_array.try_table().len() {
+            let entry = op_array.try_table()[j].clone();
             let mut try_start = entry.try_start;
             if !reachable.get(block_at(try_start)).copied().unwrap_or(false) {
                 if let Some(cs) = entry.catch_start {
@@ -197,7 +200,7 @@ pub(crate) fn drop_unreachable(op_array: &mut OpArray) -> bool {
                     }
                 }
                 if try_start != entry.try_start {
-                    op_array.try_table[j].try_start = try_start;
+                    op_array.rare_mut().try_table[j].try_start = try_start;
                     changed = true;
                 }
             }
@@ -536,7 +539,7 @@ pub(crate) fn remove_dead_entry_stores(
     if ctx.is_main
         || refs_possible
         || num_cvs == 0
-        || !op_array.try_table.is_empty()
+        || !op_array.try_table().is_empty()
         || super::compact::has_dynamic_var_access(op_array)
     {
         return false;
@@ -613,7 +616,7 @@ pub(crate) fn remove_overwritten_arrays(
     if ctx.is_main
         || refs_possible
         || num_cvs == 0
-        || !op_array.try_table.is_empty()
+        || !op_array.try_table().is_empty()
         || super::compact::has_dynamic_var_access(op_array)
     {
         return false;
@@ -627,7 +630,7 @@ pub(crate) fn remove_overwritten_arrays(
         *slot = true;
     }
     for f in op_array.decls.functions.borrow().iter() {
-        for u in &f.uses {
+        for u in f.uses() {
             if let Some(slot) = pinned.get_mut(u.parent_cv as usize) {
                 *slot = true;
             }
@@ -837,7 +840,7 @@ fn pinned_cvs(op_array: &OpArray, ctx: &super::OptContext<'_>) -> Vec<bool> {
         *slot = true;
     }
     for f in op_array.decls.functions.borrow().iter() {
-        for u in &f.uses {
+        for u in f.uses() {
             if let Some(slot) = pinned.get_mut(u.parent_cv as usize) {
                 *slot = true;
             }
@@ -1141,7 +1144,7 @@ impl Assigned {
         let mut from = vec![usize::MAX; op_array.cv_names.len()];
         // An exception leaves a try block at any op, the assignment that
         // threw not made; `extract()` and the like unset by name.
-        if !op_array.try_table.is_empty() || super::compact::has_dynamic_var_access(op_array) {
+        if !op_array.try_table().is_empty() || super::compact::has_dynamic_var_access(op_array) {
             return Assigned { from };
         }
         // Bound before the first op: by-value parameters and `use`

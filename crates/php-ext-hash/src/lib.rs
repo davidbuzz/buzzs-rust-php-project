@@ -94,8 +94,9 @@ fn emalloc_check(vm: &mut Vm, bytes: usize) -> VmResult<()> {
         drop(std::hint::black_box(probe));
     }
     if let Err(over) = php_memlimit::try_reserve(bytes) {
-        let _ = php_memlimit::take();
-        return Err(vm.fatal(&over.to_string()));
+        // Raised as the VM raises a polled violation (one-frame trace),
+        // so its post-call poll does not raise it again.
+        return Err(vm.raise_memory_limit(&over.to_string()));
     }
     Ok(())
 }
@@ -520,7 +521,7 @@ impl Extension for Hash {
             .function_static("hash_algos(): array", hash_algos)
             .function_static("hash_hmac_algos(): array", hash_hmac_algos)
             .function_static("hash_pbkdf2(string $algo, #[\\SensitiveParameter] string $password, string $salt, int $iterations, int $length = 0, bool $binary = false, array $options = []): string", hash_pbkdf2)
-            .function_static("hash_equals(#[\\SensitiveParameter] $known_string, #[\\SensitiveParameter] $user_string): bool", hash_equals)
+            .function_static("hash_equals(#[\\SensitiveParameter] @unchecked string $known_string, #[\\SensitiveParameter] @unchecked string $user_string): bool", hash_equals)
             .function_static("hash_hkdf(string $algo, #[\\SensitiveParameter] string $key, int $length = 0, string $info = \"\", string $salt = \"\"): string", hash_hkdf)
             .function_static("mhash_get_block_size(int $algo): int|false", mhash_get_block_size)
             .deprecated("8.1", "")

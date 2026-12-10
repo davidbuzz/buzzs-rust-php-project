@@ -98,6 +98,11 @@ const _: () = {
     assert!(std::mem::size_of::<Inst>() == 32);
 };
 
+/// [`Lowered::loop_known`]: not known, no loop, a loop.
+const LOOP_UNKNOWN: u8 = 0;
+const LOOP_NO: u8 = 1;
+const LOOP_YES: u8 = 2;
+
 /// An op array's tape ([`OpArray::tape`]), decoded when the op array first
 /// runs in [`run_tape`].
 ///
@@ -108,9 +113,23 @@ const _: () = {
 #[derive(Default)]
 pub(crate) struct Lowered {
     insts: OnceCell<Box<[Inst]>>,
+    /// Whether the op array has a loop (a backward jump), as the compiler
+    /// knew it ([`Lowered::compiled`]): `LOOP_UNKNOWN` for an op array made
+    /// elsewhere, which [`Tape::ready`] then scans on its first count.
+    loop_known: std::cell::Cell<u8>,
 }
 
 impl Lowered {
+    /// The instructions of an op array the compiler just made, which knows
+    /// whether it emitted a backward jump (a loop or a `goto` back): the
+    /// first run then skips the scan for one (~12 instructions an op).
+    pub(crate) fn compiled(has_loop: bool) -> Self {
+        Self {
+            insts: OnceCell::new(),
+            loop_known: std::cell::Cell::new(if has_loop { LOOP_YES } else { LOOP_NO }),
+        }
+    }
+
     /// The instructions of `code` (whose they are), decoded on first use.
     #[inline]
     pub(crate) fn insts<'a>(&'a self, code: &OpArray) -> &'a [Inst] {
@@ -156,8 +175,9 @@ pub(crate) struct Tape {
     /// pointers sit beside the cell so [`run_tape`] reads them with two
     /// plain loads; `kill` nulls them (freeing the traces for later
     /// frames of this tape) while the cell keeps the arrays alive for
-    /// frames already running.
-    jit: OnceCell<jit::Tables>,
+    /// frames already running. Boxed: most op arrays never get them, and
+    /// inline they put every [`crate::opcode::Code`] a size class higher.
+    jit: OnceCell<Box<jit::Tables>>,
     jit_cnt: std::sync::atomic::AtomicPtr<AtomicI32>,
     jit_tr: std::sync::atomic::AtomicPtr<AtomicUsize>,
     /// A trace from this tape has proved useful (see [`Tape::jit_good`]).
@@ -166,7 +186,7 @@ pub(crate) struct Tape {
     /// ran a constructor as stores, by the instruction's site number
     /// (`Inst.p`): see [`calls::NewSite`]. Grown outside the counted heap,
     /// like the op array's other run-time caches.
-    new_sites: std::cell::RefCell<Vec<calls::NewSite>>,
+    new_sites: std::cell::RefCell<Box<[calls::NewSite]>>,
     /// The call plans of this tape's [`calls::CALL_PLAN`] instructions, by
     /// op index (see [`calls::Plan`]).
     plans: OnceCell<Box<[calls::PlanSlot]>>,
@@ -180,6 +200,32 @@ pub(crate) struct Tape {
     untaped_runs: std::cell::Cell<u32>,
     /// Whether the op array was looked at for a loop.
     loop_checked: std::cell::Cell<bool>,
+    /// The body trace's entry address (`jit::body_enter`): 0 not yet
+    /// compiled, `jit::BODY_REFUSED`, else the code.
+    body_fn: std::cell::Cell<usize>,
+    /// Entries counted toward compiling the body, then side exits in a row.
+    body_runs: std::cell::Cell<u32>,
+    /// The body's head (the op after its parameters) plus one, 0 not yet
+    /// worked out; set by `jit::body_enter`.
+    body_head: std::cell::Cell<u32>,
+}
+
+/// How many times its op count in hot ops an op array without a loop runs
+/// untaped ([`Tape::ready`]).
+const TAPE_AFTER: usize = 3;
+
+thread_local! {
+    /// Tape an op array with a loop at its first hot op ([`set_loops_at_once`]).
+    static LOOPS_AT_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tapes every op array with a loop at its first hot op, on this thread,
+/// as before [`Tape::ready`] let loops wait: for tests of what the tape
+/// does in a loop of a few iterations (object reuse, call plans), which
+/// would otherwise run in `Vm::run`. Not for production use.
+#[doc(hidden)]
+pub fn set_loops_at_once(on: bool) {
+    LOOPS_AT_ONCE.set(on);
 }
 
 impl Tape {
@@ -188,19 +234,66 @@ impl Tape {
     /// a loop going round). Building costs some 340 instructions per op,
     /// more than running the ops of a body that runs once (a file's main
     /// code, much of an application's bootstrap) the general way.
-    #[inline]
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // once per untaped hot op of `Vm::run`
     pub(crate) fn ready(&self, code: &OpArray) -> bool {
         if code.lowered.get().is_some() && self.prepared.get().is_some() {
             return true;
         }
-        // An op array with a loop (a backward jump) is taped at once: its
-        // loop is where a tape pays, and it may well run only once.
-        if !self.loop_checked.replace(true) && has_backward_jump(code) {
-            self.untaped_runs.set(u32::MAX);
+        if !self.loop_checked.get() {
+            return self.ready_first(code);
         }
         let n = self.untaped_runs.get().saturating_add(1);
         self.untaped_runs.set(n);
-        n as usize > code.ops.len()
+        n as usize > TAPE_AFTER * code.ops.len()
+    }
+
+    /// [`Tape::ready`]'s first count for an op array: its loop test.
+    /// (Out of line: the count inlined into `Vm::run` is a few
+    /// instructions, against ~30 for the call it was.)
+    #[cold]
+    #[inline(never)]
+    fn ready_first(&self, code: &OpArray) -> bool {
+        // An op array with a loop (a backward jump) runs untaped for
+        // twice its op count in hot ops, one without for three times
+        // that: a loop is where a tape pays, but much of an application's
+        // bootstrap is functions with a short loop over a small array, run
+        // once, for which building the tape (~340 instructions an op) cost
+        // more than it saved. (Laravel PHPUnit -3.9M, a cold-code workload
+        // of 1,500 classes -7% of its run time.)
+        if !self.loop_checked.replace(true) && Self::has_loop(code) {
+            let ahead = if LOOPS_AT_ONCE.get() {
+                u32::MAX
+            } else {
+                u32::try_from(code.ops.len()).unwrap_or(u32::MAX)
+            };
+            self.untaped_runs.set(ahead);
+        }
+        let n = self.untaped_runs.get().saturating_add(1);
+        self.untaped_runs.set(n);
+        n as usize > TAPE_AFTER * code.ops.len()
+    }
+
+    /// Whether `code` has a backward jump: as the compiler said, else
+    /// scanned.
+    fn has_loop(code: &OpArray) -> bool {
+        match code.lowered.loop_known.get() {
+            LOOP_UNKNOWN => has_backward_jump(code),
+            known => {
+                // (The optimizer may drop a loop, never add one.)
+                debug_assert!(
+                    known == LOOP_YES || !has_backward_jump(code),
+                    "a backward jump the compiler did not mark"
+                );
+                known == LOOP_YES
+            }
+        }
+    }
+
+    /// Whether the instructions are decoded.
+    #[inline]
+    pub(crate) fn is_built(&self) -> bool {
+        self.prepared.get().is_some()
     }
 
     /// The instructions, decoded from `code` on first use (by whichever
@@ -249,7 +342,7 @@ impl Tape {
 
     /// The hot-loop tables, created with the tape.
     fn jit_init(&self, tape: &[Inst]) {
-        let jt = self.jit.get_or_init(|| jit::Tables::new(tape));
+        let jt = self.jit.get_or_init(|| Box::new(jit::Tables::new(tape)));
         self.jit_cnt.store(
             jt.cnt() as *mut AtomicI32,
             std::sync::atomic::Ordering::Relaxed,
@@ -295,12 +388,19 @@ impl Tape {
 
 impl Drop for Tape {
     fn drop(&mut self) {
+        // The hot-loop tables were made outside the counted heap
+        // ([`Tape::get`]) and go the same way: released as counted memory,
+        // an included file with a loop took `memory_get_usage()` down by
+        // its tables when its code was released.
+        if let Some(tables) = self.jit.take() {
+            php_memlimit::persistent(|| drop(tables));
+        }
         let sites = self.new_sites.get_mut();
-        if sites.capacity() != 0 {
+        if !sites.is_empty() {
             // The class handles go as the counted memory they pin, the
             // buffer as it came.
+            let mut sites = std::mem::take(sites).into_vec();
             sites.clear();
-            let sites = std::mem::take(sites);
             php_memlimit::persistent(|| drop(sites));
         }
     }
@@ -401,6 +501,21 @@ struct St {
     /// The frame itself, for what is not a slot (`$this`, the op array).
     #[allow(dead_code)] // for the family modules
     f: *mut Frame,
+    /// The VM whose newest frame `f` is, for the rows the core runs with it
+    /// in place ([`echo_in_core`]); null where the slots are not the
+    /// frame's own (a light run, a thin handler, the JIT's planning): those
+    /// rows then leave the core as before.
+    vm: *mut Vm,
+    /// The safe-point flag ([`crate::interrupt::safe_point_flag`]) the
+    /// core's polls read: one load each. Null where no core runs on this
+    /// state (a thin handler's slot bases, the JIT's planning).
+    poll: *const std::sync::atomic::AtomicBool,
+    /// `run_tape`'s prepared call, for the direct builtin calls the core
+    /// makes in place ([`direct_in_core`]); null where no `run_tape` runs
+    /// this core (those rows then leave the core as before).
+    prep: *mut Option<calls::Prepared>,
+    /// The tape's first row (op index 0), with `prep`.
+    tbase: *const Inst,
 }
 
 /// The compiled-variable slot at byte offset `off`.
@@ -441,6 +556,10 @@ unsafe fn frame_st(f: *mut Frame) -> St {
         tmps: fr.slots.tmps_mut().as_mut_ptr().cast(),
         lits: fr.code().literals.as_ptr().cast(),
         f,
+        vm: std::ptr::null_mut(),
+        poll: std::ptr::null(),
+        prep: std::ptr::null_mut(),
+        tbase: std::ptr::null(),
     }
 }
 
@@ -638,7 +757,7 @@ macro_rules! take_jump {
         {
             $ip = $ip.byte_offset($inst.c as i32 as isize);
         }
-        if crate::interrupt::safe_point_due() {
+        if crate::interrupt::safe_point_due_at($st.poll) {
             return Out {
                 ip: $ip,
                 at,
@@ -671,7 +790,7 @@ macro_rules! take_jump {
             // that allocates): it is serviced before the next instruction
             // runs, as the check above does for an interpreted jump, and
             // reported at the row the trace named.
-            if crate::interrupt::safe_point_due() {
+            if crate::interrupt::safe_point_due_at($st.poll) {
                 return Out {
                     ip: $ip,
                     at: (&*$ctx).poll_at(at),
@@ -727,7 +846,7 @@ macro_rules! fam_arm {
         }
         let at = $ip;
         $ip = $ip.add($n);
-        if crate::interrupt::safe_point_due() {
+        if crate::interrupt::safe_point_due_at($st.poll) {
             return Out {
                 ip: $ip,
                 at,
@@ -747,7 +866,7 @@ macro_rules! fam_arm {
         }
         let at = $ip;
         $ip = $ip.add($n);
-        if crate::interrupt::safe_point_due() {
+        if crate::interrupt::safe_point_due_at($st.poll) {
             return Out {
                 ip: $ip,
                 at,
@@ -768,7 +887,7 @@ macro_rules! fam_arm {
             Br::Fall => {
                 let at = $ip;
                 $ip = $ip.add($n);
-                if crate::interrupt::safe_point_due() {
+                if crate::interrupt::safe_point_due_at($st.poll) {
                     return Out {
                         ip: $ip,
                         at,
@@ -790,7 +909,7 @@ macro_rules! fam_arm {
         }
         let at = $ip;
         $ip = $ip.byte_offset(off);
-        if crate::interrupt::safe_point_due() {
+        if crate::interrupt::safe_point_due_at($st.poll) {
             return Out {
                 ip: $ip,
                 at,
@@ -810,7 +929,7 @@ macro_rules! fam_arm {
         }
         let at = $ip;
         $ip = $ip.add($n);
-        if crate::interrupt::safe_point_due() {
+        if crate::interrupt::safe_point_due_at($st.poll) {
             return Out {
                 ip: $ip,
                 at,
@@ -831,7 +950,7 @@ macro_rules! fam_arm {
             Br::Fall => {
                 let at = $ip;
                 $ip = $ip.add($n);
-                if crate::interrupt::safe_point_due() {
+                if crate::interrupt::safe_point_due_at($st.poll) {
                     return Out {
                         ip: $ip,
                         at,
@@ -1059,6 +1178,59 @@ macro_rules! tape_ops {
                     TOp::Ext => {
                         return Out { ip, at: ip, why: WHY_EXT };
                     }
+                    // A direct builtin's call (`htmlspecialchars($a['k'])`):
+                    // prepared, its arguments counted and the call made
+                    // here, as `run_call` makes them, without leaving the
+                    // core; a decline leaves as below, nothing changed.
+                    TOp::CallInit | TOp::CallSend
+                        if inst.k == calls::CALL_DIRECT1 && !st.prep.is_null() =>
+                    {
+                        // (The fields by value: a reference to `st` kept
+                        // it in memory for every row of the core.)
+                        let next = direct_in_core(st.vm, st.prep, st.f, st.tbase, ip);
+                        if next == DECLINED {
+                            return Out { ip, at: ip, why: WHY_CALL };
+                        }
+                        if next & CALLED == 0 {
+                            ip = st.tbase.add(next);
+                        } else {
+                            // The safe point after the call, as `run_tape`
+                            // has it after a call made there.
+                            let d = next & !CALLED;
+                            let at = st.tbase.add(d);
+                            ip = st.tbase.add(d + 1);
+                            if crate::interrupt::safe_point_due_at(st.poll) {
+                                return Out { ip, at, why: WHY_POLL };
+                            }
+                        }
+                    }
+                    // A builtin with a direct function, its arguments at
+                    // hand (`CALL_DIRECT`: `run_call`'s `calls::direct_now`),
+                    // called here; a decline leaves as below, nothing
+                    // changed.
+                    // (`lower` gives `CALL_DIRECT` to no quick, direct1 or
+                    // `new` site.)
+                    TOp::CallInit if inst.e == calls::CALL_DIRECT && !st.prep.is_null() => {
+                        let next = direct_now_in_core(st.vm, st.prep, st.f, st.tbase, ip);
+                        if next == DECLINED {
+                            return Out { ip, at: ip, why: WHY_CALL };
+                        }
+                        // The safe point after the call, as above.
+                        let d = next & !CALLED;
+                        let at = st.tbase.add(d);
+                        ip = st.tbase.add(d + 1);
+                        if crate::interrupt::safe_point_due_at(st.poll) {
+                            return Out { ip, at, why: WHY_POLL };
+                        }
+                    }
+                    // A plain argument of the prepared call (`run_call`'s
+                    // `calls::send` / `send_ref`), passed in place: no
+                    // round out of the core and back for it.
+                    TOp::CallSend
+                        if !st.prep.is_null() && send_in_core(st.vm, st.prep, st.f, st.tbase, ip) =>
+                    {
+                        ip = ip.add(1);
+                    }
                     TOp::CallInit | TOp::CallSend => {
                         // `new C` of a class without a constructor is no
                         // call: the object, then the jump over the
@@ -1078,11 +1250,34 @@ macro_rules! tape_ops {
                                 {
                                     ip = ip.byte_offset(inst.c as i32 as isize).add(1);
                                 }
-                                if crate::interrupt::safe_point_due() {
+                                if crate::interrupt::safe_point_due_at(st.poll) {
                                     return Out { ip, at, why: WHY_POLL };
                                 }
                             }
                             _ => return Out { ip, at: ip, why: WHY_CALL },
+                        }
+                    }
+                    // `echo` of a string or an int, written in place: no
+                    // round out of the core and back for it (a template's
+                    // loop echoes far more than it calls). Anything else
+                    // leaves with the VM row, nothing changed.
+                    TOp::EchoV if !st.vm.is_null() && echo_in_core(st.vm, inst) => {
+                        let at = ip;
+                        ip = ip.add(1);
+                        // The VM row's safe point after the op.
+                        if crate::interrupt::safe_point_due_at(st.poll) {
+                            return Out { ip, at, why: WHY_POLL };
+                        }
+                    }
+                    // `global $x` bound in place on its warm path (a
+                    // function's first statements; ~165k a WordPress round
+                    // left the core for it and came back).
+                    TOp::BindGlobalV if !st.vm.is_null() && bind_global_in_core(st.vm, inst) => {
+                        let at = ip;
+                        ip = ip.add(1);
+                        // The VM row's safe point after the op.
+                        if crate::interrupt::safe_point_due_at(st.poll) {
+                            return Out { ip, at, why: WHY_POLL };
                         }
                     }
                     TOp::VmOp | TOp::BindGlobalV | TOp::BindStaticV | TOp::EchoV => {
@@ -1191,18 +1386,39 @@ macro_rules! tape_ops {
                     TOp::AssignC => {
                         let s = st.cvs.add(inst.b as usize).cast::<Option<Value>>();
                         let d = st.cvs.add(inst.a as usize).cast::<Option<Value>>();
-                        if !matches!(&*s, Some(Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)))
-                            || !matches!(&*d, None | Some(Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)))
+                        if !(*s).as_ref().is_some_and(owns_nothing)
+                            || !(*d).as_ref().is_none_or(owns_nothing)
                         {
-                            // A string, an array or an object on either
-                            // side: copied and released out of line, then
-                            // the poll every releasing op ends with.
+                            // A counted string on either side, the other
+                            // side a scalar or a string: the copy is a
+                            // reference count, the release of the old
+                            // string a decrement (it runs no user code: no
+                            // poll). Made first, as `$x = $x` names one slot.
+                            if let (Some(sv), true) = (
+                                (*s).as_ref().filter(|v| owns_nothing(v) || matches!(v, Value::Str(_))),
+                                (*d).as_ref().is_none_or(|v| owns_nothing(v) || matches!(v, Value::Str(_))),
+                            ) {
+                                let copy = match sv {
+                                    Value::Str(z) => Value::Str(z.clone()),
+                                    // SAFETY: a scalar owns nothing: its
+                                    // bits are its copy.
+                                    v => std::ptr::read(v),
+                                };
+                                if let Some(Value::Str(old)) = std::ptr::replace(d, Some(copy)) {
+                                    drop(old);
+                                }
+                                ip = ip.add(1);
+                                continue;
+                            }
+                            // An array or an object on either side: copied
+                            // and released out of line, then the poll every
+                            // releasing op ends with.
                             if !scalar::assign_cv_any(st.f, inst, false) {
                                 return step_out(ip);
                             }
                             let at = ip;
                             ip = ip.add(1);
-                            if crate::interrupt::safe_point_due() {
+                            if crate::interrupt::safe_point_due_at(st.poll) {
                                 return Out { ip, at, why: WHY_POLL };
                             }
                             continue;
@@ -1220,16 +1436,25 @@ macro_rules! tape_ops {
                         // temporary (a string, an array or an object as
                         // well: `hot::assign_cv_in` moves them); the
                         // variable's old value must own nothing.
-                        if matches!(&*s, Value::Reference(_))
-                            || !matches!(&*d, None | Some(Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)))
-                        {
+                        if matches!(&*s, Value::Reference(_)) || !(*d).as_ref().is_none_or(owns_nothing) {
+                            if !matches!(&*s, Value::Reference(_)) && matches!(&*d, Some(Value::Str(_))) {
+                                // Over a counted string: moved in, the old
+                                // string released (a decrement, no user
+                                // code: no poll).
+                                if let Some(Value::Str(old)) = std::ptr::replace(d, Some(std::ptr::read(s))) {
+                                    drop(old);
+                                }
+                                std::ptr::write(s, Value::Null);
+                                ip = ip.add(1);
+                                continue;
+                            }
                             // As in `AssignC`.
                             if !scalar::assign_cv_any(st.f, inst, true) {
                                 return step_out(ip);
                             }
                             let at = ip;
                             ip = ip.add(1);
-                            if crate::interrupt::safe_point_due() {
+                            if crate::interrupt::safe_point_due_at(st.poll) {
                                 return Out { ip, at, why: WHY_POLL };
                             }
                             continue;
@@ -1530,6 +1755,7 @@ tape_ops! {
         IssetDimC = (dims::isset_dim, 1, poll_f),
         IssetDimL = (dims::isset_dim_lean, 1, poll_f),
         IssetDimsC = (dims::isset_dims, 1, poll_f),
+        IssetTmpDims = (dims::isset_tmp_dims, 1, poll_f),
         KeyExistsC = (dims::key_exists, 1, poll_f),
         AssignDimC = (dims::assign_dim_key, 1, poll_f),
         AssignDimIC = (dims::assign_dim_int, 1, poll_f),
@@ -2116,6 +2342,26 @@ pub(crate) fn lower(code: &OpArray) -> Box<[Inst]> {
         }));
     }
     tape.push(Inst::plain(TOp::Exit));
+    // A return of a temporary carries the temporary's offset, for the
+    // handler chain's return (`chain::RET_TMP`); nothing else reads an
+    // `Exit`'s operands.
+    for (i, op) in code.ops.iter().enumerate() {
+        if let (
+            Op::Return {
+                val: Operand::Tmp(t),
+            },
+            TOp::Exit,
+        ) = (op, tape[i].op)
+        {
+            if let Some(off) = (*t as usize)
+                .checked_mul(std::mem::size_of::<Value>())
+                .and_then(|o| u32::try_from(o).ok())
+            {
+                tape[i].e = chain::RET_TMP;
+                tape[i].a = off;
+            }
+        }
+    }
     dims::shape_literals(code, &mut tape);
     calls::number_new_sites(&mut tape);
     calls::number_plan_sites(&mut tape);
@@ -2173,12 +2419,6 @@ fn likely_next(code: &OpArray, i: usize) -> usize {
     }
 }
 
-/// Whether `Vm::run` enters the tape at the op at `at` of `code` at once
-/// (the tape is decoded on first use): it has a specialised instruction
-/// and so has the op that most likely follows it ([`lower`] works that
-/// out). Any other hot op `Vm::run` runs itself first (`hot::step`), and
-/// it enters the tape when the op after that one is a hot op too.
-#[inline]
 /// Whether an op of `code` jumps back to it or to an earlier op.
 fn has_backward_jump(code: &OpArray) -> bool {
     code.ops.iter().enumerate().any(|(i, op)| {
@@ -2188,8 +2428,30 @@ fn has_backward_jump(code: &OpArray) -> bool {
     })
 }
 
+/// Whether `Vm::run` enters the tape at the op at `at` of `code` at once
+/// (the tape is decoded on first use): it has a specialised instruction
+/// and so has the op that most likely follows it ([`lower`] works that
+/// out). Any other hot op `Vm::run` runs itself first (`hot::step`), and
+/// it enters the tape when the op after that one is a hot op too.
+#[inline]
 pub(super) fn worth_entering(code: &Code, at: usize) -> bool {
     code.tape.ready(code) && code.tape.get(code).get(at).is_some_and(|inst| inst.enter)
+}
+
+/// Whether `v` owns nothing, so that its bits are its copy and it is
+/// overwritten without a release: a scalar, or a string that is not
+/// counted (in-word, or interned: `ZStr`'s clone and drop do nothing for
+/// those). A literal or class-name string assigned over another one
+/// (`$r = f($s)` returning `'xyz'`) took the out-of-line
+/// `scalar::assign_cv_any`, ~46 instructions.
+#[inline(always)]
+#[allow(clippy::inline_always)] // part of the assignment instructions
+fn owns_nothing(v: &Value) -> bool {
+    match v {
+        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) => true,
+        Value::Str(s) => !s.is_counted(),
+        _ => false,
+    }
 }
 
 /// Whether the tape of `code` may run on frame `f`: its slots are where
@@ -2256,6 +2518,9 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
     // handed to the generic code that passes an argument, and every way
     // out of this function.
     let mut prep: Option<calls::Prepared> = None;
+    // The safe-point flag, looked up once for all of this run's polls (the
+    // core's through `St::poll`).
+    let poll = crate::interrupt::safe_point_flag();
     // Whether the current frame was just pushed by a call made below: its
     // slots are sized for its code and no symbol table is attached
     // (`usable` holds without the test).
@@ -2266,6 +2531,11 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
     // switch (two lookups of the top frame per switch cost ~13
     // instructions each).
     let mut reload = false;
+    // The call site the handler chain (`chain`) just declined: the core's
+    // call arm makes that call.
+    let mut chain_declined: *const Inst = std::ptr::null();
+    // (Read once: the switch is a `OnceLock`, tested at every call otherwise.)
+    let chain_on = chain::enabled();
     // The plain return just tried in the loop declined: not tried again.
     let mut ret_declined = false;
     'frames: loop {
@@ -2302,7 +2572,7 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
             // counting them ([`Tape::ready`]); `run_steps` below would run
             // its loops without a count.
             flush(vm, &mut prep);
-            return (ip | switched, NO_SAFE_POINT);
+            return (ip | switched, hot::UNTAPED);
         }
         let at = if can {
             let tape: &[Inst] = c.tape.get(c);
@@ -2323,6 +2593,79 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
             // the VM (the frame stack), and the frame is looked up again
             // after each of them.
             let mut fp: *mut Frame = f;
+            // A trace that left a call to the interpreter goes on after it
+            // (`jit::reenter`), and leaves for a due safe point as from a
+            // back edge.
+            if let Some(j) = &jctx {
+                if let Some(rec) = jit::take_reenter(fp, tbase, ip) {
+                    j.set_vm(std::ptr::from_mut(vm));
+                    // SAFETY: `fp` is the current frame, of this tape, at `ip`.
+                    p = unsafe { jit::reenter(fp, j, rec) };
+                    if unsafe { crate::interrupt::safe_point_due_at(poll) } {
+                        flush(vm, &mut prep);
+                        // SAFETY: both point into the tape.
+                        #[allow(clippy::cast_sign_loss)]
+                        let (at, last) = unsafe {
+                            (
+                                p.offset_from(tbase) as usize,
+                                j.poll_at(p).offset_from(tbase) as usize,
+                            )
+                        };
+                        return (at | switched, last);
+                    }
+                }
+            }
+            // The opt-in hooks (`jit::hooks`), tested from one flag word at
+            // each frame switch: a run-long local for them (or a second
+            // flag) costs WordPress +1% and DBAL +2% in `run_tape` alone. A
+            // body is entered only at its head, which a return to a caller
+            // never resumes at (`jit::body_enter`).
+            let hooks = jit::hooks();
+            if hooks & jit::HOOK_COVER != 0 {
+                // SAFETY: `fp` is the current frame.
+                let f = unsafe { &mut *fp };
+                let st = St {
+                    cvs: f.slots.cvs_mut().as_mut_ptr().cast(),
+                    tmps: f.slots.tmps_mut().as_mut_ptr().cast(),
+                    lits: lits.as_ptr().cast(),
+                    f: std::ptr::from_mut(f),
+                    vm: std::ptr::from_mut(vm),
+                    poll,
+                    prep: std::ptr::from_mut(&mut prep),
+                    tbase,
+                };
+                jit::cover_frame(&st, c, tape);
+            }
+            if hooks & jit::HOOK_BODY != 0 && jit::body_due(c, tbase, p) {
+                // SAFETY: `fp` is the current frame.
+                let f = unsafe { &mut *fp };
+                let st = St {
+                    cvs: f.slots.cvs_mut().as_mut_ptr().cast(),
+                    tmps: f.slots.tmps_mut().as_mut_ptr().cast(),
+                    lits: lits.as_ptr().cast(),
+                    f: std::ptr::from_mut(f),
+                    vm: std::ptr::from_mut(vm),
+                    poll,
+                    prep: std::ptr::from_mut(&mut prep),
+                    tbase,
+                };
+                if let Some((np, prow)) = jit::body_enter(&st, c, tbase, p) {
+                    p = np;
+                    // SAFETY: the safe-point flag outlives the run.
+                    if !prow.is_null() && unsafe { crate::interrupt::safe_point_due_at(poll) } {
+                        flush(vm, &mut prep);
+                        // SAFETY: both point into the tape.
+                        #[allow(clippy::cast_sign_loss)]
+                        let (at, last) = unsafe {
+                            (
+                                p.offset_from(tbase) as usize,
+                                prow.offset_from(tbase) as usize,
+                            )
+                        };
+                        return (at | switched, last);
+                    }
+                }
+            }
             loop {
                 // SAFETY: `fp` is the current frame (`vm.frames`' last
                 // live one), derived after the last use of the VM.
@@ -2335,15 +2678,66 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                     tmps: f.slots.tmps_mut().as_mut_ptr().cast(),
                     lits: lits.as_ptr().cast(),
                     f: std::ptr::from_mut(f),
+                    // Not used again until the core returns.
+                    vm: std::ptr::from_mut(vm),
+                    poll,
+                    prep: std::ptr::from_mut(&mut prep),
+                    tbase,
                 };
+                // The kernel's handler form (`chain`): from a planned
+                // call site, the call, the callee and its return as
+                // handlers that jump to one another, until one hands
+                // an instruction back to the core, which is entered at
+                // one place only (a second call of it doubled this
+                // function's frame in a debug build: deep recursion).
+                let mut chained = None;
+                // SAFETY: `p` points into the tape.
+                if chain_on
+                    && jctx.is_none()
+                    && prep.is_none()
+                    && p != chain_declined
+                    && unsafe { chain::starts_at(code, &*p) }
+                {
+                    let mut hs = chain::Hs::new(std::ptr::from_mut(vm), st.f, code, tbase, poll);
+                    // SAFETY: as for the core below: the frame is
+                    // usable for this tape, no call is being prepared
+                    // and no light frame runs.
+                    match unsafe { chain::run(&mut hs, p, st.cvs, st.tmps) } {
+                        chain::FRAME => {
+                            // As after an entered call below.
+                            fresh = true;
+                            switched = SWITCHED;
+                            if unsafe { crate::interrupt::safe_point_due_at(poll) } {
+                                return (0, LEFT);
+                            }
+                            reload = true;
+                            continue 'frames;
+                        }
+                        chain::POLL => {
+                            chained = Some(Out {
+                                ip: hs.ip,
+                                at: hs.at,
+                                why: WHY_POLL,
+                            });
+                        }
+                        _ => {
+                            if hs.ip == p {
+                                chain_declined = p;
+                            }
+                            // The core goes on from where the chain stopped.
+                            p = hs.ip;
+                        }
+                    }
+                }
                 // SAFETY: the frame is `usable` for this tape (tested
                 // above; a hot op that attaches a symbol table sends the
                 // frame back through that test below), and `p` points into
                 // the tape.  The `JIT` parameter picks the instantation:
                 // with a dead (or absent) context the back-edge hook is
                 // compiled out of the loop entirely.
-                let out = match &jctx {
-                    Some(j) => {
+                let out = match (chained, &jctx) {
+                    (Some(out), _) => out,
+                    (None, Some(j)) => {
                         // For the rows of a compiled loop that read through
                         // the global scope (`jit::JitCtx::set_vm`).
                         j.set_vm(std::ptr::from_mut(vm));
@@ -2351,13 +2745,27 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                         unsafe { run_core::<true>(st, std::ptr::from_ref(j), p) }
                     }
                     // SAFETY: as above; no context, so no back-edge hook.
-                    None => unsafe { run_core::<false>(st, std::ptr::null(), p) },
+                    (None, None) => unsafe { run_core::<false>(st, std::ptr::null(), p) },
                 };
                 // SAFETY: both point into the tape.
                 #[allow(clippy::cast_sign_loss)]
                 let at = unsafe { out.ip.offset_from(tbase) } as usize;
                 let next = match out.why {
+                    // A planned call site the core stopped at: the handler
+                    // chain's, from the top of this loop.
+                    // SAFETY: `out.ip` points into the tape.
+                    WHY_CALL
+                        if jctx.is_none()
+                            && chain_on
+                            && prep.is_none()
+                            && out.ip != chain_declined
+                            && unsafe { chain::starts_at(code, &*out.ip) } =>
+                    {
+                        p = out.ip;
+                        continue;
+                    }
                     WHY_CALL => {
+                        chain_declined = std::ptr::null();
                         // SAFETY: `out.ip` points into the tape (the
                         // instruction that stopped the core).
                         // A call site with a plan: the whole call, from
@@ -2366,8 +2774,8 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                         let site = unsafe { (*out.ip).p };
                         let planned = unsafe { (*out.ip).k } == calls::CALL_PLAN
                             && prep.is_none()
-                            && calls::has_plan(c, site)
-                            && calls::call_plain(vm, c, at, site);
+                            && calls::planned(c, site)
+                                .is_some_and(|plan| calls::call_plain(vm, c, at, &plan));
                         // The callee's tape taken up right here, without a
                         // round through the frame loop (`ZEND_VM_ENTER`):
                         // only from a tape without the JIT's back-edge
@@ -2375,7 +2783,7 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                         if planned && jctx.is_none() {
                             switched = SWITCHED;
                             // SAFETY: the callee's frame is current.
-                            if let Some((nc, nf, nb, np)) = unsafe { take_up(vm) } {
+                            if let Some((nc, nf, nb, np)) = unsafe { take_up::<true>(vm, poll) } {
                                 code = nc;
                                 // SAFETY: held by the frame `nf`.
                                 c = unsafe { &*nc };
@@ -2399,7 +2807,7 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                             // below (sized for its code, no symbol table).
                             fresh = true;
                             switched = SWITCHED;
-                            if crate::interrupt::safe_point_due() {
+                            if unsafe { crate::interrupt::safe_point_due_at(poll) } {
                                 return (0, LEFT);
                             }
                             reload = true;
@@ -2422,7 +2830,7 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                             // afresh: the handler may have attached its
                             // symbol table).
                             let d = next & !CALLED;
-                            if crate::interrupt::safe_point_due() {
+                            if unsafe { crate::interrupt::safe_point_due_at(poll) } {
                                 return ((d + 1) | switched, d);
                             }
                             d + 1
@@ -2513,7 +2921,7 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                         }
                         switched = SWITCHED;
                         // SAFETY: the caller's frame is current.
-                        if let Some((nc, nf, nb, np)) = unsafe { take_up(vm) } {
+                        if let Some((nc, nf, nb, np)) = unsafe { take_up::<false>(vm, poll) } {
                             code = nc;
                             // SAFETY: held by the frame `nf`.
                             c = unsafe { &*nc };
@@ -2524,7 +2932,7 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                             p = np;
                             continue;
                         }
-                        if crate::interrupt::safe_point_due() {
+                        if unsafe { crate::interrupt::safe_point_due_at(poll) } {
                             return (0, LEFT);
                         }
                         reload = true;
@@ -2548,18 +2956,33 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                     if alt == DECLINED {
                         break at;
                     }
+                    // (`ENTERED` has the `CALL_THREW` bit: tested inside.)
+                    if alt & CALL_THREW != 0 {
+                        if alt == ENTERED {
+                            // `new self(...)`'s constructor was entered: as
+                            // after `run_call`'s entered call above.
+                            fresh = true;
+                            switched = SWITCHED;
+                            if unsafe { crate::interrupt::safe_point_due_at(poll) } {
+                                return (0, LEFT);
+                            }
+                            reload = true;
+                            continue 'frames;
+                        }
+                        if vm.frames.last_mut().is_none() {
+                            return (0, NO_SAFE_POINT);
+                        }
+                        return ((alt & !CALL_THREW) | switched, hot::THREW);
+                    }
                     let Some(f) = vm.frames.last_mut() else {
                         return (0, NO_SAFE_POINT);
                     };
                     fp = f;
-                    if alt & CALL_THREW != 0 {
-                        return ((alt & !CALL_THREW) | switched, hot::THREW);
-                    }
                     alt
                 } else {
                     next
                 };
-                if crate::interrupt::safe_point_due() {
+                if unsafe { crate::interrupt::safe_point_due_at(poll) } {
                     flush(vm, &mut prep);
                     return (next | switched, at);
                 }
@@ -2580,6 +3003,29 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
             if last != NO_SAFE_POINT {
                 flush(vm, &mut prep);
                 return (next | switched, last);
+            }
+            // `ZEND_FRAMELESS_ICALL_n` in a frame the tape cannot run on (a
+            // symbol table attached: a loop with a `require` in it, as
+            // PHPUnit's class-map preload): in place, as the `VmOp` row
+            // runs it, and the steps go on, instead of a way out to
+            // `Vm::run` and back for every call.
+            if let Some(Op::FramelessICall(fc)) = ops.get(next) {
+                flush(vm, &mut prep);
+                match vm.frameless_icall_op(fc, next + 1) {
+                    Some(Ok(())) => {
+                        let after = next + 1 + fc.tail();
+                        if unsafe { crate::interrupt::safe_point_due_at(poll) } {
+                            return (after | switched, next);
+                        }
+                        ip = after;
+                        continue 'frames;
+                    }
+                    Some(Err(t)) => {
+                        vm.tape_throw = Some(t);
+                        return (next | switched, hot::THREW);
+                    }
+                    None => {}
+                }
             }
             next
         };
@@ -2603,7 +3049,7 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                         fresh = false;
                         match calls::call_native(vm, call, dst, at + 1) {
                             Ok(Ok(())) => {
-                                if crate::interrupt::safe_point_due() {
+                                if unsafe { crate::interrupt::safe_point_due_at(poll) } {
                                     return ((at + 1) | switched, at);
                                 }
                                 ip = at + 1;
@@ -2623,7 +3069,7 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                     // machine code and is done, as the builtin's above.
                     Some(call) if calls::compiled(vm, &call, dst) => {
                         fresh = false;
-                        if crate::interrupt::safe_point_due() {
+                        if unsafe { crate::interrupt::safe_point_due_at(poll) } {
                             return ((at + 1) | switched, at);
                         }
                         ip = at + 1;
@@ -2644,7 +3090,7 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                     None => match frameless_pending(vm, dst, at + 1) {
                         Some(Ok(())) => {
                             fresh = false;
-                            if crate::interrupt::safe_point_due() {
+                            if unsafe { crate::interrupt::safe_point_due_at(poll) } {
                                 return ((at + 1) | switched, at);
                             }
                             ip = at + 1;
@@ -2669,7 +3115,7 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
                                 }
                                 match vm.op_do_call(dst) {
                                     Ok(false) => {
-                                        if crate::interrupt::safe_point_due() {
+                                        if unsafe { crate::interrupt::safe_point_due_at(poll) } {
                                             return ((at + 1) | switched, at);
                                         }
                                         ip = at + 1;
@@ -2717,7 +3163,7 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
         // The frame's op array may be freed with it: `ops`, `lits` and
         // the op are not read again before they are reloaded above.
         switched = SWITCHED;
-        if crate::interrupt::safe_point_due() {
+        if unsafe { crate::interrupt::safe_point_due_at(poll) } {
             return (0, LEFT);
         }
         // `LOAD_OPLINE()` of the new current frame, as `Vm::run` does: at
@@ -2731,15 +3177,23 @@ pub(super) fn run_tape(vm: &mut Vm, base: usize, ip: usize) -> (usize, usize) {
 /// loop: its op array, the frame, its tape and the instruction at its
 /// resume point. `None` when a safe point is due, its tape has the JIT's
 /// tables (the loop then needs the back-edge hook) or the frame is not
-/// [`usable`].
+/// [`usable`]. `FRESH`: the frame was just entered by a planned call
+/// (readied for its code, or the caller a light frame returned to), which
+/// the frame loop takes as usable without the test too (`fresh`).
 ///
 /// # Safety
-/// The op array returned is held by the frame; it is valid while the frame
-/// stays current, as `run_tape`'s `code` is.
+/// `poll` is this thread's safe-point flag (`run_tape`'s: looked up once,
+/// not per switch, which under `zts` is a thread-local access). The op
+/// array returned is held by the frame; it is valid while the frame stays
+/// current, as `run_tape`'s `code` is.
 #[inline(always)]
 #[allow(clippy::inline_always)] // twice in `run_tape`, a few loads
-unsafe fn take_up(vm: &mut Vm) -> Option<(*const Code, *mut Frame, *const Inst, *const Inst)> {
-    if crate::interrupt::safe_point_due() {
+unsafe fn take_up<const FRESH: bool>(
+    vm: &mut Vm,
+    poll: *const std::sync::atomic::AtomicBool,
+) -> Option<(*const Code, *mut Frame, *const Inst, *const Inst)> {
+    // SAFETY: `run_tape`'s flag, this thread's (the caller's contract).
+    if unsafe { crate::interrupt::safe_point_due_at(poll) } {
         return None;
     }
     let f = vm.frames.last_mut()?;
@@ -2754,7 +3208,7 @@ unsafe fn take_up(vm: &mut Vm) -> Option<(*const Code, *mut Frame, *const Inst, 
         .jit_cnt
         .load(std::sync::atomic::Ordering::Relaxed)
         .is_null()
-        || !usable(f, c)
+        || !(FRESH || usable(f, c))
     {
         return None;
     }
@@ -2810,6 +3264,10 @@ unsafe fn light_run(vm: &mut Vm, code: &OpArray, plan: &calls::Plan) -> usize {
         lits,
         // (Not read by the instructions a leaf has: `leaf_safe`.)
         f: std::ptr::from_mut(f),
+        vm: std::ptr::null_mut(),
+        poll: crate::interrupt::safe_point_flag(),
+        prep: std::ptr::null_mut(),
+        tbase: std::ptr::null(),
     };
     // SAFETY: the callee's tape, from its first op; the light slots are
     // sized for its code.
@@ -2908,6 +3366,161 @@ fn flush_cold(vm: &mut Vm, prep: &mut Option<calls::Prepared>) {
     }
 }
 
+/// The direct builtin call rows ([`calls::CALL_DIRECT1`]) the core runs in
+/// place: the `InitFCall` prepares the call ([`calls::prepare_direct1_at`])
+/// and a `Send` counts its argument or makes the call
+/// ([`calls::direct_send`]), exactly as [`run_call`] does them after a
+/// way out of the core (~70 instructions of `run_call` and the exit's own
+/// each time). Returns where execution continues (with [`CALLED`] for a
+/// call made), or [`DECLINED`], nothing changed: the row then leaves the
+/// core for `run_call`, which tries the same and the rest. A direct
+/// function runs no user code and throws nothing (it declines instead).
+///
+/// # Safety
+/// `vm`, `prep`, `f` and `tbase` are those of the state `run_tape` made for
+/// the core ([`St`]; none borrowed elsewhere while the core runs) and `ip`
+/// a row of that tape.
+#[inline(never)]
+unsafe fn direct_in_core(
+    vm: *mut Vm,
+    prep: *mut Option<calls::Prepared>,
+    f: *mut Frame,
+    tbase: *const Inst,
+    ip: *const Inst,
+) -> usize {
+    // SAFETY: the caller's contract.
+    let (vm, prep) = unsafe { (&mut *vm, &mut *prep) };
+    // SAFETY: as above; both point into the same tape.
+    #[allow(clippy::cast_sign_loss)]
+    let at = unsafe { ip.offset_from(tbase) } as usize;
+    // SAFETY: the op array is held by the frame (its `Rc`), which a direct
+    // call neither pops nor replaces (as `run_call`'s `code`).
+    let code: &Code = unsafe { &*Rc::as_ptr((*f).code()) };
+    let ops = &code.ops;
+    match (prep.as_mut(), ops.get(at)) {
+        (Some(call), Some(Op::Send { .. })) => {
+            if let Some(id) = call.direct1_id() {
+                if let Some(next) = calls::direct_send(vm, call, id, ops, at, CALLED) {
+                    if next & CALLED != 0 {
+                        *prep = None;
+                    }
+                    return next;
+                }
+            }
+        }
+        (
+            None,
+            Some(&Op::InitFCall {
+                name,
+                fallback: None,
+                ..
+            }),
+        ) => {
+            if let Some(next) = calls::prepare_direct1_at(vm, name, ops, at, prep) {
+                return next;
+            }
+        }
+        _ => {}
+    }
+    DECLINED
+}
+
+/// The call of a builtin with a direct function whose arguments are at
+/// hand ([`calls::CALL_DIRECT`]) inside the core: [`calls::direct_now`],
+/// as [`run_call`] makes it after a way out of the core, when no prepared
+/// call is waiting (`run_call` would first give it back, which the core
+/// does not do). The `DoCall`'s index with [`CALLED`], or [`DECLINED`],
+/// nothing changed. A direct function runs no user code and throws
+/// nothing (it declines instead), so the core's slot bases stay valid.
+///
+/// # Safety
+/// As [`direct_in_core`].
+#[inline(never)]
+unsafe fn direct_now_in_core(
+    vm: *mut Vm,
+    prep: *mut Option<calls::Prepared>,
+    f: *mut Frame,
+    tbase: *const Inst,
+    ip: *const Inst,
+) -> usize {
+    if vm.is_null() {
+        return DECLINED;
+    }
+    // SAFETY: the caller's contract.
+    let (vm, prep) = unsafe { (&mut *vm, &*prep) };
+    if prep.is_some() {
+        return DECLINED;
+    }
+    // SAFETY: as above; both point into the same tape.
+    #[allow(clippy::cast_sign_loss)]
+    let at = unsafe { ip.offset_from(tbase) } as usize;
+    // SAFETY: the op array is held by the frame (its `Rc`), which a direct
+    // call neither pops nor replaces (as `run_call`'s `code`).
+    let code: &Code = unsafe { &*Rc::as_ptr((*f).code()) };
+    // SAFETY: `ip` is a row of the tape (the caller's contract).
+    let inst = unsafe { &*ip };
+    // As `run_call`: a site that may get a call plan has it worked out
+    // first (for a builtin's site: that it gets none).
+    if inst.k == calls::CALL_PLAN && calls::plan_missing(code, inst.p) {
+        calls::plan_build_fcall(code, at, inst.p);
+    }
+    let ops = &code.ops;
+    if let Some(&Op::InitFCall {
+        name,
+        fallback: None,
+        ..
+    }) = ops.get(at)
+    {
+        if let Some(next) = calls::direct_now(vm, ops, name, at, CALLED) {
+            return next;
+        }
+    }
+    DECLINED
+}
+
+/// A `Send` of the prepared call inside the core ([`St::prep`]):
+/// [`run_call`]'s plain send (`calls::send`, else `calls::send_ref`),
+/// `false`, nothing changed, for any other (a quick or direct builtin's,
+/// whose sends make the call; no prepared call; a declined send).
+///
+/// # Safety
+/// As [`direct_in_core`]: `vm` and `prep` are `run_tape`'s, not otherwise
+/// borrowed while the core runs, `f` its newest frame and `ip` a row of
+/// the tape at `tbase`. A send moves or copies a value into the callee's
+/// slots, or makes the caller's variable a reference in its slot; it
+/// starts no call and runs no user code, so the core's slot bases stay
+/// valid.
+#[inline(never)]
+unsafe fn send_in_core(
+    vm: *mut Vm,
+    prep: *mut Option<calls::Prepared>,
+    f: *mut Frame,
+    tbase: *const Inst,
+    ip: *const Inst,
+) -> bool {
+    if vm.is_null() {
+        return false;
+    }
+    // SAFETY: the caller's contract.
+    let (vm, prep) = unsafe { (&mut *vm, &mut *prep) };
+    let Some(call) = prep.as_mut() else {
+        return false;
+    };
+    if call.quick_id().is_some() || call.direct1_id().is_some() {
+        return false;
+    }
+    // SAFETY: as above; both point into the same tape.
+    #[allow(clippy::cast_sign_loss)]
+    let at = unsafe { ip.offset_from(tbase) } as usize;
+    // SAFETY: the op array is held by the frame (its `Rc`), which a send
+    // neither pops nor replaces.
+    let code: &Code = unsafe { &*Rc::as_ptr((*f).code()) };
+    let Some(Op::Send { src }) = code.ops.get(at) else {
+        return false;
+    };
+    calls::send(vm, call, src) || calls::send_ref(vm, call, src)
+}
+
 /// Runs the call instruction at `at` ([`WHY_CALL`]) with the VM:
 /// `InitFCall` prepares the call ([`calls::prepare`]), `Send` writes into
 /// the prepared call ([`calls::send`]); when they do not apply (the call
@@ -2957,6 +3570,13 @@ fn run_call(
                 if let Some(call) = calls::prepare_quick(vm, name, inst.e, inst.d, at) {
                     *prep = Some(call);
                     return at + 1;
+                }
+            }
+            // `f(<expression>)` of a builtin with a direct function: its
+            // `Send` makes the call (`calls::direct1_send`).
+            if inst.k == calls::CALL_DIRECT1 {
+                if let Some(next) = calls::prepare_direct1_at(vm, name, ops, at, prep) {
+                    return next;
                 }
             }
             // A by-reference array function of a variable
@@ -3171,6 +3791,14 @@ fn run_call(
                     // The argument and the call at once, past the `DoCall`.
                     if let Some(next) = calls::quick_send(vm, id, src, ops, at) {
                         *prep = None;
+                        return next;
+                    }
+                } else if let Some(id) = call.direct1_id() {
+                    // Counted, or (the last) the direct function's result.
+                    if let Some(next) = calls::direct_send(vm, call, id, ops, at, CALLED) {
+                        if next & CALLED != 0 {
+                            *prep = None;
+                        }
                         return next;
                     }
                 } else if calls::send(vm, call, src) || calls::send_ref(vm, call, src) {
@@ -3475,6 +4103,18 @@ fn declined_vm_step(
         }
         let (dst, skip) = (*dst, *skip);
         flush(vm, prep);
+        // `new self(...)`: as `run_call`'s `new C(...)`, the object and its
+        // constructor's frame prepared on the tape (`calls::new_self_object`).
+        if matches!(class, ClassSpec::SelfClass) {
+            match calls::new_self_object(vm, dst, skip) {
+                Some(calls::NewDone::Skip(target)) => return target,
+                Some(calls::NewDone::Prepared(call)) => {
+                    return send_and_enter(vm, prep, call, ops, at);
+                }
+                Some(calls::NewDone::Pending) => return at + 1,
+                None => {}
+            }
+        }
         vm.frame_mut().set_ip(at + 1);
         return match vm.op_new(class, dst) {
             Ok(has_ctor) if !has_ctor && skip != 0 => skip as usize,
@@ -3787,7 +4427,7 @@ fn run_vm_op(vm: &mut Vm, ops: &[Op], at: usize) -> usize {
                     .is_none()
             };
             if func
-                .uses
+                .uses()
                 .iter()
                 .any(|u| !u.by_ref && !u.implicit && undefined(u.parent_cv))
             {
@@ -3982,6 +4622,41 @@ fn echo_row(vm: &mut Vm, inst: &Inst, at: usize) -> usize {
     }
 }
 
+/// [`TOp::EchoV`] inside the core ([`St::vm`]): [`echo_row`]'s fast path,
+/// `false` with the operand and the output as they were.
+///
+/// # Safety
+/// `vm` is the VM whose newest frame the core runs on, not otherwise
+/// borrowed while the core runs; the echo leaves the frame's slot vectors
+/// where they are (it takes a temporary's value at most, and runs no user
+/// code: `echo_op_fast`).
+#[inline(never)]
+unsafe fn echo_in_core(vm: *mut Vm, inst: &Inst) -> bool {
+    let a = match inst.k {
+        ECHO_CV => Operand::Cv(inst.a),
+        ECHO_LIT => Operand::Lit(inst.a),
+        _ => Operand::Tmp(inst.a),
+    };
+    // SAFETY: the caller's contract.
+    unsafe { (*vm).echo_op_fast(a) }
+}
+
+/// [`TOp::BindGlobalV`] inside the core ([`St::vm`]): [`bind_global`]'s
+/// warm path, `false` with the variable as it was.
+///
+/// # Safety
+/// `vm` is the VM whose newest frame the core runs on, not otherwise
+/// borrowed while the core runs. The bind leaves the frame's slot vectors
+/// where they are: it stores into the variable's slot in place, releasing
+/// at most a value whose release runs nothing (`bind_target_plain`), and
+/// runs no user code.
+#[inline(never)]
+unsafe fn bind_global_in_core(vm: *mut Vm, inst: &Inst) -> bool {
+    // SAFETY: the caller's contract.
+    let vm = unsafe { &mut *vm };
+    bind_target_plain(vm, inst.a) && vm.bind_global_cached(inst.a, inst.b)
+}
+
 /// [`TOp::BindGlobalV`]: [`bind_global`] of the row's operands.
 #[inline(never)]
 fn bind_global_row(vm: &mut Vm, inst: &Inst, at: usize) -> usize {
@@ -4028,14 +4703,14 @@ pub(super) fn global_slot_addr(vm: &Vm, f: &Frame, at: usize) -> usize {
             let cached = f
                 .code()
                 .rt_cache
-                .globals
+                .globals()
                 .try_borrow()
                 .ok()
                 .and_then(|c| c.get(place as usize).copied());
             match cached {
                 Some(GlobalSlot::GlobalCv(cv)) => {
                     return vm
-                        .frames
+                        .root_frames()
                         .pooled(0)
                         .and_then(|main| main.slots.cvs().get(cv as usize))
                         .map_or(0, |slot| std::ptr::from_ref(slot) as usize);
@@ -4131,6 +4806,7 @@ fn fetch_global_slow(
 /// [`run_call`]'s answer when it entered the call it prepared: the
 /// callee's frame is the current one.
 const ENTERED: usize = usize::MAX - 1;
+const _: () = assert!(ENTERED & CALL_THREW != 0);
 
 /// Set in [`run_call`]'s answer (with the `DoCall`'s index) when it made
 /// the builtin call it prepared ([`calls::call_native`]): the caller goes
@@ -4536,6 +5212,7 @@ unsafe fn statics_static_prop_to(frame: *mut Frame, inst: &Inst) -> Br {
 }
 
 pub(crate) mod calls;
+mod chain;
 mod dims;
 pub(crate) mod jit;
 mod props;
@@ -4544,3 +5221,22 @@ mod strs;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod size_tests {
+    /// Every compiled function has one `Rc<Code>`: with the 16-byte `Rc`
+    /// header it must stay in the allocator's 384-byte size class (the
+    /// next one is 448).
+    #[test]
+    fn code_stays_in_384_class() {
+        assert!(std::mem::size_of::<crate::opcode::Code>() + 16 <= 384);
+    }
+
+    /// Every compiled function has one `Rc<OpArray>`: with the `Rc` header
+    /// it must stay in the allocator's 224-byte size class (the next one is
+    /// 256).
+    #[test]
+    fn op_array_stays_in_224_class() {
+        assert!(std::mem::size_of::<crate::opcode::OpArray>() + 16 <= 224);
+    }
+}

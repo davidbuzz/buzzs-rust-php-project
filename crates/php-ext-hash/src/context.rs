@@ -90,7 +90,7 @@ fn state_to_value(v: &StateValue) -> Value {
 /// The object's own (dynamic) properties, `zend_std_get_properties`.
 fn members(o: &Obj) -> ZArray {
     let d = object::data(o);
-    let dynamic = d.dynamic.borrow();
+    let dynamic = d.dynamic().borrow();
     dynamic
         .as_deref()
         .map(|t| ZArray::from_table(t.clone()))

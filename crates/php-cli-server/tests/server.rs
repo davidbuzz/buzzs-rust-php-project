@@ -744,3 +744,152 @@ fn filter_default_reaches_a_jit_server() {
         "&#60;b&#62;|[\"_GET\",\"_POST\",\"_COOKIE\",\"_FILES\",\"_SERVER\"]|<b>\n"
     );
 }
+
+/// `sapi_send_headers()` adds the default Content-Type before it runs the
+/// `header_register_callback()` callable: the callable's headers follow
+/// it, and a Content-Type of its own replaces it (as PHP 8.5's `php -S`).
+#[test]
+#[ignore = "needs target/debug/php"]
+fn header_callback_runs_after_the_default_content_type() {
+    let srv = start(
+        "header-callback-order",
+        &[
+            (
+                "cb.php",
+                "<?php header_register_callback(function () { header('X-From-Callback: 1'); }); echo \"body\\n\";",
+            ),
+            (
+                "cb2.php",
+                "<?php header_register_callback(function () { header('Content-Type: text/plain'); }); echo \"body\\n\";",
+            ),
+        ],
+        None,
+    );
+    let resp = request(srv.port, "GET /cb.php HTTP/1.0\r\n\r\n");
+    let (head, body) = split(&resp);
+    let ct = head
+        .find("Content-type: text/html; charset=UTF-8")
+        .expect(head);
+    let cb = head.find("X-From-Callback: 1").expect(head);
+    assert!(ct < cb, "{head}");
+    assert_eq!(body, "body\n");
+    let resp = request(srv.port, "GET /cb2.php HTTP/1.0\r\n\r\n");
+    let (head, _) = split(&resp);
+    // `header()` writes it `Content-type: text/plain;charset=UTF-8`.
+    assert!(head.contains("Content-type: text/plain;"), "{head}");
+    assert!(!head.contains("text/html"), "{head}");
+}
+
+/// `headers_sent($file, $line)` gives where output started once it sent
+/// the headers (`php_get_output_start_filename()`), as PHP 8.5's `php -S`.
+#[test]
+#[ignore = "needs target/debug/php"]
+fn headers_sent_reports_where_output_started() {
+    let srv = start(
+        "headers-sent-location",
+        &[(
+            "sent.php",
+            "<?php\necho \"a\\n\";\n@header('X-Late: 1');\nvar_dump(headers_sent($f, $l), basename($f), $l);\n",
+        )],
+        None,
+    );
+    let resp = request(srv.port, "GET /sent.php HTTP/1.0\r\n\r\n");
+    let (_, body) = split(&resp);
+    assert_eq!(body, "a\nbool(true)\nstring(8) \"sent.php\"\nint(2)\n");
+}
+
+/// A client that goes away mid-response: the next write fails, the
+/// connection is marked aborted and, unless `ignore_user_abort()` is on,
+/// the script is bailed out (`php_handle_aborted_connection()`); shutdown
+/// functions run either way and see `connection_aborted()`. As php8.5's
+/// and php-src master's own built-in server.
+#[test]
+#[ignore = "needs target/debug/php"]
+fn aborted_connection_bails_out_unless_ignored() {
+    let script = "<?php\nignore_user_abort(isset($_GET['ig']));\n$log = __DIR__ . '/log-' . $_GET['t'];\nregister_shutdown_function(function () use ($log) { file_put_contents($log, 'shutdown aborted=' . connection_aborted() . ' status=' . connection_status() . \"\\n\", FILE_APPEND); });\nfor ($i = 0; $i < 200; $i++) {\n    echo str_repeat('x', 8192), \"\\n\";\n    flush();\n    usleep(20000);\n}\nfile_put_contents($log, \"end\\n\", FILE_APPEND);\n";
+    let srv = start("user-abort", &[("a.php", script)], None);
+    for (t, query) in [("plain", "t=plain"), ("ignored", "t=ignored&ig=1")] {
+        let mut s = TcpStream::connect(("127.0.0.1", srv.port)).expect("connect");
+        write!(
+            s,
+            "GET /a.php?{query} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+        )
+        .expect("send");
+        let mut first = [0u8; 4096];
+        let _ = s.read(&mut first).expect("first bytes");
+        drop(s);
+        let log = srv.root.join(format!("log-{t}"));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let text = loop {
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            if text.contains("shutdown") || Instant::now() > deadline {
+                break text;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let expected = if t == "plain" {
+            "shutdown aborted=1 status=1\n"
+        } else {
+            "end\nshutdown aborted=1 status=1\n"
+        };
+        assert_eq!(text, expected, "{t}");
+    }
+}
+
+/// `filter.default` under `php -S`: the request's variables (headers,
+/// `QUERY_STRING`) go through the input filter and into `INPUT_SERVER`,
+/// the server's own (`DOCUMENT_ROOT`) do not (`sapi_cli_server_register_variable`
+/// against `_known_var_char`). Expected from php8.5's own built-in server.
+#[test]
+#[ignore = "needs target/debug/php"]
+fn filter_default_scope_under_the_server() {
+    let files = [(
+        "h.php",
+        "<?php echo $_SERVER[\"HTTP_X_FOO\"], \"|\", var_export(filter_input(INPUT_SERVER, \"HTTP_X_FOO\"), true), \"|\", var_export(filter_input(INPUT_SERVER, \"DOCUMENT_ROOT\") !== null, true), \"|\", var_export(filter_input(INPUT_SERVER, \"QUERY_STRING\"), true), \"\\n\";\n",
+    )];
+    let args = [
+        "-d",
+        "filter.default=special_chars",
+        "-d",
+        "error_reporting=24575",
+    ];
+    let srv = start_with("srvscope", &files, None, &args);
+    let r = request(
+        srv.port,
+        "GET /h.php?a=%3Cq%3E HTTP/1.1\r\nHost: x\r\nX-Foo: <b>\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(split(&r).1, "&#60;b&#62;|'<b>'|false|'a=%3Cq%3E'\n");
+}
+
+/// `opcache.preload` under `php -S`: opcache runs for the `cli-server`
+/// SAPI whatever `opcache.enable_cli` says, the preload script runs once
+/// at startup and what it declared is every request's, also after the
+/// VM's reset between requests. As php-src master's own built-in server.
+#[test]
+#[ignore = "needs target/debug/php"]
+fn preloaded_declarations_reach_every_request() {
+    let dir = std::env::temp_dir().join(format!("php-cli-server-preload-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("preload dir");
+    let preload = dir.join("preload.php");
+    std::fs::write(
+        &preload,
+        "<?php\nfunction preloaded_sum($a, $b) { return $a + $b; }\nclass PreA { const X = 5; }\n",
+    )
+    .expect("write the preload script");
+    let setting = format!("opcache.preload={}", preload.display());
+    let args = ["-d", "opcache.enable=1", "-d", setting.as_str()];
+    let files = [(
+        "p.php",
+        "<?php echo preloaded_sum(2, 3), ' ', PreA::X, ' ', function_exists('late') ? 'late' : '-', \"\\n\"; function late() {}\n",
+    )];
+    let srv = start_with("preload", &files, None, &args);
+    for _ in 0..3 {
+        let r = request(
+            srv.port,
+            "GET /p.php HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        );
+        // `late` is the request's own (hoisted), declared again each time.
+        assert_eq!(split(&r).1, "5 5 late\n");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

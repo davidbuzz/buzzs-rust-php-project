@@ -2,7 +2,7 @@
 // Licensed under the BSD-3-Clause, the license PHP master uses; see LICENSE.
 //! Function, closure and class declarations; parameters and types.
 
-use super::{CResult, ClassCtx, Compiler, FnCtx, FnKind};
+use super::{CResult, ClassCtx, Compiler, FnKind};
 use crate::ast::{self, ClassMemberKind, Expr, Stmt, StmtKind, TypeKind};
 use crate::class::{
     cflags, AttributeInfo, ClassDecl, ClassKind, ConstDecl, ConstExpr, MethodDecl, PropDecl,
@@ -389,7 +389,7 @@ impl Compiler<'_> {
         let mut uf = r?;
         // Implicit by-value capture of every non-parameter variable.
         let nparams = a.params.len();
-        let names: Vec<ZStr> = uf.code.cv_names.clone();
+        let names: Vec<ZStr> = uf.code().cv_names.clone();
         let mut uses = Vec::new();
         for (i, n) in names.iter().enumerate().skip(nparams) {
             let pcv = self.cv(n.as_bytes());
@@ -401,7 +401,7 @@ impl Compiler<'_> {
                 implicit: true,
             });
         }
-        uf.uses = uses;
+        uf.extra_mut().uses = uses.into_boxed_slice();
         uf.flags |= flags::ARROW;
         let idx = self.add_function(uf);
         let t = self.tmp();
@@ -509,7 +509,7 @@ impl Compiler<'_> {
             }
         }
         let _ = delayed;
-        let mut f = Box::new(FnCtx::new(spec.kind));
+        let mut f = self.new_fn_ctx(spec.kind);
         f.line = spec.line_start;
         f.func_name = spec.name.clone();
         f.method_name = spec.method_name.clone();
@@ -525,6 +525,8 @@ impl Compiler<'_> {
             f.ops.reserve_exact(ops);
             f.lines.reserve_exact(ops);
             f.literals.reserve_exact((bytes / 40).clamp(2, 4096));
+            // (~1 place, a property or element path, per 40 bytes.)
+            f.places.reserve_exact((bytes / 40).clamp(1, 2048));
         }
         self.fns.push(f);
         let r = self.compile_body_inner(spec, body);
@@ -568,20 +570,23 @@ impl Compiler<'_> {
         }
         Ok(UserFunction {
             name: spec.name.clone(),
-            params,
+            params: Rc::from(params),
             required,
-            return_type,
+            return_type: return_type.map(Box::new),
             flags: fl,
-            code: crate::opcode::Code::shared(code),
+            body: crate::opcode::Code::shared(code).into(),
             line_start: spec.line_start,
             line_end: spec.line_end,
-            doc_comment: spec.doc_comment.map(|d| ZStr::from(d.as_slice())),
             statics: RefCell::new(Vec::new()),
-            uses: ctx_uses,
             class_name: self.current_class().map(|c| c.name.clone()),
-            attributes,
-            hook_prop: None,
             call_shape: crate::func::CallShape::default(),
+            doc_comment: spec.doc_comment.map(|d| ZStr::from(d.as_slice())),
+            extra: crate::func::FnExtra {
+                uses: ctx_uses.into_boxed_slice(),
+                attributes: attributes.into_boxed_slice(),
+                hook_prop: None,
+            }
+            .boxed(),
         })
     }
 
@@ -761,7 +766,7 @@ impl Compiler<'_> {
                 name: ZStr::from(p.name.name.as_ref()),
                 by_ref: p.by_ref,
                 variadic: p.variadic,
-                ty,
+                ty: ty.map(Box::new),
                 has_default: p.default.is_some(),
                 default_text: p.default.as_ref().map(|d| self.const_expr_text(d)),
                 promote,
@@ -860,7 +865,7 @@ impl Compiler<'_> {
             for (i, p) in spec.params.iter().enumerate() {
                 if !p.modifiers.is_empty() || p.hooks.is_some() {
                     self.f().line = p.span.line;
-                    let name = self.lit(Value::Str(ZStr::from(p.name.name.as_ref())));
+                    let name = self.lit_bytes(p.name.name.as_ref());
                     let cv = u32::try_from(i).unwrap_or(0);
                     let place = self.place(Place {
                         base: PlaceBase::This,
@@ -2219,13 +2224,15 @@ impl Compiler<'_> {
                         )?;
                     }
                     if md.name.eq_ignore_case("__tostring") && uf.return_type.is_none() {
-                        uf.return_type =
-                            Some(crate::types::TypeDecl::simple(crate::types::mask::STRING));
+                        uf.return_type = Some(Box::new(crate::types::TypeDecl::simple(
+                            crate::types::mask::STRING,
+                        )));
                     }
                     if is_ctor {
                         uf.flags |= flags::CTOR;
                     }
                     methods.push(MethodDecl {
+                        lc_name: zname.to_ascii_lowercase(),
                         name: zname,
                         func: Rc::new(uf),
                         flags: fl,
@@ -2614,7 +2621,7 @@ impl Compiler<'_> {
             let r = self.compile_body(&spec, body);
             self.hook_prop = saved;
             let mut uf = r?;
-            uf.hook_prop = Some(ZStr::from(prop));
+            uf.extra_mut().hook_prop = Some(ZStr::from(prop));
             let vis = if prop_flags & flags::PRIVATE != 0 {
                 flags::PRIVATE
             } else {
@@ -2624,7 +2631,7 @@ impl Compiler<'_> {
                 | if is_final { flags::FINAL } else { 0 }
                 | if is_abstract { flags::ABSTRACT } else { 0 };
             // Backing store usage: `$this->prop` inside the hook body.
-            if has_body && uses_backing(&uf.code, prop) {
+            if has_body && uses_backing(uf.code(), prop) {
                 is_virtual = false;
             }
             let uf = Rc::new(uf);
@@ -2840,7 +2847,7 @@ impl Compiler<'_> {
                 non_static(self)?;
                 public(self);
                 ret_type(self, m::ARRAY | m::NULL, "?array")?;
-                if uf.return_type.as_ref().is_some_and(TypeDecl::allows_null) {
+                if uf.return_type.as_deref().is_some_and(TypeDecl::allows_null) {
                     self.warnings.push((8192, format!("Returning null from {cname}::__debugInfo() is deprecated, make the return type non-nullable and return an empty array instead"), line));
                 }
             }

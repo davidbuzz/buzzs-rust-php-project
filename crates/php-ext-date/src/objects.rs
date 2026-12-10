@@ -245,7 +245,7 @@ pub(crate) fn sync_interval_props(o: &Obj) {
         if iv.from_string {
             // Only `from_string`/`date_string` describe such an interval;
             // drop mirrored numeric fields (PHP fills the table lazily).
-            if let Some(t) = object::data(o).dynamic.borrow_mut().as_mut() {
+            if let Some(t) = object::data(o).dynamic().borrow_mut().as_mut() {
                 for k in &keys[..=K_DAYS] {
                     t.remove(&ArrayKey::Str(k.clone()));
                 }
@@ -304,7 +304,7 @@ fn write_numeric_table(o: &Obj, keys: &[ZStr; 11], vals: [Value; 10]) -> Result<
     if !d.class.props.is_empty() {
         return Err(vals);
     }
-    let mut dynamic = d.dynamic.borrow_mut();
+    let mut dynamic = d.dynamic_w().borrow_mut();
     match dynamic.as_mut() {
         Some(t) if t.len() == vals.len() && t.get_str(&keys[0]).is_some() => {
             for (slot, v) in t.values_mut().zip(vals) {
@@ -335,7 +335,7 @@ fn write_table_key(o: &Obj, key: &ZStr, v: Value) {
             }
         }
     }
-    d.dynamic
+    d.dynamic_w()
         .borrow_mut()
         .get_or_insert_with(|| Box::new(HashTable::with_capacity(KEY_NAMES.len())))
         .insert_str_raw(key.clone(), v);
@@ -505,7 +505,9 @@ pub(crate) fn clone_raw(o: &Obj) -> Obj {
     let slots = d.slots.borrow().clone();
     let n = object::new_object(d.class.clone(), slots);
     let nd = object::data(&n);
-    nd.dynamic.borrow_mut().clone_from(&d.dynamic.borrow());
+    nd.dynamic_w()
+        .borrow_mut()
+        .clone_from(&d.dynamic().borrow());
     nd.copy_unset_flags(d);
     copy_state(o, &n);
     n
@@ -576,7 +578,7 @@ pub(crate) fn std_props(o: &Obj) -> ZArray {
                 t.insert(ArrayKey::Str(mangle(pi)), v.deref());
             }
         }
-        if let Some(dynp) = d.dynamic.borrow().as_deref() {
+        if let Some(dynp) = d.dynamic().borrow().as_deref() {
             for (k, v) in dynp {
                 t.insert(k.clone(), v.deref());
             }

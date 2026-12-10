@@ -123,6 +123,9 @@ thread_local! {
     /// does not depend on what happened to be declared before (opcache sets
     /// it for every script it caches; ZendAccelerator.c).
     static IGNORE_OTHER_FILES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set while [`Vm::compile_source_unoptimized`] compiles: the file
+    /// gets no optimizer pass and no opcache dump, whatever the INI says.
+    static UNOPTIMIZED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// `is_stream_path() && !is_cacheable_stream_path()` (ZendAccelerator.c):
@@ -151,7 +154,7 @@ struct DumpTable<'a> {
 impl compiler::FunctionTable for DumpTable<'_> {
     fn find(&self, lcname: &[u8]) -> Option<compiler::FunctionInfo> {
         match self.functions.get(lcname)? {
-            crate::func::Func::User(u) if u.code.filename != *self.filename => None,
+            crate::func::Func::User(u) if u.code().filename != *self.filename => None,
             f => Some(compiler::FunctionInfo::of(f)),
         }
     }
@@ -238,6 +241,23 @@ impl Vm {
         out
     }
 
+    /// `accelerator_orig_compile_file()`: the plain compile opcache falls
+    /// back to for a file it does not cache (blacklisted, newer than
+    /// `opcache.file_update_protection`, over `opcache.max_file_size`, from
+    /// an uncacheable wrapper). The optimizer runs only on what opcache
+    /// caches, so such a file keeps every op and its own line.
+    pub fn compile_source_unoptimized(
+        &mut self,
+        src: Rc<[u8]>,
+        filename: &ZStr,
+        skip_shebang: bool,
+    ) -> VmResult<CompileOutcome> {
+        let prev = UNOPTIMIZED.with(|c| c.replace(true));
+        let out = self.compile_source_default(src, filename, false, skip_shebang);
+        UNOPTIMIZED.with(|c| c.set(prev));
+        out
+    }
+
     /// A hash of every compiler input besides the source that changes the
     /// code a file compiles to: options from INI (`zend.assertions`, the
     /// optimization level), which builtins compile to dedicated opcodes,
@@ -269,7 +289,7 @@ impl Vm {
     /// `opcache.optimization_level` when opcache optimizes (it is on for
     /// this SAPI, or only the file cache is), else none.
     fn optimization_level(&self) -> u32 {
-        if self.opcache_optimizes() {
+        if self.opcache_optimizes() && !UNOPTIMIZED.with(std::cell::Cell::get) {
             // A zend_long whose low 32 bits are the passes: `-1` is all.
             u32::try_from(self.ini.get_long("opcache.optimization_level") & 0xFFFF_FFFF)
                 .unwrap_or(0)
@@ -281,17 +301,20 @@ impl Vm {
     /// Makes a unit from the script cache current, repeating what
     /// compiling it did ([`compiler::UnitMeta`]): the anonymous class
     /// counter, `__COMPILER_HALT_OFFSET__`, the auto-globals it names and
-    /// the registration of its declarations. Returns `false` (the caller
-    /// then compiles the file) when the unit declares anonymous classes
-    /// named for a different counter than the current one.
+    /// the registration of its declarations. Always `true` (the caller
+    /// would compile the file otherwise).
+    ///
+    /// Anonymous classes keep the names they were compiled with, whatever
+    /// the counter is now, as a script opcache holds keeps php-src's
+    /// (`CG(rtd_key_counter)` counts compiles, per process, and a cache hit
+    /// compiles nothing). The counter moves past the unit's names, so no
+    /// later compile of this request reuses one. (Refusing a unit compiled
+    /// from another counter recompiled each MediaWiki file with an
+    /// anonymous class in every request: ~35M instructions of 3 pages.)
     pub fn install_cached_unit(&mut self, unit: &Rc<CompiledUnit>, filename: &ZStr) -> bool {
         let meta = &unit.meta;
-        let declares_anon = unit.anon_end != meta.anon_base;
-        if declares_anon && meta.anon_base != self.anon_counter {
-            return false;
-        }
-        if declares_anon {
-            self.anon_counter = unit.anon_end;
+        if unit.anon_end != meta.anon_base {
+            self.anon_counter = self.anon_counter.max(unit.anon_end);
         }
         for &i in &meta.auto_globals {
             crate::auto_globals::note_compiled_index(i);
@@ -416,6 +439,11 @@ impl Vm {
         is_eval: bool,
         skip_shebang: bool,
     ) -> VmResult<CompileOutcome> {
+        // `BUZZS_CALL_STATS`: which files are compiled, and how often (a
+        // script the opcache should hold, compiled on every request).
+        if crate::callstats::enabled() && !is_eval {
+            crate::callstats::note(format!("compile:{}", filename.to_string_lossy()));
+        }
         if NUMBER_ON_COMPILE.with(|c| c.replace(false)) && !is_eval {
             let _ = php_runtime::Resource::take_number();
         }
@@ -499,7 +527,16 @@ impl Vm {
             ct_constants: Some(self.ct_constants()),
             stack_limit: self.compile_stack_limit(),
             user_opcodes: self.user_opcodes(),
-            optimization_level: self.optimization_level(),
+            dumped: !is_eval && self.opcache_dumps(),
+            // opcache optimizes the scripts it caches (`zend_optimize_script`
+            // from `persistent_compile_file`); eval'd code goes through
+            // `compile_string`, which opcache does not hook, so it is never
+            // optimized.
+            optimization_level: if is_eval {
+                0
+            } else {
+                self.optimization_level()
+            },
         };
         let anon_base = self.anon_counter;
         let halt_compiler_offset = program.halt_compiler_offset;
@@ -585,7 +622,7 @@ impl Vm {
                 .insert(filename.clone(), Rc::new(program));
         }
         let unit = Rc::new(unit);
-        if declares_anything(&unit) {
+        if declares_anything(&unit) && !(is_eval && declares_only_closures(&unit)) {
             // This unit is registered with the VM and outlives the request
             // scope (`Vm::units`): hand the strings its compilation interned
             // to the permanent table before anything can free them.
@@ -641,6 +678,7 @@ impl Vm {
     /// opcache optimizes (`ZEND_DUMP_AFTER_OPTIMIZER` and the DFA bits).
     pub(crate) fn opcache_dumps(&self) -> bool {
         self.opcache_optimizes()
+            && !UNOPTIMIZED.with(std::cell::Cell::get)
             && self.ini.get_long("opcache.opt_debug_level")
                 & (compiler::optimizer::dump::DUMP_AFTER_OPTIMIZER
                     | compiler::optimizer::dump::DUMP_BEFORE_DFA_PASS
@@ -792,13 +830,15 @@ impl Vm {
                 let msg = match existing {
                     crate::func::Func::User(u) => format!(
                         "Cannot redeclare function {}() (previously declared in {}:{})",
-                        f.name, u.code.filename, u.line_start
+                        f.name,
+                        u.code().filename,
+                        u.line_start
                     ),
                     crate::func::Func::Builtin(_) => {
                         format!("Cannot redeclare function {}()", f.name)
                     }
                 };
-                self.report_compile_error(&msg, &f.code.filename, f.line_start, false);
+                self.report_compile_error(&msg, &f.code().filename, f.line_start, false);
                 return Err(Throw::Fatal);
             }
             self.observer_declared(&lc, false);
@@ -1233,7 +1273,7 @@ impl Vm {
         if let Some(opener) = self.include_opener {
             // A docref error raised while the opener reads (a user filter's
             // leftover buckets) is the include's: `include(): ...`.
-            let depth = self.frames.len();
+            let depth = self.frame_key();
             let prev = self.including.replace((depth, kind_name, s.clone()));
             let opened = opener(self, name, kind_name);
             self.including = prev;
@@ -1275,7 +1315,7 @@ impl Vm {
                     if !self.source_filter_may_rewrite(&cached_path) {
                         if let Some(hook) = PRECOMPILED_HOOK.with(std::cell::Cell::get) {
                             if let Some(unit) = hook(self, &s)? {
-                                let path = unit.main.code.filename.clone();
+                                let path = unit.main.code().filename.clone();
                                 return self.include_cached(kind, kind_name, &unit, path, dst);
                             }
                             if cached_path.as_bytes() == name {
@@ -1294,7 +1334,7 @@ impl Vm {
                 if !self.source_filter_may_rewrite(&s) {
                     if let Some(hook) = PRECOMPILED_HOOK.with(std::cell::Cell::get) {
                         if let Some(unit) = hook(self, &s)? {
-                            let path = unit.main.code.filename.clone();
+                            let path = unit.main.code().filename.clone();
                             return self.include_cached(kind, kind_name, &unit, path, dst);
                         }
                         asked = Some(name);
@@ -1553,15 +1593,21 @@ impl Vm {
     ) {
         self.frame_mut().attach_symbol_table();
         self.frame_mut().sync_cvs_to_symtab();
-        let vars = self.frame().vars().clone();
-        let mut f = Frame::with_vars(unit.main_code_to_run(), kind, vars, None);
+        let code = unit.main_code_to_run();
         let cur = self.frame();
-        *f.this_mut() = cur.this().cloned();
-        *f.scope_mut() = cur.scope().cloned();
-        *f.called_mut() = cur.called().cloned();
+        let vars = cur.vars().clone();
+        let (this, scope, called) = (
+            cur.this().cloned(),
+            cur.scope().cloned(),
+            cur.called().cloned(),
+        );
+        // (The pooled frame at this depth readied in place.)
+        let f = self.frames.push_with_vars(&code, kind, vars);
+        *f.this_mut() = this;
+        *f.scope_mut() = scope;
+        *f.called_mut() = called;
         f.set_ret(RetTarget::Tmp(dst));
         *f.builtin_name_mut() = kind_name.map(ZStr::from);
-        self.frames.push(f);
         self.observer_begin_top();
     }
 
@@ -1607,12 +1653,61 @@ impl Vm {
 /// to serve as a script cache key (symbolic links aside, which a key may
 /// keep, as `accel_make_persistent_key` does).
 fn is_normalized_absolute(name: &[u8]) -> bool {
-    name.len() > 1
-        && name.first() == Some(&b'/')
-        && name.last() != Some(&b'/')
-        && name[1..]
-            .split(|&c| c == b'/')
-            .all(|seg| !seg.is_empty() && seg != b"." && seg != b"..")
+    // Only a `/` followed by `/` or `.` can start a bad segment: those
+    // places are found eight bytes at a time (each byte against the next
+    // one), and each is looked at alone. (Splitting into segments cost
+    // ~10 instructions a byte, on every include.)
+    const SLASH: u64 = u64::from_ne_bytes([b'/'; 8]);
+    const DOT: u64 = u64::from_ne_bytes([b'.'; 8]);
+    let len = name.len();
+    if len < 2 || name[0] != b'/' || name[len - 1] == b'/' {
+        return false;
+    }
+    let mut at = 0;
+    while at + 9 <= len {
+        let (Ok(cur), Ok(ahead)) = (
+            <[u8; 8]>::try_from(&name[at..at + 8]),
+            <[u8; 8]>::try_from(&name[at + 1..at + 9]),
+        ) else {
+            break;
+        };
+        let (here, next) = (u64::from_le_bytes(cur), u64::from_le_bytes(ahead));
+        let hits = zero_bytes(here ^ SLASH) & (zero_bytes(next ^ SLASH) | zero_bytes(next ^ DOT));
+        if hits == 0 {
+            at += 8;
+            continue;
+        }
+        let slash = at + (hits.trailing_zeros() / 8) as usize;
+        if bad_segment_at(name, slash) {
+            return false;
+        }
+        at = slash + 1;
+    }
+    while at + 1 < len {
+        if name[at] == b'/' && bad_segment_at(name, at) {
+            return false;
+        }
+        at += 1;
+    }
+    true
+}
+
+/// The high bit of each byte of `v` that is zero, and only those (no
+/// borrow from one byte into the next).
+#[inline]
+fn zero_bytes(v: u64) -> u64 {
+    const LOW7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    !(((v & LOW7) + LOW7) | v | LOW7)
+}
+
+/// Whether the segment after the `/` at `i` (not the last byte) is empty,
+/// `.` or `..`.
+#[inline]
+fn bad_segment_at(name: &[u8], i: usize) -> bool {
+    matches!(
+        name.get(i + 1..),
+        Some([b'/', ..] | [b'.'] | [b'.', b'/', ..] | [b'.', b'.'] | [b'.', b'.', b'/', ..])
+    )
 }
 
 /// The `opened_path` of a plain file found at `path` for inclusion: its
@@ -1719,6 +1814,21 @@ fn declares_anything(unit: &CompiledUnit) -> bool {
         || !unit.decls.const_attributes.borrow().is_empty()
 }
 
+/// Whether every declaration of `unit` is a closure (its function table
+/// holds closures only, nothing is hoisted, no class or attributed
+/// constant). An `eval()`'d unit like that is not kept: each closure made
+/// from it holds its own function, and php-src frees the op array once it
+/// has run (`zend_eval_stringl`), so phpseclib's Barrett reduction, which
+/// evals a new closure per modulus, kept every body (~60KB each) until the
+/// request ended.
+fn declares_only_closures(unit: &CompiledUnit) -> bool {
+    unit.hoisted_functions.is_empty()
+        && unit.hoisted_classes.is_empty()
+        && unit.decls.classes.borrow().is_empty()
+        && unit.decls.const_attributes.borrow().is_empty()
+        && unit.decls.functions.borrow().iter().all(|f| f.is_closure())
+}
+
 /// The unit's class declarations (indices of its table) in the order
 /// php-src compiles them, which is the order of its class table: a class
 /// is added when its declaration has been compiled, so one declared
@@ -1775,8 +1885,7 @@ fn class_declared<V>(classes: &crate::class::NameMap<V>, name: &[u8]) -> bool {
     let mut buf = [0u8; 64];
     match buf.get_mut(..name.len()) {
         Some(lc) => {
-            lc.copy_from_slice(name);
-            lc.make_ascii_lowercase();
+            crate::compiler::lower_into(lc, name);
             classes.contains_key(&*lc)
         }
         None => classes.contains_key(name.to_ascii_lowercase().as_slice()),
@@ -1788,7 +1897,7 @@ impl CompiledUnit {
     /// this request from here on (see [`CompiledUnit::clear_runtime_caches`]).
     pub(crate) fn main_code_to_run(&self) -> Rc<crate::opcode::Code> {
         self.note_seen();
-        self.main.code.clone()
+        self.main.code().clone()
     }
 
     /// Records that the unit was cleared or ran in this request; whether
@@ -1815,62 +1924,145 @@ impl CompiledUnit {
     /// next request's clear empties what it filled.
     pub fn clear_runtime_caches(&self) {
         let keep = !self.note_seen();
-        clear_function(&self.main, keep);
+        let list = self.clear_list.get(self);
+        for &(code, func) in &list.codes {
+            // SAFETY: `list` holds the unit's main function and every
+            // element of its declaration table (`ClearListData::_main` and
+            // the rest), which own every function the walk reached and its
+            // code (behind `Rc`s that are never replaced: `UserFunction`s
+            // and `ClassDecl`s are not changed once shared), so the
+            // pointers are live while `list` is.
+            let code = unsafe { &*code };
+            if !code.was_used() {
+                continue;
+            }
+            // SAFETY: as for `code`.
+            unsafe { &*func }.statics.borrow_mut().clear();
+            code.clear_caches(keep);
+        }
+    }
+
+    /// Every function [`CompiledUnit::clear_runtime_caches`] clears the
+    /// static variables of, with its code: the main code, the functions,
+    /// methods and property hooks that have any (the run-time caches of
+    /// every code are emptied when it next runs, `Code::ensure_epoch`).
+    fn walk_codes(&self, out: &mut Vec<CodeEntry>) {
+        walk_function(&self.main, out);
         for f in self.decls.functions.borrow().iter() {
-            clear_function(f, keep);
+            walk_function(f, out);
         }
         for c in self.decls.classes.borrow().iter() {
-            clear_attributes(&c.attributes, keep);
-            for k in &c.consts {
-                clear_expr(&k.value, keep);
-                clear_attributes(&k.attributes, keep);
-            }
             for p in &c.props {
-                if let Some(e) = &p.default {
-                    clear_expr(e, keep);
-                }
-                clear_attributes(&p.attributes, keep);
                 if let Some(h) = &p.hooks {
                     for f in [&h.get, &h.set].into_iter().flatten() {
-                        clear_function(f, keep);
+                        walk_function(f, out);
                     }
                 }
             }
             for m in &c.methods {
-                clear_function(&m.func, keep);
-            }
-            for (_, e, _) in &c.cases {
-                if let Some(e) = e {
-                    clear_expr(e, keep);
-                }
-            }
-            for a in &c.case_attributes {
-                clear_attributes(a, keep);
+                walk_function(&m.func, out);
             }
         }
-        for a in self.decls.const_attributes.borrow().iter() {
-            clear_attributes(a, keep);
+    }
+}
+
+/// The functions of a unit that have static variables, flat (see
+/// [`CompiledUnit::walk_codes`]): a request's clear of a large unit
+/// (thousands of functions, a few of which ran) reads one line of each to
+/// find its `used` mark, instead of a walk through every function, its
+/// parameters and attributes (~9 cold lines a function, 40% of the
+/// last-level data misses of a warm request of a large application). The
+/// run-time caches are not cleared here: each code empties its own when it
+/// next runs (`Code::ensure_epoch`).
+#[derive(Default)]
+pub struct ClearList(std::cell::RefCell<Option<Rc<ClearListData>>>);
+
+impl std::fmt::Debug for ClearList {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ClearList")
+    }
+}
+
+/// A function of a unit with static variables, and its code.
+type CodeEntry = (*const crate::opcode::Code, *const crate::func::UserFunction);
+
+/// What a [`ClearList`] holds.
+struct ClearListData {
+    /// The declaration table's vectors the list was built from, by buffer
+    /// and length (they are filled while the unit is built; checked so a
+    /// later change of them rebuilds the list).
+    key: [(usize, usize); 3],
+    /// The unit's main function and the table's elements: owned, so the
+    /// pointers in `codes` stay live whatever happens to the table.
+    _main: Rc<crate::func::UserFunction>,
+    _functions: Vec<Rc<crate::func::UserFunction>>,
+    _classes: Vec<Rc<crate::class::ClassDecl>>,
+    _const_attributes: Vec<Rc<Vec<crate::class::AttributeInfo>>>,
+    /// Each function with static variables, with its code.
+    codes: Box<[CodeEntry]>,
+}
+
+impl ClearList {
+    /// The list of `unit`'s codes, built on first use or when its
+    /// declaration table changed. Returned owned: clearing drops values,
+    /// whose destructors may include the unit again.
+    fn get(&self, unit: &CompiledUnit) -> Rc<ClearListData> {
+        let d = &unit.decls;
+        let key = {
+            let f = d.functions.borrow();
+            let c = d.classes.borrow();
+            let a = d.const_attributes.borrow();
+            [
+                (f.as_ptr() as usize, f.len()),
+                (c.as_ptr() as usize, c.len()),
+                (a.as_ptr() as usize, a.len()),
+            ]
+        };
+        if let Some(l) = self.0.borrow().as_ref() {
+            if l.key == key {
+                return l.clone();
+            }
         }
+        let mut codes = Vec::new();
+        unit.walk_codes(&mut codes);
+        let l = Rc::new(ClearListData {
+            key,
+            _main: unit.main.clone(),
+            _functions: d.functions.borrow().clone(),
+            _classes: d.classes.borrow().clone(),
+            _const_attributes: d.const_attributes.borrow().clone(),
+            codes: codes.into_boxed_slice(),
+        });
+        *self.0.borrow_mut() = Some(l.clone());
+        l
+    }
+}
+
+/// [`CompiledUnit::walk_codes`] of a function: listed when it has static
+/// variables.
+fn walk_function(f: &crate::func::UserFunction, out: &mut Vec<CodeEntry>) {
+    if f.code().num_statics > 0 {
+        out.push((Rc::as_ptr(f.code()), std::ptr::from_ref(f)));
     }
 }
 
 /// [`CompiledUnit::clear_runtime_caches`] of a function: its code, its
 /// static variables, its parameters' defaults and attributes and its own.
-fn clear_function(f: &crate::func::UserFunction, keep: bool) {
+pub(crate) fn clear_function(f: &crate::func::UserFunction, keep: bool) {
     // Static variables are set only while the function runs (or through
     // `Code::mark_used`): without a run since the last clear they are
     // empty, and borrowing them would write to the function's page.
-    if f.code.was_used() {
+    if f.code().was_used() {
         f.statics.borrow_mut().clear();
     }
-    f.code.clear_caches(keep);
-    for p in &f.params {
+    f.code().clear_caches(keep);
+    for p in f.params.iter() {
         if let Some(e) = &p.default_expr {
             clear_expr(e, keep);
         }
         clear_attributes(&p.attributes, keep);
     }
-    clear_attributes(&f.attributes, keep);
+    clear_attributes(&f.attributes(), keep);
 }
 
 /// [`CompiledUnit::clear_runtime_caches`] of a constant expression's code.
@@ -2051,6 +2243,40 @@ mod tests {
         assert!(!is_normalized_absolute(b"/app/./a.php"));
         assert!(!is_normalized_absolute(b"/app//a.php"));
         assert!(!is_normalized_absolute(b"/app/dir/"));
+        assert!(is_normalized_absolute(b"/app/.env"));
+        assert!(is_normalized_absolute(b"/app/..b/...c/a.php"));
+        assert!(!is_normalized_absolute(b"/app/b/."));
+        assert!(!is_normalized_absolute(b"/app/b/.."));
+    }
+
+    /// The word-at-a-time scan agrees with the plain segment rule for each
+    /// bad (and harmless) segment at every offset around the eight-byte
+    /// steps.
+    #[test]
+    fn normalized_absolute_scan_matches_the_segment_rule() {
+        fn by_segments(name: &[u8]) -> bool {
+            name.len() > 1
+                && name.first() == Some(&b'/')
+                && name.last() != Some(&b'/')
+                && name[1..]
+                    .split(|&c| c == b'/')
+                    .all(|seg| !seg.is_empty() && seg != b"." && seg != b"..")
+        }
+        for pad in 0..20 {
+            for mid in ["", "/", ".", "..", "...", ".x", "x.", "/."] {
+                for tail in ["", "/a.php", "/", "/.", "/..", "/.h"] {
+                    let name = format!("/{}/{mid}{tail}", "p".repeat(pad));
+                    let name2 = format!("/{}{mid}/q{tail}", "p".repeat(pad));
+                    for n in [name, name2] {
+                        assert_eq!(
+                            is_normalized_absolute(n.as_bytes()),
+                            by_segments(n.as_bytes()),
+                            "{n}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

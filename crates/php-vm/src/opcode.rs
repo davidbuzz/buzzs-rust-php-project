@@ -1423,21 +1423,37 @@ pub mod type_mask {
     pub const SCALAR: u8 = BOOL | INT | FLOAT | STRING;
 
     /// Whether `v` (dereferenced) has one of the types in `mask`
-    /// (`ZEND_TYPE_CHECK`).
+    /// (`ZEND_TYPE_CHECK`): the value's type bit against the mask, as
+    /// C's `(1 << Z_TYPE_P(v)) & mask` (the tag mapped to its bit by one
+    /// table lookup); a resource or a reference out of line.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a lookup and a test, in every type check
     pub fn matches(mask: u8, v: &php_runtime::Value) -> bool {
         use php_runtime::Value;
+        let bit = match v {
+            Value::Null => NULL,
+            Value::Bool(_) => BOOL,
+            Value::Int(_) => INT,
+            Value::Float(_) => FLOAT,
+            Value::Str(_) => STRING,
+            Value::Array(_) => ARRAY,
+            Value::Object(_) => OBJECT,
+            Value::Resource(_) | Value::Reference(_) => return matches_slow(mask, v),
+        };
+        mask & bit != 0
+    }
+
+    /// [`matches`] of a resource or a reference.
+    #[cold]
+    #[inline(never)]
+    fn matches_slow(mask: u8, v: &php_runtime::Value) -> bool {
+        use php_runtime::Value;
         match v {
-            Value::Null => mask & NULL != 0,
-            Value::Bool(_) => mask & BOOL != 0,
-            Value::Int(_) => mask & INT != 0,
-            Value::Float(_) => mask & FLOAT != 0,
-            Value::Str(_) => mask & STRING != 0,
-            Value::Array(_) => mask & ARRAY != 0,
-            Value::Object(_) => mask & OBJECT != 0,
             // `opline->extended_value != MAY_BE_RESOURCE ||
             // zend_rsrc_list_get_rsrc_type(...)`.
             Value::Resource(r) => mask & RESOURCE != 0 && (mask != RESOURCE || !r.is_closed()),
             Value::Reference(r) => matches(mask, &r.get()),
+            _ => false,
         }
     }
 }
@@ -1504,9 +1520,28 @@ pub const ZPP_NUMBER: u32 = 1 << 29;
 /// [`ParamInfo::arginfo_type`] gives back `?string`.
 pub const ZPP_NOT_NULL: u32 = 1 << 28;
 
+/// Bit in [`ParamInfo::promote`] of native parameters declared
+/// `@self-counted`: required in the arginfo (Reflection shows it
+/// `<required>`), but the handler checks the argument count itself, after
+/// checks php-src's function makes first (`ReflectionMethod::invoke()` on
+/// an abstract method, `DatePeriod`'s overloads), so the VM treats it as
+/// optional.
+pub const SELF_COUNTED: u32 = 1 << 27;
+
+/// Bit in [`ParamInfo::promote`] of native parameters declared
+/// `@zpp-object A|B|string|null $x`: arginfo (and so Reflection) names the
+/// classes, the C function parses with `Z_PARAM_OBJ_OR_STR_OR_NULL`
+/// (intl's `$timezone`), so an object of any class passes on to the
+/// function and a `TypeError` names `object|string|null`. [`ParamInfo::ty`]
+/// keeps the arginfo type; the VM widens it on its out-of-line path only
+/// ([`ParamInfo::zpp_object_type`]). A function-only flag's bit
+/// (`SCRUB_ARG_ERROR_TRACE`): no promoted property carries it.
+pub const ZPP_OBJECT: u32 = 1 << 25;
+
 /// The [`ParamInfo::promote`] bits that mark native parameters rather than
 /// constructor promotion.
-pub const NATIVE_PARAM_BITS: u32 = PREFER_REF | UNCHECKED_TYPE | ZPP_NUMBER | ZPP_NOT_NULL;
+pub const NATIVE_PARAM_BITS: u32 =
+    PREFER_REF | UNCHECKED_TYPE | ZPP_NUMBER | ZPP_NOT_NULL | SELF_COUNTED | ZPP_OBJECT;
 
 /// Information about one declared parameter.
 #[derive(Clone, Debug)]
@@ -1518,8 +1553,9 @@ pub struct ParamInfo {
     pub by_ref: bool,
     /// Variadic parameter.
     pub variadic: bool,
-    /// Declared type.
-    pub ty: Option<TypeDecl>,
+    /// Declared type. Boxed: a `TypeDecl` is 104 bytes, and inline every
+    /// parameter paid for it (192 bytes a parameter instead of 96).
+    pub ty: Option<Box<TypeDecl>>,
     /// Whether a default exists (optional parameter).
     pub has_default: bool,
     /// Default value as source text for messages/reflection.
@@ -1537,6 +1573,17 @@ pub struct ParamInfo {
 }
 
 impl ParamInfo {
+    /// The type a `@zpp-object` parameter ([`ZPP_OBJECT`]) is parsed with:
+    /// its classes become `object`. `None` for other parameters.
+    #[must_use]
+    pub fn zpp_object_type(&self) -> Option<TypeDecl> {
+        let ty = self.ty.as_ref()?;
+        (self.promote & ZPP_OBJECT != 0).then(|| TypeDecl {
+            mask: ty.mask | crate::types::mask::OBJECT,
+            ..TypeDecl::default()
+        })
+    }
+
     /// The type the parameter's arginfo declares: [`ParamInfo::ty`] (the
     /// type the function parses with) unless a `@zpp-*` marker
     /// ([`ZPP_NUMBER`], [`ZPP_NOT_NULL`]) made the two differ. php-src
@@ -1544,7 +1591,7 @@ impl ParamInfo {
     /// (`zend_null_arg_deprecated` reads `arg_info->type`) and in
     /// Reflection, the parsed one in a zpp `TypeError`.
     pub fn arginfo_type(&self) -> Option<std::borrow::Cow<'_, TypeDecl>> {
-        let ty = self.ty.as_ref()?;
+        let ty = self.ty.as_deref()?;
         if self.promote & (ZPP_NUMBER | ZPP_NOT_NULL) == 0 {
             return Some(std::borrow::Cow::Borrowed(ty));
         }
@@ -1580,16 +1627,24 @@ pub struct StaticVarDecl {
 /// code reads it as before.
 #[derive(Debug, Default)]
 pub struct Code {
+    /// The op array's instructions, read in place ([`SliceView`]): a
+    /// field of the code itself, so a handler reaches them with the two
+    /// loads it took before the op array was shared behind `data` (the
+    /// frame's code, then the vector), not three. `code.ops` resolves to
+    /// this field before the `Deref` to the op array.
+    pub ops: SliceView<Op>,
+    /// The op array's literals, read in place as [`Code::ops`].
+    pub literals: SliceView<Literal>,
     /// The compiled code.
     data: Rc<OpArray>,
     /// Per-call-site cache of `InitFCall` resolutions, indexed by the
     /// name literal (like php-src's runtime cache slot: once a call site
     /// resolved a function it keeps calling it).
-    pub fcall_cache: RefCell<Vec<Option<CachedFunc>>>,
+    pub fcall_cache: RefCell<Box<[Option<CachedFunc>]>>,
     /// Per-literal cache of resolved `ClassSpec::Named` classes (classes
     /// are never unregistered once declared). Weak: a method's op array
     /// naming its own class would otherwise form an `Rc` cycle.
-    pub class_cache: RefCell<Vec<std::rc::Weak<crate::class::Class>>>,
+    pub class_cache: RefCell<Box<[std::rc::Weak<crate::class::Class>]>>,
     /// Run-time cache of constant, class constant, static property and
     /// static method lookups (php-src's `run_time_cache`; see
     /// [`crate::rtcache`]).
@@ -1601,10 +1656,10 @@ pub struct Code {
     /// `$cv->name` / `$this->name` head, otherwise its last `->name`
     /// segment; entry `places.len() + pid` the last segment of a place
     /// that has both (`$this->a->b`). See `place::propcache`.
-    pub prop_cache: RefCell<Vec<PropCacheEntry>>,
+    pub prop_cache: RefCell<Box<[PropCacheEntry]>>,
     /// Monomorphic call-site cache of method calls (`InitMethodCall`),
     /// indexed by instruction pointer (op index).
-    pub method_cache: RefCell<Vec<Option<MethodCallCacheEntry>>>,
+    pub method_cache: RefCell<Box<[Option<MethodCallCacheEntry>]>>,
     /// This thread's state for the instructions the op array's tape holds:
     /// call plans, `new` sites, the trace JIT's tables.
     pub(crate) tape: crate::exec::tape::Tape,
@@ -1616,6 +1671,11 @@ pub struct Code {
     /// master (the warmed opcache). Set only when clear, so a frame of code
     /// already marked writes nothing.
     used: Cell<bool>,
+    /// The request ([`request_epoch`]) the run-time caches belong to: a
+    /// frame taking the code in a later one empties them first
+    /// ([`Code::ensure_epoch`]), so they are cleared lazily, when the code
+    /// runs, instead of at the next include of its unit.
+    epoch: Cell<u32>,
 }
 
 impl Code {
@@ -1629,6 +1689,8 @@ impl Code {
     #[must_use]
     pub fn shared(data: Rc<OpArray>) -> Rc<Self> {
         Rc::new(Self {
+            ops: SliceView::of(&data.ops),
+            literals: SliceView::of(&data.literals),
             data,
             fcall_cache: RefCell::default(),
             class_cache: RefCell::default(),
@@ -1637,6 +1699,7 @@ impl Code {
             method_cache: RefCell::default(),
             tape: crate::exec::tape::Tape::default(),
             used: Cell::new(false),
+            epoch: Cell::new(request_epoch()),
         })
     }
 
@@ -1648,6 +1711,39 @@ impl Code {
         if !self.used.get() {
             self.used.set(true);
         }
+    }
+
+    /// Empties the run-time caches when they are an earlier request's
+    /// ([`Code::epoch`]): before a frame runs the code, or anything else
+    /// reads its caches.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a load and a compare on every frame start
+    pub(crate) fn ensure_epoch(&self) {
+        let e = request_epoch();
+        if self.epoch.get() != e {
+            self.clear_stale(e);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clear_stale(&self, e: u32) {
+        self.epoch.set(e);
+        self.clear_cache_boxes();
+    }
+
+    /// The run-time caches emptied, this thread's and those the compiled
+    /// code still holds.
+    fn clear_cache_boxes(&self) {
+        self.data.clear_runtime_caches();
+        clear_if_used(&self.fcall_cache);
+        clear_if_used(&self.class_cache);
+        self.rt_cache.clear();
+        clear_if_used(&self.prop_cache);
+        clear_if_used(&self.method_cache);
+        // The call plans name classes and functions by address, as the
+        // method cache does.
+        self.tape.clear_plans();
     }
 
     /// Whether the code ran since its caches were last cleared: when not,
@@ -1662,34 +1758,135 @@ impl Code {
     /// did not run since the last clear is left alone (only read).
     pub fn clear_runtime_caches(&self) {
         self.clear_caches(false);
+        self.clear_cache_boxes();
     }
 
     /// [`Code::clear_runtime_caches`]; `keep_marked`: the code may still
     /// run without a frame taking it again (a unit cleared a second time
     /// in one request, see `CompiledUnit::clear_runtime_caches`), so it
     /// stays marked and the next clear empties the caches again.
+    ///
+    /// The run-time caches themselves are emptied lazily, by the first
+    /// frame of a later request ([`Code::ensure_epoch`]): here only the
+    /// mark that says the function's static variables may be set.
     pub(crate) fn clear_caches(&self, keep_marked: bool) {
-        self.data.clear_runtime_caches();
-        if !self.used.get() {
-            return;
-        }
-        if !keep_marked {
+        if self.used.get() && !keep_marked {
             self.used.set(false);
         }
-        clear_if_used(&self.fcall_cache);
-        clear_if_used(&self.class_cache);
-        self.rt_cache.clear();
-        clear_if_used(&self.prop_cache);
-        clear_if_used(&self.method_cache);
-        // The call plans name classes and functions by address, as the
-        // method cache does.
-        self.tape.clear_plans();
     }
 
     /// The compiled code to change, while nothing else holds it (the
     /// optimizer on a freshly compiled unit).
-    pub fn data_mut(&mut self) -> Option<&mut OpArray> {
-        Rc::get_mut(&mut self.data)
+    pub fn data_mut(&mut self) -> Option<CodeMut<'_>> {
+        Rc::get_mut(&mut self.data)?;
+        Some(CodeMut(self))
+    }
+}
+
+thread_local! {
+    /// The request the run-time caches of a [`Code`] are filled for.
+    static REQUEST_EPOCH: Cell<u32> = const { Cell::new(0) };
+}
+
+/// This thread's request epoch (see [`Code::ensure_epoch`]).
+#[inline(always)]
+#[allow(clippy::inline_always)] // one thread-local load on every frame start
+#[must_use]
+pub fn request_epoch() -> u32 {
+    REQUEST_EPOCH.with(Cell::get)
+}
+
+/// Starts a new epoch: every code's run-time caches are then an earlier
+/// request's, emptied before they are used again. At the end of each
+/// request (`Vm::request_reset`) and when a `Vm` is made or discarded.
+pub fn bump_request_epoch() {
+    REQUEST_EPOCH.with(|e| e.set(e.get().wrapping_add(1)));
+    // JIT traces check this version for what they resolved through the
+    // caches (`OpArray::clear_runtime_caches`).
+    crate::func::bump_func_table_version();
+}
+
+/// A slice of the shared op array's vectors held by its [`Code`]: the
+/// vector's buffer and length, as they are while the code lives (the op
+/// array behind `Code::data` is not changed while shared; a change through
+/// [`Code::data_mut`] takes the views again when it ends).
+pub struct SliceView<T> {
+    ptr: *const T,
+    len: usize,
+}
+
+impl<T> SliceView<T> {
+    fn of(v: &[T]) -> Self {
+        Self {
+            ptr: v.as_ptr(),
+            len: v.len(),
+        }
+    }
+}
+
+impl<T> Default for SliceView<T> {
+    /// An empty view (of a default op array's empty vectors).
+    fn default() -> Self {
+        Self {
+            ptr: std::ptr::NonNull::dangling().as_ptr(),
+            len: 0,
+        }
+    }
+}
+
+impl<T> std::ops::Deref for SliceView<T> {
+    type Target = [T];
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // two field reads
+    fn deref(&self) -> &[T] {
+        // SAFETY: the view was taken of a vector of the op array its code
+        // holds (`Code::data`), which no one changes while the code lives
+        // but through `Code::data_mut`, whose guard takes the views again.
+        // An empty vector's dangling pointer is valid for a slice of 0.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl<'a, T> IntoIterator for &'a SliceView<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        (**self).iter()
+    }
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for SliceView<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
+/// The op array of a [`Code`] no one else holds, writable
+/// ([`Code::data_mut`]); the code's views of it are taken again when it is
+/// dropped.
+#[derive(Debug)]
+pub struct CodeMut<'a>(&'a mut Code);
+
+impl std::ops::Deref for CodeMut<'_> {
+    type Target = OpArray;
+    fn deref(&self) -> &OpArray {
+        &self.0.data
+    }
+}
+
+impl std::ops::DerefMut for CodeMut<'_> {
+    fn deref_mut(&mut self) -> &mut OpArray {
+        // The guard exists only while `data` is unshared (`data_mut`).
+        Rc::get_mut(&mut self.0.data).expect("unshared op array")
+    }
+}
+
+impl Drop for CodeMut<'_> {
+    fn drop(&mut self) {
+        self.0.ops = SliceView::of(&self.0.data.ops);
+        self.0.literals = SliceView::of(&self.0.data.literals);
     }
 }
 
@@ -1700,6 +1897,84 @@ impl std::ops::Deref for Code {
     #[allow(clippy::inline_always)] // a field read
     fn deref(&self) -> &OpArray {
         &self.data
+    }
+}
+
+/// The tables of an [`OpArray`] most code leaves empty.
+#[derive(Debug, Default, Clone)]
+pub struct OpArrayRare {
+    /// The `static` variable declarations, indexed by slot (php-src's
+    /// `op_array->static_variables`): reflection and closures read this
+    /// table, so the optimizer may delete the `BindStatic`/`InitStatic` of
+    /// an unused static without losing the variable.
+    pub static_vars: Vec<StaticVarDecl>,
+    /// Try regions, innermost first.
+    pub try_table: Vec<TryEntry>,
+    /// Live ranges of temporaries released on exceptions.
+    pub live_tmps: Vec<LiveTmp>,
+    /// The instructions an optimizer pass dropped while their result
+    /// temporary keeps its number in php-src (a `BOOL_NOT` the block pass
+    /// folds into a jump): without pass 9 the dump counts them where they
+    /// stood.
+    pub dropped_tmps: Vec<u32>,
+}
+
+impl OpArrayRare {
+    /// The tables, boxed, or `None` when all are empty.
+    #[must_use]
+    pub fn boxed(
+        static_vars: Vec<StaticVarDecl>,
+        try_table: Vec<TryEntry>,
+        live_tmps: Vec<LiveTmp>,
+        dropped_tmps: Vec<u32>,
+    ) -> Option<Box<Self>> {
+        let empty = static_vars.is_empty()
+            && try_table.is_empty()
+            && live_tmps.is_empty()
+            && dropped_tmps.is_empty();
+        (!empty).then(|| {
+            Box::new(Self {
+                static_vars,
+                try_table,
+                live_tmps,
+                dropped_tmps,
+            })
+        })
+    }
+}
+
+impl OpArray {
+    /// The `static` variable declarations, indexed by slot.
+    #[inline]
+    #[must_use]
+    pub fn static_vars(&self) -> &[StaticVarDecl] {
+        self.rare.as_deref().map_or(&[], |r| &r.static_vars)
+    }
+
+    /// Try regions, innermost first.
+    #[inline]
+    #[must_use]
+    pub fn try_table(&self) -> &[TryEntry] {
+        self.rare.as_deref().map_or(&[], |r| &r.try_table)
+    }
+
+    /// Live ranges of temporaries released on exceptions.
+    #[inline]
+    #[must_use]
+    pub fn live_tmps(&self) -> &[LiveTmp] {
+        self.rare.as_deref().map_or(&[], |r| &r.live_tmps)
+    }
+
+    /// The dropped temporaries (see [`OpArrayRare::dropped_tmps`]).
+    #[inline]
+    #[must_use]
+    pub fn dropped_tmps(&self) -> &[u32] {
+        self.rare.as_deref().map_or(&[], |r| &r.dropped_tmps)
+    }
+
+    /// The rare tables to change, made when there are none yet.
+    pub fn rare_mut(&mut self) -> &mut OpArrayRare {
+        self.rare.get_or_insert_with(Box::default)
     }
 }
 
@@ -1724,15 +1999,11 @@ pub struct OpArray {
     pub num_finally: u32,
     /// Number of `static` variables.
     pub num_statics: u32,
-    /// The `static` variable declarations, indexed by slot (php-src's
-    /// `op_array->static_variables`): reflection and closures read this
-    /// table, so the optimizer may delete the `BindStatic`/`InitStatic` of
-    /// an unused static without losing the variable.
-    pub static_vars: Vec<StaticVarDecl>,
-    /// Try regions, innermost first.
-    pub try_table: Vec<TryEntry>,
-    /// Live ranges of temporaries released on exceptions.
-    pub live_tmps: Vec<LiveTmp>,
+    /// The tables most code leaves empty (`static` variables, try
+    /// regions, live ranges, dropped temporaries), boxed together: inline,
+    /// their four `Vec`s put every compiled function in the 384-byte size
+    /// class instead of 256. Read through [`OpArray::static_vars`] & co.
+    pub rare: Option<Box<OpArrayRare>>,
     /// The file the code comes from.
     pub filename: ZStr,
     /// `declare(strict_types=1)`.
@@ -1750,14 +2021,12 @@ pub struct OpArray {
     /// change once it exists. What a thread keeps beside them is
     /// [`Code::tape`].
     pub(crate) lowered: crate::exec::tape::Lowered,
-    /// The instructions an optimizer pass dropped while their result
-    /// temporary keeps its number in php-src (a `BOOL_NOT` the block pass
-    /// folds into a jump): without pass 9 the dump counts them where they
-    /// stood.
-    pub dropped_tmps: Vec<u32>,
     /// [`OpArray::cv_named`]'s index of `cv_names`, built on the first
-    /// lookup of an op array with many variables.
-    pub(crate) cv_index: std::cell::OnceCell<rustc_hash::FxHashMap<ZStr, u32>>,
+    /// lookup of an op array with many variables. Boxed: inline, its 32
+    /// bytes put every shared op array a size class higher.
+    pub(crate) cv_index: std::cell::OnceCell<
+        Box<std::collections::HashMap<ZStr, u32, php_runtime::ZStrBuildHasher>>,
+    >,
 }
 
 impl OpArray {
@@ -1777,18 +2046,37 @@ impl OpArray {
         self.cv_index
             .get_or_init(|| {
                 php_memlimit::persistent(|| {
-                    let mut m = rustc_hash::FxHashMap::default();
+                    let mut m = std::collections::HashMap::default();
                     m.reserve(self.cv_names.len());
                     for (i, n) in self.cv_names.iter().enumerate() {
                         if let Ok(i) = u32::try_from(i) {
                             m.entry(n.clone()).or_insert(i);
                         }
                     }
-                    m
+                    Box::new(m)
                 })
             })
             .get(name)
             .copied()
+    }
+
+    /// [`OpArray::cv_named`] for a name held as a [`ZStr`]: the index is
+    /// probed with the string's cached hash, and the scan of a few names
+    /// compares handles first (the names of a script's literals are
+    /// usually the compiled variables' own).
+    #[must_use]
+    pub fn cv_named_str(&self, name: &ZStr) -> Option<u32> {
+        if self.cv_names.len() <= 8 {
+            return self
+                .cv_names
+                .iter()
+                .position(|n| n == name)
+                .and_then(|i| u32::try_from(i).ok());
+        }
+        if let Some(index) = self.cv_index.get() {
+            return index.get(name).copied();
+        }
+        self.cv_named(name.as_bytes())
     }
 }
 
@@ -1824,8 +2112,9 @@ pub struct PropCacheEntry {
     /// Builtin type bits (`types::mask`) a written value may have to be
     /// stored without coercion; `u32::MAX` for an untyped property.
     pub accept: u32,
-    /// The lower-case class a typed property names (exactly one, not
-    /// `self`/`parent`/`static`): instances of it are stored as-is too.
+    /// The class a typed property names (exactly one, not
+    /// `self`/`parent`/`static`), as the type writes it: instances of it
+    /// are stored as-is too.
     pub class_lc: Option<ZStr>,
     /// Address of the class of the last object stored because it is an
     /// instance of `class_lc` (pinned by `ok_class`; 0: none yet): later
@@ -2012,9 +2301,19 @@ impl OpArray {
 }
 
 /// Empties a run-time cache unless it is empty already.
-fn clear_if_used<T>(cache: &RefCell<Vec<T>>) {
+fn clear_if_used<T>(cache: &RefCell<Box<[T]>>) {
     if !cache.borrow().is_empty() {
-        cache.borrow_mut().clear();
+        crate::rtcache::release_box(&mut cache.borrow_mut());
+    }
+}
+
+impl Drop for Code {
+    fn drop(&mut self) {
+        // As they were made: outside the counted heap (`rtcache::grow_box`).
+        crate::rtcache::release_box(self.fcall_cache.get_mut());
+        crate::rtcache::release_box(self.class_cache.get_mut());
+        crate::rtcache::release_box(self.prop_cache.get_mut());
+        crate::rtcache::release_box(self.method_cache.get_mut());
     }
 }
 
@@ -2046,5 +2345,37 @@ mod match_table_tests {
         }
         assert_eq!(t.target(&Value::Int(1)), 4);
         assert_eq!(t.default, 10);
+    }
+}
+
+#[cfg(test)]
+mod code_view_tests {
+    use super::{Code, Op, OpArray};
+    use php_runtime::Value;
+    use std::rc::Rc;
+
+    /// `Code::ops` and `Code::literals` are views of the op array's
+    /// vectors; a change through `Code::data_mut` (which may reallocate
+    /// them) takes the views again.
+    #[test]
+    fn views_follow_a_change_through_data_mut() {
+        let mut code = Code::new(OpArray {
+            ops: vec![Op::Nop],
+            literals: vec![Value::Int(1)],
+            ..OpArray::default()
+        });
+        assert_eq!(code.ops.len(), 1);
+        assert!(matches!(code.literals.first(), Some(Value::Int(1))));
+        {
+            let c = Rc::get_mut(&mut code).expect("unshared code");
+            let mut d = c.data_mut().expect("unshared op array");
+            d.ops.extend(std::iter::repeat_n(Op::Nop, 1000));
+            d.literals.push(Value::Int(2));
+        }
+        assert_eq!(code.ops.len(), 1001);
+        assert_eq!(code.literals.len(), 2);
+        assert!(matches!(code.literals.get(1), Some(Value::Int(2))));
+        // A default code's views are empty.
+        assert!(Code::default().ops.is_empty());
     }
 }

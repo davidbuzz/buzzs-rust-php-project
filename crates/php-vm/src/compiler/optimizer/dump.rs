@@ -107,7 +107,7 @@ struct Entry {
 /// (`DECLARE_FUNCTION`, `DECLARE_LAMBDA_FUNCTION`), in decl order.
 fn dyn_defs_of(func: &UserFunction) -> Vec<u32> {
     let mut v: Vec<u32> = func
-        .code
+        .code()
         .ops
         .iter()
         .filter_map(|op| match op {
@@ -131,7 +131,7 @@ fn add_entry(
 ) {
     let dyn_defs = dyn_defs_of(&func);
     let nested: Vec<Rc<UserFunction>> = {
-        let table = func.code.decls.functions.borrow();
+        let table = func.code().decls.functions.borrow();
         dyn_defs
             .iter()
             .filter_map(|&i| table.get(i as usize).cloned())
@@ -226,7 +226,7 @@ fn finish(e: &Entry, res: &lower::Resolver<'_>) -> Done {
     if res.level & (super::PASS_6 | super::PASS_8) != 0 {
         passes::drop_empty_foreach(&mut lines);
     }
-    let oa = &e.func.code;
+    let oa = &e.func.code();
     let shape = passes::FuncShape {
         is_main: e.is_main,
         ncv: oa.cv_names.len(),
@@ -234,19 +234,21 @@ fn finish(e: &Entry, res: &lower::Resolver<'_>) -> Done {
             .func
             .params
             .iter()
-            .map(|p| passes::decl_type(p.ty.as_ref()))
+            .map(|p| passes::decl_type(p.ty.as_deref()))
             .collect(),
         by_ref: e.func.params.iter().map(|p| p.by_ref).collect(),
-        bound: e.func.uses.iter().map(|u| (u.cv, u.by_ref)).collect(),
+        bound: e.func.uses().iter().map(|u| (u.cv, u.by_ref)).collect(),
         ret: e
             .func
             .return_type
-            .as_ref()
+            .as_deref()
             .filter(|_| e.func.flags & flags::RETURN_REF == 0)
             .map(passes::pure_type),
-        ret_classes: passes::ret_classes(e.func.return_type.as_ref(), e.scope.as_deref(), &|lc| {
-            res.class_decl(lc).is_some()
-        }),
+        ret_classes: passes::ret_classes(
+            e.func.return_type.as_deref(),
+            e.scope.as_deref(),
+            &|lc| res.class_decl(lc).is_some(),
+        ),
         scope: e.scope.clone(),
     };
     let level = res.level;
@@ -269,7 +271,7 @@ fn finish(e: &Entry, res: &lower::Resolver<'_>) -> Done {
             .unwrap_or(0)
     };
     let mut exc: Vec<[Option<u32>; 4]> = oa
-        .try_table
+        .try_table()
         .iter()
         .rev()
         .map(|t| {
@@ -502,7 +504,7 @@ fn stack_size(s: StackOf, done: &[Done]) -> u32 {
 }
 
 fn write_entry(out: &mut Vec<u8>, e: &Entry, d: &Done, done: &[Done], msg: &str, line_end: u32) {
-    let names = &e.func.code.cv_names;
+    let names = &e.func.code().cv_names;
     out.push(b'\n');
     out.extend_from_slice(&e.name);
     out.extend_from_slice(
@@ -516,7 +518,7 @@ fn write_entry(out: &mut Vec<u8>, e: &Entry, d: &Done, done: &[Done], msg: &str,
         .as_bytes(),
     );
     out.extend_from_slice(format!("     ; ({msg})\n     ; ").as_bytes());
-    out.extend_from_slice(e.func.code.filename.as_bytes());
+    out.extend_from_slice(e.func.code().filename.as_bytes());
     let (start, end) = if e.is_main {
         (1, line_end)
     } else {

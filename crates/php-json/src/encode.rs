@@ -11,6 +11,7 @@ use crate::flags::{
 use crate::host::{GuardKey, JsonHost};
 use php_runtime::float::zend_gcvt;
 use php_runtime::numeric::{is_numeric_string, Number};
+use php_runtime::string::ZStrBuilder;
 use php_runtime::{ArrayKey, Obj, RtResult, Value, ZArray};
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
@@ -170,7 +171,7 @@ impl<'h> Encoder<'h> {
     /// the growth): what fits in the spare capacity is written at once,
     /// without a dynamic call per piece.
     #[inline]
-    fn reserve_output(&mut self, buf: &mut Vec<u8>, additional: usize) -> RtResult<()> {
+    fn reserve_output(&mut self, buf: &mut ZStrBuilder, additional: usize) -> RtResult<()> {
         if additional <= buf.capacity() - buf.len() {
             return Ok(());
         }
@@ -178,31 +179,31 @@ impl<'h> Encoder<'h> {
     }
 
     /// Appends the decimal digits of `i` (`smart_str_append_long`).
-    fn append_long(&mut self, buf: &mut Vec<u8>, i: i64) -> RtResult<()> {
+    fn append_long(&mut self, buf: &mut ZStrBuilder, i: i64) -> RtResult<()> {
         let mut digits = [0u8; php_runtime::string::LONG_MAX_LEN];
         self.append_output(buf, php_runtime::string::format_long(i, &mut digits))
     }
 
-    fn append_output(&mut self, buf: &mut Vec<u8>, bytes: &[u8]) -> RtResult<()> {
+    fn append_output(&mut self, buf: &mut ZStrBuilder, bytes: &[u8]) -> RtResult<()> {
         self.reserve_output(buf, bytes.len())?;
-        buf.extend_from_slice(bytes);
+        buf.push_bytes(bytes);
         Ok(())
     }
 
-    fn push_output(&mut self, buf: &mut Vec<u8>, byte: u8) -> RtResult<()> {
+    fn push_output(&mut self, buf: &mut ZStrBuilder, byte: u8) -> RtResult<()> {
         self.reserve_output(buf, 1)?;
         buf.push(byte);
         Ok(())
     }
 
-    fn pretty_char(&mut self, buf: &mut Vec<u8>, options: i64, c: u8) -> RtResult<()> {
+    fn pretty_char(&mut self, buf: &mut ZStrBuilder, options: i64, c: u8) -> RtResult<()> {
         if options & PRETTY_PRINT != 0 {
             self.push_output(buf, c)?;
         }
         Ok(())
     }
 
-    fn pretty_indent(&mut self, buf: &mut Vec<u8>, options: i64) -> RtResult<()> {
+    fn pretty_indent(&mut self, buf: &mut ZStrBuilder, options: i64) -> RtResult<()> {
         if options & PRETTY_PRINT != 0 {
             for _ in 0..self.depth {
                 self.append_output(buf, b"    ")?;
@@ -212,7 +213,7 @@ impl<'h> Encoder<'h> {
     }
 
     /// `php_json_encode_zval`.
-    pub(crate) fn encode_zval(&mut self, buf: &mut Vec<u8>, val: &Value, options: i64) -> Step {
+    pub(crate) fn encode_zval(&mut self, buf: &mut ZStrBuilder, val: &Value, options: i64) -> Step {
         match val {
             Value::Null => self.append_output(buf, b"null")?,
             Value::Bool(true) => self.append_output(buf, b"true")?,
@@ -253,7 +254,12 @@ impl<'h> Encoder<'h> {
     }
 
     /// `php_json_encode_serializable_object`.
-    fn encode_serializable_object(&mut self, buf: &mut Vec<u8>, obj: &Obj, options: i64) -> Step {
+    fn encode_serializable_object(
+        &mut self,
+        buf: &mut ZStrBuilder,
+        obj: &Obj,
+        options: i64,
+    ) -> Step {
         let guard = GuardKey::json_serialize(obj);
         if !self.host.json_protect(guard) {
             self.error = ErrorCode::Recursion;
@@ -282,7 +288,7 @@ impl<'h> Encoder<'h> {
     }
 
     /// `php_json_encode_serializable_enum`.
-    fn encode_serializable_enum(&mut self, buf: &mut Vec<u8>, obj: &Obj, options: i64) -> Step {
+    fn encode_serializable_enum(&mut self, buf: &mut ZStrBuilder, obj: &Obj, options: i64) -> Step {
         match self.host.enum_backing_value(obj) {
             None => {
                 self.error = ErrorCode::NonBackedEnum;
@@ -295,7 +301,7 @@ impl<'h> Encoder<'h> {
 
     /// `php_json_encode_array` for arrays and (non-serializable) objects.
     #[allow(clippy::too_many_lines)]
-    fn encode_array(&mut self, buf: &mut Vec<u8>, val: &Value, options: i64) -> Step {
+    fn encode_array(&mut self, buf: &mut ZStrBuilder, val: &Value, options: i64) -> Step {
         let partial = options & PARTIAL_OUTPUT_ON_ERROR != 0;
         if self.host.json_stack_limit_reached(self.nesting) {
             self.error = ErrorCode::Depth;
@@ -379,7 +385,7 @@ impl<'h> Encoder<'h> {
     /// success and `None` on a failure that aborts the encoding.
     fn encode_table(
         &mut self,
-        buf: &mut Vec<u8>,
+        buf: &mut ZStrBuilder,
         table: Option<&ZArray>,
         options: i64,
         encode_as_object: bool,
@@ -400,7 +406,7 @@ impl<'h> Encoder<'h> {
                 }
                 self.push_output(buf, b',')?;
             }
-            let empty = buf.last() != Some(&b',');
+            let empty = buf.as_bytes().last() != Some(&b',');
             if !empty {
                 // Drop the trailing comma.
                 buf.pop();
@@ -446,7 +452,7 @@ impl<'h> Encoder<'h> {
             }
             self.push_output(buf, b',')?;
         }
-        let empty = buf.last() != Some(&b',');
+        let empty = buf.as_bytes().last() != Some(&b',');
         if !empty {
             // Drop the trailing comma.
             buf.pop();
@@ -457,9 +463,22 @@ impl<'h> Encoder<'h> {
     /// `php_json_escape_string`. Returns `false` on failure (invalid UTF-8),
     /// in which case nothing is appended unless `JSON_PARTIAL_OUTPUT_ON_ERROR`
     /// is set (then `null` is).
+    /// A large string with escapes: its encoded length up front, so the
+    /// output grows once to its size (php-src's huge block grows in place
+    /// page by page; doubling here showed in the peak usage). Skipped when
+    /// it would not fit: the growth then fails as php-src's does.
+    fn reserve_escaped(&mut self, buf: &mut ZStrBuilder, s: &[u8], options: i64) {
+        if let Some(exact) = escaped_len(s, options) {
+            let room = buf.capacity() - buf.len();
+            if exact > room && self.host.json_would_fit(exact - room) {
+                buf.reserve_exact(exact);
+            }
+        }
+    }
+
     pub(crate) fn escape_string(
         &mut self,
-        buf: &mut Vec<u8>,
+        buf: &mut ZStrBuilder,
         s: &[u8],
         options: i64,
     ) -> RtResult<bool> {
@@ -482,11 +501,14 @@ impl<'h> Encoder<'h> {
         }
         let checkpoint = buf.len();
         self.reserve_output(buf, s.len().saturating_add(2))?;
+        if s.len() >= EXACT_RESERVE_MIN {
+            self.reserve_escaped(buf, s, options);
+        }
         let first = s.iter().position(|&b| needs_escape(b));
         if first.is_none() {
             // Nothing to escape: one reservation, three appends.
             buf.push(b'"');
-            buf.extend_from_slice(s);
+            buf.push_bytes(s);
             buf.push(b'"');
             return Ok(true);
         }
@@ -577,6 +599,62 @@ impl<'h> Encoder<'h> {
     }
 }
 
+/// Strings at least this long have their encoded length worked out before
+/// they are encoded ([`escaped_len`]).
+const EXACT_RESERVE_MIN: usize = 256 << 10;
+
+/// The length [`Encoder::escape_string`] writes for `s` (quotes included),
+/// `None` when it stops at invalid UTF-8.
+fn escaped_len(s: &[u8], options: i64) -> Option<usize> {
+    let mut n = 2usize;
+    let mut pos = 0;
+    while pos < s.len() {
+        let b = s[pos];
+        if !needs_escape(b) {
+            n += 1;
+            pos += 1;
+            continue;
+        }
+        if b >= 0x80 {
+            let (cp, len) = next_utf8_char(&s[pos..]);
+            n += match cp {
+                None if options & INVALID_UTF8_IGNORE != 0 => 0,
+                None if options & INVALID_UTF8_SUBSTITUTE != 0 => {
+                    if options & UNESCAPED_UNICODE != 0 {
+                        3
+                    } else {
+                        6
+                    }
+                }
+                None => return None,
+                Some(cp)
+                    if options & UNESCAPED_UNICODE != 0
+                        && (options & UNESCAPED_LINE_TERMINATORS != 0
+                            || !(0x2028..=0x2029).contains(&cp)) =>
+                {
+                    len
+                }
+                Some(cp) if cp >= 0x10000 => 12,
+                Some(_) => 6,
+            };
+            pos += len;
+            continue;
+        }
+        pos += 1;
+        n += match b {
+            b'"' if options & HEX_QUOT != 0 => 6,
+            b'/' if options & UNESCAPED_SLASHES != 0 => 1,
+            b'"' | b'\\' | b'/' | 0x08 | 0x0C | b'\n' | b'\r' | b'\t' => 2,
+            b'<' | b'>' if options & HEX_TAG != 0 => 6,
+            b'&' if options & HEX_AMP != 0 => 6,
+            39 if options & HEX_APOS != 0 => 6,
+            b'<' | b'>' | b'&' | 39 => 1,
+            _ => 6,
+        };
+    }
+    Some(n)
+}
+
 /// Clamps a `zend_long` depth to the C `int` stored in the encoder.
 fn int_depth(depth: i64) -> i64 {
     depth.clamp(i64::from(i32::MIN), i64::from(i32::MAX))
@@ -602,11 +680,12 @@ pub fn encode(
     depth: i64,
     host: &mut dyn JsonHost,
 ) -> Result<Vec<u8>, EncodeError> {
-    let mut buf = Vec::new();
+    let mut out = ZStrBuilder::new();
     let mut encoder = Encoder::new(host, int_depth(depth));
-    if let Err(e) = encoder.encode_zval(&mut buf, value, flags) {
+    if let Err(e) = encoder.encode_zval(&mut out, value, flags) {
         return Err(EncodeError::Exception(e));
     }
+    let buf = out.as_bytes().to_vec();
     if encoder.error == ErrorCode::None {
         Ok(buf)
     } else {
@@ -622,12 +701,12 @@ pub fn encode(
 /// Uses the default `serialize_precision` (-1) for `JSON_NUMERIC_CHECK`.
 pub fn encode_string(s: &[u8], flags: i64) -> Option<Vec<u8>> {
     let mut host = php_runtime::CollectingContext::new();
-    let mut buf = Vec::new();
+    let mut buf = ZStrBuilder::new();
     let mut encoder = Encoder::new(&mut host, crate::flags::DEFAULT_DEPTH);
     let encoded = encoder
         .escape_string(&mut buf, s, flags & !PARTIAL_OUTPUT_ON_ERROR)
         .ok()?;
-    encoded.then_some(buf)
+    encoded.then(|| buf.as_bytes().to_vec())
 }
 
 #[cfg(test)]
@@ -642,5 +721,50 @@ mod precision_tests {
         assert_eq!(format_double(0.1, i64::MAX, 0), "0.1");
         assert_eq!(format_double(0.1, 4_294_967_296, 0), "0.1");
         assert_eq!(format_double(0.1, 17, 0), "0.10000000000000001");
+    }
+}
+
+#[cfg(test)]
+mod escaped_len_tests {
+    use super::*;
+
+    /// `escaped_len` is the length `escape_string` writes, for every
+    /// escaping flag and invalid-UTF-8 handling.
+    #[test]
+    fn escaped_len_matches_the_encoder() {
+        let samples: [&[u8]; 6] = [
+            b"plain ascii",
+            "\u{e9}t\u{e9} \u{2028}\u{1F600} </a> & 'q' \"x\" \\ /".as_bytes(),
+            b"ctl \x00\x01\x08\x0c\n\r\t\x1f\x7f",
+            b"bad \x80\xff\xc3 end",
+            b"",
+            "\u{FFFD}\u{10FFFF}".as_bytes(),
+        ];
+        let flag_bits = [
+            HEX_QUOT,
+            HEX_TAG,
+            HEX_AMP,
+            HEX_APOS,
+            UNESCAPED_SLASHES,
+            UNESCAPED_UNICODE,
+            UNESCAPED_LINE_TERMINATORS,
+            INVALID_UTF8_IGNORE,
+            INVALID_UTF8_SUBSTITUTE,
+        ];
+        for s in samples {
+            for mask in 0u32..(1 << flag_bits.len()) {
+                let flags = flag_bits
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| mask & (1 << i) != 0)
+                    .fold(0, |f, (_, b)| f | b);
+                let want = if s.is_empty() {
+                    Some(2)
+                } else {
+                    encode_string(s, flags).map(|v| v.len())
+                };
+                assert_eq!(escaped_len(s, flags), want, "{s:?} flags {flags:#x}");
+            }
+        }
     }
 }

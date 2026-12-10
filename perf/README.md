@@ -23,6 +23,21 @@ Per-iteration instruction counts cancel the startup cost by running each
 benchmark at N and N/10 iterations (`bench/irun.sh`). They agree with
 callgrind's `Ir`.
 
+**Instructions are not the whole cost (8 Dec 2026).** On application
+requests the instruction count understates the distance to C: WordPress was
+2.9x C by instructions but 3.7x by CPU time. The difference is cache misses
+and mispredicted branches, about 40 % of our estimated cycles against 30 %
+of C's (per round: 78M first-level instruction-cache misses against C's 7M;
+the text segment is 32 MB against 8.7 MB). `bench/cycles.sh SERVER` measures
+them with callgrind's cache and branch simulation and prints an estimated
+cycle count (`CEst`), repeatable on a loaded box like `Ir`, and without
+hardware counters; `CYCLES_TOP=15` lists the functions with the most misses
+of each kind. Use it beside the instruction count for anything that changes
+code layout or size, or the memory a request walks (the request-end cache
+clearing is 0.4 % of the instructions and 42 % of the last-level misses).
+The simulated branch predictor is a simple one (no global history): its
+counts rank code, they are not a real processor's.
+
 ## TL;DR
 
 **Startup** (`php -r 'echo 1;'`, the floor of every phpt test):

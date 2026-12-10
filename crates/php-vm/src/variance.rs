@@ -207,6 +207,57 @@ impl<'a> Checker<'a> {
         })
     }
 
+    /// The check below for two types without class-like members (and
+    /// without `iterable`, which stands for `Traversable|array`): only
+    /// their masks decide, as it then has no member to look up. `None`
+    /// when either type names a class.
+    fn builtin_only(fe: &TypeDecl, proto: &TypeDecl) -> Option<Status> {
+        let builtin = |t: &TypeDecl| {
+            t.classes.is_empty()
+                && t.intersections.is_empty()
+                && !t.pure_intersection
+                && t.mask & mask::ITERABLE == 0
+        };
+        if !builtin(fe) || !builtin(proto) {
+            return None;
+        }
+        if proto.mask & mask::ANY == mask::ANY && fe.mask & mask::VOID == 0 {
+            return Some(Status::Ok);
+        }
+        let mut added = fe.mask & !proto.mask;
+        // `zend_type_permits_self` without members: `object` only.
+        if added & mask::STATIC != 0 && proto.mask & mask::OBJECT != 0 {
+            added &= !mask::STATIC;
+        }
+        Some(if added == 0 || added == mask::NEVER {
+            Status::Ok
+        } else {
+            Status::Error
+        })
+    }
+
+    /// Plain unions where `fe` adds no builtin type and each class it names
+    /// is named by `proto` too (not `self`/`parent`, which resolve against
+    /// different scopes): the check below then succeeds whatever the
+    /// lookups find, since `zend_is_class_subtype_of_type` returns success
+    /// at the equal name, and nothing is registered as unresolved. The
+    /// common case of a method repeating its prototype's signature, without
+    /// building the two `Ty`s.
+    fn named_in_proto(fe: &TypeDecl, proto: &TypeDecl) -> bool {
+        let plain = |t: &TypeDecl| t.intersections.is_empty() && !t.pure_intersection;
+        plain(fe)
+            && plain(proto)
+            && fe.mask & !proto.mask == 0
+            && fe.classes.iter().all(|c| {
+                !c.eq_ignore_ascii_case(b"self")
+                    && !c.eq_ignore_ascii_case(b"parent")
+                    && proto
+                        .classes
+                        .iter()
+                        .any(|p| p.eq_ignore_ascii_case(c.as_bytes()))
+            })
+    }
+
     /// `zend_perform_covariant_type_check`: is `fe` a subtype of `proto`?
     pub(crate) fn covariant(
         &mut self,
@@ -215,6 +266,12 @@ impl<'a> Checker<'a> {
         proto_scope: &Rc<Class>,
         proto: &TypeDecl,
     ) -> Status {
+        if let Some(st) = Self::builtin_only(fe, proto) {
+            return st;
+        }
+        if Self::named_in_proto(fe, proto) {
+            return Status::Ok;
+        }
         let (fe, proto) = (Ty::of(fe), Ty::of(proto));
         // Everything but void is trivially covariant to mixed.
         if proto.mask & mask::ANY == mask::ANY
@@ -284,29 +341,36 @@ impl<'a> Checker<'a> {
 
     /// `zend_is_class_subtype_of_type`.
     fn class_subtype_of_type(
-        &mut self,
+        &self,
         fe_scope: &Rc<Class>,
         fe_name: &ZStr,
         proto_scope: &Rc<Class>,
         proto: &Ty,
     ) -> Status {
-        let fe_ce = self.lookup(fe_scope, fe_name);
+        // Looked up when first needed, as in C: a member naming the same
+        // class needs no lookup.
+        let fe_slot: std::cell::OnceCell<Option<Found>> = std::cell::OnceCell::new();
+        let fe_class = || {
+            fe_slot
+                .get_or_init(|| self.lookup(fe_scope, fe_name))
+                .as_ref()
+        };
         let mut have_unresolved = false;
         if proto.mask & mask::OBJECT != 0 {
-            if fe_ce.is_some() {
+            if fe_class().is_some() {
                 return Status::Ok;
             }
             have_unresolved = true;
         }
         if proto.mask & mask::CALLABLE != 0 {
-            match &fe_ce {
+            match fe_class() {
                 None => have_unresolved = true,
                 Some(c) if c.name().eq_ignore_ascii_case(b"closure") => return Status::Ok,
                 Some(_) => {}
             }
         }
         if proto.mask & mask::STATIC != 0 && fe_scope.flags & cflags::FINAL != 0 {
-            match &fe_ce {
+            match fe_class() {
                 None => have_unresolved = true,
                 Some(Found::Linked(c)) if Rc::ptr_eq(c, fe_scope) => return Status::Ok,
                 Some(_) => {}
@@ -333,7 +397,7 @@ impl<'a> Checker<'a> {
                         continue;
                     }
                     let proto_ce = self.lookup(proto_scope, &pn);
-                    let (Some(f), Some(p)) = (&fe_ce, &proto_ce) else {
+                    let (Some(f), Some(p)) = (fe_class(), &proto_ce) else {
                         have_unresolved = true;
                         continue;
                     };
@@ -511,7 +575,7 @@ fn returns_ref(f: &Func, fflags: u32) -> bool {
 /// (`func_filename` / `func_lineno`).
 pub(crate) fn func_location(f: &Func) -> (ZStr, u32) {
     match f {
-        Func::User(u) => (u.code.filename.clone(), u.line_start),
+        Func::User(u) => (u.code().filename.clone(), u.line_start),
         Func::Builtin(_) => (ZStr::from("Unknown"), 0),
     }
 }
@@ -642,10 +706,13 @@ pub(crate) fn declaration_as(f: &Func, fflags: u32, shown: &ZStr, scope: &Rc<Cla
 /// (`fixup_trait_scope`).
 pub(crate) struct Obligation {
     pub(crate) child: Rc<Method>,
-    pub(crate) child_name: ZStr,
+    /// The class the child is shown under; `None`: its scope's display
+    /// name, made only for a message.
+    pub(crate) child_name: Option<ZStr>,
     pub(crate) child_scope: Rc<Class>,
     pub(crate) proto: Rc<Method>,
-    pub(crate) proto_name: ZStr,
+    /// The class the prototype is shown under; `None`: its scope's.
+    pub(crate) proto_name: Option<ZStr>,
     pub(crate) proto_scope: Rc<Class>,
 }
 
@@ -681,16 +748,19 @@ impl Obligation {
         st: Status,
         unresolved: Option<&ZStr>,
     ) -> Option<(String, ZStr, u32)> {
+        let shown = |name: &Option<ZStr>, scope: &Rc<Class>| {
+            name.clone().unwrap_or_else(|| display_name(&scope.name))
+        };
         let child = declaration_as(
             &self.child.func,
             self.child.flags,
-            &self.child_name,
+            &shown(&self.child_name, &self.child_scope),
             &self.child_scope,
         );
         let parent = declaration_as(
             &self.proto.func,
             self.proto.flags,
-            &self.proto_name,
+            &shown(&self.proto_name, &self.proto_scope),
             &self.proto_scope,
         );
         let (file, line) = func_location(&self.child.func);
@@ -699,7 +769,7 @@ impl Obligation {
             Status::Warning => {
                 let rtwc = match &self.child.func {
                     Func::User(u) => u
-                        .attributes
+                        .attributes()
                         .iter()
                         .any(|a| a.name.eq_ignore_ascii_case(b"ReturnTypeWillChange")),
                     Func::Builtin(_) => true,
@@ -975,7 +1045,7 @@ fn check_property_variance(vm: &Vm, cls: &Rc<Class>, out: &mut ClassCheck) {
         if let Some(setter) = child.hooks.as_ref().and_then(|h| h.set.as_ref()) {
             if let Some(param) = setter.params.first() {
                 let mut accepted = (**child).clone();
-                accepted.ty.clone_from(&param.ty);
+                accepted.ty = param.ty.as_deref().cloned();
                 let setter_scope = setter
                     .class_name
                     .as_ref()
@@ -984,7 +1054,7 @@ fn check_property_variance(vm: &Vm, cls: &Rc<Class>, out: &mut ClassCheck) {
                     .unwrap_or_else(|| cls.clone());
                 let ob = PropertyObligation {
                     child: child.clone(), child_scope: cls.clone(), proto: Rc::new(accepted),
-                    proto_scope: setter_scope, file: setter.code.filename.clone(), line: setter.line_start,
+                    proto_scope: setter_scope, file: setter.code().filename.clone(), line: setter.line_start,
                     invariant: false,
                     error: Some(format!(
                         "Type of parameter ${} of hook {}::${}::set must be compatible with property type",
@@ -1007,7 +1077,12 @@ fn check_property_variance(vm: &Vm, cls: &Rc<Class>, out: &mut ClassCheck) {
 fn check_hook_variance(vm: &Vm, cls: &Rc<Class>, out: &mut ClassCheck) {
     for source in cls.parent.iter().chain(cls.interfaces.iter()) {
         for proto in &source.props {
-            if proto.visibility() == flags::PRIVATE {
+            // A parent's property without hooks imposes nothing here (both
+            // checks below need an interface or the prototype's hooks):
+            // skipped before the name lookup, for every inherited property.
+            if proto.visibility() == flags::PRIVATE
+                || (proto.hooks.is_none() && !source.is_interface())
+            {
                 continue;
             }
             let Some(child) = cls.prop_map.get(&proto.name) else {
@@ -1034,7 +1109,7 @@ fn check_hook_variance(vm: &Vm, cls: &Rc<Class>, out: &mut ClassCheck) {
                     if child.hooks.as_ref().is_none_or(|h| h.set.is_none()) {
                         if let Some(param) = proto_set.params.first() {
                             let mut accepted = (**proto).clone();
-                            accepted.ty.clone_from(&param.ty);
+                            accepted.ty = param.ty.as_deref().cloned();
                             let need = param.ty.as_ref().map_or_else(
                                 || "mixed".to_string(),
                                 |ty| ty.display(None, None, None),
@@ -1083,10 +1158,10 @@ fn check_hook_variance(vm: &Vm, cls: &Rc<Class>, out: &mut ClassCheck) {
                 };
                 let ob = Obligation {
                     child: method(child_hook, cls),
-                    child_name: display_name(&cls.name),
+                    child_name: None,
                     child_scope: cls.clone(),
                     proto: method(proto_hook, source),
-                    proto_name: display_name(&source.name),
+                    proto_name: None,
                     proto_scope: source.clone(),
                 };
                 if out.record(vm, cls, ob) {
@@ -1117,7 +1192,48 @@ fn named_interfaces(vm: &Vm, cls: &Rc<Class>) -> Option<Vec<Rc<Class>>> {
 
 /// Checks the overriding methods of a freshly linked class against their
 /// parent and interface prototypes.
-pub(crate) fn check_class(vm: &Vm, cls: &Rc<Class>, out: &mut ClassCheck) {
+/// What one walk over a linked class's method table finds, for
+/// [`check_class`] and the abstract-method check of `Vm::link_class`
+/// (each walked the whole table, inherited methods included).
+pub(crate) struct MethodScan {
+    /// The methods whose scope is the class.
+    own: usize,
+    /// Whether an inherited method comes from an interface (for
+    /// `interface_method_protos`).
+    from_interface: bool,
+    /// Whether a method is abstract that the class must implement
+    /// (`zend_verify_abstract_class`: an explicitly abstract class only
+    /// its private abstract methods).
+    pub(crate) abstract_missing: bool,
+}
+
+/// The [`MethodScan`] of `cls`.
+pub(crate) fn scan_methods(cls: &Rc<Class>) -> MethodScan {
+    let explicit_abstract = cls.flags & cflags::EXPLICIT_ABSTRACT != 0;
+    let has_interfaces = !cls.interfaces.is_empty();
+    let mut scan = MethodScan {
+        own: 0,
+        from_interface: false,
+        abstract_missing: false,
+    };
+    for m in cls.methods.values() {
+        if m.is_abstract() {
+            scan.abstract_missing |= !explicit_abstract || m.visibility() == flags::PRIVATE;
+        }
+        if m.is_scope(cls) {
+            scan.own += 1;
+        } else if has_interfaces && !scan.from_interface && m.is_abstract() {
+            // (An interface's methods are abstract, the compiler's and
+            // `ClassBuilder::abstract_method`'s: the flag first spares the
+            // scope's upgrade for each inherited concrete method.)
+            scan.from_interface = m.scope().is_interface();
+        }
+    }
+    scan
+}
+
+#[allow(clippy::too_many_lines)] // the checks in php-src's order, one after the other
+pub(crate) fn check_class(vm: &Vm, cls: &Rc<Class>, out: &mut ClassCheck, scan: &MethodScan) {
     check_constant_variance(vm, cls, out);
     if out.error.is_some() {
         return;
@@ -1130,6 +1246,13 @@ pub(crate) fn check_class(vm: &Vm, cls: &Rc<Class>, out: &mut ClassCheck) {
     if out.error.is_some() {
         return;
     }
+    // Every method obligation below is towards a parent or an interface (an
+    // enum's implicit ones are among `interfaces` too): a class with
+    // neither has none. (~1,000 instructions a class, walking its methods
+    // to find nothing to check.)
+    if cls.parent.is_none() && cls.interfaces.is_empty() && !cls.is_enum() {
+        return;
+    }
     let mut protos: Vec<(Rc<Method>, Rc<Method>)> = Vec::new();
     // `zend_do_implement_interfaces` runs `do_interface_implementation` only
     // for the interfaces the declaration names. Each of those already holds
@@ -1137,9 +1260,49 @@ pub(crate) fn check_class(vm: &Vm, cls: &Rc<Class>, out: &mut ClassCheck) {
     // place, so a method is checked against `I::current()` where `I extends
     // Iterator` redeclares it, and not against `Iterator::current()` again.
     let named = named_interfaces(vm, cls);
+    // `zend_do_inherit_interfaces`: an interface the parent already
+    // implements is not checked again (the parent's methods were).
+    // Constructors are the exception: a concrete parent constructor
+    // imposes no signature, so `do_inheritance_check_on_method` checks the
+    // child against the parent method's prototype, the interface's
+    // `__construct` (ctor_in_interface_04). Interfaces without methods
+    // impose nothing either; both are left out once here rather than
+    // skipped for each method.
+    let others: Vec<&Rc<Class>> = named
+        .as_ref()
+        .unwrap_or(&cls.interfaces)
+        .iter()
+        .filter(|i| {
+            !i.methods.is_empty()
+                && !cls
+                    .parent
+                    .as_ref()
+                    .is_some_and(|p| p.interfaces.iter().any(|pi| Rc::ptr_eq(pi, i)))
+        })
+        .collect();
     // The class's own methods, in `method_order`; once all were seen, the
     // rest (inherited ones) would only be looked up to be skipped.
-    let own = cls.methods.values().filter(|m| m.is_scope(cls)).count();
+    let (own, from_interface) = (scan.own, scan.from_interface);
+    // The prototypes `others` hold for the class's own methods, found from
+    // the interfaces' side when that takes fewer lookups than one per own
+    // method and interface (a class of many methods implementing several
+    // small interfaces): each own method's matches, in `others` order, are
+    // then picked out by the method's address below.
+    let iface_methods: usize = others.iter().map(|i| i.methods.len()).sum();
+    let found: Option<Vec<(*const Method, &Rc<Method>)>> =
+        (others.len() > 1 && iface_methods < own * others.len()).then(|| {
+            let mut found = Vec::new();
+            for i in &others {
+                for (lc, im) in &i.methods {
+                    if let Some(m) = cls.methods.get(lc) {
+                        if m.is_scope(cls) {
+                            found.push((Rc::as_ptr(m), im));
+                        }
+                    }
+                }
+            }
+            found
+        });
     let mut seen = 0;
     for lc in &cls.method_order {
         if seen == own {
@@ -1158,26 +1321,25 @@ pub(crate) fn check_class(vm: &Vm, cls: &Rc<Class>, out: &mut ClassCheck) {
             }
         }
         // A constructor keeps the full list: its prototype may be an
-        // interface only the parent names (see below).
-        let ifaces = match &named {
-            Some(n) if lc.as_bytes() != b"__construct" => n,
-            _ => &cls.interfaces,
+        // interface only the parent names (see `others`).
+        let is_ctor = lc.as_bytes() == b"__construct";
+        if let (Some(found), false) = (&found, is_ctor) {
+            let mp = Rc::as_ptr(m);
+            for &(_, im) in found.iter().filter(|(p, _)| *p == mp) {
+                if !protos.iter().any(|(_, p)| Rc::ptr_eq(p, im)) {
+                    protos.push((m.clone(), im.clone()));
+                }
+            }
+            continue;
+        }
+        let ifaces: Vec<&Rc<Class>>;
+        let ifaces: &[&Rc<Class>] = if is_ctor {
+            ifaces = cls.interfaces.iter().collect();
+            &ifaces
+        } else {
+            &others
         };
         for i in ifaces {
-            // `zend_do_inherit_interfaces`: an interface the parent already
-            // implements is not checked again (the parent's methods were).
-            // Constructors are the exception: a concrete parent constructor
-            // imposes no signature, so `do_inheritance_check_on_method`
-            // checks the child against the parent method's prototype, the
-            // interface's `__construct` (ctor_in_interface_04).
-            if lc.as_bytes() != b"__construct"
-                && cls
-                    .parent
-                    .as_ref()
-                    .is_some_and(|p| p.interfaces.iter().any(|pi| Rc::ptr_eq(pi, i)))
-            {
-                continue;
-            }
             if let Some(im) = i.methods.get(lc) {
                 if !protos.iter().any(|(_, p)| Rc::ptr_eq(p, im)) {
                     protos.push((m.clone(), im.clone()));
@@ -1185,7 +1347,7 @@ pub(crate) fn check_class(vm: &Vm, cls: &Rc<Class>, out: &mut ClassCheck) {
             }
         }
     }
-    let inherited = interface_method_protos(vm, cls);
+    let inherited = interface_method_protos(vm, cls, from_interface);
     for (m, mut pm) in protos {
         let mut ps = pm.scope();
         let is_ctor = m.name.eq_ignore_ascii_case(b"__construct");
@@ -1206,10 +1368,10 @@ pub(crate) fn check_class(vm: &Vm, cls: &Rc<Class>, out: &mut ClassCheck) {
             }
         }
         let ob = Obligation {
-            child_name: display_name(&cls.name),
+            child_name: None,
             child_scope: cls.clone(),
             child: m,
-            proto_name: display_name(&ps.name),
+            proto_name: None,
             proto_scope: ps,
             proto: pm,
         };
@@ -1220,10 +1382,10 @@ pub(crate) fn check_class(vm: &Vm, cls: &Rc<Class>, out: &mut ClassCheck) {
     for (m, pm) in inherited {
         let (ms, ps) = (m.scope(), pm.scope());
         let ob = Obligation {
-            child_name: display_name(&ms.name),
+            child_name: None,
             child_scope: ms,
             child: m,
-            proto_name: display_name(&ps.name),
+            proto_name: None,
             proto_scope: ps,
             proto: pm,
         };
@@ -1239,8 +1401,19 @@ pub(crate) fn check_class(vm: &Vm, cls: &Rc<Class>, out: &mut ClassCheck) {
 /// against the same method of each later interface. `interface D extends
 /// P, Sy` is an error where `Sy::get()` narrows `P::get()`, since `D` then
 /// holds `P::get()`; `extends Sy, P` is not.
-fn interface_method_protos(vm: &Vm, cls: &Rc<Class>) -> Vec<(Rc<Method>, Rc<Method>)> {
+fn interface_method_protos(
+    vm: &Vm,
+    cls: &Rc<Class>,
+    from_interface: bool,
+) -> Vec<(Rc<Method>, Rc<Method>)> {
     let mut out: Vec<(Rc<Method>, Rc<Method>)> = Vec::new();
+    // Most classes take no method from an interface (`from_interface`:
+    // found by `check_class`'s walk over the table's values), without the
+    // name lookup per method (inherited ones included) of the ordered walk
+    // below.
+    if cls.interfaces.is_empty() || !from_interface {
+        return out;
+    }
     let mut order: Option<Vec<Rc<Class>>> = None;
     for lc in &cls.method_order {
         let m = &cls.methods[lc];

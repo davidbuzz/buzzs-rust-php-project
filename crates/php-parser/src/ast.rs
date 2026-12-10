@@ -1164,8 +1164,9 @@ pub enum ArraySyntax {
 /// An element of an array literal or destructuring pattern.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ArrayItem {
-    /// The key.
-    pub key: Option<Expr>,
+    /// The key, boxed: most items have none, and an inline `Expr` made
+    /// every item of a large array literal 60 bytes bigger.
+    pub key: Option<Box<Expr>>,
     /// The value.
     pub value: Expr,
     /// `&$v`

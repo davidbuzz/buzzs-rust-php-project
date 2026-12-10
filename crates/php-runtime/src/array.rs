@@ -1189,12 +1189,14 @@ impl HashTable {
     #[inline(always)]
     pub fn push(&mut self, value: Value) -> Result<(), NextIndexOccupied> {
         let used = self.used;
-        if self.flags & PACKED != 0 && self.next_free == i64::from(used) && used < self.cap {
+        // A list nothing was ever put in has the `ZEND_LONG_MIN` next index
+        // of `zend_hash_init`: its first element goes at 0 all the same.
+        if self.flags & PACKED != 0 && self.next_index() == i64::from(used) && used < self.cap {
             // SAFETY: slot `used` is inside the block and holds nothing.
             unsafe { self.slots().add(used as usize).write(Some(value)) };
             self.used = used + 1;
             self.count += 1;
-            self.next_free += 1;
+            self.next_free = i64::from(used) + 1;
             Ok(())
         } else {
             self.push_slow(value)
@@ -2663,23 +2665,28 @@ impl HashTable {
     /// `zend_hash_lookup` / `zend_hash_index_lookup`: the element with key
     /// `key`, added as `null` when there is none.
     pub fn lookup(&mut self, key: impl Into<ArrayKey>) -> &mut Value {
-        let key = key.into();
-        if let Some(v) = self.get_mut(&key) {
-            let v: *mut Value = v;
-            // SAFETY: the element lives as long as the borrow of `self`;
-            // the pointer only ends the first borrow early.
-            return unsafe { &mut *v };
-        }
-        match &key {
+        self.lookup_ex(key).0
+    }
+
+    /// The element just added for `key`, absent before ([`lookup_ex`]):
+    /// a string key is appended without a second search
+    /// (`zend_hash_add_new`), its element the last one.
+    ///
+    /// [`lookup_ex`]: Self::lookup_ex
+    #[inline(never)]
+    fn lookup_absent(&mut self, key: ArrayKey) -> &mut Value {
+        match key {
             ArrayKey::Int(k) => {
-                self.insert_int(*k, Value::Null);
+                self.insert_int(k, Value::Null);
+                self.get_int_mut(k)
+                    .unwrap_or_else(|| unreachable!("the element was just added"))
             }
             ArrayKey::Str(s) => {
-                self.insert_str_raw(s.clone(), Value::Null);
+                self.add_new_str(s, Value::Null);
+                self.last_mut()
+                    .unwrap_or_else(|| unreachable!("the element was just added"))
             }
         }
-        self.get_mut(&key)
-            .unwrap_or_else(|| unreachable!("the element was just added"))
     }
 
     /// `zend_hash_next_index_insert`, returning the new element.
@@ -2700,10 +2707,19 @@ impl HashTable {
         self.next_free = n;
     }
 
-    /// The values, renumbered from 0 (`array_values`).
+    /// The values, renumbered from 0 (`array_values`; ref:
+    /// `zend_array_to_list`). A reference only this table holds is copied
+    /// as its value: copied as the reference, a write to the list wrote
+    /// into this table's element.
     #[must_use]
     pub fn to_list(&self) -> HashTable {
-        fill_packed(self.len(), self.values().cloned())
+        fill_packed(
+            self.len(),
+            self.values().map(|v| match v {
+                Value::Reference(r) if r.refcount() == 1 => r.get(),
+                v => v.clone(),
+            }),
+        )
     }
 
     /// The slots of a non-empty list without holes (keys 0, 1, ... in
@@ -3348,10 +3364,19 @@ impl HashTable {
     }
 
     /// `zend_hash_lookup`, also saying whether the element was added.
+    ///
+    /// One search when the element is there; when it is not, the key is
+    /// added without searching again (it was three searches and a
+    /// fourth for the flag).
     pub fn lookup_ex(&mut self, key: impl Into<ArrayKey>) -> (&mut Value, bool) {
         let key = key.into();
-        let added = !self.contains_key(&key);
-        (self.lookup(key), added)
+        if let Some(v) = self.get_mut(&key) {
+            let v: *mut Value = v;
+            // SAFETY: the element lives as long as the borrow of `self`;
+            // the pointer only ends the first borrow early.
+            return (unsafe { &mut *v }, false);
+        }
+        (self.lookup_absent(key), true)
     }
 
     /// The key at position `pos`, as a value.
@@ -3471,17 +3496,34 @@ impl HashTable {
     /// [`destroy`](Self::destroy) with each array, object or reference
     /// element handed to `release` (which owns it), in order, and anything
     /// else released in place; the table is left empty, its block freed.
-    fn release_elements_with(&mut self, release: &mut dyn FnMut(Value)) {
+    fn release_elements_with<F: FnMut(Value)>(&mut self, release: &mut F) {
         /// One element slot (a value, or a hole: `None`).
         ///
         /// # Safety
         /// `slot` is an initialised element slot, not used again.
         #[inline(always)]
-        unsafe fn one(slot: *mut Option<Value>, release: &mut dyn FnMut(Value)) {
+        unsafe fn one<F: FnMut(Value)>(slot: *mut Option<Value>, release: &mut F) {
+            // The tag tested where the element is: a scalar or a hole owns
+            // nothing (no move, no drop), a string is released as a
+            // string (no generic value drop), and only what `release`
+            // takes is moved out.
             // SAFETY: the caller's.
-            match unsafe { ptr::read(slot) } {
-                Some(v @ (Value::Array(_) | Value::Object(_) | Value::Reference(_))) => release(v),
-                other => drop(other),
+            match unsafe { &*slot } {
+                None | Some(Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)) => {}
+                Some(Value::Str(_)) => {
+                    // SAFETY: as above; read once.
+                    if let Some(Value::Str(s)) = unsafe { ptr::read(slot) } {
+                        drop(s);
+                    }
+                }
+                Some(Value::Array(_) | Value::Object(_) | Value::Reference(_)) => {
+                    // SAFETY: as above; read once.
+                    if let Some(v) = unsafe { ptr::read(slot) } {
+                        release(v);
+                    }
+                }
+                // SAFETY: as above; read once.
+                Some(_) => drop(unsafe { ptr::read(slot) }),
             }
         }
         if self.cap == 0 {
@@ -4001,6 +4043,13 @@ impl ZArray {
     #[cold]
     #[inline(never)]
     fn separate(&mut self) -> &mut HashTable {
+        if self.is_empty_handle() {
+            // The shared empty array (`$a = []; $a[k] = v`): a new table,
+            // nothing to copy and no iterators (`zend_new_array`).
+            *self = ZArray::boxed(HashTable::new());
+            // SAFETY: just allocated, count 1.
+            return unsafe { &mut (*self.0.as_ptr()).table };
+        }
         let src = self.table();
         let new = ZArray::boxed(src.clone());
         if src.has_iterators() {
@@ -4332,7 +4381,7 @@ impl ZArray {
     /// and releases it (the collector's root buffering goes there: one pass
     /// over the elements where a walk before the drop made two). Anything
     /// else is released in place.
-    pub fn release_last_with(self, release: &mut dyn FnMut(Value)) {
+    pub fn release_last_with<F: FnMut(Value)>(self, release: &mut F) {
         let this = std::mem::ManuallyDrop::new(self);
         if this.is_empty_handle() {
             return;
@@ -4350,7 +4399,7 @@ impl ZArray {
 /// [`free_array`] with the elements released through `release`
 /// ([`ZArray::release_last_with`]).
 #[inline(never)]
-fn free_array_with(p: NonNull<ArrBox>, release: &mut dyn FnMut(Value)) {
+fn free_array_with<F: FnMut(Value)>(p: NonNull<ArrBox>, release: &mut F) {
     // SAFETY: the last handle is gone; the block came from a `Box`, and
     // nothing else reaches its table.
     unsafe {
@@ -4469,6 +4518,123 @@ impl WeakZArray {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `to_list` (`zend_array_to_list`) copies a reference only the table
+    /// holds as its value, and keeps one held elsewhere too: in
+    /// `/usr/bin/php8.5`, after `foreach ($t as &$r) {} unset($r);`,
+    /// `$v = array_values($t); $v[0] = 'X';` leaves `$t` as it was, while
+    /// with `$q = &$t[1]` it writes through.
+    #[test]
+    fn to_list_unwraps_references_held_once() {
+        use crate::reference::PhpRef;
+        let mut h = HashTable::new();
+        let _ = h.add(
+            ArrayKey::Int(1),
+            Value::Reference(PhpRef::new(Value::Int(7))),
+        );
+        let shared = PhpRef::new(Value::Int(8));
+        let _ = h.add(ArrayKey::Int(2), Value::Reference(shared.clone()));
+        let list = h.to_list();
+        assert!(matches!(list.get_int(0), Some(Value::Int(7))));
+        assert!(matches!(list.get_int(1), Some(Value::Reference(_))));
+    }
+
+    /// A list made with room and nothing in it yet (an array literal's)
+    /// takes its first element at 0 on the fast path and goes on from
+    /// there; a negative first key still sets the next index, as
+    /// `/usr/bin/php8.5` prints for `$a = [-5 => 1]; $a[] = 2;`
+    /// (`-5 => 1, -4 => 2`).
+    #[test]
+    fn first_push_into_a_sized_list() {
+        let mut a = ZArray::packed_sized(3);
+        let t = a.make_mut();
+        t.push(Value::Int(10)).unwrap();
+        t.push(Value::Int(11)).unwrap();
+        assert!(t.is_packed());
+        assert_eq!(t.next_index(), 2);
+        assert_eq!(t.get_int(0), Some(&Value::Int(10)));
+        assert_eq!(t.get_int(1), Some(&Value::Int(11)));
+        let mut b = ZArray::packed_sized(2);
+        let t = b.make_mut();
+        t.insert(ArrayKey::Int(-5), Value::Int(1));
+        t.push(Value::Int(2)).unwrap();
+        assert_eq!(t.get_int(-4), Some(&Value::Int(2)));
+        assert_eq!(t.next_index(), -3);
+    }
+
+    /// `lookup_ex` finds an element in one search and adds a missing one
+    /// as null at the end, saying which: packed tables (next index, past
+    /// the end, a hole), hash tables (string and int keys). The order is
+    /// what `/usr/bin/php8.5` prints for `$a = [1, 2]; unset($a[0]);
+    /// $a[0] ??= 0; $a['k'] ??= 0; $a[7] ??= 0;` (`1 => 2, 0 => 0,
+    /// 'k' => 0, 7 => 0`).
+    /// Writing into the shared empty array gives the writer a table of
+    /// its own and leaves every other empty array empty, as
+    /// `/usr/bin/php8.5` prints for `$e = []; $a = $e; $a['k'] = 1;
+    /// $a[] = 2;` (`$e` empty, `$a` `'k' => 1, 0 => 2`) and `$b = [];
+    /// $b[] = 1;` (`0 => 1`).
+    #[test]
+    fn make_mut_of_the_empty_array() {
+        let e = ZArray::new();
+        let mut a = e.clone();
+        a.make_mut().insert(ArrayKey::from("k"), Value::Int(1));
+        a.make_mut().push(Value::Int(2)).unwrap();
+        assert!(e.is_empty());
+        assert_eq!(e.refcount(), 2);
+        assert_eq!(a.refcount(), 1);
+        assert_eq!(a.len(), 2);
+        assert_eq!(a.get(&ArrayKey::from("k")), Some(&Value::Int(1)));
+        assert_eq!(a.get(&ArrayKey::Int(0)), Some(&Value::Int(2)));
+        let mut b = ZArray::new();
+        b.make_mut().push(Value::Int(1)).unwrap();
+        assert_eq!(b.get(&ArrayKey::Int(0)), Some(&Value::Int(1)));
+        assert!(ZArray::new().is_empty());
+    }
+
+    #[test]
+    fn lookup_ex_finds_or_appends() {
+        let mut t = HashTable::new();
+        t.push(Value::Int(1)).unwrap();
+        t.push(Value::Int(2)).unwrap();
+        let (v, added) = t.lookup_ex(ArrayKey::Int(1));
+        assert!(!added);
+        assert_eq!(*v, Value::Int(2));
+        let (v, added) = t.lookup_ex(ArrayKey::Int(2));
+        assert!(added);
+        assert_eq!(*v, Value::Null);
+        *v = Value::Int(3);
+        assert_eq!(key_order(&t), vec![(0, 1), (1, 2), (2, 3)]);
+
+        let mut t = HashTable::new();
+        t.push(Value::Int(1)).unwrap();
+        t.push(Value::Int(2)).unwrap();
+        t.remove(&ArrayKey::Int(0));
+        let (v, added) = t.lookup_ex(ArrayKey::Int(0));
+        assert!(added);
+        *v = Value::Int(0);
+        let (v, added) = t.lookup_ex(ArrayKey::from("k"));
+        assert!(added);
+        assert_eq!(*v, Value::Null);
+        *v = Value::Int(5);
+        let (v, added) = t.lookup_ex(ArrayKey::from("k"));
+        assert!(!added);
+        assert_eq!(*v, Value::Int(5));
+        let (v, added) = t.lookup_ex(ArrayKey::Int(7));
+        assert!(added);
+        *v = Value::Int(0);
+        assert_eq!(t.get(&ArrayKey::Int(1)), Some(&Value::Int(2)));
+        assert_eq!(t.get(&ArrayKey::Int(0)), Some(&Value::Int(0)));
+        assert_eq!(*t.lookup(ArrayKey::Int(7)), Value::Int(0));
+        let order: Vec<Option<i64>> = t
+            .iter()
+            .map(|(k, _)| match k {
+                ArrayKey::Int(i) => Some(*i),
+                ArrayKey::Str(_) => None,
+            })
+            .collect();
+        assert_eq!(order, vec![Some(1), Some(0), None, Some(7)]);
+        assert_eq!(t.next_free_element(), 8);
+    }
 
     /// The keys and integer values of `t` in order.
     fn key_order(t: &HashTable) -> Vec<(i64, i64)> {

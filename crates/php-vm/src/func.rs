@@ -169,41 +169,246 @@ pub struct ClosureUse {
     pub implicit: bool,
 }
 
+/// The code of one op array of a cached unit, shared by every function
+/// that has it (a trait's method and its copies): decoded when the first
+/// of them asks for it.
+pub struct SharedCode {
+    ready: OnceCell<Rc<Code>>,
+    pending: RefCell<Option<Box<crate::bytecode_cache::PendingCode>>>,
+}
+
+impl SharedCode {
+    pub(crate) fn ready(code: Rc<Code>) -> Self {
+        SharedCode {
+            ready: OnceCell::from(code),
+            pending: RefCell::new(None),
+        }
+    }
+
+    pub(crate) fn pending(pending: crate::bytecode_cache::PendingCode) -> Self {
+        SharedCode {
+            ready: OnceCell::new(),
+            pending: RefCell::new(Some(Box::new(pending))),
+        }
+    }
+
+    /// The code, decoded now if it was not.
+    ///
+    /// # Errors
+    /// When the encoded body is malformed.
+    pub(crate) fn try_get(&self) -> crate::bytecode_cache::codec::DResult<Rc<Code>> {
+        if let Some(c) = self.ready.get() {
+            return Ok(c.clone());
+        }
+        let Some(pending) = self.pending.borrow_mut().take() else {
+            return Err(crate::bytecode_cache::codec::DecodeError(
+                "function body already found malformed",
+            ));
+        };
+        let code = pending.decode()?;
+        Ok(self.ready.get_or_init(|| code).clone())
+    }
+
+    /// The code, decoded now if it was not.
+    ///
+    /// # Panics
+    /// When the encoded body is malformed. The image's checksum was
+    /// verified when the unit was loaded, so this is a cache written by a
+    /// faulty encoder, found too late to compile the script instead.
+    fn get(&self) -> Rc<Code> {
+        match self.try_get() {
+            Ok(c) => c,
+            Err(e) => panic!("bytecode cache: {e} in a function body decoded on first use"),
+        }
+    }
+}
+
+impl fmt::Debug for SharedCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.ready.get() {
+            Some(c) => c.fmt(f),
+            None => f.write_str("SharedCode(encoded)"),
+        }
+    }
+}
+
+impl fmt::Debug for LazyCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.own.get() {
+            Some(c) => c.fmt(f),
+            None => f.write_str("LazyCode(encoded)"),
+        }
+    }
+}
+
+/// A function's code: there, or still encoded in the cached unit it was
+/// loaded from ([`SharedCode`]).
+pub struct LazyCode {
+    own: OnceCell<Rc<Code>>,
+    shared: Option<Rc<SharedCode>>,
+}
+
+impl LazyCode {
+    pub(crate) fn shared(shared: Rc<SharedCode>) -> Self {
+        match shared.ready.get() {
+            Some(c) => LazyCode::from(c.clone()),
+            None => LazyCode {
+                own: OnceCell::new(),
+                shared: Some(shared),
+            },
+        }
+    }
+
+    /// The code.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a load and a test, on every call
+    #[must_use]
+    pub fn get(&self) -> &Rc<Code> {
+        match self.own.get() {
+            Some(c) => c,
+            None => self.decode(),
+        }
+    }
+
+    /// The code's number of static variables, without decoding it.
+    fn num_statics(&self) -> u32 {
+        if let Some(c) = self.own.get() {
+            return c.num_statics;
+        }
+        let pending = self
+            .shared
+            .as_ref()
+            .and_then(|s| s.pending.borrow().as_ref().map(|p| p.num_statics()));
+        pending.unwrap_or_else(|| self.get().num_statics)
+    }
+
+    /// Whether the code is there (not waiting to be decoded).
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.own.get().is_some()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn decode(&self) -> &Rc<Code> {
+        let code = match &self.shared {
+            Some(s) => s.get(),
+            // (Not reachable: without `own` there is `shared`.)
+            None => Rc::default(),
+        };
+        self.own.get_or_init(|| code)
+    }
+}
+
+impl From<Rc<Code>> for LazyCode {
+    fn from(code: Rc<Code>) -> Self {
+        LazyCode {
+            own: OnceCell::from(code),
+            shared: None,
+        }
+    }
+}
+
+impl Clone for LazyCode {
+    fn clone(&self) -> Self {
+        match self.own.get() {
+            Some(c) => LazyCode::from(c.clone()),
+            None => LazyCode {
+                own: OnceCell::new(),
+                shared: self.shared.clone(),
+            },
+        }
+    }
+}
+
 /// A compiled user function, method or closure body.
 pub struct UserFunction {
     /// Name as declared (namespaced for functions; `{closure}` for closures).
     pub name: ZStr,
-    /// Parameters.
-    pub params: Vec<ParamInfo>,
+    /// Parameters; shared by the copies a trait's method gets in each
+    /// class using it.
+    pub params: Rc<[ParamInfo]>,
     /// Number of required parameters.
     pub required: u32,
     /// Return type.
-    pub return_type: Option<TypeDecl>,
+    /// Boxed: a `TypeDecl` is 104 bytes, and inline it put every
+    /// function in the 384-byte size class instead of 256.
+    pub return_type: Option<Box<TypeDecl>>,
     /// `ZEND_ACC_*` flags (visibility etc. for methods).
     pub flags: u32,
-    /// The code.
-    pub code: Rc<Code>,
+    /// The code ([`UserFunction::code`]).
+    pub body: LazyCode,
     /// First line.
     pub line_start: u32,
     /// Last line.
     pub line_end: u32,
-    /// Doc comment.
-    pub doc_comment: Option<ZStr>,
     /// Static variables (`static $x`), shared by all calls.
     pub statics: RefCell<Vec<Option<PhpRef>>>,
-    /// Closure `use` variables.
-    pub uses: Vec<ClosureUse>,
     /// Name of the class the function was declared in (methods, closures in
     /// methods), as written.
     pub class_name: Option<ZStr>,
-    /// Attributes (name, args) for reflection.
-    pub attributes: Vec<crate::class::AttributeInfo>,
-    /// For property hooks: the property name.
-    pub hook_prop: Option<ZStr>,
+    /// Doc comment (most methods of a code base have one: inline).
+    pub doc_comment: Option<ZStr>,
+    /// What few functions have ([`FnExtra`]), `None` when all of it is
+    /// empty.
+    pub extra: Option<Box<FnExtra>>,
     /// What the plain-call test of `Vm::push_simple_ucall` needs to know
     /// about the declaration, worked out on the first call
     /// ([`UserFunction::call_shape`]).
     pub call_shape: CallShape,
+}
+
+/// The parts of a [`UserFunction`] few functions have, boxed together:
+/// inline, their 40 bytes put every function a size class higher (224 to
+/// 256 bytes with its `Rc` header).
+#[derive(Clone, Debug, Default)]
+pub struct FnExtra {
+    /// Closure `use` variables.
+    pub uses: Box<[ClosureUse]>,
+    /// Attributes (name, args) for reflection.
+    pub attributes: Box<[crate::class::AttributeInfo]>,
+    /// For property hooks: the property name.
+    pub hook_prop: Option<ZStr>,
+}
+
+impl FnExtra {
+    /// `self` boxed, or `None` when all of it is empty.
+    #[must_use]
+    pub fn boxed(self) -> Option<Box<Self>> {
+        (!self.uses.is_empty() || !self.attributes.is_empty() || self.hook_prop.is_some())
+            .then(|| Box::new(self))
+    }
+}
+
+impl UserFunction {
+    /// Doc comment.
+    #[must_use]
+    pub fn doc_comment(&self) -> Option<&ZStr> {
+        self.doc_comment.as_ref()
+    }
+
+    /// Closure `use` variables.
+    #[must_use]
+    pub fn uses(&self) -> &[ClosureUse] {
+        self.extra.as_ref().map_or(&[], |e| &e.uses)
+    }
+
+    /// Attributes (name, args) for reflection.
+    #[must_use]
+    pub fn attributes(&self) -> &[crate::class::AttributeInfo] {
+        self.extra.as_ref().map_or(&[], |e| &e.attributes)
+    }
+
+    /// For property hooks: the property name.
+    #[must_use]
+    pub fn hook_prop(&self) -> Option<&ZStr> {
+        self.extra.as_ref()?.hook_prop.as_ref()
+    }
+
+    /// The [`FnExtra`] to change, made when there is none.
+    pub fn extra_mut(&mut self) -> &mut FnExtra {
+        self.extra.get_or_insert_default()
+    }
 }
 
 /// What a user method does when its whole body is one statement that
@@ -259,7 +464,7 @@ fn accessor_shape(uf: &UserFunction) -> Option<Accessor> {
     {
         return None;
     }
-    let ops = &uf.code.ops;
+    let ops = &uf.code().ops;
     // One `RECV` per parameter, into the variable of the same index.
     for i in 0..n {
         let i32 = u32::try_from(i).ok()?;
@@ -283,7 +488,7 @@ fn accessor_shape(uf: &UserFunction) -> Option<Accessor> {
     };
     // `$this->name` alone, or with one dimension.
     let this_prop = |place: u32, dims: usize| {
-        uf.code.places.get(place as usize).is_some_and(|p| {
+        uf.code().places.get(place as usize).is_some_and(|p| {
             matches!(p.base, PlaceBase::This)
                 && p.segs.len() == 1 + dims
                 && matches!(p.segs.first(), Some(Seg::Prop(Operand::Lit(_))))
@@ -405,7 +610,7 @@ pub struct CallShape {
     kind: Cell<u8>,
     /// [`first_op_after_recv`] of the code for `n` arguments, at index `n`
     /// (`0..=6`, the pending call's inline buffer); filled with `kind`.
-    first_ops: [Cell<u32>; FIRST_OPS],
+    first_ops: [Cell<u16>; FIRST_OPS],
     /// The machine code of a function compiled whole (`exec/tape/jit.rs`,
     /// "whole functions": a pure int function, its recursion included): 0
     /// while its plain calls are being counted, 1 once it was refused,
@@ -480,6 +685,30 @@ impl CallShape {
     pub const UNTYPED: u8 = 2;
     /// Plain, with a parameter whose type each argument must pass.
     pub const TYPED: u8 = 3;
+}
+
+impl UserFunction {
+    /// The code. (A function loaded from the bytecode cache has it decoded
+    /// on the first call of this.)
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a load and a test, on every call
+    #[must_use]
+    pub fn code(&self) -> &Rc<Code> {
+        self.body.get()
+    }
+
+    /// The number of static variables (`static $x`) of the code; does not
+    /// decode a cached body.
+    #[must_use]
+    pub fn num_statics(&self) -> u32 {
+        self.body.num_statics()
+    }
+
+    /// The function's own handle of its code, to change the code in place
+    /// (`None` for code still encoded in a cached unit).
+    pub(crate) fn code_mut(&mut self) -> Option<&mut Rc<Code>> {
+        self.body.own.get_mut()
+    }
 }
 
 impl fmt::Debug for UserFunction {
@@ -557,7 +786,7 @@ impl UserFunction {
     pub(crate) fn plain_first_op(&self, n: usize) -> usize {
         match self.call_shape.first_ops.get(n) {
             Some(c) if self.call_shape.kind.get() > CallShape::NOT_PLAIN => c.get() as usize,
-            _ => first_op_after_recv(&self.code, n) as usize,
+            _ => first_op_after_recv(self.code(), n) as usize,
         }
     }
 
@@ -613,9 +842,9 @@ impl UserFunction {
         let plain_rest = self.flags
             & (flags::DEPRECATED | flags::NODISCARD | flags::NO_BODY | flags::GENERATOR)
             == 0
-            && (self.flags & flags::CLOSURE == 0 || self.code.num_statics == 0)
-            && self.code.num_finally == 0
-            && nparams <= self.code.cv_names.len()
+            && (self.flags & flags::CLOSURE == 0 || self.code().num_statics == 0)
+            && self.code().num_finally == 0
+            && nparams <= self.code().cv_names.len()
             && self
                 .params
                 .iter()
@@ -667,14 +896,14 @@ impl UserFunction {
     fn compute_fold(&self) -> Option<Box<[FoldStep]>> {
         use crate::opcode::{Op, Operand, PlaceBase, Seg};
         if self.call_shape() == CallShape::NOT_PLAIN
-            || !self.uses.is_empty()
+            || !self.uses().is_empty()
             || self.return_type.is_some()
         {
             return None;
         }
         let n = self.params.len();
         let mut steps = Vec::new();
-        for op in self.code.ops.get(self.plain_first_op(n)..)? {
+        for op in self.code().ops.get(self.plain_first_op(n)..)? {
             match op {
                 Op::Nop => {}
                 Op::AssignObjProp {
@@ -682,7 +911,7 @@ impl UserFunction {
                     val: Operand::Cv(cv),
                     dst: None,
                 } if (*cv as usize) < n && steps.len() < FOLD_STEPS => {
-                    let p = self.code.places.get(*place as usize)?;
+                    let p = self.code().places.get(*place as usize)?;
                     if !matches!(
                         (&p.base, p.segs.as_slice()),
                         (PlaceBase::This, [Seg::Prop(Operand::Lit(_))])
@@ -708,12 +937,12 @@ impl UserFunction {
     fn compute_call_shape(&self) -> u8 {
         if self.flags & (flags::DEPRECATED | flags::NODISCARD | flags::NO_BODY | flags::GENERATOR)
             != 0
-            || self.code.num_statics != 0
+            || self.code().num_statics != 0
             // (A `foreach` is no reason: the frame's iterators are sized
             // and released by the plain call's paths as by the generic
             // one, `FrameStack::push_in_place`, `Frame::clear_for_reuse`.)
-            || self.code.num_finally != 0
-            || self.params.len() > self.code.cv_names.len()
+            || self.code().num_finally != 0
+            || self.params.len() > self.code().cv_names.len()
             // A variadic parameter too: the plain paths of the JIT and the
             // tape's whole-function calls bind every parameter from an
             // argument (a plain call passes at most one per parameter).
@@ -724,8 +953,25 @@ impl UserFunction {
         if u32::try_from(self.params.len()).is_err() {
             return CallShape::NOT_PLAIN;
         }
+        // `first_op_after_recv` for each count, in one walk: slot `n` holds
+        // where the walk stood after the first `n` receives.
+        let mut first_op: u32 = 0;
+        let mut walking = true;
         for (n, slot) in self.call_shape.first_ops.iter().enumerate() {
-            slot.set(first_op_after_recv(&self.code, n));
+            // (An index past `u16` makes the declaration not plain.)
+            let Ok(at) = u16::try_from(first_op) else {
+                return CallShape::NOT_PLAIN;
+            };
+            slot.set(at);
+            if walking {
+                match self.code().ops.get(first_op as usize) {
+                    Some(crate::opcode::Op::Recv { n: k, .. }) if *k as usize == n => first_op += 1,
+                    Some(crate::opcode::Op::RecvInit { n: k, skip, .. }) if *k as usize == n => {
+                        first_op = *skip;
+                    }
+                    _ => walking = false,
+                }
+            }
         }
         if self
             .params
@@ -1528,10 +1774,24 @@ impl Func {
         }
     }
 
+    /// Number of required parameters as Reflection shows them: with a
+    /// native's `@self-counted` parameters, which the VM does not count.
+    pub fn reflected_required(&self) -> u32 {
+        match self {
+            Func::User(u) => u.required,
+            Func::Builtin(b) => b
+                .params
+                .iter()
+                .rposition(|p| p.promote & crate::opcode::SELF_COUNTED != 0)
+                .and_then(|i| u32::try_from(i + 1).ok())
+                .map_or(b.required, |n| n.max(b.required)),
+        }
+    }
+
     /// Return type.
     pub fn return_type(&self) -> Option<&TypeDecl> {
         match self {
-            Func::User(u) => u.return_type.as_ref(),
+            Func::User(u) => u.return_type.as_deref(),
             Func::Builtin(b) => b.return_type.as_ref(),
         }
     }
@@ -2021,5 +2281,16 @@ mod plain_call_tests {
         let b = builtin("f(array &$a): void", flags::DEPRECATED);
         assert_eq!(b.plain_call_upto(), (PlainCall::No, usize::MAX));
         assert_eq!(b.plain_call(), PlainCall::No);
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    /// Every compiled function is one `Rc<UserFunction>`: with the 16-byte
+    /// `Rc` header it must stay in the allocator's 224-byte size class
+    /// (the next one is 256).
+    #[test]
+    fn user_function_stays_in_224_class() {
+        assert!(std::mem::size_of::<super::UserFunction>() + 16 <= 224);
     }
 }

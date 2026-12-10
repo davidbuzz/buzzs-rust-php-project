@@ -130,6 +130,9 @@ thread_local! {
     /// Nesting depth of [`crate::uncounted`] on this thread (same
     /// constraints as `FALLIBLE_DEPTH`).
     static UNCOUNTED_DEPTH: Cell<u32> = const { Cell::new(0) };
+    /// Nesting depth of [`CountingAlloc::scratch`] on this thread (same
+    /// constraints as `FALLIBLE_DEPTH`).
+    static SCRATCH_DEPTH: Cell<u32> = const { Cell::new(0) };
     /// Whether the [heap observer](CountingAlloc::set_observer) is running
     /// on this thread (its own allocations are not reported).
     static IN_OBSERVER: Cell<bool> = const { Cell::new(false) };
@@ -179,6 +182,10 @@ pub fn uncounted<R>(f: impl FnOnce() -> R) -> R {
     UNCOUNTED_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
     let _guard = Guard;
     f()
+}
+
+fn in_scratch_scope() -> bool {
+    SCRATCH_DEPTH.try_with(|d| d.get() > 0).unwrap_or(false)
 }
 
 fn in_uncounted_scope() -> bool {
@@ -554,6 +561,28 @@ impl<A> CountingAlloc<A> {
         } else {
             self.peak()
         }
+    }
+
+    /// Runs `f`, the engine's own bookkeeping (the cycle collector's
+    /// graph), outside the soft limit and the peak: its blocks are counted
+    /// while they live, but an allocation in it is never refused for the
+    /// limit (the hard ceiling still applies), and afterwards the peak is
+    /// what it was or the usage then, whichever is higher. php-src's
+    /// collector works in the nodes' own headers and its root buffer, so a
+    /// run needs no memory that grows with the heap it walks. Run no user
+    /// code in `f`, and free what it builds in it to leave no trace.
+    pub fn scratch<R>(&self, f: impl FnOnce() -> R) -> R {
+        struct Guard<'a, A>(&'a CountingAlloc<A>, usize);
+        impl<A> Drop for Guard<'_, A> {
+            fn drop(&mut self) {
+                SCRATCH_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+                let now = self.0.raw_usage();
+                self.0.peak.store(self.1.max(now), Relaxed);
+            }
+        }
+        let _guard = Guard(self, self.peak.load(Relaxed));
+        SCRATCH_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+        f()
     }
 
     /// `memory_reset_peak_usage()`: the peak becomes the current usage.
@@ -1198,7 +1227,7 @@ impl<A> CountingAlloc<A> {
             }
             return false;
         }
-        if in_handler {
+        if in_handler || in_scratch_scope() {
             return true;
         }
         let limit = self.limit.load(Relaxed);
@@ -1349,8 +1378,24 @@ impl<A> CountingAlloc<A> {
         if !self.is_owner() {
             return false;
         }
+        // SAFETY: the contract, and the calling thread owns the heap
+        // (tested above).
+        unsafe { self.free_small_attached(ptr, info) };
+        true
+    }
+
+    /// [`free_small_owned`](Self::free_small_owned) by the thread this
+    /// allocator is attached to (`threads::attach_thread`), which owns it:
+    /// without the owner test.
+    ///
+    /// # Safety
+    ///
+    /// As `free_small_owned`, and the calling thread owns the allocator.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // the hot half of every small free
+    pub(crate) unsafe fn free_small_attached(&self, ptr: *mut u8, info: u32) {
         // SAFETY: a block of this heap's bin for its layout (contract);
-        // the calling thread owns the heap (tested above).
+        // the calling thread owns the heap (contract).
         unsafe { self.heap.push(ptr, heap::size_info_bin(info)) };
         self.owned.store(
             self.owned
@@ -1359,7 +1404,6 @@ impl<A> CountingAlloc<A> {
             Relaxed,
         );
         bump(&self.frees);
-        true
     }
 
     #[inline]

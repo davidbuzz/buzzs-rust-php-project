@@ -62,7 +62,7 @@ pub(crate) fn reset() {
 /// by the first listing that goes through it (`rebuild_object_properties`)
 /// and by the first dynamic property, and then kept.
 pub(crate) fn props_built(d: &ObjectData) -> bool {
-    d.flags.get() & oflags::PROPS_TABLE != 0 || d.dynamic.borrow().is_some()
+    d.flags.get() & oflags::PROPS_TABLE != 0 || d.dynamic().borrow().is_some()
 }
 
 /// Records that `zobj->properties` of `d` was built.
@@ -76,7 +76,7 @@ pub(crate) fn mark_props_built(d: &ObjectData) {
 /// `IS_OBJ_LAZY_PROXY` for the duration (and an initialized ghost has no
 /// lazy state left).
 pub(crate) fn is_lazy(d: &ObjectData) -> bool {
-    d.lazy.borrow().as_ref().is_some_and(|i| !i.initializing)
+    d.lazy().borrow().as_ref().is_some_and(|i| !i.initializing)
 }
 
 /// The entries of php-src's `zobj->properties` table of `o` in table
@@ -129,13 +129,13 @@ pub(crate) fn property_table(o: &Obj, make_refs: bool) -> Vec<(ArrayKey, Option<
         }
     }
     if make_refs {
-        if let Some(table) = d.dynamic.borrow_mut().as_mut() {
+        if let Some(table) = d.dynamic().borrow_mut().as_mut() {
             for (key, value) in table.iter_mut() {
                 let value = Value::Reference(value.make_ref());
                 out.push((key.clone(), Some(value), None));
             }
         }
-    } else if let Some(table) = d.dynamic.borrow().as_ref() {
+    } else if let Some(table) = d.dynamic().borrow().as_ref() {
         for (key, value) in table.iter() {
             out.push((key.clone(), Some(value.clone()), None));
         }
@@ -244,7 +244,7 @@ fn separate_props(o: &Obj, name: &ZStr) {
 /// freezing the declared properties' values like [`separate_props`].
 pub(crate) fn separate_props_for_iteration(o: &Obj) {
     let d = object::data(o);
-    if d.lazy.borrow().is_some() {
+    if d.lazy_is_some() {
         separate_shared_props(d);
     }
 }
@@ -257,7 +257,8 @@ pub(crate) fn separate_props_for_iteration(o: &Obj) {
 #[inline(never)]
 fn separate_shared_props(d: &ObjectData) {
     {
-        let mut lazy = d.lazy.borrow_mut();
+        let cell = d.lazy();
+        let mut lazy = cell.borrow_mut();
         let Some(i) = lazy.as_deref_mut() else {
             return;
         };
@@ -292,7 +293,7 @@ impl Vm {
     /// property (or `None` for whole-object operations such as
     /// `get_object_vars`).
     pub(crate) fn lazy_object_for(&mut self, o: &Obj, name: Option<&ZStr>) -> VmResult<Obj> {
-        if object::data(o).lazy.borrow().is_none() {
+        if object::data(o).lazy_is_none() {
             return Ok(o.clone());
         }
         crate::reflection::lazy::object_for(self, o, name)
@@ -304,7 +305,7 @@ impl Vm {
     /// properties table shared with the initialization snapshot
     /// ([`separate_props`]).
     pub(crate) fn lazy_object_for_write(&mut self, o: &Obj, name: &ZStr) -> VmResult<Obj> {
-        if object::data(o).lazy.borrow().is_none() {
+        if object::data(o).lazy_is_none() {
             return Ok(o.clone());
         }
         separate_props(o, name);
@@ -325,7 +326,7 @@ impl Vm {
     /// Whether `o` is an uninitialized lazy object (`var_dump` prefix).
     #[allow(clippy::unused_self)] // a dump hook of the VM, like `object_dump`
     pub(crate) fn lazy_prefix(&self, o: &Obj) -> &'static str {
-        match object::data(o).lazy.borrow().as_ref() {
+        match object::data(o).lazy().borrow().as_ref() {
             Some(i) if i.initializing => "",
             Some(i) if !i.initialized => {
                 if i.proxy {

@@ -296,41 +296,29 @@ optimization log these came from, with its landed-change tables, is git history:
     owner's call: report the limit the process started with (it has to survive the
     re-execution), or keep the true figure and the failure.
   - opcache with the tracing JIT asked for (`-d opcache.enable_cli=1 -d opcache.jit=tracing
-    -d opcache.jit_buffer_size=64M`): `ext/opcache/tests/jit/gh13400`
+    -d opcache.jit_buffer_size=64M`): only `ext/opcache/tests/jit/gh13400` is left
     (`opcache_get_status()['jit']['buffer_free']` does not shrink in the parent after a
-    forked child compiled), `jit/preload_restart_function_jit` and
-    `jit/preload_restart_hot_counters` ("Call to undefined function preloaded_sum()" after
-    an opcache restart: preloading is wired for the CLI only, not for `php -S`, php-cgi or
-    FPM). All three are skipped or pass in the default run. (`jit/bug80426` is fixed:
-    `458b370a`.)
-  - the observer variant (`-d zend_test.observer.enabled=1 -d
-    zend_test.observer.show_output=0`): `ext/openssl/tests/bug79881` and
-    `ext/standard/tests/serialize/bug81142` compare `memory_get_usage()` before and after
-    (192 bytes more with the observer on).
+    forked child compiled: our `JitBuffer` is an accounting model nothing charges, as no
+    machine code is generated for `opcache.jit`; a real figure needs a hot-function count
+    and a counter in memory shared across `fork`). `jit/preload_restart_function_jit` and
+    `jit/preload_restart_hot_counters` pass since the SAPIs preload (8 Dec, `6f965fdc`,
+    `1fecd1eb`). (`jit/bug80426` is fixed: `458b370a`.)
+  - The observer variant's `ext/openssl/tests/bug79881` and
+    `ext/standard/tests/serialize/bug81142` pass on 8 Dec's debug and release builds.
 - [ ] **Preloading, found with a Symfony application's preload file** (1,750 classes; it
   preloads and runs since `f81aea0d`). Open:
-  - `get_declared_classes()` in a request does not list what C lists for preloaded
-    code: a class alias made by the preload script (C lists its lowercase key where
-    `class_alias()` ran) and a preloaded anonymous class.
-  - The same list without preloading: C lists an anonymous class from the moment its
-    file is compiled, in the file's order (`class A {} function mk() { return new class {};
-    } class_alias('A', 'X');` gives `A, class@anonymous, x` before `mk()` ever runs); ours
-    lists it only once its `new` has run, and last (`A, x`, then `A, x, class@anonymous`).
-    `Vm::order_unit_classes` (include.rs) leaves anonymous classes out.
-  - Preloaded classes are linked again in every request (`install_persistent_declarations`),
-    where C links them once at startup: the same result, but a cost per request that grows
-    with the preload. Not measured yet.
+  - Preloaded code is installed in every request (`install_persistent_declarations`), where
+    C keeps it in the class table: since 8 Dec the image is built once per thread and its
+    classes keep their links (`classlink`), so a preload of 1,000 classes and 300 functions
+    costs ~0.36 ms per request (was ~2.2 ms; release `php-cgi -T`); C ~0. What is left is
+    declaring each class and function in the request's tables.
+  - The SAPIs (8 Dec: `php -S`, php-cgi with `-b`, FPM preload too) do not write opcache's own
+    log lines for preloading (`file_cache_only`, `preload_user` as root), and with
+    `PHP_CLI_SERVER_WORKERS` each `php -S` worker runs the preload script itself (C: once,
+    before it forks).
   - Not ours to fix: php-src master warns that a class implementing
     `SessionHandlerInterface` lacks `create_sid()` (8.5 does not), and a Symfony 8.1
     application in debug mode turns that warning into an exception.
-- [ ] **Object numbers after a container of mixed objects is released** (27 Nov). A
-  destructor runs at the executor's next safe point, not inside the release, so an object
-  with `__destruct()` gives its number back after the objects without one that were
-  released with it: `class B { function __destruct() {} } class A {}` then, with numbers 1
-  and 2 free, `$arr = [new B, new A]; unset($arr); $x = new stdClass; $y = new stdClass;`
-  gives `$x` number 1 under C and 2 under ours. Seen through `var_dump()` and
-  `spl_object_id()`. A closure or an object holding the last reference to one such
-  object is in C's order already.
 - [ ] **curl's verbose log in a stream without a descriptor, while a handle is freed**
   (27 Nov). `CURLOPT_STDERR` given a `php://memory`, user-space or filtered stream writes
   through an `fopencookie()` FILE whose text reaches the stream by way of the running
@@ -347,13 +335,36 @@ optimization log these came from, with its landed-change tables, is git history:
   (`cache:clear` of the Symfony demo), were one fault, fixed since: the optimizer folded
   `$key ?? 0` in an arrow function as if the captured `$key` were an undefined local. The
   job runs with `opcache.enable_cli=1`, so it is the one place where whole applications
-  run through the optimizer. Open, to be read again from the next run's log:
+  run through the optimizer. Open, to be read again from the next run's log. (8 Dec,
+  re-checked by hand against 8.5 with and without `opcache.enable_cli`, all the same now:
+  Laravel `Collection::sortBy()` with several keys / closures, `Closure` instantiation through
+  Reflection, Symfony Intl's `GzipStreamWrapper::require()` of small and 260 KB `.php.gz`
+  maps and its `url_stat` warnings, and the string form of an attribute with `new
+  MissingClass` in eval'd and deleted files. Probably fixed since 27 Nov; confirm from the
+  next nightly.)
   - `mysqli.default_socket` has no default here, where `/usr/bin/php8.5` (Debian's build)
     has `/var/run/mysqld/mysqld.sock`, the default our `pdo_mysql.default_socket` already
     has. `mysqli_connect('localhost', ...)` therefore fails here ("No such file or
     directory") on a host where it connects under C. The WordPress step ended there
     before its first test and passed; the job now sets both sockets, as upstream's install
     action does, so that suite runs for the first time in the next nightly.
+  - 9 Dec, full Symfony monorepo (fd7d1df4): HtmlSanitizer's new
+    `testSanitizeDeeplyNestedHtml` (40,000 nested elements, ~80,000 calls deep) failed:
+    the VM threw "Maximum call stack size ... reached" at 50,000 live frames, a backstop
+    php-src does not have (its calls from PHP to PHP use no native stack; recursion ends
+    at `memory_limit`: ~730,000 frames in 128M). Removed: deep recursion now ends with
+    C's "Allowed memory size ... exhausted" fatal; HtmlSanitizer 941/941 as C (test
+    `deep_recursion`). Our frames are ~590 bytes against C's 160-270, so the depth
+    `memory_limit` allows is 2-3.5x smaller than C's (~228,000 in 128M); shrinking the
+    frame is the shelved frame redesign (perf/REDESIGN-FRAMES.md).
+  - Laravel, all 13 settled 9 Dec (laravel/framework e044a6d, run under C and ours with the
+    job's ini): `FileFailedJobProviderTest`, `ProviderMakeCommandTest`, `RouteCachingTest`
+    and `CompiledRouteCollectionTest` pass as under C (fixed). `ConfigCacheCommandTest`'s 3
+    are the job's `opcache.file_update_protection=0` (C with it fails the same 3).
+    `testSortByMany` (2) takes its `>= 8.6` branch under us (`usort` with
+    `[collator_create(setlocale(LC_ALL, 0)), 'compare']`); with the composite locale string
+    `LC_CTYPE=C.UTF-8;LC_NUMERIC=C;...` `collator_create()` returns null under C 8.5 too,
+    so it is the test on any 8.6+ in that environment, not ours. Was:
   - Laravel, 13 of 16,853: `usort()` refusing the callback of `Collection::sortBy()` with
     several keys (2), cached routes not found (3), `config:cache` not failing on a value
     that cannot be serialized (3), `FileFailedJobProviderTest` counting and flushing (4),
@@ -362,94 +373,273 @@ optimization log these came from, with its landed-change tables, is git history:
     (`GeneratorDeriverTest`, 8: `Closure` is given a constructor to call, "Instantiation
     of class Closure is not allowed"; three end-to-end tests of it print something else).
   - ReactPHP async, 2: `AwaitTest::testAwaitShouldNotCreateAnyGarbageReferences...` counts
-    8 collected cycles where it expects 0.
-  - Symfony, other than the fault above, about 96: FrameworkBundle's secrets vault
-    (sodium, about 12), Routing's compiled URL generator for route names with special
-    characters (11), HtmlSanitizer's `UrlSanitizer::parse()` giving null (8), Ldap's
-    security listener (10, `Call to a member function escape() on null`), Intl's
-    `GzipStreamWrapper` (`require` through a user wrapper returns an int;
-    `url_stat`/`mkdir` "is not implemented"), DependencyInjection's `AbstractKernelTest`
-    (5), VarDumper's closure caster (4), Config's `ReflectionClassResourceTest` (4: the
-    string form of an attribute evaluates `new MissingClass` when the source cannot be
-    read again), Security/Http's stubbed `refreshUser()` returning null (3), Cache's
-    `PhpArrayAdapter` (2: "Warm up should create a PHP file that OPCache can load in
-    memory"), AssetMapper (4), Messenger's configuration (4) and its AMPHP SQL transport
-    (4, needs a database service).
-- [ ] **When a user stream without `stream_stat()` is told so** (27 Nov). Reading a whole
-  stream (`file_get_contents()`, `stream_get_contents()` without a length) asks it for its
-  size first, as `_php_stream_copy_to_mem()` does, so a user wrapper's `stream_stat()` runs.
-  One without that method gets "`V::stream_stat is not implemented!`": C prints it straight
-  after `stream_open()`, ours after the read has finished (the warning is raised when the
-  call returns to the VM). The text and count match; only the place in the output differs.
-- [ ] **The stack trace of a memory-limit fatal** (27 Nov). With `fatal_error_backtraces`
-  on (the default), C 8.5 prints one frame under "Allowed memory size of N bytes
-  exhausted", then `{main}`: the innermost call. That is the builtin that was allocating
-  (`#0 t.php(2): array_merge(Array, Array)`, `array_fill(0, 200000, 1)`,
-  `str_repeat('a', 4000000)`) or, when user code allocated, the function it runs in
-  (`#0 t.php(3): f(1)`); the functions that called it are not listed. Here the trace lists
-  every user frame (`f(...)`, `g(...)`, ...), and the builtin's own frame is there for
-  `str_repeat()` but not for `array_merge()` or `array_fill()`. Other fatals
-  (`trigger_error("x", E_USER_ERROR)`) list the same frames in both. Not established: why
-  php-src stops after one frame, whether master does as 8.5 does, and why our builtin
-  frame is missing for some functions. The leaf builtins called without a frame
-  (`special::leaf`) print today what they printed with one; once this is fixed their call
-  has to show as a frame too.
-- [ ] **A default expression is printed as written, not folded** (27 Nov):
-  `ReflectionParameter::__toString()` shows `[!true, ~1, +1, -PHP_INT_MAX]` where C, whose
-  compiler folds the constant parts, shows `[false, -2, 1, -PHP_INT_MAX]`
-  (`reflection/export.rs`, `export_const_expr_in`).
+    collected cycles where it expects 0. Not ours (8 Dec): php-src master keeps a finished
+    fiber's callable until the fiber is freed (fc76b3aae2, #23994), so `async()`'s fiber,
+    whose closure captures `&$fiber`, becomes a cycle; 8.5 released it when the fiber
+    returned. Master's own CLI gives the same counts as ours (test
+    `fiber_callable_cycles`).
+  - 9 Dec: the nightly of 9 Dec ran no suite: master (4 Dec) still reads
+    `opcache.memory_consumption=256M` as bytes times 1 MB, and `php -v` dies at the job's
+    "Enable JIT" step (fixed by `56fd42b0`, on #56's branch). Checked here instead, each
+    component's tests installed with Composer and run under C and under ours with the job's
+    ini: HtmlSanitizer 933 tests, as C, with and without the job's ini (the `UrlSanitizer`
+    item below is fixed). Routing's 11 `CompiledUrlGeneratorDumperTest` errors are the job's
+    `opcache.file_update_protection=0`: the test rewrites a file within the second and
+    requires it again, and C with that setting fails the same 11 (not ours). Routing's
+    `testDumpWithTooManyRoutes` still exceeds the default 128M (next item).
+  - Symfony, the ~96 of the nightly, all settled 9 Dec (full monorepo fd7d1df4, each
+    component under C and under ours with the same settings): Config, Security/Http, Ldap,
+    Messenger, Intl give C's counts. FrameworkBundle's secrets vault (19),
+    DependencyInjection's `AbstractKernelTest` (1 error + 6), AssetMapper (4) and Cache's
+    `PhpArrayAdapter` (2) are the job's `opcache.file_update_protection=0`: C with the job's
+    settings fails the same tests, ours without it passes them all. Cache's other
+    differences are Ubuntu's php.ini `zend.assertions=-1` (C's 137 failures are tests that
+    rely on `assert()`; with `-d zend.assertions=1` C gives 7262 tests, 4010 skipped, the
+    same skip list as ours). VarDumper's 11 extra tests and 20 fewer skips under C are FFI's
+    (out of scope: its data provider grows with FFI loaded). To compare C with ours, pass C
+    the job's settings as `-d` options: `PHP_INI_SCAN_DIR` replaces Ubuntu's conf.d and
+    drops C's extensions.
+  - 9 Dec, Carbon (briannesbitt/Carbon fca5640, 6,402 tests): ours failed 20 more than C,
+    all a trace-JIT fault (`1c1e8b40`: a body compiled whole was called from a shared
+    `static::` site without the plan's class test); now C's 2 errors exactly. While
+    reducing it: `(new A)->p = 1` and other writes to temporaries compiled (`ccbf161f`,
+    master's rules, settled with `/home/agora/php-master`). Carbon's suite needs more than
+    the default 128M under us (C: also run it with 1G to compare).
+  - 9 Dec, Twig (9fe051e, 3,014 tests) as C. Guzzle (f815427): the same 50 errors as C (the
+    Httplug tests need a server on port 10000); 3 tests skipped only under us were
+    `curl_multi_remove_handle()` not running the progress callback libcurl makes while
+    removing a running transfer (fixed); the other skip differences are master's OpenSSL
+    session API (8.6+). Monolog's dependencies do not resolve under 8.5 (not run).
+  - 9 Dec, PhpSpreadsheet (1836d65, 23,025 tests): ours ran out of 2G at about half the run
+    (C: 447MB peak) and failed 13 MathTrig tests; three bugs, now fixed. A warm direct
+    builtin site sent a reference variable as the reference (`$a = array_fill(0, 1, $a)` on a
+    by-reference `$a` made an array holding itself; Calculation recursed through it). Our
+    `to_list` (`array_values()`, `iterator_to_array($a, false)`) copied an element reference
+    held only by the source, so writes to the list reached the source (the Matrix library's
+    determinant). And `getimagesize()`'s SVG probe of a `<?php` file left a libxml error that the
+    next libxml call printed (C's `XML_PARSE_NOERROR` drops it). Now ours: 0 errors, 0 failures,
+    15 skipped. C: 58 errors and 23 failures, all from Ubuntu's C having no GD (JpGraph,
+    drawings, metafiles).
+  - 9 Dec, phpseclib (a519aab, unit suite, 3,386 tests): C's results exactly (200 skipped).
+    Ours peaked at 780MB (C 148MB) and ran 4x longer: every `eval()` that only made a closure
+    kept its unit for the whole request (EvalBarrett evals one ~60KB closure per modulus);
+    now freed once run, as php-src frees the op array. What is left is speed:
+    PrimeField's square-root test is 32G instructions vs C's 15.2G (JIT off): compiling the
+    eval'd code 5.8G vs 4.4G, running it ~26G vs ~10.8G, the general interpreter gap on
+    array-heavy code (as WordPress), not something specific to it. The functional suite needs
+    SSH/SFTP servers (not run).
+  - 9 Dec, the other 60 Symfony components (C with `-d zend.assertions=1`, ours without an
+    ini): 55 give C's counts exactly. The 5 others are master or the host, not ours:
+    HttpFoundation skips one test more (master's `session.use_strict_mode` default is 1,
+    8.5's 0), HttpClient runs 3 more (`CURLOPT_SEEKFUNCTION` is new in master), Validator
+    runs 13 more (Ubuntu's C has no GD here and reads the system tzdata without the
+    `backward` links), Process's 1 C failure is the child PHP reading Ubuntu's
+    `memory_limit=-1`. DomCrawler (4), Finder (1), Translation (1) and HttpClient (5) fail the
+    same tests under C.
+- [ ] **Memory per object and per array element** (8 Dec).
+  9 Dec, PHPUnit's own suite (11,246 tests, 1 failure): the end-to-end test
+  `coverage-no-tests-when-missing-coverage-driver.phpt` loads the whole suite (2,554 files,
+  11.3 MB of source, 2,402 classes, 15,424 own methods) in a child under 128M: C peaks at
+  118 MB (81 MB live at the end), ours at 159.5 MB (156 MB live). Split: loading the files
+  alone takes C 55.9 MB and ours 76.3 MB (statements +15-50%, e.g. `foreach` 323 vs 218 B,
+  own methods 1,287 vs 350 B; inheriting a method costs the same, ~60 B); the objects
+  built at run time take C ~21 MB and ours ~75 MB. Arrays built at run time cost C's or
+  less; every object is ~78 B more (empty object 140 vs 62 B, `TestCase` 3,137 vs 2,209),
+  so the object header (`ObjectData` 80 B + Rc header) is the lever, with the compiled
+  function item below. Reflection objects were 299 vs 123 B (now 227: `Refl::Type`'s
+  `TypeDecl` shared, not inline).
+  `10ca6938` (9 Dec): `ObjectData` 80 -> 48 bytes, the dynamic table and native state in
+  one `ObjExtra` boxed on first write (`dynamic()`/`internal()` read, `*_w()` write; the
+  shared empty one is never written). Empty object 140 -> 108 B (C 62), 2 props 171 -> 123
+  (C 91), `TestCase` 3,137 -> 2,577 (C 2,209), Route (9 slots) 224-byte class (C 208).
+  PHPUnit's test peaks at 151.8 MB (was 159.5, C 118): still over 128M; the rest is
+  mostly compiled code (next item). Acceptance PASS, `micro:new_Foo` 0.95 of C. Left in
+  the header: the 32-byte `Obj` block header (a `&'static TypeId` instead of the 16-byte
+  id would save 8 more, but blocks would then start at 24 and every class-size table
+  shifts: measured nothing yet).
+ Symfony Routing's
+  `CompiledUrlGeneratorDumperTest::testDumpWithTooManyRoutes` (32,770 routes) exhausts
+  the default 128M under us; C peaks at 119 MB, we at 142 MB. Fixed so far: the AST's
+  array item (key boxed, compile peak of the generated file 91.1 -> 69.6 MB, C 64.7) and
+  SPL objects (file state boxed, `ArrayObject` 1,130 -> 394 bytes, C 298). Left:
+  a bare object costs 128 bytes against C's 40 (`577a3abb` took it from 160 by
+  moving the unset flags to a side table; a block is 32 B header + 96 B `ObjectData`
+  + 16 B a slot, rounded to 32-byte size classes, so objects with an odd slot count
+  gained nothing: 8 more bytes would need the `Slots` borrow/len as 32-bit, which the
+  x86-64 and AArch64 JITs read as 64-bit, or the header's 16-byte `TypeId` as a
+  reference), 32,770 `Route` objects +16.5 MB vs +11.6 MB, and the
+  dumper's peak above what it keeps was ~17 MB vs C's ~9 MB: the collector's graph,
+  now built in `php_memlimit::scratch` (`094a3c92`; before it, a `gc_collect_cycles()`
+  under a limit 4 MB above the usage died where C goes on). The test still needs
+  ~140 MB. `cec3a35a` (8 Dec) moved the lazy-object state to a side table by handle
+  (dropped with the object's data, JIT guards test `oflags::LAZY`): a bare object 128 ->
+  112 bytes, one property 160 -> 128 (C 40 / 56); acceptance PASS, `micro:new_Foo`
+  0.90 -> 0.93 of C (a flag test per free). `6b165931` sizes blocks above eight slots to
+  fill a size class exactly (9 slots 320 -> 256: `Route`). Still over 128M under PHPUnit
+  (~134 MB). Breakdown 8 Dec, `target/tmp/rt/sfr.php` (the test's steps, peaks C 106.1 /
+  ours 117.1 MB): baseline after boot +1.6 MB, 32,771 routes 15.2 vs 12.2 MB (+3.0;
+  objects 256 vs C 192 for 9 props), the dump +2.4, compiling the generated file (2.4 MB,
+  `rt/req.php` on `rt/large_gen.php`) peaks 71.8 vs 67.3 MB above start (+4.5) while what
+  it keeps is equal (27.7 vs 27.5). The parser's item lists are already exact
+  (`super::exact`) and tokens stream through a small buffer (`Parser::peek`): the lead
+  left is the compiler's literal building (AST and folded arrays alive together).
+  Its peak is compiling the generated file while 32,770 routes are live
+  (compile peak 69.6 vs 64.7 MB, `Route` ~150 bytes more than C, baseline +2 MB). The Symfony checkout with
+  tests is /home/agora/sf-src (`boot.php` puts its components ahead of the Laravel
+  vendor); HtmlSanitizer's TextSanitizer tests pass (628/628, as C), and the Routing
+  suite gives C's failure list except this one test.
+  9 Dec, same steps standalone (`target/tmp/mem/stages.php` of perf/cycles, memory_limit
+  1G), C / ours: boot 1.3 / 2.1 MB, 32,771 routes +11.6 / +14.4, dump +24.3 / +26.5,
+  include of the generated file: keeps +26.3 / +26.4, peak 99.1 / 109.0 MB. Per value
+  (32,768 kept in a list): arrays of 1-9 string keys and strings are equal or 8 bytes
+  below C; an object of 9 untyped properties is 280 against 208 bytes, the whole of the
+  routes' difference. Merging `ObjectData::dynamic` (16 B) and `internal` (24 B) behind
+  one pointer saves 24 bytes, short of the 32-byte size class at 9 slots (no gain for
+  `Route`); the rest is the 32-byte block header (the `TypeId`), read at fixed offsets
+  by the JITs.
+- [ ] **Lazy compilation of function bodies** (8 Dec, step 1 of 4 done: the census).
+  Throwaway patch `target/tmp/census.patch` (`BUZZS_CENSUS=1`: every body `compile_body`
+  makes, marked when a frame first runs it, or its accessor/constructor fold is worked out;
+  wall-clock timers around include compile, parse and top-level bodies). Release build:
+
+  | run | functions run | ops in run functions | compile / parse / bodies (ms) | wall |
+  |---|---|---|---|---|
+  | Laravel skeleton PHPUnit | 2,716 of 15,083 (18%) | 22% | 145 / 67 / 51 | 0.24 s |
+  | Laravel `route:list` | 1,306 of 8,529 (15%) | 17% | 83 / 39 / 30 | 0.14 s |
+  | WordPress `/` (CLI) | 1,625 of 6,295 (26%) | 28% | 134 / 65 / 53 | 0.29 s |
+  | WordPress, 4 pages (server) | 1,834 of 6,295 (29%) | 32% | 438 / 70 / 345 | |
+  | MediaWiki, 4 pages (server) | 4,787 of 13,273 (36%) | 44% | 495 / 92 / 357 | |
+
+  Bodies are ~35-40% of include compile time in the CLI and ~70-80% in the server,
+  where opcache's optimizer runs on them too (once per process). Ceiling of deferring
+  never-run bodies: Laravel CLI ~40 ms of ~240 (~17% wall), WordPress CLI ~40 ms of
+  290 (~14%), server first-request compile ~65-75% (later requests already reuse the
+  cache). Memory: ~70-85% of compiled functions never get their op arrays. Next steps:
+  (2) eager compile, defer optimizer + `Code` to first call (no diagnostic can move);
+  (3) audit compiler diagnostics into `validate.rs`, then compile bodies on first call
+  from the kept source span; (4) optional pre-parse without building body ASTs.
+  Step 2 weighed (8 Dec), not started. What it pays: only the optimizer is deferred, and
+  it runs only with opcache on, so the CLI gains nothing; the server gains on the one
+  request per process that compiles a script before the SHM/file cache holds it:
+  WordPress `/` first request 568 ms, 316 ms at `optimization_level=0`, so about 170 ms
+  (68% of the ~250 ms optimizer time goes to bodies that never run). Steady state is
+  untouched: warm requests (`/tmp/many.sh ours|c PORT N`) take 107-111 ms against C's
+  30-32 ms with the optimizer on or off. That is the per-op gap of REDESIGN-FRAMES.md, not
+  compile work. Without opcache ours is 170 ms per request.
+  What it costs. There is no single first-run choke point:
+  - `UserFunction::code` is a plain `Rc<Code>`, with ~800 `.code` readers in php-vm.
+  - `call_shape`/`first_ops` are worked out from the optimized ops at declaration and
+    choose the prologue-free call paths, so they would need `Cell`s and recomputation.
+  - Frame sizes (`ready_frame_cold`) are read before `CodeHandle::new`. The tape
+    (`lowered`) and the per-op caches in `Code` are sized from the ops.
+  - The `OptContext` closures read compiler state that is gone after compilation: the
+    file's functions and classes compiled so far, and the hoisted lists. The lazy form
+    must snapshot their prefix lengths and hold a `Weak` to the unit's decls, or optimize
+    differently from C's order.
+  - The SHM and file cache encode the unit right after compiling, so pending bodies (the
+    raw op array plus that snapshot) must be encodable through `bytecode_cache`.
+  The one route without per-path hooks: a pending `Code` whose ops are a one-op stub
+  (`optimize, swap the views, restart at op 0`), with frames sized for the unoptimized
+  op array. That needs proof that the optimizer never grows the CV or tmp count, and
+  that params keep CV 0..n. Several days of work, for a cold-start gain only. A cheaper
+  win on the same metric is the optimizer's own cost (next item: ours ~250 ms, C ~128).
+- [ ] **The optimizer's own cost** (8 Dec). WordPress's first request on a fresh server:
+  ours 600 ms (317 with `opcache.optimization_level=0`), C 289 (161): our optimizer
+  ~283 ms against C's ~128. Callgrind of the optimizer on one WordPress page
+  (`--toggle-collect='php_vm::compiler::optimizer::optimize_op_array_with*'` on
+  `/tmp/wp1.php` with `opcache.enable_cli=1`): 2.12G -> 1.72G after `fd5adc37` (two walks
+  per assignment/place in `remove_unused_variables` made it quadratic) and the commit
+  after it (no repeat of that pass after settled rounds; one successor buffer per
+  reachability walk) and the Fx-hashing commit. With line tables nothing is hot line by
+  line: what is left is many full walks per round, each with its own allocations.
+  Check every such change against the optimized-code dumps of
+  16,139 files: `target/tmp/optid/` (`dump.php files.txt` with
+  `opcache.opt_debug_level=0x20000`, baseline `base.gz`; compare from the first `###`).
+  Left, spread thin (exclusive): `run_block_pass` ~195M, `remove_unused_variables`
+  ~180M, `run_sccp` ~127M, `optimize_rounds` ~125M, `run_dce` ~108M, `never_written`
+  ~100M, alloc/free ~180M.
+  Next: a build with line tables (`CARGO_PROFILE_RELEASE_DEBUG=line-tables-only`, own
+  target dir) to see lines; then lazy optimization on first call (TODO above).
+- [ ] **Memory per compiled function** (8 Dec). Statements cost about what C's do
+  (127 vs 113 bytes for `$a = $b + $c * 1;`), but a function with one
+  parameter costs ~1,137 bytes against C's 437 (a method 1,256 vs 612; from ~1,930 on
+  8 Dec: `2c1ebbe8` boxed the return type, `0e7900fd` keeps the run-time caches as
+  boxed slices, `a29a3a8e` boxes the op array's rarely used tables, `bdcdbaab` boxes
+  each parameter's type, 96 bytes a parameter; `83ae5dfa` keeps `UserFunction` in the
+  256-byte class, `38bd6600` `Code` in the 384 one, `64070bbc` `OpArray` in the 224 one, `1303a7a2` trims a vector with 16 spare bytes, `4e040c85` puts `UserFunction` in the 224
+  one: closure uses, attributes and hook property boxed, the doc comment inline as
+  nearly every real method has one; boxing it too, `caf20d1e`, made Laravel classes
+  bigger): loading `Illuminate\Support\Collection`
+  takes 999 KB vs 583 KB, Carbon 4.88 MB vs 3.4 MB, so a Laravel request starts
+  ~2 MB higher. Per function: `UserFunction` 240 bytes (after `2c1ebbe8` boxed its
+  104-byte return type), `Code` (its eleven caches are boxed slices since `0e7900fd`, 24 bytes each
+  inline), `OpArray` 224 (256 class, since `a29a3a8e`), `ParamInfo` 96 per parameter (since `bdcdbaab`). Measure with a file of 2,000 `function fN($x) { return $x; }`.
+  8 Dec allocation histogram of what is left (bytes asked per function, ~1,260 in all):
+  `Rc<Code>` 448 (now 384 class), `Rc<UserFunction>` 248, `Rc<OpArray>` 240 (now 224 class), params 112,
+  ops 96 (3 ops), and blocks of 64, 40, 12. Size tests guard the classes of `Code`,
+  `OpArray` and `UserFunction`. What is left is structural: C has one `zend_op_array`
+  (~230 bytes) and a lazily made run-time cache where we have `UserFunction`, `Code`
+  (its caches made at compile time) and `OpArray`; merging them is the next step.
+  Making `Code` (384 bytes) only at a function's first run would save it for every
+  function never called, but `UserFunction.code` has ~430 uses (the JIT among them) and
+  each call would test it: a planned refactor with acceptance checks, not a side step.
+- [ ] **The stack trace of a memory-limit fatal** (27 Nov; mostly fixed 8 Dec, `43476605`).
+  C (8.5 and master, checked with a master build: one frame, then `{main}`; master's
+  `skip_frame` stops on `ZEND_HAS_OOM()`) lists the builtin that ran into the limit, with
+  its arguments, as the error is raised at the call's interrupt check while its frame is
+  current. Done for builtins called with a frame and for the reservations of stdstr, pcre,
+  mbstring, hash, dom, fileinfo. Left: a builtin answered without a frame (`direct/`,
+  `special::leaf`, e.g. a small `str_repeat('x', 100)` in a loop) still shows the user
+  function (`#0 t.php(3): f(2)` where C has `str_repeat('x', 100)`): its pending violation is
+  raised at the next instruction; it would need the call's frame made when one is pending.
+  8 Dec: making a direct call that left a violation pending again the framed way
+  (`direct::eval` returning `None`) did not change the trace of
+  `$a[] = str_repeat("x", 100)` in a loop: here the limit is crossed elsewhere (the
+  array's growth), while C crosses it taking a new 2 MB chunk inside `str_repeat`. The
+  frame follows from where the accounting crosses, so this needs that to match first.
 - [ ] **Reflection of internal functions against C** (27 Nov;
-  `crates/php-cli/tests/differential/refldiff.py` dumps every parameter of every internal
-  function and method under both and compares). Of 5,594 parameters both know, 154 differ
-  from PHP 8.5 (some will be php-src master's own changes: to be separated). A generator of
-  test doubles or proxies reads exactly this; a missing default made one declare
-  `SplFileInfo::setFileClass()` incompatibly and ended a framework's test run (the
-  `X::class` defaults are fixed).
-  - 77 defaults shown as their value where C shows the stub's text (`int $flags = 0` for
-    `= SORT_REGULAR`, `= 4096` for `= FilesystemIterator::KEY_AS_PATHNAME |
-    FilesystemIterator::CURRENT_AS_FILEINFO | ...`), with `isDefaultValueConstant()` false:
-    the SPL binding (`php-ext-spl/src/dispatch.rs`, `signature()`) evaluates each stub
-    default and writes the literal back. Passing the stub's text through needs the VM's
-    signature parser checked for quoted commas and escapes (`","`, `"\\"`), and `A|B`
-    printed as gen_stub prints it (`A | B`: Phar's too).
-  - 53 types (`mixed` where C has `BcMath\Number|string|int`, ...), names or optionality.
-  - 18 with no default where C has one (`fgetcsv()`'s `string $separator = ","` is
-    `UNKNOWN` in ours), and 6 strings in single quotes where the stub has double.
+  `crates/php-cli/tests/differential/refldiff.py --ours BIN` dumps every parameter of
+  every internal function and method under both and compares). 8 Dec, `eaa2d058`: of
+  5,165 parameters both know, 8 differ from PHP 8.5, all php-src master's own stubs
+  (followed on purpose): `trim()`/`ltrim()`/`rtrim()`/`chop()`'s `\f`,
+  `openssl_encrypt()`/`openssl_decrypt()`'s `?string $aad`, `pcntl_signal()`'s `?bool`,
+  `IntlBreakIterator::getPartsIterator(int)`. intl's `$timezone` now shows the stub's
+  `IntlTimeZone|DateTimeZone|string|null` and is parsed as `object|string|null` (the
+  `@zpp-object` signature marker). The defaults shown as values instead of the stub's
+  text (77 on 27 Nov) are gone. What is left is to rerun it after stub changes.
 - [ ] SAPIs (from PR #9, whose `php-sapi` crate gave every SAPI one `RequestInfo`): the
   SAPI-internal request structs (the CLI's `Request`, CGI's `RequestInfo`, the built-in
   server's `Request`, Apache's accessors) still exist; move them onto `RequestInfo` with a
   `SapiModule` trait after `sapi_module_struct`. `crates/php-vm/src/include.rs` still
   resolves include paths with `std::fs::canonicalize`, not the realpath cache
   (`tsrm_realpath`); measure before changing it, it is on the include path.
-- [ ] Startup warnings in php-cgi: an invalid INI value given with `-d` (`pcre.backtrack_limit
-  =xyz`) is reported before the output and as text; php-cgi 8.5 prints it after the output
-  and as HTML (`html_errors=1` in CGI).
-- [ ] The opcache file cache in file-cache-only mode serves the first cached copy of an
+- [x] The opcache file cache in file-cache-only mode serves the first cached copy of an
   include the script rewrote within the same second
-  (`Zend/tests/partial_application/cache_freed_declaring_site_005`, with run-tests'
-  `opcache.file_update_protection=0` and `validate_timestamps=0`); check what php-src's
-  `zend_file_cache_script_load` does there.
-- [ ] A long-running `php -S` dies (`_exit(137)` from the memory limit's hard-limit path)
-  after scripts that exhaust a lowered `memory_limit` (`Zend/tests/oom_*`,
-  `json_decode_oom_utf8_substitute`); C ends only the request with "Allowed memory size
-  exhausted". Found by the shared-server check (every php-src test script in order on one
-  `php -S`), which otherwise showed 19 differences against fresh servers before
-  `c6419b5a` fixed 5 of them (mbstring regex state), 11 of them also in C's own `php -S`;
-  the rest: `Zend/tests/gc/bug70805*`, `generators/gh9801`. Run it again after this.
-
-- [ ] `gc_status()["roots"]` counts objects only: php-src also buffers an array whose count
-  drops to a non-zero value (`$b = $a; unset($b);` is 1 root there, 0 here; `implode()`
-  releases its array with `GC_TRY_DTOR_NO_REF`). `gc_collect_cycles()` results are not
-  affected (cycles always pass through an object or a reference here).
-- [ ] `$g .= $g` with `$g` undefined and an error handler that throws: C reads the right
-  operand first (the handler throws), suppresses the left operand's warning while the
-  exception is pending and stores `""`; ours stops at the first warning. (The other
-  compound assignments now store their result before throwing, as php-src does.)
-
-- [ ] `php -S` (CLI built-in web server row): its "Missing" note (session cookies, the
-  header callback when output sends the headers, the "output started at" location, the
-  `ignore_user_abort` bailout) dates from 3 Nov, and every run `sapi/cli` test passes;
-  check each and fix or remove it.
+  (`Zend/tests/partial_application/cache_freed_declaring_site_005`): not a divergence. With
+  `opcache.enable_cli=1 opcache.file_cache_only=1 opcache.file_update_protection=0
+  opcache.validate_timestamps=0` php-src master prints the same 51 "got 1|B|C|D" lines as
+  ours (checked 8 Dec, diff empty); with the defaults both print `Done`.
+- [x] A long-running `php -S` after scripts that exhaust a lowered `memory_limit` (8 Dec:
+  re-checked by replaying the 63 `Zend/tests/oom_*` scripts and
+  `json_decode_oom_utf8_substitute` on one `php -S`, each test's `--INI--` applied with
+  `ini_set()`). The server ends only for `oom_hard_limit_exceeded*`, which past the hard limit
+  kill C's process too (`Termsig=9`); every soft-limit script ends just its request. The
+  earlier deaths seen were a debug build outrunning the client's timeout.
+- [x] The shared-server check's leftovers (8 Dec, release build, ours and master's `php -S`):
+  `Zend/tests/gc/bug70805*` now match master on a shared server. `generators/gh9801` (endless
+  `yield from` recursion under `memory_limit=16m`) gives line 4 on a server that already
+  holds memory and line 3 (as C) on a fresh one or the CLI: which allocation of the
+  recursion crosses the limit depends on the starting usage. C's generator creation (line 3)
+  is far larger than its call frame, so it nearly always crosses there; ours are closer in
+  size. A memory-accounting difference, not a server one; left.
+- [x] `php -S` (CLI built-in web server row): its "Missing" note re-checked 8 Dec against
+  php8.5's and master's `php -S`: session cookies matched; the header callback order and
+  `headers_sent()`'s location fixed (`e0785ab7`); the aborted-connection bailout matches
+  (test `aborted_connection_bails_out_unless_ignored`, passes under master's binary too).
+- [x] `filter.default` filters per SAPI as php-src does (8 Dec): the CLI only its five
+  script names, `php -S` only the request's variables, both leaving the environment raw and
+  out of `INPUT_SERVER`; php-cgi everything (`Vm::server_input_filter_keys`). php-cgi's
+  side is unchanged and unchecked against C (no php-cgi with ext/filter on this box).
 - [ ] opcache's own JIT (`opcache.jit=tracing|function`) reports "JIT is not available",
   so 5 `ext/opcache/tests/jit` tests skip (bug80426, gh13400, gh21710,
   preload_restart_function_jit, preload_restart_hot_counters). C's CLI default has it
@@ -460,10 +650,9 @@ optimization log these came from, with its landed-change tables, is git history:
   newer-libzip paths (seekable streams, torrentzip, zstd).
 - [ ] No test covers (FEATURE_GAP "Missing"): http `ftp://` proxying; ext/zip callbacks
   when a stream closes the last reference.
-- [ ] New php-src tests (pin cb90f9a2377) still failing:
-  - `ext/fileinfo` gh25051, hwpx_mime: master's bundled libmagic database (5.48, format
-    21; the system libmagic 5.45 reads format 18) gives `font/ttf` for TrueType and
-    detects HWPX/NuGet zips; port its entries into `php-fileinfo`'s overlay.
+- [x] New php-src tests (pin cb90f9a2377): `ext/fileinfo` gh25051 and hwpx_mime pass since
+  `439e2d5b` (the 5.48 `sfnt-font` and `msooxml` entries in `php-fileinfo`'s overlay);
+  checked 8 Dec, ext/fileinfo with no baseline entries.
 
 ## D. Housekeeping
 
@@ -507,7 +696,8 @@ optimization log these came from, with its landed-change tables, is git history:
   (`actions/upload-artifact` with `retention-days: 90`, named by architecture and commit), so
   that a past day's build can be fetched and measured without building it again. The jobs keep
   only the PHPT reports (14 days) and the benchmark's profiles (30 days) so far.
-- [ ] CI `BENCHMARKING` counts too much for us: C's `php-cgi -T <warmup>,<runs>` switches
+- [ ] (8 Dec: `-T` now runs on one module startup, the VM reset between runs as FastCGI's
+  workers do; an empty request went from ~1.8 ms to ~0.04 ms in a release build; C ~0.005 ms.) CI `BENCHMARKING` counts too much for us: C's `php-cgi -T <warmup>,<runs>` switches
   callgrind's counting off for start-up and the warm-up runs (`CALLGRIND_STOP_INSTRUMENTATION`,
   `CALLGRIND_ZERO_STATS`, `CALLGRIND_START_INSTRUMENTATION` in `sapi/cgi/cgi_main.c`); ours
   (`crates/php-cli/src/cgi/main.rs`) does not, so start-up and the 50 warm-up runs are in the

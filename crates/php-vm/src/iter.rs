@@ -677,7 +677,7 @@ impl Vm {
             }
         }
         object::data(o)
-            .dynamic
+            .dynamic()
             .borrow()
             .as_ref()
             .is_some_and(|t| t.contains_key(&ArrayKey::Str(name.clone())))
@@ -1004,7 +1004,7 @@ fn unmangled_key(name: &ZStr) -> Value {
 #[cold]
 fn nul_dynamic_prop(o: &Obj, name: &ZStr) -> Value {
     object::data(o)
-        .dynamic
+        .dynamic()
         .borrow()
         .as_ref()
         .and_then(|t| t.get(&ArrayKey::Str(name.clone())))
@@ -1018,7 +1018,7 @@ fn nul_dynamic_prop_ref(o: &Obj, name: &ZStr) -> Option<PhpRef> {
         return None;
     }
     object::data(o)
-        .dynamic
+        .dynamic()
         .borrow_mut()
         .as_mut()
         .and_then(|t| t.get_mut(&ArrayKey::Str(name.clone())))

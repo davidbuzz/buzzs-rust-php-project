@@ -100,7 +100,7 @@ impl sa::ArrayContext for Vm {
         }
         // A dynamic property (numeric names are integer keys in the
         // `(array)` table but string keys in the object).
-        let mut dynamic = d.dynamic.borrow_mut();
+        let mut dynamic = d.dynamic().borrow_mut();
         let Some(t) = dynamic.as_mut() else {
             return Ok(None);
         };
@@ -138,7 +138,7 @@ impl Vm {
             }
             PropLookup::Inaccessible(_) => false,
             PropLookup::NotFound => object::data(obj)
-                .dynamic
+                .dynamic()
                 .borrow()
                 .as_ref()
                 .is_some_and(|t| t.get(&php_runtime::ArrayKey::Str(name.clone())).is_some()),
@@ -396,7 +396,7 @@ pub(crate) fn register_bare_array_fns(vm: &mut Vm) {
     m.function_static("max(mixed $value, mixed ...$values): mixed", max);
     m.function_static("clamp(mixed $value, mixed $min, mixed $max): mixed", clamp);
     m.function_static(
-        "array_map(?callable $callback, $array, ...$arrays): array",
+        "array_map(?callable $callback, @unchecked array $array, @unchecked array ...$arrays): array",
         array_map,
     );
     m.function_static(

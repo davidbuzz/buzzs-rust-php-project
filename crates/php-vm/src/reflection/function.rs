@@ -71,7 +71,7 @@ pub(crate) fn return_type(_vm: &Vm, f: &FnRef) -> Option<(TypeDecl, bool)> {
 /// The doc comment of parameter `idx` (`param->arg_info->doc_comment`).
 pub(crate) fn param_doc_comment(_vm: &Vm, f: &FnRef, idx: usize) -> Option<ZStr> {
     let Func::User(u) = &f.func else { return None };
-    if u.hook_prop.is_some() && u.params.len() <= idx {
+    if u.hook_prop().is_some() && u.params.len() <= idx {
         return None;
     }
     u.params.get(idx).and_then(|p| p.doc_comment.clone())
@@ -80,7 +80,7 @@ pub(crate) fn param_doc_comment(_vm: &Vm, f: &FnRef, idx: usize) -> Option<ZStr>
 /// The file declaring a user function.
 pub(crate) fn fn_file(f: &FnRef) -> Option<ZStr> {
     match &f.func {
-        Func::User(u) => Some(u.code.filename.clone()),
+        Func::User(u) => Some(u.code().filename.clone()),
         Func::Builtin(_) => None,
     }
 }
@@ -155,7 +155,7 @@ pub(crate) fn static_vars(vm: &Vm, f: &FnRef) -> Vec<(ZStr, Value)> {
         })
     });
     if u.is_closure() {
-        for us in &u.uses {
+        for us in u.uses() {
             let v = bound
                 .as_ref()
                 .and_then(|vars| vars.iter().find(|(cv, _)| *cv == us.cv))
@@ -181,7 +181,7 @@ pub(crate) fn static_vars(vm: &Vm, f: &FnRef) -> Vec<(ZStr, Value)> {
             None => read(&u.statics.borrow()),
         }
     };
-    for (idx, decl) in u.code.static_vars.iter().enumerate() {
+    for (idx, decl) in u.code().static_vars().iter().enumerate() {
         let name = decl.name.clone();
         let v = match slots.get(idx).cloned().flatten() {
             Some(v) => v,
@@ -210,7 +210,7 @@ fn static_const_init(
 ) -> Option<Value> {
     let inits = super::source::static_initializers(
         vm,
-        u.code.filename.as_bytes(),
+        u.code().filename.as_bytes(),
         u.line_start,
         u.line_end,
     );
@@ -375,7 +375,7 @@ fn rf_num_params(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
 
 fn rf_num_required(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     let f = this_fn(vm, a)?;
-    Ok(Value::Int(i64::from(f.func.required())))
+    Ok(Value::Int(i64::from(f.func.reflected_required())))
 }
 
 fn rf_get_return_type(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
@@ -433,11 +433,11 @@ fn rf_get_doc_comment(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
         return Ok(Value::Bool(false));
     }
     Ok(match &f.func {
-        Func::User(u) => match &u.doc_comment {
+        Func::User(u) => match u.doc_comment() {
             Some(d) => Value::Str(d.clone()),
-            None if u.hook_prop.is_some() => super::source::hook_doc_comment(
+            None if u.hook_prop().is_some() => super::source::hook_doc_comment(
                 vm,
-                u.code.filename.as_bytes(),
+                u.code().filename.as_bytes(),
                 u.line_start,
                 u.line_end,
             )
@@ -476,7 +476,7 @@ fn rf_get_file_name(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
         return Ok(Value::Bool(false));
     }
     Ok(match &f.func {
-        Func::User(u) => Value::Str(u.code.filename.clone()),
+        Func::User(u) => Value::Str(u.code().filename.clone()),
         Func::Builtin(_) => Value::Bool(false),
     })
 }
@@ -486,7 +486,7 @@ fn rf_get_attributes(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     // `__call` trampoline's): its arguments checked as for any, read in
     // place.
     let none = super::with_this_fn(vm, a, |f| {
-        f.closure.is_none() && matches!(&f.func, Func::User(u) if u.attributes.is_empty())
+        f.closure.is_none() && matches!(&f.func, Func::User(u) if u.attributes().is_empty())
     })?;
     if none {
         return super::attribute::attributes_array_decl(
@@ -520,7 +520,7 @@ fn rf_get_attributes(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     let builtin;
     let attrs: &[crate::class::AttributeInfo] = match trampoline_target.as_ref().unwrap_or(&f.func)
     {
-        Func::User(u) => &u.attributes,
+        Func::User(u) => &u.attributes(),
         Func::Builtin(_) => {
             builtin = builtin_key(&f).and_then(|k| vm.builtin_attributes.get(&k).cloned());
             builtin.as_deref().map_or(&[], |v| v.as_slice())
@@ -546,7 +546,7 @@ fn rf_get_closure_used_variables(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
         return Ok(Value::Array(ZArray::new()));
     };
     if let Some(d) = vm.closure_data(c) {
-        for us in &u.uses {
+        for us in u.uses() {
             if let Some((_, v)) = d.vars.iter().find(|(cv, _)| *cv == us.cv) {
                 t.insert(ArrayKey::Str(us.name.clone()), v.clone());
             }
@@ -968,7 +968,8 @@ fn object_or_null(vm: &mut Vm, f: &FnRef, a: &Args, method: &str) -> VmResult<Va
 
 fn rm_invoke(vm: &mut Vm, a: &mut Args) -> VmResult<Value> {
     let f = this_fn(vm, a)?;
-    if !a.has(0) {
+    // php-src refuses an abstract method before it parses the arguments.
+    if f.flags() & flags::ABSTRACT == 0 && !a.has(0) {
         return Err(vm.make_throw(
             "ArgumentCountError",
             "ReflectionMethod::invoke() expects at least 1 argument, 0 given",
@@ -1326,12 +1327,12 @@ pub(crate) fn register_method(vm: &mut Vm) {
             rm_get_modifiers,
         )
         .method(
-            "invoke(mixed $object = UNKNOWN, mixed ...$args): mixed",
+            "invoke(@unchecked @self-counted ?object $object, mixed ...$args): mixed",
             PUB,
             rm_invoke,
         )
         .method(
-            "invokeArgs(mixed $object = UNKNOWN, mixed $args = UNKNOWN): mixed",
+            "invokeArgs(@unchecked @self-counted ?object $object, @unchecked @self-counted array $args): mixed",
             PUB,
             rm_invoke_args,
         )

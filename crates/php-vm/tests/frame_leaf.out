@@ -1,0 +1,33 @@
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+152 5 18
+3.5
+bool(false)
+0
+Cannot modify readonly property Box::$ro
+Cannot assign string to property Box::$n of type int
+Cannot modify readonly property Box::$ro
+2
+Cannot modify readonly property Box::$ro
+
+Warning: Undefined property: Box::$nope in t.php on line 15
+NULL
+
+Warning: Undefined property: Box::$nope in t.php on line 15
+NULL
+string(10) "magic:nope"
+int(1)
+string(10) "magic:nope"
+int(2)
+string(10) "magic:nope"
+int(3)
+
+Warning: Trying to access array offset on null in t.php on line 12
+NULL
+
+Warning: Trying to access array offset on null in t.php on line 12
+NULL

@@ -148,7 +148,7 @@ pub(crate) fn visible<'v>(
     ignore_other_files: bool,
 ) -> Option<&'v Func> {
     vm.functions.get(lc).filter(|f| match f {
-        Func::User(u) if ignore_other_files => u.code.filename.as_bytes() == filename,
+        Func::User(u) if ignore_other_files => u.code().filename.as_bytes() == filename,
         _ => true,
     })
 }
@@ -211,7 +211,7 @@ fn reusable(unit: &CompiledUnit) -> bool {
         && unit.hoisted_classes.is_empty()
         && unit.decls.classes.borrow().is_empty()
         && unit.decls.const_attributes.borrow().is_empty()
-        && unit.main.code.num_statics == 0
+        && unit.main.code().num_statics == 0
         && unit
             .decls
             .functions
@@ -224,7 +224,7 @@ fn reusable(unit: &CompiledUnit) -> bool {
 /// (`Vm::make_closure`: a static closure binding no variable and without
 /// static variables).
 pub(crate) fn declaration_cached(f: &UserFunction) -> bool {
-    f.flags & flags::STATIC != 0 && f.uses.is_empty() && f.code.num_statics == 0
+    f.flags & flags::STATIC != 0 && f.uses().is_empty() && f.code().num_statics == 0
 }
 
 impl Vm {

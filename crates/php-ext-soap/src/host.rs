@@ -453,7 +453,7 @@ impl SoapHost for VmHost<'_> {
                 .as_ref()
                 .map(Value::deref));
         }
-        if let Some(t) = data(obj).dynamic.borrow().as_ref() {
+        if let Some(t) = data(obj).dynamic().borrow().as_ref() {
             if let Some(v) = t.get(&ArrayKey::from_bytes(name)) {
                 return Ok(Some(v.deref()));
             }
@@ -484,7 +484,7 @@ impl SoapHost for VmHost<'_> {
             data(obj).slots.borrow_mut()[pi.slot as usize] = None;
             return Ok(());
         }
-        if let Some(t) = data(obj).dynamic.borrow_mut().as_mut() {
+        if let Some(t) = data(obj).dynamic().borrow_mut().as_mut() {
             t.remove(&ArrayKey::from_bytes(name));
         }
         Ok(())
@@ -505,7 +505,7 @@ impl SoapHost for VmHost<'_> {
                 }
             }
         }
-        if let Some(d) = data(obj).dynamic.borrow().as_deref() {
+        if let Some(d) = data(obj).dynamic().borrow().as_deref() {
             let t = out.make_mut();
             for (k, v) in d {
                 t.insert(k.clone(), v.clone());

@@ -13,8 +13,10 @@ use std::rc::Rc;
 fn compile_src(src: &str) -> CompiledUnit {
     let program =
         php_parser::parse(src.as_bytes(), &php_parser::ParseOptions::default()).expect("parse");
+    // Compiled to be dumped, as `include.rs` compiles what opcache dumps.
     let opts = CompileOptions {
         filename: "t.php".into(),
+        dumped: true,
         ..CompileOptions::default()
     };
     compile(&program, Rc::from(src.as_bytes()), opts).expect("compile")
@@ -55,6 +57,7 @@ fn dump_optimized(src: &str) -> String {
     let opts = CompileOptions {
         filename: "t.php".into(),
         optimization_level: level,
+        dumped: true,
         ..CompileOptions::default()
     };
     let unit = compile(&program, Rc::from(src.as_bytes()), opts).expect("compile");
@@ -364,7 +367,7 @@ fn guaranteed_this_is_an_unused_method_call_operand() {
             .methods
             .iter()
             .find(|m| m.name.as_bytes() == name.as_bytes())
-            .map(|m| m.func.code.ops.clone())
+            .map(|m| m.func.code().ops.to_vec())
             .expect("method")
     };
     for name in ["m", "n"] {
