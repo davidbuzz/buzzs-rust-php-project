@@ -5288,3 +5288,42 @@ Consequence: for a deployed Laravel (a server process, classes loaded
 once), the load work done today is a one-time cost and the request is
 where the factor is. It is the execution-model gap recorded under
 "Last mechanical candidates", not something a cache change reaches.
+
+### The warm Laravel request by op and by group (10 Dec 2026)
+
+Census (throwaway counters in `run_tape`'s loop and `Vm::run`'s, N=3 minus
+N=2): one warm `route:list` is about 230,000 dispatches and 24,000 user
+calls, nine ops per call.
+
+| where | dispatches | largest kinds |
+|---|---|---|
+| tape core loop | 178,700 | Exit 36,700, CallInit 24,000, Ext 14,100, JmpZT 10,200, AssignT 5,900, VmOp 5,500 |
+| `step_ext` | 26,200 | Send 13,200, InitMethodCall 4,600, RecvInit 3,100, New 1,500, InitFCall 1,100 |
+| `Vm::run` (old loop) | 24,600 | Send 5,300, InitStaticCall 2,900, DoCall 2,300, Return 1,500, InitMethodCall 1,300 |
+| `run_vm_op` | 5,500 | MakeClosure 3,100, Unset 500, RecvVariadic 450 |
+
+Self cost of the same request, grouped by function name:
+
+| group | instructions |
+|---|---|
+| calls and returns (protocol, frames, sends, receives) | 25.3M |
+| tape core loop | 10.1M |
+| other tape handlers | 8.1M |
+| old interpreter loop, `step_ext`, VM ops | 6.9M |
+| objects, properties, classes, closures | 5.2M |
+| allocation, drops | 5.8M |
+| builtins | 2.8M |
+| everything else | 12.9M |
+| total | 77.1M |
+
+Reading: the ops themselves are not the factor (56 instructions per tape
+dispatch). A third of the request is call protocol, at about 1,050
+instructions per call, against 611 for the plain call of the micro
+benchmark: Laravel's calls are not the shapes specialised for WordPress.
+One call in two leaves the tape (36,700 exits for 24,000 calls); sends and
+method-call inits run in `step_ext` or the old loop; `RecvInit` (default
+values), typed parameters (`param_accepts`), `new`, static calls and
+closure creation (3,400 per request) are all on the general path. So the
+next lever on this workload is the one that paid on WordPress, widened to
+these shapes — a census of `call_general` by plan shape on this script —
+before any change of execution model.
