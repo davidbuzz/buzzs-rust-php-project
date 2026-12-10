@@ -5219,3 +5219,14 @@ tables) anyway, and the index, the copy of the table and the per-read test
 are pure cost. The string table is needed work, not a lever. What remains
 is the class and function-header decode, which only pays if classes are
 decoded at first link.
+
+Census for lazy classes (10 Dec 2026), `artisan route:list` from the file
+cache: 616 class declarations are decoded and 586 of them are linked; the
+30 that are not are anonymous classes inside files loaded for something
+else. The autoloader already is the lazy loader: a file is included
+because its class is wanted, so there is nothing to skip. Classes decoded
+at first link: dropped. What a class needs at link time (method names,
+signatures for the variance checks) is also most of each function's eager
+part, so that is needed work too. The cache load is at its floor for this
+image format; a further cut would need an image that is used in place
+(C's shared memory layout) instead of decoded.
