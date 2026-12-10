@@ -1105,11 +1105,88 @@ pub(crate) fn clear_def_tmp(op: &mut Op) -> bool {
     }
 }
 
-pub(crate) fn add_or_find_literal(literals: &mut Vec<Value>, val: Value) -> u32 {
-    for (i, existing) in literals.iter().enumerate() {
-        if literals_equal(existing, &val) {
-            return i as u32;
+/// Tables up to this size are searched directly.
+const LITERAL_SCAN_MAX: usize = 64;
+
+/// An index over the literal table [`add_or_find_literal`] saw last, so a
+/// table of many thousands of literals (a generated file) is not searched
+/// from its start for every one added. It is a hint only: every hit is
+/// checked against the table, and a table it does not describe (another
+/// one, or one changed behind it) at worst gets a literal a second time,
+/// which is what `zend_optimizer_add_literal()` does every time.
+#[derive(Default)]
+struct LiteralIndex {
+    /// Address of the table's storage when it was indexed.
+    at: usize,
+    /// How many of its literals are indexed.
+    len: usize,
+    by_hash: std::collections::HashMap<u64, Vec<u32>>,
+}
+
+thread_local! {
+    static LITERAL_INDEX: std::cell::RefCell<LiteralIndex> = std::cell::RefCell::default();
+}
+
+/// Hash of a literal [`literals_equal`] can match; `None` for the others.
+fn literal_hash(v: &Value) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    match v {
+        Value::Null => 0u8.hash(&mut h),
+        Value::Bool(b) => (1u8, b).hash(&mut h),
+        Value::Int(i) => (2u8, i).hash(&mut h),
+        Value::Float(f) => (3u8, f.to_bits()).hash(&mut h),
+        Value::Str(s) => (4u8, s.as_bytes()).hash(&mut h),
+        _ => return None,
+    }
+    Some(h.finish())
+}
+
+impl LiteralIndex {
+    /// Brings the index up to the table: all of it when it is another
+    /// table (or its storage moved), else the literals added since.
+    fn sync(&mut self, literals: &[Value]) {
+        let at = literals.as_ptr() as usize;
+        if at != self.at || literals.len() < self.len {
+            self.by_hash.clear();
+            self.at = at;
+            self.len = 0;
         }
+        for (i, v) in literals.iter().enumerate().skip(self.len) {
+            if let (Some(h), Ok(i)) = (literal_hash(v), u32::try_from(i)) {
+                self.by_hash.entry(h).or_default().push(i);
+            }
+        }
+        self.len = literals.len();
+    }
+}
+
+pub(crate) fn add_or_find_literal(literals: &mut Vec<Value>, val: Value) -> u32 {
+    if literals.len() <= LITERAL_SCAN_MAX {
+        for (i, existing) in literals.iter().enumerate() {
+            if literals_equal(existing, &val) {
+                return i as u32;
+            }
+        }
+        let idx = literals.len() as u32;
+        literals.push(val);
+        return idx;
+    }
+    let found = literal_hash(&val).and_then(|h| {
+        LITERAL_INDEX.with_borrow_mut(|ix| {
+            ix.sync(literals);
+            // In table order: the first equal literal, as the search gives.
+            ix.by_hash.get(&h).and_then(|c| {
+                c.iter().copied().find(|&i| {
+                    literals
+                        .get(i as usize)
+                        .is_some_and(|e| literals_equal(e, &val))
+                })
+            })
+        })
+    });
+    if let Some(i) = found {
+        return i;
     }
     let idx = literals.len() as u32;
     literals.push(val);
@@ -1202,6 +1279,38 @@ mod tests {
             ..CompileOptions::default()
         };
         compile(&program, Rc::from(src.as_bytes()), opts).expect("compile")
+    }
+
+    /// A large literal table is searched through its index: the first equal
+    /// literal is found, as in a small one, also in a second table and in
+    /// one that grew or changed behind the index.
+    #[test]
+    fn a_large_literal_table_finds_its_literals() {
+        let s = |t: &str| Value::Str(php_runtime::ZStr::from(t.as_bytes()));
+        let mut a: Vec<Value> = (0..500).map(Value::Int).collect();
+        a.push(s("x"));
+        a.push(s("x"));
+        assert_eq!(add_or_find_literal(&mut a, Value::Int(7)), 7);
+        assert_eq!(add_or_find_literal(&mut a, s("x")), 500);
+        assert_eq!(add_or_find_literal(&mut a, Value::Float(7.0)), 502);
+        assert_eq!(add_or_find_literal(&mut a, Value::Float(7.0)), 502);
+        assert_eq!(add_or_find_literal(&mut a, Value::Null), 503);
+        assert_eq!(add_or_find_literal(&mut a, Value::Bool(false)), 504);
+        // Added without the index: found. Replaced without it: the index
+        // is a hint, the literal is added again (harmless), and the old
+        // value's entry no longer matches.
+        a.push(s("y"));
+        a[3] = s("z");
+        assert_eq!(add_or_find_literal(&mut a, s("y")), 505);
+        assert_eq!(add_or_find_literal(&mut a, s("z")), 506);
+        assert_eq!(add_or_find_literal(&mut a, Value::Int(3)), 507);
+        assert_eq!(a.len(), 508);
+        // Another table of the same size.
+        let mut b: Vec<Value> = (1000..1508).map(Value::Int).collect();
+        assert_eq!(add_or_find_literal(&mut b, Value::Int(7)), 508);
+        assert_eq!(add_or_find_literal(&mut b, Value::Int(1002)), 2);
+        assert_eq!(add_or_find_literal(&mut a, Value::Int(1002)), 508);
+        assert_eq!(add_or_find_literal(&mut a, Value::Int(499)), 499);
     }
 
     /// `opcache/tests/gh18050`: `in_array()` of a variable holding a known
