@@ -5489,3 +5489,44 @@ the first evidence for or against C.
 **Recommendation.** A, or B's two-to-three-day test with its kill
 criterion (a light leaf call under 250 on `fcall`). Not C before that
 test, and no further incremental work on the applications.
+
+## Route C, step 1 result and what a warm Laravel request is made of (10 Dec 2026)
+
+Step 1 (handler chain, scalar leaf call and return in line): the leaf call micro went
+466 -> 225 instructions per iteration (C 193). The gate is passed; Laravel did not move,
+and the census below says why.
+
+One warm `route:list` request (run(3) - run(2), 77.1M instructions, C 21.4M) makes
+**25,798 calls**. By call site:
+
+| site                                  | calls | share |
+|---------------------------------------|------:|------:|
+| `$this->m()`                          | 5,599 | 21.7% |
+| no plan (builtins, dynamic, closures) | 5,256 | 20.4% |
+| not a planned kind (`k` 0 or 2)       | 4,418 | 17.1% |
+| `$var->m()`                           | 3,645 | 14.1% |
+| `C::m()`                              | 2,274 |  8.8% |
+| `expr->m()`                           | 2,223 |  8.6% |
+| `self::`/`parent::`/`static::`        | 1,906 |  7.4% |
+| function by name                      |   477 |  1.8% |
+
+**No call is a light leaf call** (0 of 25,798): of the planned callees 42% make a call
+themselves, 34% send arguments, 27% init a method call, 23% assign a variable, 18% read a
+property, 17% create an object, 11% run a `foreach`; 5,826 have a return type and 4,531
+typed parameters. Light frames (a callee of numeric ops only, never nested) are the wrong
+base for application code: the chain has to make calls onto real frames.
+
+Where the 77.1M go (self cost): `run_tape` 13.3%, `return_plain` 6.8%,
+`push_simple_ucall` 3.3%, `step_ext` 3.2%, `run_call` 2.8%, `Vm::run` 2.5%, then a flat
+tail (nothing else above 2%). Everything that is call or return protocol adds up to about
+17.5M = 23% (about 680 per call, as the micros say). So:
+
+- free calls would save at most 23% of the request; C-priced calls (about 240) about 15%;
+- the other 77% is a flat tail of per-operation cost, each about 3x C's.
+
+The gap to C (3.6x) is therefore not a call problem with a per-op remainder, but per-op
+cost everywhere, which is what the kernel's value and frame layout addresses and what no
+single handler does. Consequence for the order of work: step 2 is not "nest light frames"
+but "the chain runs real frames": the handler set has to cover the ops of the census
+above (Send/DoCall/InitMethodCall, AssignCv, FetchObjProp, New, FeFetch, TypeCheck) on
+the frame the engine already has, before any of it shows in a request.
